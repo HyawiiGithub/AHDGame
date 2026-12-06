@@ -1,4 +1,3 @@
-import { getCampaignCopyForElection } from "@/lib/campaigns/raceFamilyCopy";
 import type { CountryId } from "@/lib/constants/countries";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import type { Campaign } from "@/lib/db/types";
@@ -6,7 +5,6 @@ import type { CampaignStatePresence } from "@/lib/elections/dto/campaignStatePre
 import type { OppositionTarget } from "@/lib/campaigns/oppositionTargets";
 import {
   getEffectiveBranchCost,
-  getCampaignFamilyScalar,
   OPS_MAX_BRANCH_LEVEL,
   OPS_TREES,
   type OpsBranchKey,
@@ -19,6 +17,18 @@ export interface CampaignUpgrade {
   actions: number;
   effect: string;
   maintenance?: number;
+}
+
+export interface CampaignMediaSpendingReceipt {
+  orderTurn: number;
+  currencyCode: string;
+  requested: number;
+  paid: number;
+  refunded: number;
+  fillRatio: number;
+  fallback: boolean;
+  /** Gross percentage points credited before caps. Null while the effect is pending. */
+  favorabilityPoints: number | null;
 }
 
 export interface CampaignData {
@@ -48,10 +58,9 @@ export interface CampaignData {
 
   /**
    * True when the viewer owns the ticket's running mate. A running mate gets an
-   * owner-level VIEW of the ticket campaign, but a narrower set of ACTIONS than
-   * a manager/nominee: rally, the fundraising ops lane, and the surrogate panel
-   * (canvass-for-ticket + campaign-in-a-state) only. Every other manage control
-   * stays manager/nominee-only, client-side and server-side.
+   * owner-level VIEW of the ticket campaign, but a narrower set of ACTIONS:
+   * rally, the fundraising ops lane, and the surrogate panel only. Every other
+   * manage control stays manager/nominee-only, client-side and server-side.
    */
   isRunningMate: boolean;
   /**
@@ -78,6 +87,7 @@ export interface CampaignData {
   priceLevel?: number;
 
   funds?: number;
+  mediaSpendingReceipt?: CampaignMediaSpendingReceipt;
   actions?: number;
   /**
    * Most actions the campaign can bank from income (CAMPAIGN_ACTION_BANK_TURNS
@@ -109,22 +119,21 @@ export interface CampaignData {
   campaignStrengthMaxBonus?: number;
 
   /**
-   * Presidential tickets: the named running mate, resolved from the candidate's
-   * `runningMateId`. Carried here so the campaign board can show and change the
-   * ticket without pulling the whole election payload. Null when none is named.
+   * Presidential ticket running mate, resolved from the candidate's
+   * `runningMateId`. Null when none is named.
    */
   runningMateName?: string | null;
   runningMateCharacterId?: string | null;
+  /** Character invited as running mate who has not accepted yet. */
+  pendingRunningMateName?: string | null;
 
   oppositionTargetId: string | null;
   oppositionTargetName: string | null;
   /**
    * Who this campaign may research, already scoped to the race and its phase.
-   *
-   * Sent rather than searched: the picker used to query every character in the
-   * game, so it offered targets the server would refuse and hid the rule that
-   * decides them. Only the manager or nominee can retarget, so only they get
-   * the list.
+   * Sent rather than searched: server-side rules decide valid targets so the
+   * picker cannot offer ones the server refuses. Only the manager or nominee
+   * can retarget, so only they get the list.
    */
   oppositionTargets?: OppositionTarget[];
 
@@ -140,7 +149,7 @@ export interface CampaignData {
     electionYear: number | null;
     isEnded: boolean;
     /** Field-office granularity in this race's country; null when unavailable. */
-    fieldOfficeScope?: "county" | "region" | null;
+    fieldOfficeScope?: "county" | null;
     /** Offices this campaign holds right now. */
     fieldOfficeCount?: number;
   } | null;
@@ -196,21 +205,18 @@ export interface CampaignData {
     };
   };
   /**
-   * Active player and NPP endorsers of this campaign, newest first. NPP rows
-   * are filtered to the active AND visible set (legacy organic rows stay
-   * hidden), so the length equals the `budget.actions.endorsementCount` the
-   * action panel reports.
+   * Active player and NPP endorsers of this campaign, newest first. NPP rows are
+   * filtered to the active AND visible set (legacy organic rows stay hidden), so
+   * the length matches `budget.actions.endorsementCount`.
    *
    * Governor and executive endorsements are NOT listed here or counted in
-   * `endorsementCount`, though `campaignActionsPerTurn` does pay them. Both are
-   * reachable in game, so a campaign holding one accrues from an endorsement
-   * this list does not name. The tab's filter is Player / Politician by
-   * design; widening it means widening the filter with it.
+   * `endorsementCount`, though `campaignActionsPerTurn` pays them. A campaign can
+   * thus accrue from an endorsement this list does not name; widening the filter
+   * must widen this too.
    *
-   * `since` is the endorsement's real-world timestamp and orders the list. It
-   * is never displayed: endorsement records carry no turn number, and the game
-   * runs on its era preset's calendar, so a wall-clock date would stamp the
-   * wrong year on the fiction.
+   * `since` is a real-world timestamp used only for ordering, never displayed:
+   * endorsement records carry no turn number, and the game runs on its era
+   * calendar, so a wall-clock date would stamp the wrong year on the fiction.
    */
   endorsements?: Array<{
     kind: "player" | "npp";
@@ -236,22 +242,19 @@ export interface CampaignData {
   };
 
   /**
-   * Strategic Operations v2 — per-lever branch-tree view for the owner UI.
-   * Owner-only (undefined for non-owner viewers). Each lever carries its
-   * current tree state plus localized next-tier costs, so the ops modal can
-   * render the starter node + three branch sub-tracks without recomputing
+   * Per-lever branch-tree view for the owner UI. Owner-only (undefined for
+   * non-owner viewers). Each lever carries its current tree state plus
+   * localized next-tier costs so the ops modal can render without recomputing
    * costs client-side. Costs share the server's family-scalar + general-phase
    * surcharge (via `getEffectiveBranchCost`).
    */
   opsTrees?: Record<UpgradeCategory, OpsTreeView>;
 
   /**
-   * Campaign-room briefing — an owner-only, READ-ONLY strategic digest that
-   * composes data the election engine / vote tally already produced. It never
-   * recomputes vote math. Present only for owner-access viewers (nominee /
-   * managers / running mate) on a non-archived campaign; `undefined` for every
-   * non-owner, so the coalition-weakness intel a rival must not see stays behind
-   * the same fog-of-war wall as the exact levels.
+   * Owner-only, READ-ONLY strategic digest composed from data the election
+   * engine / vote tally already produced. Never recomputes vote math. Present
+   * only for owner-access viewers on a non-archived campaign; `undefined` for
+   * non-owners so coalition-weakness intel stays behind fog-of-war.
    */
   briefing?: CampaignBriefing;
 
@@ -269,11 +272,11 @@ export interface CampaignData {
     rallyTourActive: boolean;
     /** Whether a one-shot rally has been fired this turn (throttle). */
     rallyFiredThisTurn: boolean;
-    /** Race-family-scaled R for this race's rally (full value). */
+    /** R for this race's rally (full value). */
     rallyFullValue: number;
-    /** Race-family-scaled action cost of a one-shot rally. */
+    /** Action cost of a one-shot rally. */
     rallyOneShotActionCost: number;
-    /** Race-family-scaled action cost per tour-tick. */
+    /** Action cost per tour-tick. */
     rallyTourTickActionCost: number;
   };
 
@@ -421,7 +424,6 @@ export function buildOpsTreeView(
   category: UpgradeCategory,
   tree: { starter: boolean; a: number; b: number; c: number } | undefined,
   requiresTarget: boolean,
-  electionType: string | undefined,
   isGeneralPhase: boolean,
   toLocal: (anchor: number) => number,
   currencySymbol = "$"
@@ -429,7 +431,7 @@ export function buildOpsTreeView(
   const def = OPS_TREES[category];
   const unlocked = !!tree?.starter;
   const localMoney = (amount: number) =>
-    `${currencySymbol}${Math.round(toLocal(amount * getCampaignFamilyScalar(electionType))).toLocaleString("en-US")}`;
+    `${currencySymbol}${Math.round(toLocal(amount)).toLocaleString("en-US")}`;
   const starterEffect =
     category === "fundraising"
       ? `+${localMoney(def.starter.magnitude)}/turn base income`
@@ -473,15 +475,12 @@ export function buildOpsTreeView(
     requiresTarget,
     starterCost: unlocked
       ? null
-      : localizeCost(
-          getEffectiveBranchCost(category, null, 0, electionType, isGeneralPhase),
-          starterEffect
-        ),
+      : localizeCost(getEffectiveBranchCost(category, null, 0, isGeneralPhase), starterEffect),
     branches: def.branches.map((b) => {
       const level = tree ? tree[b.key] : 0;
       const next =
         unlocked && level < OPS_MAX_BRANCH_LEVEL
-          ? getEffectiveBranchCost(category, b.key, level + 1, electionType, isGeneralPhase)
+          ? getEffectiveBranchCost(category, b.key, level + 1, isGeneralPhase)
           : null;
       return {
         key: b.key,
@@ -505,7 +504,6 @@ export function buildOpsTrees(
     Campaign,
     "fundraisingTree" | "oppositionResearchTree" | "groundGameTree" | "mediaSpendingTree"
   >,
-  electionType: string | undefined,
   isGeneralPhase: boolean,
   toLocal: (anchor: number) => number,
   currencySymbol = "$"
@@ -515,7 +513,6 @@ export function buildOpsTrees(
       "fundraising",
       campaign.fundraisingTree,
       false,
-      electionType,
       isGeneralPhase,
       toLocal,
       currencySymbol
@@ -524,7 +521,6 @@ export function buildOpsTrees(
       "oppositionResearch",
       campaign.oppositionResearchTree,
       true,
-      electionType,
       isGeneralPhase,
       toLocal,
       currencySymbol
@@ -533,7 +529,6 @@ export function buildOpsTrees(
       "groundGame",
       campaign.groundGameTree,
       false,
-      electionType,
       isGeneralPhase,
       toLocal,
       currencySymbol
@@ -542,7 +537,6 @@ export function buildOpsTrees(
       "mediaSpending",
       campaign.mediaSpendingTree,
       false,
-      electionType,
       isGeneralPhase,
       toLocal,
       currencySymbol
@@ -575,8 +569,6 @@ export const CAMPAIGN_CATEGORIES = [
   },
   {
     key: "groundGame",
-    // Phase 5.5 — copy is presidential-default; non-presidential races see
-    // race-family-aware wording via getCampaignCategoriesForElection() below.
     label: "Ground Game",
     description: "Boost swing state performance",
     tooltipText:
@@ -598,64 +590,3 @@ export const CAMPAIGN_CATEGORIES = [
     requiresTarget: false,
   },
 ] as const;
-
-/**
- * Widened shape for the race-family-aware category list. Same fields as
- * `CAMPAIGN_CATEGORIES` entries but with `description` and `tooltipText`
- * widened to plain `string` so localized copy can be substituted in.
- */
-export interface CampaignCategoryDisplay {
-  key: string;
-  label: string;
-  description: string;
-  tooltipText: string;
-  colorClass: string;
-  bgClass: string;
-  barClass: string;
-  requiresTarget: boolean;
-}
-
-/**
- * Phase 5.5 — returns the upgrade-category list with the `groundGame`
- * entry's description / tooltipText localized for the election's race
- * family (president → swing states, senate / gov → swing counties,
- * house / stateSenate → swing precincts).
- *
- * Pure function — UI consumers use this when an election is in scope so
- * the displayed copy matches the campaign's actual constituency. Falls
- * back to presidential copy for unknown / missing election types per the
- * adapter's defensive default.
- *
- * See plan §"Phase 5.5 — Decisions Recorded During Execution" D5.
- */
-export function getCampaignCategoriesForElection(election: {
-  electionType?: string;
-}): CampaignCategoryDisplay[] {
-  const copy = getCampaignCopyForElection(
-    election as Parameters<typeof getCampaignCopyForElection>[0]
-  );
-  return CAMPAIGN_CATEGORIES.map((cat) => {
-    if (cat.key !== "groundGame") {
-      return {
-        key: cat.key,
-        label: cat.label,
-        description: cat.description,
-        tooltipText: cat.tooltipText,
-        colorClass: cat.colorClass,
-        bgClass: cat.bgClass,
-        barClass: cat.barClass,
-        requiresTarget: cat.requiresTarget,
-      };
-    }
-    return {
-      key: cat.key,
-      label: cat.label,
-      description: `Boost ${copy.swingArea} performance`,
-      tooltipText: copy.groundGameDescription,
-      colorClass: cat.colorClass,
-      bgClass: cat.bgClass,
-      barClass: cat.barClass,
-      requiresTarget: cat.requiresTarget,
-    };
-  });
-}

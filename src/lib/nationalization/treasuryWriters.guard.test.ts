@@ -47,6 +47,10 @@ const REGISTRY: Record<string, Registered> = {
     writers: ["debitTreasuryCompensation"],
     witness: [{ kind: "flow", flows: ["nationalization_compensation"] }],
   },
+  "src/lib/nationalization/shareholderCompensation.ts": {
+    writers: ["creditTreasuryProceedsFromAnchor"],
+    witness: [{ kind: "flow", flows: ["nationalization_buyout_float"] }],
+  },
   "src/lib/nationalization/ownershipTransition.ts": {
     writers: ["debitTreasuryCompensation", "creditTreasuryProceedsFromAnchor"],
     witness: [
@@ -55,14 +59,17 @@ const REGISTRY: Record<string, Registered> = {
         flows: [
           "nationalization_compensation",
           "nationalization_buyout_pool",
-          "nationalization_buyout_float",
           "corporation_liquidation",
         ],
       },
     ],
   },
+  "src/lib/nationalization/clawbackCompensation.ts": {
+    writers: ["creditTreasuryProceedsFromAnchor", "creditTreasuryProceedsPaired"],
+    witness: [{ kind: "flow", flows: ["nationalization_compensation"] }],
+  },
   "src/lib/corporations/groups/applyGroupRelief.ts": {
-    writers: ["debitTreasury"],
+    writers: ["debitTreasuryCompensation"],
     witness: [{ kind: "flow", flows: ["group_loss_relief"] }],
   },
   "src/lib/corporations/groups/applyTransferPricingAudit.ts": {
@@ -74,15 +81,19 @@ const REGISTRY: Record<string, Registered> = {
     witness: [{ kind: "flow", flows: ["regulatory_fine"] }],
   },
   "src/lib/corporations/subsidiaries/commands/spinOff.ts": {
-    writers: ["creditTreasuryProceeds"],
+    writers: ["creditTreasuryProceedsPaired"],
+    witness: [{ kind: "own-row", txTypes: ["gov_tax_revenue"] }],
+  },
+  "src/lib/corporations/subsidiaries/commands/transferToSubsidiary.ts": {
+    writers: ["creditTreasuryProceedsPaired"],
     witness: [{ kind: "own-row", txTypes: ["gov_tax_revenue"] }],
   },
   "src/lib/indexFunds/sponsorship/charterFund.ts": {
-    writers: ["creditTreasuryProceeds"],
+    writers: ["creditTreasuryProceedsPaired"],
     witness: [{ kind: "own-row", txTypes: ["gov_tax_revenue"] }],
   },
-  "src/app/api/corporations/route.ts": {
-    writers: ["creditTreasuryProceeds"],
+  "src/lib/corporations/commands/founding/foundCorporation.ts": {
+    writers: ["creditTreasuryProceedsPaired"],
     witness: [{ kind: "own-row", txTypes: ["corp_capital_seed"] }],
   },
   "src/lib/indexFunds/petitions/service.ts": {
@@ -90,11 +101,11 @@ const REGISTRY: Record<string, Registered> = {
     witness: [{ kind: "flow", flows: ["index_listing_lobbying"] }],
   },
   "src/lib/nationalization/privatizeAsset.ts": {
-    writers: ["creditTreasuryProceeds"],
+    writers: ["creditTreasuryProceedsPaired"],
     witness: [{ kind: "flow", flows: ["privatization_ipo"] }],
   },
   "src/lib/nationalization/privatizationAuction.ts": {
-    writers: ["creditTreasuryProceeds"],
+    writers: ["creditTreasuryProceedsPaired"],
     witness: [{ kind: "flow", flows: ["privatization_auction_proceeds"] }],
   },
 };
@@ -109,11 +120,19 @@ const SPEND_REGISTRY: Record<string, Registered> = {
     witness: [{ kind: "flow", flows: ["crisis_aid"] }],
   },
   "src/lib/crises/aidFinalize.ts": {
-    writers: ["creditTreasury"],
+    writers: ["refundTreasurySpend"],
     witness: [{ kind: "flow", flows: ["crisis_aid"] }],
   },
   "src/lib/crises/interactionEngine.ts": {
     writers: ["spendFromTreasury"],
+    witness: [{ kind: "flow", flows: ["crisis_response"] }],
+  },
+  "src/lib/frontierRaces/service.ts": {
+    writers: ["spendFromTreasury"],
+    witness: [{ kind: "flow", flows: ["frontier_programme"] }],
+  },
+  "src/lib/crises/levers/leverCommand.ts": {
+    writers: ["refundTreasurySpend", "spendFromTreasury"],
     witness: [{ kind: "flow", flows: ["crisis_response"] }],
   },
   "src/lib/crises/optionActions.ts": {
@@ -159,6 +178,7 @@ const TREASURY_WRITER = writerPattern([
   "debitTreasuryCompensation",
   "debitTreasury",
   "creditTreasuryProceedsFromAnchor",
+  "creditTreasuryProceedsPaired",
   "creditTreasuryProceeds",
   "coverSoeOperatingLoss",
   "debitTreasurySoeCapex",
@@ -166,7 +186,7 @@ const TREASURY_WRITER = writerPattern([
   "remitToTreasury",
 ]);
 const IMPORTS_TREASURY = /from\s+["'](?:@\/lib\/nationalization\/treasury|\.{1,2}\/treasury)["']/;
-const SPEND_WRITER = writerPattern(["spendFromTreasury", "creditTreasury"]);
+const SPEND_WRITER = writerPattern(["spendFromTreasury", "creditTreasury", "refundTreasurySpend"]);
 const IMPORTS_SPEND = /from\s+["']@\/lib\/budget\/treasurySpend["']/;
 
 function sourceFiles(dir: string): string[] {

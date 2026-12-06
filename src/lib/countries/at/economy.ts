@@ -6,25 +6,20 @@ import type { LegalStructureId } from "@/lib/constants/legalStructures";
 /**
  * AT's money.
  *
- * ⚠ GENERATED FROM `__snapshots__/at.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
+ * Generated from `__snapshots__/at.pre-move.json`, not transcribed. Regenerate:
  *
  *     npx tsx scripts/countries/gen-country-economy.ts AT --force
  *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
+ * The exchange rate is deliberately not here: currency identity is this
+ * country's fact, but a rate is a fact about a pair in a year and belongs
+ * beside the rates it must stay consistent with.
  *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
+ * Every figure is in local currency; do not reconcile toward other countries.
  *
- * ⚠ NO MONETARY BASELINE FOR 1971, 1979, 1991: AT has no entry in
- * those era tables and takes the base baseline. The key is ABSENT rather than
- * defaulted, because inventing one would turn a fallback into an authored value.
- *
- * ⚠ NO SECTOR WEIGHTS FOR 1979, for the same reason.
+ * No monetary baseline for 1971, 1979, 1991 and no sector weights for 1979:
+ * AT has no entry in those tables and takes the base baseline. The key is
+ * ABSENT rather than defaulted, because inventing one would turn a fallback
+ * into an authored value.
  */
 
 const currencyCode = "ATS" as CurrencyCode;
@@ -36,20 +31,18 @@ const baselineMonetary = {
   neutralPrimeRate: 5.5,
 };
 const sectorWeightsBase = {
-  manufacturing: 17,
+  manufacturing: 20,
   real_estate: 12,
   retail: 9,
   financial: 8,
   construction: 8,
   healthcare: 7,
-  media_entertainment: 7,
   energy: 6,
   logistics: 6,
   technology: 5,
   agriculture: 4,
   chemical_industries: 4,
-  manufacturing_vehicles: 3,
-  media: 2,
+  media: 9,
   extraction: 2,
 };
 // No REP_ECON row; the folder omits `repEcon` rather than defaulting it.
@@ -102,8 +95,7 @@ export const AT_ECONOMY: CountryEconomy = {
         financial: 5,
         real_estate: 4,
         healthcare: 3,
-        media_entertainment: 3,
-        media: 2,
+        media: 5,
         telecommunications: 1,
         defense: 1,
       },
@@ -113,7 +105,6 @@ export const AT_ECONOMY: CountryEconomy = {
         real_estate: 10,
         construction: 9,
         financial: 8,
-        media_entertainment: 8,
         energy: 7,
         healthcare: 6,
         logistics: 6,
@@ -121,7 +112,7 @@ export const AT_ECONOMY: CountryEconomy = {
         chemical_industries: 4,
         extraction: 3,
         technology: 2,
-        media: 2,
+        media: 10,
       },
     },
   },

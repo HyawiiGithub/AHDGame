@@ -1,9 +1,12 @@
-import { ObjectId, type AnyBulkWriteOperation, type Db, type Filter } from "mongodb";
+import { Db, ObjectId, type AnyBulkWriteOperation, type Filter } from "mongodb";
 import type { Bill, TariffProvision } from "@/lib/db/types";
-import type { FederalBudget, Tariff } from "@/lib/db/types";
+import type { Tariff } from "@/lib/db/types";
 import { applyTariffProvision, tariffProvisionFilter } from "@/lib/tariffs/tariffEffects";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { getNationalBudgetId } from "@/lib/bonds/sovereign";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { billsCollection } from "@/lib/db/repositories/bills";
+import { tariffsCollection } from "@/lib/db/repositories/tariffs";
 
 const BASELINE_TARIFF_COUNTRIES = [
   COUNTRY_CONFIGS.US.id,
@@ -11,6 +14,8 @@ const BASELINE_TARIFF_COUNTRIES = [
   COUNTRY_CONFIGS.JP.id,
   COUNTRY_CONFIGS.DE.id,
 ] as const satisfies readonly CountryId[];
+const reconciledBills = new WeakMap<Db, Map<string, string>>();
+const confirmedBaselineCountries = new WeakMap<Db, Set<string>>();
 
 type BaselineTariffCountryId = "US" | "UK" | "JP" | "DE";
 
@@ -26,40 +31,57 @@ function hasTariffProvision(bill: Pick<Bill, "provisions">): boolean {
 }
 
 async function ensureBaselineEconomyWideTariffs(db: Db, countryId?: CountryId): Promise<void> {
-  const countries = countryId ? [countryId] : [...BASELINE_TARIFF_COUNTRIES];
-
-  for (const candidateCountryId of countries) {
-    if (!BASELINE_TARIFF_COUNTRIES.includes(candidateCountryId)) continue;
-    const baselineCountryId = candidateCountryId as BaselineTariffCountryId;
-
-    const existingTariff = await db.collection<Tariff>("tariffs").findOne({
-      countryId: baselineCountryId,
-      scopeType: "economy_wide",
-    });
-    if (existingTariff) continue;
-
-    const budget = await db
-      .collection<FederalBudget>("federalBudget")
-      .findOne({ _id: getNationalBudgetId(baselineCountryId) });
-    const rate = budget?.taxRates?.tariffs;
+  const countries = (countryId ? [countryId] : [...BASELINE_TARIFF_COUNTRIES]).filter(
+    (candidate): candidate is BaselineTariffCountryId =>
+      BASELINE_TARIFF_COUNTRIES.includes(candidate)
+  );
+  if (countries.length === 0) return;
+  const confirmed = db instanceof Db ? confirmedBaselineCountries.get(db) : undefined;
+  if (countries.every((candidate) => confirmed?.has(candidate))) return;
+  const existingCursor = tariffsCollection(db).find(
+    { countryId: { $in: countries }, scopeType: "economy_wide" },
+    { projection: { countryId: 1 } }
+  );
+  const existing =
+    "toArray" in existingCursor && typeof existingCursor.toArray === "function"
+      ? await existingCursor.toArray()
+      : await existingCursor.sort({ _id: 1 }).toArray();
+  const budgets = await federalBudgetCollection(db)
+    .find(
+      { _id: { $in: countries.map(getNationalBudgetId) } },
+      { projection: { _id: 1, "taxRates.tariffs": 1 } }
+    )
+    .toArray();
+  const existingCountries = new Set(existing.map((tariff) => tariff.countryId));
+  const budgetById = new Map(budgets.map((budget) => [budget._id, budget]));
+  const pending: AnyBulkWriteOperation<Tariff>[] = [];
+  const now = new Date();
+  for (const baselineCountryId of countries) {
+    if (existingCountries.has(baselineCountryId)) continue;
+    const rate = budgetById.get(getNationalBudgetId(baselineCountryId))?.taxRates?.tariffs;
     if (typeof rate !== "number") continue;
-
-    const now = new Date();
-    await db.collection<Tariff>("tariffs").updateOne(
-      {
-        countryId: baselineCountryId,
-        scopeType: "economy_wide",
-      } as Record<string, unknown>,
-      {
-        $set: {
-          rate,
-          sourceBillId: BASELINE_TARIFF_SOURCE_BILL_IDS[baselineCountryId],
-          updatedAt: now,
+    pending.push({
+      updateOne: {
+        filter: { countryId: baselineCountryId, scopeType: "economy_wide" },
+        update: {
+          $set: {
+            rate,
+            sourceBillId: BASELINE_TARIFF_SOURCE_BILL_IDS[baselineCountryId],
+            updatedAt: now,
+          },
+          $setOnInsert: { createdAt: now },
         },
-        $setOnInsert: { createdAt: now },
+        upsert: true,
       },
-      { upsert: true }
-    );
+    });
+  }
+  if (pending.length > 0) await tariffsCollection(db).bulkWrite(pending, { ordered: true });
+  if (db instanceof Db) {
+    const present = confirmed ?? new Set<string>();
+    for (const candidate of existingCountries) present.add(candidate);
+    for (const operation of pending)
+      if ("updateOne" in operation) present.add(operation.updateOne.filter.countryId as string);
+    confirmedBaselineCountries.set(db, present);
   }
 }
 
@@ -91,17 +113,28 @@ export async function reconcileSignedTariffBills(db: Db, countryId?: CountryId):
     query.countryId = countryId;
   }
 
-  const signedBills = await db
-    .collection<Bill>("bills")
+  const scope = countryId ?? "world";
+  const previous = reconciledBills.get(db)?.get(scope);
+  if (previous !== undefined) {
+    const billStamps = await billsCollection(db)
+      .find(query, { projection: { updatedAt: 1 } })
+      .sort({ enactedAt: 1, updatedAt: 1, _id: 1 })
+      .toArray();
+    if (billStamps.map((bill) => `${bill._id}:${bill.updatedAt ?? ""}`).join("|") === previous)
+      return;
+  }
+
+  const signedBills = await billsCollection(db)
     .find(query)
     .sort({ enactedAt: 1, updatedAt: 1, _id: 1 })
     .toArray();
+  const watermark = signedBills.map((bill) => `${bill._id}:${bill.updatedAt ?? ""}`).join("|");
 
   const pending: AnyBulkWriteOperation<Tariff>[] = [];
   const flush = async () => {
     if (pending.length === 0) return;
     const operations = pending.splice(0);
-    await db.collection<Tariff>("tariffs").bulkWrite(operations, { ordered: true });
+    await tariffsCollection(db).bulkWrite(operations, { ordered: true });
   };
 
   for (const bill of signedBills) {
@@ -130,4 +163,7 @@ export async function reconcileSignedTariffBills(db: Db, countryId?: CountryId):
     }
   }
   await flush();
+  const byScope = reconciledBills.get(db) ?? new Map<string, string>();
+  byScope.set(scope, watermark);
+  reconciledBills.set(db, byScope);
 }

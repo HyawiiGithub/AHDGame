@@ -4,7 +4,6 @@ import { getDb } from "@/lib/mongodb";
 import { errorResponse } from "@/lib/api/errors";
 import { parseJsonBody } from "@/lib/api/validate";
 import { z } from "zod";
-import { isIndexFundsEnabled, INDEX_FUNDS_DISABLED_MESSAGE } from "@/lib/indexFunds/featureFlag";
 import { listFunds, insertFundTransaction } from "@/lib/indexFunds/fundQueries";
 import { calculateBackingRatio } from "@/lib/indexFunds/unitAccounting";
 import { recomputeNav } from "@/lib/indexFunds/fundCron";
@@ -18,6 +17,8 @@ import {
   loadOpenOrdersEscrowByFundId,
   loadQueuedRedemptionUnitsByFundId,
 } from "@/lib/indexFunds/fundValuation";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
+import type { Document } from "mongodb";
 
 const schema = z.object({
   /** Flat anchor-currency cash amount to inject into every active fund as deployable buying power. */
@@ -36,9 +37,6 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
   }
 
   const db = await getDb();
-  if (!(await isIndexFundsEnabled())) {
-    return errorResponse(403, INDEX_FUNDS_DISABLED_MESSAGE);
-  }
 
   const { amountAnchor } = parsed.data;
   const funds = await listFunds(db, { status: "active" });
@@ -79,7 +77,7 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
       unitSupply: fund.unitSupply,
     });
 
-    const updateResult = await db.collection("indexFunds").updateOne(
+    const updateResult = await indexFundsCollection<Document>(db).updateOne(
       { _id: fund._id },
       {
         $inc: { cashAnchor: amountAnchor },

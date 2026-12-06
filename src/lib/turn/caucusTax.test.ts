@@ -1,3 +1,7 @@
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => Promise<unknown>) => work(db),
+}));
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
@@ -35,6 +39,11 @@ describe("processCaucusTax", () => {
 
   function setupCollection<T>(name: string, data: T[]) {
     db.collection(name);
+    if (name === "caucuses")
+      db.collectionMocks[name]!.findOne.mockImplementation(
+        async (filter: { _id?: ObjectId }) =>
+          data.find((row) => String((row as { _id: ObjectId })._id) === String(filter._id)) ?? null
+      );
     db.collectionMocks[name]!.find = vi.fn().mockReturnValue({
       toArray: vi.fn().mockResolvedValue(data),
     });
@@ -86,7 +95,9 @@ describe("processCaucusTax", () => {
     setupCollection("caucusMemberships", [membership]);
     setupCollection("characters", [character]);
     setupCollection("npps", []);
-    setupCollection("states", [{ _id: "US-CA", population: 100_000, gdp: 1_000_000 }]);
+    setupCollection("states", [
+      { _id: "US-CA", countryId: "US", population: 100_000, gdp: 1_000_000 },
+    ]);
     vi.mocked(projectCharacterGeneration).mockReturnValue(10_000); // LOCAL USD
 
     const result = await processCaucusTax(true, 100);
@@ -147,7 +158,9 @@ describe("processCaucusTax", () => {
     setupCollection("caucusMemberships", [membership]);
     setupCollection("characters", [character]);
     setupCollection("npps", []);
-    setupCollection("states", [{ _id: "NG-SW", population: 17_000_000, gdp: 74_000_000 }]);
+    setupCollection("states", [
+      { _id: "NG-SW", countryId: "NG", population: 17_000_000, gdp: 74_000_000 },
+    ]);
     vi.mocked(projectCharacterGeneration).mockReturnValue(10_000); // anchor
 
     const result = await processCaucusTax(true, 100);
@@ -197,7 +210,9 @@ describe("processCaucusTax", () => {
     setupCollection("caucusMemberships", [membership]);
     setupCollection("characters", [character]);
     setupCollection("npps", []);
-    setupCollection("states", [{ _id: "US-CA", population: 100_000, gdp: 1_000_000 }]);
+    setupCollection("states", [
+      { _id: "US-CA", countryId: "US", population: 100_000, gdp: 1_000_000 },
+    ]);
     vi.mocked(projectCharacterGeneration).mockReturnValue(10_000);
 
     const result = await processCaucusTax(true, 100);
@@ -245,7 +260,9 @@ describe("processCaucusTax", () => {
     setupCollection("caucusMemberships", [membership]);
     setupCollection("characters", [character]);
     setupCollection("npps", []);
-    setupCollection("states", [{ _id: "US-CA", population: 100_000, gdp: 1_000_000 }]);
+    setupCollection("states", [
+      { _id: "US-CA", countryId: "US", population: 100_000, gdp: 1_000_000 },
+    ]);
     vi.mocked(projectCharacterGeneration).mockReturnValue(10_000);
 
     // The $gte-guarded debit fails to match (balance drained concurrently).
@@ -259,7 +276,9 @@ describe("processCaucusTax", () => {
     expect(result.membersTaxed).toBe(0);
     expect(result.totalTaxed).toBe(0);
     // No treasury credit and no debit tx entry for the failed debit.
-    expect(db.collectionMocks["caucuses"]!.updateOne).not.toHaveBeenCalled();
+    expect(
+      db.collectionMocks["caucuses"]!.updateOne.mock.calls.map((call) => call[1])
+    ).not.toContainEqual(expect.objectContaining({ $inc: { treasury: expect.any(Number) } }));
     expect(vi.mocked(emitTreasuryTransaction)).not.toHaveBeenCalled();
     expect(vi.mocked(emitTxBulk)).not.toHaveBeenCalled();
   });
@@ -302,7 +321,9 @@ describe("processCaucusTax", () => {
     setupCollection("caucusMemberships", [membership]);
     setupCollection("characters", [character]);
     setupCollection("npps", []);
-    setupCollection("states", [{ _id: "US-CA", population: 100_000, gdp: 1_000_000 }]);
+    setupCollection("states", [
+      { _id: "US-CA", countryId: "US", population: 100_000, gdp: 1_000_000 },
+    ]);
     vi.mocked(projectCharacterGeneration).mockReturnValue(10_000); // tax = 1_000 > funds
 
     const result = await processCaucusTax(false, 100);
@@ -310,7 +331,9 @@ describe("processCaucusTax", () => {
     expect(result.membersTaxed).toBe(0);
     expect(result.totalTaxed).toBe(0);
     expect(db.collectionMocks["characters"]!.updateOne).not.toHaveBeenCalled();
-    expect(db.collectionMocks["caucuses"]!.updateOne).not.toHaveBeenCalled();
+    expect(
+      db.collectionMocks["caucuses"]!.updateOne.mock.calls.map((call) => call[1])
+    ).not.toContainEqual(expect.objectContaining({ $inc: { treasury: expect.any(Number) } }));
   });
 
   it("debits `funds` when forex is off and credits the caucus by the debited amount", async () => {
@@ -348,7 +371,9 @@ describe("processCaucusTax", () => {
     setupCollection("caucusMemberships", [membership]);
     setupCollection("characters", [character]);
     setupCollection("npps", []);
-    setupCollection("states", [{ _id: "US-CA", population: 100_000, gdp: 1_000_000 }]);
+    setupCollection("states", [
+      { _id: "US-CA", countryId: "US", population: 100_000, gdp: 1_000_000 },
+    ]);
     vi.mocked(projectCharacterGeneration).mockReturnValue(10_000); // tax = 1_000
 
     const result = await processCaucusTax(false, 100);
@@ -363,8 +388,9 @@ describe("processCaucusTax", () => {
     expect(filter).toMatchObject({ funds: { $gte: 1_000 } });
     expect(update.$inc).toEqual({ funds: -1_000 });
 
-    const [caucusFilter, caucusUpdate] = db.collectionMocks["caucuses"]!.updateOne.mock
-      .calls[0] as [Record<string, unknown>, { $inc: Record<string, number> }];
+    const [caucusFilter, caucusUpdate] = db.collectionMocks["caucuses"]!.updateOne.mock.calls.find(
+      (call) => call[1]?.$inc?.treasury
+    )! as [Record<string, unknown>, { $inc: Record<string, number> }];
     expect(caucusFilter).toMatchObject({ _id: caucusId });
     expect(caucusUpdate.$inc).toEqual({ treasury: 1_000 });
   });
@@ -403,7 +429,9 @@ describe("processCaucusTax", () => {
         funds: 1_000_000,
       },
     ]);
-    setupCollection("states", [{ _id: "US-CA", population: 1_000_000 }]);
+    setupCollection("states", [
+      { _id: "US-CA", countryId: "US", population: 1_000_000, gdp: 1_000_000 },
+    ]);
     db.collection("gameConfig");
     vi.mocked(projectNppGeneration).mockReturnValue(1_000);
 
@@ -416,5 +444,55 @@ describe("processCaucusTax", () => {
     ];
     expect(filter).toMatchObject({ _id: nppId, funds: { $gte: 100 } });
     expect(update.$inc).toEqual({ funds: -100 });
+  });
+
+  it("leaves member money unchanged when the tax claim fails", async () => {
+    const charId = new ObjectId();
+    const caucusId = new ObjectId();
+    setupCollection("caucuses", [
+      {
+        _id: caucusId,
+        name: "C",
+        countryId: "US",
+        partyId: "1",
+        disbandedAt: null,
+        taxRate: 10,
+        treasury: 0,
+      },
+    ]);
+    setupCollection("caucusMemberships", [
+      {
+        _id: new ObjectId(),
+        caucusId,
+        memberType: "character",
+        memberId: charId,
+        status: "active",
+      },
+    ]);
+    setupCollection("characters", [
+      {
+        _id: charId,
+        name: "A",
+        countryId: "US",
+        homeState: "US-CA",
+        donorBaseLevel: 0,
+        currentOffice: null,
+        politicalInfluence: 0,
+        currencyBalances: { campaign: 50_000, personal: { USD: 0 } },
+      },
+    ]);
+    setupCollection("npps", []);
+    setupCollection("states", [
+      { _id: "US-CA", countryId: "US", population: 100_000, gdp: 1_000_000 },
+    ]);
+    vi.mocked(projectCharacterGeneration).mockReturnValue(10_000);
+    db.collectionMocks.caucuses!.updateOne.mockRejectedValueOnce(new Error("write failed"));
+
+    const result = await processCaucusTax(true, 100);
+
+    expect(result).toMatchObject({ membersTaxed: 0, totalTaxed: 0 });
+    expect(db.collectionMocks.characters!.updateOne).not.toHaveBeenCalled();
+    expect(db.collectionMocks.characters!.bulkWrite).not.toHaveBeenCalled();
+    expect(emitTxBulk).not.toHaveBeenCalled();
   });
 });

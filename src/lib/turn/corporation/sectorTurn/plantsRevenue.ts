@@ -1,14 +1,14 @@
 /**
- * Extraction capacity and realized revenue: the P3b hard min, the production
- * chain, and the launch-safety governor (#588).
+ * Extraction capacity and realized revenue: the hard min, the production
+ * chain, and the launch-safety governor.
  *
  * Pure computation split out of processSector. Below plants an extraction
- * sector is gated by its capital stock and a soft geological revenue haircut
- * (floor + 240-turn grace); under plants the deposit is a HARD ceiling on
- * produced units and the plants ramp is the only fade-in. The governor binds
- * derived plants revenue to within ±cap of the pre-flip baseline counterfactual
- * so the flip turn is a no-op. Returns the capacity-binding notification as
- * data; the caller pushes it. No reads or writes here, only the turn inputs.
+ * sector is gated by capital stock and a soft geological revenue haircut
+ * (floor + grace); under plants the deposit is a HARD ceiling on produced
+ * units and the plants ramp is the only fade-in. The governor binds derived
+ * plants revenue within ±cap of the pre-flip baseline counterfactual so the
+ * flip turn is a no-op. Returns the capacity-binding notification as data;
+ * the caller pushes it. No reads or writes here, only the turn inputs.
  */
 import { activeCapacityConstraintFactor } from "@/lib/corporations/investment/rules";
 import { productionProductivityMultiplier } from "@/lib/corporations/rules/productionProductivity";
@@ -25,7 +25,6 @@ import { computePriceRealization } from "@/lib/market/priceRealization";
 import { TRADE_EMBARGO_EXPORT_LOSS_SHARE } from "@/lib/trade/constants";
 import { computeExportExposure } from "@/lib/trade/exportPremium";
 import { freshMilitaryDiversion } from "@/lib/military/arsenal";
-import { commodityProductionCapacityScale } from "@/lib/banking/capacityAllocation";
 import type { getSectorTechEffects } from "@/lib/constants/techTree";
 import type { CorporateSector, Corporation } from "@/lib/db/types";
 import type { MarketContext } from "@/lib/market/marketContext";
@@ -34,6 +33,7 @@ import type { CommodityType } from "@/lib/constants/commodities";
 import type { ExtractableResource } from "@/lib/constants/commodities";
 import type { CorporationLookups } from "../types";
 import { computeContractProduction } from "../contractProduction";
+import { fundedSingleOutputProduction } from "../rules/fundedSectorRules";
 import { restartProductionFactor } from "../rules/restartRun";
 import {
   soldOutMarketHeadroomUnits,
@@ -63,6 +63,8 @@ export interface PlantsRevenueInput {
   strategySupply: Partial<Record<CommodityType, number>> | undefined;
   techEffects: Pick<ReturnType<typeof getSectorTechEffects>, "outputRateMult">;
   plantsEnabled: boolean;
+  /** Funded receipts own sales and profit after physical production is resolved. */
+  skipLegacyRevenue?: boolean;
   /** Explicit clearing quotes settle at their offered price without ramp blending; tech price realization still applies on top. */
   costPlusPricingEnabled?: boolean;
   mothballed: boolean;
@@ -115,7 +117,6 @@ export interface PlantsRevenueInput {
   worldGovernorAnchorTurn?: number | null;
   /** Proportional governor glide (see `MarketContext.governorGlide`). */
   governorGlide?: GovernorGlide | null;
-  privateBankingEnabled?: boolean;
   marketPlantsEnabled: boolean;
   contractProductionTargetBySectorId: MarketContext["contractProductionTargetBySectorId"];
   /**
@@ -135,7 +136,7 @@ export interface PlantsRevenueInput {
   /**
    * Lagged supply and demand of the book one output clears in, the same book
    * `throttleLegPriceRatio` prices. Lets a plant that sold out into a short
-   * market ramp to the unmet demand (ticket 1393). Absent means no headroom.
+   * market ramp to unmet demand. Absent means no headroom.
    */
   throttleLegBalance?: (
     commodity: CommodityType
@@ -166,7 +167,6 @@ export interface PlantsRevenueResult {
   plantsTechOutputMultiplier: number;
   policyTonnageMultiplier: number;
   productionFactor: number;
-  bankingCommodityScale: number;
   productionNameplateUnits: number;
   producedUnits: number;
   soldUnits: number;
@@ -229,7 +229,6 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
     governorRampTurns,
     worldGovernorAnchorTurn,
     governorGlide,
-    privateBankingEnabled,
     marketPlantsEnabled,
     contractProductionTargetBySectorId,
     restartRunShare = 1,
@@ -238,27 +237,46 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
     throttleWideBalance,
     throttleLegMixWeight,
   } = input;
+  const militaryDivertedFraction = freshMilitaryDiversion(sector, currentTurn);
+  const skipLegacyRevenue =
+    input.skipLegacyRevenue === true &&
+    !mothballed &&
+    !embargoLegacyMothball &&
+    !input.costPlusPricingEnabled &&
+    preFlipNameplateRevenue > 0 &&
+    plantsCapacity > 0 &&
+    activeFraction > 0 &&
+    capacityHaircut > 0 &&
+    capitalFactor > 0 &&
+    throughputFactor > 0 &&
+    labourOutputFactor > 0 &&
+    nationalizationTransition > 0 &&
+    clearingFactor > 0 &&
+    priceRealization > 0 &&
+    militaryDivertedFraction < 1;
 
   // Launch-safety governor: the clearing price/volume leg (clearingFactor)
   // replaces the ledger's priceRealization, but on thin-margin corps a
   // few-percent gap between the two swings earnings (and share prices) by
   // 50-80% on flip. Bound clearing to within ±CAP of the ledger baseline and
   // ramp that divergence in from 0, so the flip is a no-op and valuations
-  // drift instead of cratering. Scoped to the clearing leg only — capitalFactor
+  // drift instead of cratering. Scoped to the clearing leg only - capitalFactor
   // (the deliberate capacity-decay gate for non-investment) still applies in
   // full. Off-mode this is the plain priceRealization path (clearingFactor 1).
-  const clearingRevenueLeg = clearingEnabled
-    ? input.costPlusPricingEnabled
-      ? clearingFactor
-      : softenedMarketRealization(
-          computePriceRealization(strategySupply ?? {}, priceRatioByCommodity),
-          clearingFactor,
-          governorAnchorTurn(clearingStartTurn, worldGovernorAnchorTurn, governorGlide),
-          currentTurn,
-          governorCap,
-          governorRampTurns
-        )
-    : priceRealization;
+  const clearingRevenueLeg = skipLegacyRevenue
+    ? 1
+    : clearingEnabled
+      ? input.costPlusPricingEnabled
+        ? clearingFactor
+        : softenedMarketRealization(
+            computePriceRealization(strategySupply ?? {}, priceRatioByCommodity),
+            clearingFactor,
+            governorAnchorTurn(clearingStartTurn, worldGovernorAnchorTurn, governorGlide),
+            currentTurn,
+            governorCap,
+            governorRampTurns
+          )
+      : priceRealization;
   // Trade-exposure embargo: fraction of this sector's output that clears abroad,
   // from the prior turn's trade snapshot (same one-turn-lagged intensity the
   // export premium uses). 0 unless the new model is active for this sector.
@@ -273,26 +291,20 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
   const embargoRevenueFactor = embargoLegacyMothball
     ? 0
     : 1 - embargoExportExposure * TRADE_EMBARGO_EXPORT_LOSS_SHARE;
-  // ─── P3b scoped touch: ONE capacity system for extraction ────────────────
-  //
-  // Below plants an extraction sector is gated by TWO capacity systems at once:
-  // its own capital stock (the capital tier) and the state's geology, and the
-  // geological leg arrives as a soft REVENUE haircut - floored at
-  // EXTRACTION_CAPACITY_HAIRCUT_FLOOR (0.5) and faded in over a 240-turn
-  // per-sector grace window.
+  // Extraction under plants is gated by TWO capacity systems: the sector's
+  // capital stock and the state's geology. The geological leg arrives as a soft
+  // REVENUE haircut floored at EXTRACTION_CAPACITY_HAIRCUT_FLOOR (0.5) and
+  // faded in over a 240-turn per-sector grace window.
   //
   // Under plants, capacity IS the production base, so the deposit is a HARD
   // ceiling on the same quantity:
   //
   //     producedUnits = min(plant-driven produced, state resource remaining)
   //
-  // No 0.5 floor, no 240-turn per-sector grace - the plants ramp below is the
-  // only fade-in, and it is the same one every other plants leg uses.
-  //
-  // FLIP IDENTITY: `plantsRampLambda` is 0 on the sector's first plants turn, so
-  // the factor is exactly 1 there. Non-extraction sectors have utilization 1 and
-  // are unaffected; non-plants worlds keep `capacityHaircut` (floor + 240-turn
-  // ramp) byte-identically.
+  // No floor and no grace: the plants ramp below is the only fade-in.
+  // `plantsRampLambda` is 0 on the sector's first plants turn, so the factor is
+  // exactly 1 there. Non-extraction sectors and non-plants worlds are
+  // unaffected.
   const extractionRampLambda = Math.max(
     plantsRampLambda,
     Math.max(0, Math.min(1, input.noBuyerPhaseOut ?? 0))
@@ -305,28 +317,17 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
     plantsExtractionHardMin,
     activeFraction
   );
-  // P3a scoped touch #1 — tech output rate reaches the PLANTS units chain.
+  // techEffects.outputRateMult scales the supply rates sector reports to the
+  // commodity ledger, but producedUnits (and derived revenue) come from
+  // capitalStock, so under plants the effect was half-wired. techOutputUnitsMultiplier
+  // is the same scaling expressed in capacity units, so produced == offered == ledger.
   //
-  // `techEffects.outputRateMult` is applied to the supply rates the sector
-  // reports to the commodity ledger (`effectiveSupply`, below). Under plants
-  // that left the effect half-wired: the world received the extra steel, but the
-  // sector's own `producedUnits` — hence its derived revenue — never moved,
-  // because units come from `capitalStock` rather than from the supply rates.
-  // `techOutputUnitsMultiplier` is the same scaling expressed in capacity units
-  // (a unit-contribution-weighted mean of the per-commodity multipliers), so the
-  // two statements agree.
-  //
-  // FLIP IDENTITY: the multiplier is exactly 1 for an empty `outputRateMult` —
-  // every corp without the tech, and every world with the tech tree off — so the
-  // flip turn is unchanged. Plants-gated so non-plants behaviour is byte-identical.
-  //
-  // The 1991 energy productivity ramp rides the same factor: a smooth,
-  // turn-keyed gain on output per unit of energy capacity (exactly 1 on any
-  // other sector, preset, or before the ramp starts). It is folded into this
-  // multiplier, not a new leg, so produced == offered == ledger stays intact.
+  // The multiplier is exactly 1 for an empty outputRateMult and for non-plants
+  // sectors, so the flip turn is unchanged. The 1991 energy productivity ramp is
+  // folded into this multiplier, not a new leg, keeping produced == offered == ledger.
   const plantsTechOutputMultiplier = plantsEnabled
     ? productionProductivityMultiplier({
-        sectorType: sector.sectorType,
+        sector,
         supply: strategySupply,
         outputRateMult: techEffects.outputRateMult,
         currentTurn,
@@ -347,52 +348,34 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
   // returns the anchor verbatim: the anchor must be the capital-mode
   // counterfactual there, or the flip books headroom plus the blend as
   // revenue (measured +12% on a manufacturing standard to premium flip).
-  const baselineHourlyRevenue =
-    ((plantsEnabled && strategyIsTransitioning && retoolCapacityRatio !== 1 && plantsRampLambda > 0
-      ? plantsNameplateRevenue
-      : preFlipNameplateRevenue) /
-      TURNS_PER_DAY) *
-    revenueMultiplier *
-    nationalizationTransition *
-    capacityHaircut *
-    clearingRevenueLeg *
-    throughputFactor *
-    capitalFactor *
-    labourOutputFactor *
-    // Ticket 1498: output-per-capacity gains (tech output rate, the 1991 energy
-    // productivity ramp) raise `producedUnits`, so the anchor must carry them
-    // too. Without this the governor read the extra output as excess revenue
-    // and clamped it away during the ramp, so every unit sold below the price
-    // the clearing leg promised. Exactly 1 without tech or the ramp, so the
-    // flip identity and every other sector are unchanged.
-    plantsTechOutputMultiplier *
-    // Embargo: legacy total mothball earns nothing (factor 0); the trade-exposure
-    // model keeps the domestic remainder (1 − exported share). 1 when unembargoed.
-    embargoRevenueFactor;
-  // Ticket #1072: which production-policy curve throttles TONNAGE.
-  //
-  // The policy slider publishes two curves: an OUTPUT curve (−10%…+15%, what
-  // the UI labels as the units effect) and a REVENUE curve (−5%…+10%). Under
-  // plants, revenue is DERIVED from tonnage, so exactly one of them may gate
-  // `productionFactor` or the slider gets counted twice on the top line.
-  //
-  // It used to be the revenue curve, and the output curve was applied only
-  // where output LEFT the sector — the world-supply ledger and the clearing
-  // offer, both via `plantsSupplyScaledUnits`. Two things broke from that. The
-  // units on screen moved on the wrong curve (−4.4% at policy −22, against the
-  // −8.8% the panel promised), and, worse, the offer was the produced tonnage
-  // scaled AGAIN by the output curve, so ~9% of every throttled run was
-  // physically unsellable: built, paid for, never offered, piling up as unsold
-  // inventory the owner is charged to hold. With 100% market share no price
-  // move could clear it, because it was never on the book.
-  //
-  // So under plants the OUTPUT curve gates tonnage, the revenue curve steps
-  // aside, and `plantsSupplyScaledUnits` no longer re-applies output. The chain
-  // is applied exactly once and produced == offered.
-  //
-  // FLIP IDENTITY: at policy 0 both curves are 1.0, so nothing moves. Non-plants
-  // worlds are untouched — there `producedUnits` is the revenue nameplate and
-  // the ledger still owns the output curve on that path.
+  const baselineHourlyRevenue = skipLegacyRevenue
+    ? 0
+    : ((plantsEnabled &&
+      strategyIsTransitioning &&
+      retoolCapacityRatio !== 1 &&
+      plantsRampLambda > 0
+        ? plantsNameplateRevenue
+        : preFlipNameplateRevenue) /
+        TURNS_PER_DAY) *
+      revenueMultiplier *
+      nationalizationTransition *
+      capacityHaircut *
+      clearingRevenueLeg *
+      throughputFactor *
+      capitalFactor *
+      labourOutputFactor *
+      // Output-per-capacity gains (tech output rate, energy productivity ramp) raise `producedUnits`, so the anchor must carry them too. Without this, extra output reads as excess revenue and gets clamped, selling units below the clearing-leg price. Exactly 1 without tech or ramp, so the flip identity and other sectors are unchanged.
+      plantsTechOutputMultiplier *
+      // Embargo: legacy total mothball earns nothing (factor 0); the trade-exposure
+      // model keeps the domestic remainder (1 − exported share). 1 when unembargoed.
+      embargoRevenueFactor;
+  // The policy slider publishes two curves: an OUTPUT curve (−10%…+15%) and a
+  // REVENUE curve (−5%…+10%). Under plants, revenue is DERIVED from tonnage, so
+  // exactly one may gate `productionFactor` or the slider is counted twice.
+  // The OUTPUT curve gates tonnage and the revenue curve steps aside, and
+  // `plantsSupplyScaledUnits` no longer re-applies output, so produced ==
+  // offered. Applies the chain exactly once. At policy 0 both curves are 1.0,
+  // so nothing moves; non-plants worlds are untouched.
   const policyTonnageMultiplier = plantsEnabled
     ? getOutputMultiplier(newPolicyLevel) * (input.policyHeadroomFactor ?? 1)
     : revenueMultiplier;
@@ -408,19 +391,11 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
     (plantsEnabled ? 1 : capitalFactor) *
     plantsTechOutputMultiplier *
     labourOutputFactor;
-  // Locked decision 18: chartered financial capacity is split between commodity
-  // financial_services output and the branch network (deposit ceiling). Scale
-  // only the capacity that enters production; stored capitalStock is untouched.
-  // Gated on privateBankingEnabled + ACTIVE charter — zero change otherwise.
-  const bankingCommodityScale =
-    sector.sectorType === "financial"
-      ? commodityProductionCapacityScale(corp.bankCharter, privateBankingEnabled === true)
-      : 1;
   const productionNameplateUnits = plantsEnabled
     ? mothballed
       ? 0
-      : plantsCapacity * bankingCommodityScale * activeFraction
-    : nameplateUnits * bankingCommodityScale;
+      : plantsCapacity * activeFraction
+    : nameplateUnits;
   // The pre-pass just cleared the persisted prior output. Use that fill with
   // that quantity, not the saved fill from an older clearing book. Prices and
   // revenue retain their existing lagged-market convention.
@@ -442,16 +417,23 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
       ? sector.producedUnits *
         Math.min(1, clearing.soldFraction + (clearing.regulationBlockedFraction ?? 0))
       : sector.soldUnits;
+  let outputLegs = 0;
+  if (skipLegacyRevenue && strategySupply)
+    for (const rate of Object.values(strategySupply))
+      if (typeof rate === "number" && rate > 0) outputLegs++;
+  const fundedSingleOutput = skipLegacyRevenue && plantsEnabled && !clearing && outputLegs <= 1;
   const priorThrottleSoldUnits = (() => {
-    const sold = throttleSoldUnits({
-      producedUnits: sector.producedUnits,
-      soldUnits: feedbackSold,
-      soldByCommodity: feedbackFill,
-      supplyRates: strategySupply,
-      priceRatioFor: (commodity) =>
-        throttleLegPriceRatio?.(commodity as CommodityType) ??
-        priceRatioByCommodity.get(commodity as CommodityType),
-    });
+    const sold = fundedSingleOutput
+      ? feedbackSold
+      : throttleSoldUnits({
+          producedUnits: sector.producedUnits,
+          soldUnits: feedbackSold,
+          soldByCommodity: feedbackFill,
+          supplyRates: strategySupply,
+          priceRatioFor: (commodity) =>
+            throttleLegPriceRatio?.(commodity as CommodityType) ??
+            priceRatioByCommodity.get(commodity as CommodityType),
+        });
     return sold == null ? sold : sold * priorProductionUnitRatio;
   })();
   const priorThrottleProducedUnits =
@@ -482,105 +464,111 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
         plannedUnits: productionNameplateUnits * productionFactor,
       })
     : 1;
-  const production = computeContractProduction({
-    plantsEnabled,
-    actualNameplateUnits: productionNameplateUnits,
-    actualProductionFactor: productionFactor * restartFactor,
-    fullPolicyNameplateUnits: plantsCapacity * bankingCommodityScale,
-    involuntaryProductionFactor:
-      disasterOutputFactor *
-      nationalizationTransition *
-      plantsExtractionHardMin *
-      throughputFactor *
-      plantsTechOutputMultiplier *
-      labourOutputFactor,
-    // Sales restated by what buyers paid for each output leg, so a mixed plant
-    // that sells out its valuable product is not cut for its glutted co-product
-    // (ticket 1370). Single-output sectors read `soldUnits` unchanged.
-    priorSoldUnits: priorThrottleSoldUnits,
-    priorProducedUnits: priorThrottleProducedUnits,
-    guaranteedDemandUnits: marketPlantsEnabled
-      ? contractProductionTargetBySectorId?.get(sector._id.toString())
-      : undefined,
-    // A plant that sold out into a book with buyers left unserved may step up
-    // to that unmet demand instead of crawling 15% a turn (ticket 1393).
-    marketHeadroomUnits:
-      throttleLegBalance && throttleLegMixWeight
-        ? soldOutMarketHeadroomUnits({
-            soldByCommodity: headroomFill,
-            supplyRates: strategySupply,
-            marketShareFor: (commodity) =>
-              clearing?.marketSupplyShareByCommodity?.[commodity as CommodityType],
-            mixWeightFor: (commodity) => throttleLegMixWeight(commodity as CommodityType),
-            balanceFor: (commodity) => throttleLegBalance(commodity as CommodityType),
-            wideBalanceFor:
-              sector.sectorType === "extraction" && throttleWideBalance
-                ? (commodity) => throttleWideBalance(commodity as CommodityType)
-                : undefined,
-            priceRatioFor: (commodity) =>
-              throttleLegPriceRatio?.(commodity as CommodityType) ??
-              priceRatioByCommodity.get(commodity as CommodityType),
-          }) * priorProductionUnitRatio
-        : undefined,
-    soldFraction: clearingEnabled && clearing ? clearing.soldFraction : null,
-    lossRunShare: input.lossRunShare,
-  });
+  const production = fundedSingleOutput
+    ? fundedSingleOutputProduction({
+        nameplateUnits: productionNameplateUnits,
+        productionFactor: productionFactor * restartFactor,
+        fullPolicyNameplateUnits: plantsCapacity,
+        involuntaryProductionFactor:
+          disasterOutputFactor *
+          nationalizationTransition *
+          plantsExtractionHardMin *
+          throughputFactor *
+          plantsTechOutputMultiplier *
+          labourOutputFactor,
+        priorSoldUnits: priorThrottleSoldUnits,
+        priorProducedUnits: priorThrottleProducedUnits,
+        guaranteedDemandUnits: guaranteedUnits,
+        lossRunShare: input.lossRunShare,
+      })
+    : computeContractProduction({
+        plantsEnabled,
+        actualNameplateUnits: productionNameplateUnits,
+        actualProductionFactor: productionFactor * restartFactor,
+        fullPolicyNameplateUnits: plantsCapacity,
+        involuntaryProductionFactor:
+          disasterOutputFactor *
+          nationalizationTransition *
+          plantsExtractionHardMin *
+          throughputFactor *
+          plantsTechOutputMultiplier *
+          labourOutputFactor,
+        // Sales restated by what buyers paid for each output leg, so a mixed plant
+        // that sells out its valuable product is not cut for its glutted co-product.
+        // Single-output sectors read `soldUnits` unchanged.
+        priorSoldUnits: priorThrottleSoldUnits,
+        priorProducedUnits: priorThrottleProducedUnits,
+        guaranteedDemandUnits: marketPlantsEnabled
+          ? contractProductionTargetBySectorId?.get(sector._id.toString())
+          : undefined,
+        // A plant that sold out into a book with buyers left unserved may step up
+        // to that unmet demand instead of crawling 15% a turn (ticket 1393).
+        marketHeadroomUnits:
+          throttleLegBalance && throttleLegMixWeight
+            ? soldOutMarketHeadroomUnits({
+                soldByCommodity: headroomFill,
+                supplyRates: strategySupply,
+                marketShareFor: (commodity) =>
+                  clearing?.marketSupplyShareByCommodity?.[commodity as CommodityType],
+                mixWeightFor: (commodity) => throttleLegMixWeight(commodity as CommodityType),
+                balanceFor: (commodity) => throttleLegBalance(commodity as CommodityType),
+                wideBalanceFor:
+                  sector.sectorType === "extraction" && throttleWideBalance
+                    ? (commodity) => throttleWideBalance(commodity as CommodityType)
+                    : undefined,
+                priceRatioFor: (commodity) =>
+                  throttleLegPriceRatio?.(commodity as CommodityType) ??
+                  priceRatioByCommodity.get(commodity as CommodityType),
+              }) * priorProductionUnitRatio
+            : undefined,
+        soldFraction: clearingEnabled && clearing ? clearing.soldFraction : null,
+        lossRunShare: input.lossRunShare,
+      });
   const { producedUnits, soldUnits, contractAchievableUnits, demandThrottleFactor } = production;
   // Plants: revenue is DERIVED from produced output, exactly inverting the P1
   // identity (producedUnits × mixPrice × sales legs == realizedRevenue). At the
   // flip, capacity == impliedOutputUnits(nameplate) and every leg is unchanged,
-  // so this reproduces the old realized revenue EXACTLY — which is why the
+  // so this reproduces the old realized revenue EXACTLY - which is why the
   // migration above seeds capacity from implied units.
-  const plantsDerivedHourlyRevenue = plantsEnabled
-    ? ((producedUnits * plantsMixPrice) / TURNS_PER_DAY) * clearingRevenueLeg * embargoRevenueFactor
-    : 0;
-  // Launch-safety governor, same shape as the clearing leg: bound the derived
-  // revenue to within ±capEffective(λ) of the pre-flip baseline and fade that
-  // divergence in from zero over the ramp, anchored at the sector's first plants
-  // turn. λ = 0 on the flip turn ⇒ returns the baseline exactly, so a sector
-  // arriving with capital-mode headroom (capacity 1.1× implied units) does not
-  // jump 10% on day one — it drifts there over the ramp.
-  //
-  // C5: this is an AMOUNT, so it uses the AMOUNT variant. The factor variant
-  // substitutes the baseline whenever its market input is <= 0, which is right
-  // for a factor and catastrophic for an amount: a sector that produced nothing
-  // (halted, unstaffed, output-less) was handed its FULL baseline revenue with
-  // none of the costs — roughly a 6x profit pump — and the boundary was
-  // discontinuous, since an epsilon of production earned 85% of nameplate while
-  // exactly zero earned 100%. `softenedMarketRealizationAmount` takes zero
-  // literally, so the halt is continuous and, at full ramp, lands on 0.
-  //
-  // A zero BASELINE (legacy embargo mothball, dead sector) has no anchor to
-  // govern against, and the amount variant passes the derived value through.
-  //
-  // D12: a mothballed sector earns exactly 0. This stays an explicit bypass
-  // rather than relying on the general rule: it documents the intent, and it
-  // holds even mid-ramp, where the general rule would still blend a cold plant
-  // part-way toward its running baseline.
-  const marketHourlyRevenue = mothballed
+  const plantsDerivedHourlyRevenue = skipLegacyRevenue
     ? 0
     : plantsEnabled
-      ? input.costPlusPricingEnabled
-        ? plantsDerivedHourlyRevenue
-        : governedOrExemptRevenue(
-            sector.plantsGovernorExempt === true,
-            plantsDerivedHourlyRevenue,
-            softenedMarketRealizationAmount(
-              baselineHourlyRevenue * activeFraction,
+      ? ((producedUnits * plantsMixPrice) / TURNS_PER_DAY) *
+        clearingRevenueLeg *
+        embargoRevenueFactor
+      : 0;
+  // Launch-safety governor: bound derived revenue to within ±capEffective(λ) of
+  // the pre-flip baseline, fading in over the ramp. λ=0 on the flip turn returns
+  // the baseline exactly. This is an AMOUNT, so it uses the amount variant: the
+  // factor variant substitutes the baseline when market input <= 0, which would
+  // pay a halt its full nameplate revenue and make the boundary discontinuous.
+  // A zero baseline passes through (no anchor to govern). Mothballed sectors earn
+  // exactly 0, bypassing the governor even mid-ramp.
+  const marketHourlyRevenue = skipLegacyRevenue
+    ? 1
+    : mothballed
+      ? 0
+      : plantsEnabled
+        ? input.costPlusPricingEnabled
+          ? plantsDerivedHourlyRevenue
+          : governedOrExemptRevenue(
+              sector.plantsGovernorExempt === true,
               plantsDerivedHourlyRevenue,
-              governorAnchorTurn(plantsStartTurn, worldGovernorAnchorTurn, governorGlide),
-              currentTurn,
-              governorCap,
-              governorRampTurns
+              softenedMarketRealizationAmount(
+                baselineHourlyRevenue * activeFraction,
+                plantsDerivedHourlyRevenue,
+                governorAnchorTurn(plantsStartTurn, worldGovernorAnchorTurn, governorGlide),
+                currentTurn,
+                governorCap,
+                governorRampTurns
+              )
             )
-          )
-      : baselineHourlyRevenue;
+        : baselineHourlyRevenue;
   // Final realization leg: output shipped to a government arsenal under a defence contract
   // was already paid for per lot, and does not also get sold on the market. Without this the
-  // plant earned its full market revenue AND the contract price for the same production — one
+  // plant earned its full market revenue AND the contract price for the same production - one
   // plant's output paid for twice, scaling with however many contracts a minister wrote.
   // The matching deduction on the goods side lives in `computeRawSupplyDemand`.
-  const militaryDivertedFraction = freshMilitaryDiversion(sector, currentTurn);
   const hourlyRevenue = marketHourlyRevenue * (1 - militaryDivertedFraction);
   // Emit a notification event when a sector newly crosses into capacity-bound
   // territory (was unbound/undefined last turn, now below the threshold).
@@ -609,7 +597,6 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
     plantsTechOutputMultiplier,
     policyTonnageMultiplier,
     productionFactor,
-    bankingCommodityScale,
     productionNameplateUnits,
     producedUnits,
     soldUnits,
@@ -626,10 +613,10 @@ export function resolvePlantsRevenue(input: PlantsRevenueInput): PlantsRevenueRe
 
 /**
  * A player-built sector born under plants is exempt from the launch governor
- * so it is never held BELOW its market revenue (ticket 1498). The exemption
- * may only lift revenue: where the governed value is higher (a sector whose
- * pre-flip anchor sits above what its local market now pays, such as media
- * stations in small states), it keeps the governed value (ticket 1502).
+ * so it is never held BELOW its market revenue. The exemption may only lift
+ * revenue: where the governed value is higher (a sector whose pre-flip anchor
+ * sits above what its local market now pays, such as media stations in small
+ * states), it keeps the governed value.
  */
 export function governedOrExemptRevenue(
   exempt: boolean,

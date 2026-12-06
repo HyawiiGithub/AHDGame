@@ -4,9 +4,11 @@ import {
 } from "@/lib/campaigns/campaignCurrency";
 import * as Sentry from "@sentry/nextjs";
 import { getDb } from "@/lib/mongodb";
+import { recordAuditBulk } from "@/lib/audit/recordAudit";
+import type { ActionAuditInput } from "@/lib/db/types/actionAuditLog";
 import { ObjectId } from "mongodb";
-import type { UpdateFilter } from "mongodb";
-import type { Campaign, ElectionCandidate } from "@/lib/db/types";
+import type { Document, UpdateFilter } from "mongodb";
+import type { Campaign, Election, ElectionCandidate } from "@/lib/db/types";
 import { calculateCampaignIncome } from "@/lib/campaigns/income";
 import { campaignActionsPerTurn, cappedCampaignActionGrant } from "@/lib/campaigns/actions";
 import { diminishPassiveFavorabilityGain } from "@/lib/actions";
@@ -14,13 +16,13 @@ import {
   calculateMaintenanceCosts,
   calculateMediaMaintenanceAfterDowngrade,
 } from "@/lib/campaigns/maintenance";
-import { getCampaignFamilyScalar, getOpsBranchMagnitude } from "@/lib/campaigns/upgradeCosts";
+import { getOpsBranchMagnitude } from "@/lib/campaigns/upgradeCosts";
 import { getMediaFavPerTurn, getOppoDrainPerTurn } from "@/lib/campaigns/opsEffects";
 import {
   SUPPORT_RALLY_FULL_VALUE,
   SUPPORT_RALLY_TOUR_TICK_ACTION_COST,
-} from "@/lib/electionEngine/electionFormulaFactors";
-import { buildRallyAccrualEntry } from "@/lib/turn/elections/supportAccrual";
+} from "@/lib/elections/engine/electionFormulaFactors";
+import { buildRallyAccrualEntry } from "@/lib/elections/campaigns/supportAccrual";
 import { computeAutoDowngrade } from "@/lib/campaigns/autoDowngrade";
 import { calculateCampaignStrengthLeaderPullbacks } from "@/lib/campaigns/campaignStrength";
 import { isCampaignEligibleElection } from "@/lib/campaigns/isCampaignEligible";
@@ -34,7 +36,7 @@ import {
 import {
   PRIMARY_CAMPAIGN_TICK_CAP,
   PRIMARY_CAMPAIGN_NATIONAL_FAV_BONUS,
-} from "@/lib/electionEngine/constants";
+} from "@/lib/elections/engine/constants";
 import { loadTxThresholds, emitTxBulk } from "@/lib/financialTxLog/emit";
 import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
 import { buildActiveVisibleNppEndorsementFilter } from "@/lib/nppEndorsements";
@@ -42,6 +44,16 @@ import { CAMPAIGN_ACTIVITY_HISTORY_CAP } from "@/lib/campaigns/constants/activit
 import { logger } from "../observability/logger";
 import { fundPoliticalMediaOrder } from "@/lib/politicalMedia/journal";
 import type { PoliticalMediaPayer } from "@/lib/politicalMedia/journal";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { electionsCollection } from "@/lib/db/repositories/elections";
+import { electionCandidatesCollection } from "@/lib/db/repositories/electionCandidates";
+import { campaignsCollection } from "@/lib/db/repositories/campaigns";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { playerEndorsementsCollection } from "@/lib/db/repositories/playerEndorsements";
+import { nppEndorsementsCollection } from "@/lib/db/repositories/nppEndorsements";
+import { governorEndorsementsCollection } from "@/lib/db/repositories/governorEndorsements";
+import { executiveEndorsementsCollection } from "@/lib/db/repositories/executiveEndorsements";
 
 export interface CampaignTurnResults {
   campaignsProcessed: number;
@@ -49,6 +61,15 @@ export interface CampaignTurnResults {
   totalActionsGenerated: number;
   totalMaintenancePaid: number;
   campaignsAutoDowngraded: number;
+}
+
+interface OppositionResearchTrace {
+  campaign: Campaign;
+  targetId: ObjectId;
+  baseDrain: number;
+  shield: number;
+  seasonMultiplier: number;
+  researchDelta: number;
 }
 
 export async function processCampaignTurn(turnNumber: number): Promise<CampaignTurnResults> {
@@ -91,43 +112,41 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
         // generation so an active player rolls a correspondingly more active campaign.
         // Campaign pool is separate from the player's own action pool; endorsements
         // only boost this campaign pool, never the player's.
-        const gameConfig = await db
-          .collection<{
-            _id: string;
-            baseActionsPerTurn?: number;
-            politicalMediaMarketEnabled?: boolean;
-          }>("gameConfig")
-          .findOne({ _id: "default" });
+        const gameConfig = await gameConfigCollection<{
+          _id: string;
+          baseActionsPerTurn?: number;
+          politicalMediaMarketEnabled?: boolean;
+        }>(db).findOne({ _id: "default" });
         const politicalMediaMarketEnabled = gameConfig?.politicalMediaMarketEnabled === true;
         // Passed through raw. `campaignActionsPerTurn` owns the floor and the
         // halving for NPP-run campaigns, so the desk applies the same ones.
         const rawBaseActionsPerTurn = gameConfig?.baseActionsPerTurn ?? 4;
 
-        // Only process campaigns tied to elections that are still active — completed
-        // elections should have had their campaigns deleted at resolution time, but
-        // this filter is a defensive guard against any stragglers.
-        const activeElections = await db
-          .collection("elections")
-          .find(
-            { status: "active" },
-            // Phase 5.5: countryId added so isCampaignEligibleElection can run
-            // against the active election when deciding whether passive favorability
-            // effects should fire (Phase 5.5 widened from president-only to all
-            // US senate / governor / house / state-senate races).
-            {
-              projection: {
-                _id: 1,
-                endTime: 1,
-                endTurn: 1,
-                primaryEndTime: 1,
-                primaryEndTurn: 1,
-                electionType: 1,
-                countryId: 1,
-                rulesetVersion: 1,
-              },
-            }
-          )
-          .toArray();
+        // Only process campaigns tied to active, Campaign-Manager-eligible
+        // (presidential) elections. A campaign left in a down-ballot race from
+        // before Campaign Manager became presidential-only earns no income, pays
+        // no upkeep and gets no actions; completed elections should have had their
+        // campaigns archived at resolution, and this also guards stragglers.
+        const activeElections = (
+          await electionsCollection<Document>(db)
+            .find(
+              { status: "active" },
+              {
+                projection: {
+                  _id: 1,
+                  endTime: 1,
+                  endTurn: 1,
+                  primaryEndTime: 1,
+                  primaryEndTurn: 1,
+                  electionType: 1,
+                  countryId: 1,
+                  rulesetVersion: 1,
+                  russianPresidentialRound: 1,
+                },
+              }
+            )
+            .toArray()
+        ).filter((e) => isCampaignEligibleElection(e as Partial<Election>));
         const activeElectionIds = activeElections.map((e) => e._id);
         const electionDataMap = new Map(
           activeElections.map((e) => [
@@ -144,8 +163,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
           ])
         );
 
-        const campaigns = await db
-          .collection<Campaign>("campaigns")
+        const campaigns = await campaignsCollection(db)
           // activityHistory is write-only for the turn engine: it pushes
           // insolvency downgrades and never reads the array back. Excluding it
           // keeps the hourly read flat as the history deepens, rather than
@@ -199,8 +217,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             .map((c) => ({ electionId: c.electionId, characterId: c.candidateId }));
 
           if (candidatePairs.length > 0) {
-            const electionCandidateDocs = await db
-              .collection<ElectionCandidate>("electionCandidates")
+            const electionCandidateDocs = await electionCandidatesCollection(db)
               .find({
                 $or: candidatePairs.map((p) => ({
                   electionId: p.electionId,
@@ -285,6 +302,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
         const candidateOps: {
           updateOne: { filter: { _id: ObjectId }; update: UpdateFilter<ElectionCandidate> };
         }[] = [];
+        const oppositionResearch: OppositionResearchTrace[] = [];
         const passiveEffectsData: {
           /** Absent on the one pass-level entry: the state-attack drain. */
           campaign?: Campaign;
@@ -296,14 +314,12 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
         const nppIds = campaigns.filter((c) => c.candidateIsNPP).map((c) => c.candidateId);
         const [characterDocs, nppDocs] = await Promise.all([
           characterIds.length > 0
-            ? db
-                .collection("characters")
+            ? charactersCollection<Document>(db)
                 .find({ _id: { $in: characterIds } })
                 .toArray()
             : Promise.resolve([]),
           nppIds.length > 0
-            ? db
-                .collection("npps")
+            ? nppsCollection<Document>(db)
                 // `policies` is ~94% of an NPP document and is not read here.
                 .find({ _id: { $in: nppIds } }, { projection: { policies: 0 } })
                 .toArray()
@@ -322,8 +338,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
         // each campaign's candidate row once so the aggregate below can join
         // correctly, then translate results back to the identity-id eKey space
         // shared with the NPP/governor/executive endorsement maps.
-        const candidateRows = await db
-          .collection<ElectionCandidate>("electionCandidates")
+        const candidateRows = await electionCandidatesCollection(db)
           .find({
             electionId: { $in: campaignElectionIds },
             characterId: { $in: campaignCandidateIds },
@@ -349,8 +364,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
           governorEndorsementCounts,
           executiveEndorsementCounts,
         ] = await Promise.all([
-          db
-            .collection("nppEndorsements")
+          nppEndorsementsCollection<Document>(db)
             .aggregate<{ _id: { electionId: ObjectId; candidateId: ObjectId }; count: number }>([
               {
                 // Active AND visible: the shared filter hides legacy
@@ -372,8 +386,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             ])
             .toArray(),
           candidateRowIds.length > 0
-            ? db
-                .collection("playerEndorsements")
+            ? playerEndorsementsCollection<Document>(db)
                 .aggregate<{
                   _id: { electionId: ObjectId; candidateId: ObjectId };
                   count: number;
@@ -394,8 +407,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
                 ])
                 .toArray()
             : Promise.resolve([]),
-          db
-            .collection("governorEndorsements")
+          governorEndorsementsCollection<Document>(db)
             .aggregate<{ _id: { electionId: ObjectId; candidateId: ObjectId }; count: number }>([
               {
                 $match: {
@@ -412,8 +424,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
               },
             ])
             .toArray(),
-          db
-            .collection("executiveEndorsements")
+          executiveEndorsementsCollection<Document>(db)
             .aggregate<{ _id: { electionId: ObjectId; candidateId: ObjectId }; count: number }>([
               {
                 $match: {
@@ -472,11 +483,10 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
               continue;
             }
 
-            // An archived campaign belongs to a candidate who is out of the
-            // race (withdrew, lost a primary, was removed). It is retained for
-            // history and for reactivation on re-entry, but it must not keep
-            // drawing income, actions or maintenance — nor keep refreshing its
-            // fog-of-war — while its candidate is no longer running.
+            // An archived campaign belongs to a candidate out of the race (withdrew,
+            // lost a primary, was removed). It is retained for history and
+            // reactivation, but must not keep drawing income, actions,
+            // maintenance, or refreshing its fog-of-war while not running.
             if (campaign.status === "archived") {
               continue;
             }
@@ -511,15 +521,10 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
               return hoursRemaining <= 4 ? 2 : 1;
             })();
 
-            // Per-race-family budget scalar applies to income, maintenance, and
-            // upgrade costs. Sourced from the pre-fetched electionDataMap so
-            // there's no per-campaign DB hop. Unknown / undefined electionType
-            // falls back to 1.0× via getCampaignFamilyScalar.
-            const electionTypeForScalar = electionData?.electionType;
             // Anchor income; converted to the campaign's local currency for the
             // treasury write below. `fundsAnchorForCalc` lets the anchor-denominated
             // auto-downgrade math compare against the local-stored balance.
-            const income = calculateCampaignIncome(campaign, electionTypeForScalar);
+            const income = calculateCampaignIncome(campaign);
             const campaignCountryId = electionData?.countryId ?? "US";
             // Frozen base local rate — never the live exchangeRates.
             const campaignRate = campaignLocalRate(campaignCountryId, campaignRates);
@@ -558,10 +563,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             // levels. Passive favorability effects below still use these levels —
             // the player paid for them this turn and gets one last gasp before the
             // auto-downgrade kicks in.
-            const preDowngradeMaintenance = calculateMaintenanceCosts(
-              campaign,
-              electionTypeForScalar
-            );
+            const preDowngradeMaintenance = calculateMaintenanceCosts(campaign);
 
             /*
              * Auto-downgrade on insolvency: when projected funds (funds + income)
@@ -574,7 +576,6 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             const downgrade = computeAutoDowngrade(campaign, {
               funds: fundsAnchorForCalc,
               income,
-              electionType: electionTypeForScalar,
             });
             const effectiveMaintenance =
               downgrade.downgrades.length > 0 ? downgrade.newMaintenance : preDowngradeMaintenance;
@@ -592,8 +593,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             );
             const mediaMaintenanceAnchor = calculateMediaMaintenanceAfterDowngrade(
               campaign,
-              downgrade.downgrades,
-              electionTypeForScalar
+              downgrade.downgrades
             );
             const campaignTarget = campaign as Campaign & {
               targetState?: unknown;
@@ -676,12 +676,9 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             const tourKey = `${campaign.electionId.toString()}:${campaign.candidateId.toString()}`;
             const rallyState = electionCandidateRallyMap.get(tourKey);
             if (rallyState?.rallyTourActive && !campaign.candidateIsNPP) {
-              const tourTickCost = Math.ceil(
-                SUPPORT_RALLY_TOUR_TICK_ACTION_COST * getCampaignFamilyScalar(electionTypeForScalar)
-              );
+              const tourTickCost = SUPPORT_RALLY_TOUR_TICK_ACTION_COST;
               if (campaign.actions >= tourTickCost) {
-                const scaledR =
-                  SUPPORT_RALLY_FULL_VALUE * getCampaignFamilyScalar(electionTypeForScalar);
+                const scaledR = SUPPORT_RALLY_FULL_VALUE;
                 const { immediateBump, entry } = buildRallyAccrualEntry(scaledR);
                 const nextSupport = Math.max(0, Math.min(100, rallyState.support + immediateBump));
 
@@ -736,20 +733,12 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             const favorabilityChanges = new Map<string, { collection: string; amount: number }>();
 
             // Passive favorability effects (media, opposition research, travel presence,
-            // primary in-state bonus) fire for any race where Campaign Manager is
-            // eligible. Phase 5.5 widened eligibility from president-only to US
-            // senate / governor / house / state senate — all of which run the same
-            // upgrade levels and therefore should also see the passive effects fire.
-            // Pure passive favorability still gates on travel presence + primary
-            // in-state bonus separately below; those gate on isPresidential because
-            // the underlying mechanics (national travel system, presidential primary
-            // in-state bonus) are presidential-only by design.
-            const applyCampaignPassives =
-              electionData != null && isCampaignEligibleElection(electionData);
+            // primary in-state bonus) fire for every campaign processed here, since
+            // only eligible (presidential) elections reach this loop. Travel presence
+            // and the primary in-state bonus additionally gate on isPresidential below.
+            const applyCampaignPassives = electionData != null;
 
             // Media Spending: +0.5% favorability per level per turn (2× during final 4 hours).
-            // Phase 5.5: applies to all Campaign-Manager-eligible races (president +
-            // US senate / governor / house / stateSenate).
             // Strategic Operations v2: read favorability/turn from the media tree
             // (starter + Broadcast + Television), with legacy-level fallback.
             const mediaFavPerTurn = getMediaFavPerTurn(campaign);
@@ -793,9 +782,8 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
             }
 
             // Opposition Research: -0.5% opponent favorability per level per turn
-            // (2× during final 4 hours). Phase 5.5: applies to all Campaign-Manager-
-            // eligible races. Targeting still requires opposition research level > 0
-            // and an oppositionTargetId — both are race-family-agnostic.
+            // (2× during final 4 hours). Targeting requires opposition research
+            // level > 0 and an oppositionTargetId.
             // Strategic Operations v2: recurring drain from the oppo tree
             // (starter + Dossier, amplified by Counter-Intel), reduced by the
             // target's Rapid Response shield (cross-campaign, precomputed above).
@@ -804,6 +792,16 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
               const key = campaign.oppositionTargetId.toString();
               const shield = oppoShieldByCharacterId.get(key) ?? 0;
               const favorabilityDebuff = -oppoDrainPerTurn * (1 - shield) * seasonMultiplier;
+              if (!campaign.candidateIsNPP) {
+                oppositionResearch.push({
+                  campaign,
+                  targetId: campaign.oppositionTargetId,
+                  baseDrain: oppoDrainPerTurn,
+                  shield,
+                  seasonMultiplier,
+                  researchDelta: favorabilityDebuff,
+                });
+              }
               favorabilityChanges.set(key, {
                 collection: "unknown", // Will be determined when applying
                 amount: favorabilityDebuff,
@@ -901,7 +899,7 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
 
         // Execute bulkWrite for campaigns
         if (campaignOps.length > 0) {
-          await db.collection<Campaign>("campaigns").bulkWrite(campaignOps);
+          await campaignsCollection(db).bulkWrite(campaignOps);
         }
 
         for (const intent of politicalMediaOrders) {
@@ -934,17 +932,17 @@ export async function processCampaignTurn(turnNumber: number): Promise<CampaignT
         // enforced at schedule-time above (only queue an op if current < cap),
         // so the stored value cannot exceed PRIMARY_CAMPAIGN_TICK_CAP.
         if (candidateOps.length > 0) {
-          await db.collection<ElectionCandidate>("electionCandidates").bulkWrite(candidateOps);
+          await electionCandidatesCollection(db).bulkWrite(candidateOps);
         }
 
         // Apply passive effects using bulkWrite
-        await applyPassiveEffectsBulk(passiveEffectsData, db);
+        await applyPassiveEffectsBulk(passiveEffectsData, db, turnNumber, oppositionResearch);
 
         console.log(`[Turn] Campaign turn: processed ${campaignsProcessed} campaign(s)`);
 
         if (fundraiseTxEntries.length > 0) {
           const thresholds = await loadTxThresholds(db);
-          void emitTxBulk(db, fundraiseTxEntries, thresholds);
+          await emitTxBulk(db, fundraiseTxEntries, thresholds);
         }
 
         return {
@@ -967,7 +965,9 @@ async function applyPassiveEffectsBulk(
     campaign?: Campaign;
     favorabilityChanges: Map<string, { collection: string; amount: number }>;
   }[],
-  db: ReturnType<typeof getDb> extends Promise<infer T> ? T : never
+  db: ReturnType<typeof getDb> extends Promise<infer T> ? T : never,
+  turn: number,
+  oppositionResearch: readonly OppositionResearchTrace[]
 ): Promise<void> {
   const buildClampedFavorabilityUpdate = (amount: number) => [
     {
@@ -998,15 +998,15 @@ async function applyPassiveEffectsBulk(
   }
 
   // Resolve unknown targets (opposition research targets) — bulk lookup
+  const characterTargetIds = new Set<string>();
   if (unknownTargets.size > 0) {
     const unknownIds = [...unknownTargets.keys()].map((id) => new ObjectId(id));
-    const foundChars = await db
-      .collection("characters")
+    const foundChars = await charactersCollection(db)
       .find({ _id: { $in: unknownIds } }, { projection: { _id: 1 } })
       .toArray();
-    const charIdSet = new Set(foundChars.map((c) => c._id.toString()));
+    for (const target of foundChars) characterTargetIds.add(target._id.toString());
     for (const [targetId, amount] of unknownTargets.entries()) {
-      if (charIdSet.has(targetId)) {
+      if (characterTargetIds.has(targetId)) {
         characterUpdates.set(targetId, (characterUpdates.get(targetId) ?? 0) + amount);
       } else {
         nppUpdates.set(targetId, (nppUpdates.get(targetId) ?? 0) + amount);
@@ -1044,6 +1044,36 @@ async function applyPassiveEffectsBulk(
   const characterUpdatesFinal = await applyDiminishing("characters", characterUpdates);
   const nppUpdatesFinal = await applyDiminishing("npps", nppUpdates);
 
+  // A bulk result identifies the matched targets only when every operation matched.
+  function auditResearchBatch(
+    type: "character" | "npp",
+    updates: Map<string, number>,
+    matchedCount: number
+  ) {
+    const entries: ActionAuditInput[] = [];
+    for (const { campaign, targetId, ...effect } of oppositionResearch) {
+      const id = targetId.toHexString();
+      const targetType = characterTargetIds.has(id) ? "character" : "npp";
+      const requestedFavorabilityDelta = updates.get(id);
+      if (targetType !== type || requestedFavorabilityDelta === undefined) continue;
+      entries.push({
+        source: "turn",
+        action: "campaign.oppositionResearch",
+        category: "election",
+        turn,
+        subject: { type: "campaign", id: campaign._id },
+        counterparty: { type, id: targetId },
+        refs: { electionId: campaign.electionId },
+        outcome: matchedCount === updates.size ? "ok" : "error",
+        ...(matchedCount === updates.size
+          ? {}
+          : { reason: "favorability batch had unmatched targets" }),
+        meta: { ...effect, requestedFavorabilityDelta },
+      });
+    }
+    if (entries.length > 0) recordAuditBulk(entries);
+  }
+
   // Build bulkWrite operations
   if (characterUpdatesFinal.size > 0) {
     const charOps = [...characterUpdatesFinal.entries()].map(([targetId, amount]) => ({
@@ -1052,7 +1082,8 @@ async function applyPassiveEffectsBulk(
         update: buildClampedFavorabilityUpdate(amount),
       },
     }));
-    await db.collection("characters").bulkWrite(charOps);
+    const result = await charactersCollection(db).bulkWrite(charOps);
+    auditResearchBatch("character", characterUpdatesFinal, result.matchedCount);
   }
 
   if (nppUpdatesFinal.size > 0) {
@@ -1062,6 +1093,7 @@ async function applyPassiveEffectsBulk(
         update: buildClampedFavorabilityUpdate(amount),
       },
     }));
-    await db.collection("npps").bulkWrite(nppOps);
+    const result = await nppsCollection<Document>(db).bulkWrite(nppOps);
+    auditResearchBatch("npp", nppUpdatesFinal, result.matchedCount);
   }
 }

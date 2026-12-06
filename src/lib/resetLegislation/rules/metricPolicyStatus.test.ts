@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { resetLawFamilyById } from "../catalog";
 import { openingLawReference } from "../openingLaw";
-import { buildMetricLawStatuses } from "./metricPolicyStatus";
+import { buildMetricLawStatuses, nextAnnualFundingTurn } from "./metricPolicyStatus";
 
 describe("buildMetricLawStatuses", () => {
   const family = resetLawFamilyById("L02")!;
@@ -68,5 +68,70 @@ describe("buildMetricLawStatuses", () => {
       delivery: [{ familyId: "L02", implementationFactor: 0 }],
     });
     expect(stalled["01"]?.[0].state).toBe("implementation_stalled");
+  });
+
+  it("reports a program with no settlement row as awaiting its first funding round", () => {
+    const program = {
+      familyId: "L02",
+      choice: "center_left" as const,
+      titleSnapshot: "Essential Benefit Guarantee",
+      primaryMetricEffects: [{ metricId: "01", favorableNormalizedPoints: 0.4 }],
+    };
+    const awaiting = buildMetricLawStatuses({
+      country: "US",
+      scope: "regional",
+      families: [family],
+      references: { [family.id]: reference },
+      programs: [program],
+      delivery: [{ familyId: "L02", implementationFactor: 0, awaitingFirstFunding: true }],
+      nextFundingTurn: 40,
+    });
+    expect(awaiting["01"]?.[0]).toMatchObject({
+      state: "awaiting_first_funding",
+      nextFundingTurn: 40,
+    });
+  });
+
+  it("finds the next annual funding turn strictly after the current turn", () => {
+    const next = nextAnnualFundingTurn(10, 40);
+    expect(next).toBeGreaterThan(10);
+    expect(next! - 10).toBeLessThanOrEqual(48);
+    expect(nextAnnualFundingTurn(next!, 40)! - next!).toBe(48);
+  });
+
+  it("reports net change from the opening law when net pressure is supplied", () => {
+    const program = {
+      familyId: "L02",
+      choice: "center_left" as const,
+      titleSnapshot: "Essential Benefit Guarantee",
+      primaryMetricEffects: [{ metricId: "01", favorableNormalizedPoints: 0.7 }],
+    };
+    const replaced = buildMetricLawStatuses({
+      country: "US",
+      scope: "national",
+      families: [family],
+      references: { [family.id]: reference },
+      programs: [program],
+      delivery: [{ familyId: "L02", implementationFactor: 1 }],
+      netByFamily: {},
+    });
+    expect(replaced["01"]?.[0]).toMatchObject({
+      state: "equilibrium",
+      favorableNormalizedPoints: 0,
+    });
+    const defunded = buildMetricLawStatuses({
+      country: "US",
+      scope: "national",
+      families: [family],
+      references: { [family.id]: reference },
+      programs: [],
+      delivery: [],
+      netByFamily: { L02: { "01": -0.35 } },
+    });
+    expect(defunded["01"]?.[0]).toMatchObject({
+      currentLawTitle: reference.currentLaw,
+      state: "pushing_unfavorable",
+      favorableNormalizedPoints: -0.35,
+    });
   });
 });

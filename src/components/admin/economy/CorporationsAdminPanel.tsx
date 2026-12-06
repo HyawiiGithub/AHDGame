@@ -2,7 +2,6 @@
 
 import { InlineError } from "@/components/ui/InlineError";
 import { useEffect, useCallback } from "react";
-import { SubsidiaryCorporationsToggle } from "@/components/admin/economy/SubsidiaryCorporationsToggle";
 import {
   useCorporationsAdminState,
   type CorpRow,
@@ -29,7 +28,6 @@ export function CorporationsAdminPanel() {
     confirm,
     inline,
     globalConfirm,
-    spawnUnownedLog,
     capitalAmount,
     hqCountry,
     hqRegion,
@@ -117,10 +115,13 @@ export function CorporationsAdminPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inline, imfRetention, imfAnnualRate, imfTurns, imfIncomeCapture]);
 
-  const callAction = async (url: string, method: string, body?: object) => {
+  const callAction = async (url: string, method: string, body?: object, requestId?: string) => {
     const res = await fetch(url, {
       method,
-      headers: body ? { "Content-Type": "application/json" } : undefined,
+      headers: {
+        ...(body ? { "Content-Type": "application/json" } : {}),
+        ...(requestId ? { "Idempotency-Key": requestId } : {}),
+      },
       body: body ? JSON.stringify(body) : undefined,
     });
     if (!res.ok) {
@@ -141,7 +142,7 @@ export function CorporationsAdminPanel() {
           await callAction(`${base}/timers`, "POST");
           break;
         case "forceDividend":
-          await callAction(`${base}/dividend`, "POST");
+          await callAction(`${base}/dividend`, "POST", undefined, confirm.requestId);
           break;
         case "vacateCeo":
           await callAction(`${base}/ceo`, "DELETE");
@@ -309,26 +310,14 @@ export function CorporationsAdminPanel() {
     }
   };
 
-  const handleGlobalAction = async (type: "resetAll" | "resumeAll" | "spawnUnowned") => {
+  const handleGlobalAction = async (type: "resetAll" | "resumeAll") => {
     dispatch({ type: "SET_ACTION_LOADING", value: type });
     dispatch({ type: "SET_ACTION_ERROR", value: null });
-    dispatch({ type: "SET_SPAWN_UNOWNED_LOG", value: null });
     try {
       if (type === "resetAll") {
         await callAction("/api/admin/corporations/reset-timers", "POST");
       } else if (type === "resumeAll") {
         await callAction("/api/admin/corporations/resume-all", "POST");
-      } else {
-        const result = (await callAction("/api/admin/corporations/seed-unowned", "POST")) as {
-          boostedCount?: number;
-          log?: string[];
-        };
-        const boosted = result.boostedCount ?? 0;
-        const seeded = result.log?.join(" — ") ?? "";
-        dispatch({
-          type: "SET_SPAWN_UNOWNED_LOG",
-          value: `Boosted ${boosted} sectors by 20%. ${seeded}`.trim(),
-        });
       }
       dispatch({ type: "SET_GLOBAL_CONFIRM", value: null });
       await fetchData();
@@ -388,7 +377,12 @@ export function CorporationsAdminPanel() {
   const openConfirm = (action: ConfirmAction) => {
     dispatch({
       type: "SET_CONFIRM",
-      value: confirm?.corpId === action?.corpId && confirm?.type === action?.type ? null : action,
+      value:
+        confirm?.corpId === action?.corpId && confirm?.type === action?.type
+          ? null
+          : action
+            ? { ...action, requestId: crypto.randomUUID() }
+            : null,
     });
     dispatch({ type: "SET_INLINE", value: null });
     dispatch({ type: "SET_ACTION_ERROR", value: null });
@@ -396,9 +390,8 @@ export function CorporationsAdminPanel() {
 
   return (
     <div className="space-y-6">
-      <SubsidiaryCorporationsToggle />
       <div className="flex items-center justify-between gap-4 flex-wrap">
-        <h2 className="text-lg font-semibold">Corporations</h2>
+        <h2 className="text-heading font-semibold">Corporations</h2>
         <div className="flex gap-2">
           <button
             onClick={() =>
@@ -407,7 +400,7 @@ export function CorporationsAdminPanel() {
                 value: globalConfirm === "resetAll" ? null : "resetAll",
               })
             }
-            className="text-xs px-3 py-1.5 rounded border border-card-border hover:bg-background/60 transition-colors"
+            className="text-body-sm px-3 py-1.5 rounded border border-card-border hover:bg-background/60 transition-colors"
           >
             Reset all timers
           </button>
@@ -418,20 +411,9 @@ export function CorporationsAdminPanel() {
                 value: globalConfirm === "resumeAll" ? null : "resumeAll",
               })
             }
-            className="text-xs px-3 py-1.5 rounded border border-card-border hover:bg-background/60 transition-colors"
+            className="text-body-sm px-3 py-1.5 rounded border border-card-border hover:bg-background/60 transition-colors"
           >
             Resume all suspended
-          </button>
-          <button
-            onClick={() =>
-              dispatch({
-                type: "SET_GLOBAL_CONFIRM",
-                value: globalConfirm === "spawnUnowned" ? null : "spawnUnowned",
-              })
-            }
-            className="text-xs px-3 py-1.5 rounded border border-card-border hover:bg-background/60 transition-colors"
-          >
-            Spawn unowned (20% boost)
           </button>
           <button
             onClick={() =>
@@ -440,25 +422,12 @@ export function CorporationsAdminPanel() {
                 value: inline?.type === "spawnNpp" ? null : { type: "spawnNpp", corpId: "global" },
               })
             }
-            className="text-xs px-3 py-1.5 rounded border border-primary/40 text-primary hover:bg-primary/10 transition-colors"
+            className="text-body-sm px-3 py-1.5 rounded border border-primary/40 text-primary hover:bg-primary/10 transition-colors"
           >
             Spawn NPP corp
           </button>
         </div>
       </div>
-
-      {/* Spawn unowned result */}
-      {spawnUnownedLog && (
-        <div className="flex items-center justify-between gap-3 rounded-lg bg-success/10 border border-success/30 px-4 py-3 text-sm">
-          <span className="text-success">{spawnUnownedLog}</span>
-          <button
-            onClick={() => dispatch({ type: "SET_SPAWN_UNOWNED_LOG", value: null })}
-            className="text-xs text-muted hover:text-foreground"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
 
       {/* Spawn NPP Corp inline panel */}
       {inline?.type === "spawnNpp" && (
@@ -484,13 +453,16 @@ export function CorporationsAdminPanel() {
       {/* Summary cards */}
       {summary && <CorpSummaryCards summary={summary} />}
 
-      <InlineError error={error} className="text-sm text-error bg-error/10 rounded-lg px-4 py-3" />
+      <InlineError
+        error={error}
+        className="text-body text-error bg-error/10 rounded-lg px-4 py-3"
+      />
       {actionError && (
-        <p className="text-sm text-error bg-error/10 rounded-lg px-4 py-3">{actionError}</p>
+        <p className="text-body text-error bg-error/10 rounded-lg px-4 py-3">{actionError}</p>
       )}
 
       {loading ? (
-        <div className="text-muted text-sm py-8 text-center">Loading…</div>
+        <div className="text-muted text-body py-8 text-center">Loading…</div>
       ) : (
         <CorporationsTable
           corps={corps}

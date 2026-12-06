@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { advanceProducerEconomy, producerRunBudget, type ProductionPlan } from "./production";
 import {
   deferredBillFraction,
+  expectedInputUnitPrice,
   expectedUnitRevenue,
   salesAdvanceAmount,
+  salesFundedPlantShares,
   salesFundedRunShare,
 } from "./salesAdvanceRules";
 import type { MarketAccount, ProducerOffer, PurchaseOrder } from "./rules";
@@ -187,6 +189,24 @@ describe("sales fund the run", () => {
     expect(owed(run.payables)).toBeGreaterThan(0);
   });
 
+  it("runs a thin-margin plant in full on no cash, whatever cushion the advance keeps", () => {
+    const thin = (salesAdvanceRevenueShare?: number) =>
+      advanceProducerEconomy({
+        turn: 2,
+        accounts: accounts(0),
+        producers: [mill({ expectedUnitRevenue: 3.85 })],
+        externalOffers: [ore],
+        externalOrders: [buyer()],
+        ...(salesAdvanceRevenueShare ? { salesAdvanceRevenueShare } : {}),
+      });
+    for (const share of [undefined, 0.97, 0.5]) {
+      const run = thin(share);
+      expect(run.producers[0].producedUnits).toBeCloseTo(10);
+      expect(run.producers[0].runCutBy).toBeUndefined();
+      expect(total(run.accounts)).toBeCloseTo(total(accounts(0)));
+    }
+  });
+
   it("does not advance a run whose sales would not pay for it", () => {
     const run = advanceProducerEconomy({
       turn: 2,
@@ -232,5 +252,317 @@ describe("bills follow a cash-cut run", () => {
     expect(plant.labourPaid + plant.labourArrears).toBeCloseTo(0);
     expect(plant.otherOperatingPaid + plant.otherOperatingArrears).toBeCloseTo(4);
     expect(plant.runCutBy).toEqual(["cash"]);
+  });
+});
+
+// gameConfig.producerSalesAdvancePriceStage: judge the run on expected input
+// prices, not the bid ceiling.
+describe("sales advance on expected input prices", () => {
+  it("prices an input at last turn's clearing price, never above the ceiling", () => {
+    expect(expectedInputUnitPrice(6, 1)).toBe(1);
+    expect(expectedInputUnitPrice(6, 9)).toBe(6);
+    expect(expectedInputUnitPrice(6, undefined)).toBe(6);
+    expect(expectedInputUnitPrice(6, 0)).toBe(6);
+    expect(expectedInputUnitPrice(6, Number.NaN)).toBe(6);
+  });
+
+  it("restores the run of a company that spent its cash on construction (turn 663 case)", () => {
+    // The company's real opening at turn 663: 2.11M free after fixed bills of
+    // 2,252; a full run needs 26.48M with inputs at the bid ceiling but 8.99M
+    // at last turn's clearing prices (wages 2.34M, site 0.41M, inputs 6.24M);
+    // a full run is expected to earn 8.96M.
+    const free = 2_113_867;
+    const need = 26_481_976;
+    const expectedNeed = 2_335_382 + 413_699 + 6_242_850;
+    const expectedRevenue = 8_959_814;
+    // At the ceiling the run reads as losing money: held to an 11% run.
+    const atCeiling = salesFundedRunShare({ free, need, expectedRevenue });
+    expect(atCeiling).toBeCloseTo(0.1148, 3);
+    expect(salesAdvanceAmount({ free, need, runShare: atCeiling })).toBeCloseTo(925_493, -1);
+    // At expected prices the sales plus its cash cover the whole run.
+    const share = salesFundedRunShare({ free, need, expectedRevenue, expectedNeed });
+    expect(share).toBe(1);
+    // The advance is capped by the run's expected revenue, not the ceiling gap.
+    const amount = salesAdvanceAmount({ free, need, runShare: share, expectedRevenue });
+    expect(amount).toBeCloseTo(expectedRevenue * 0.9, 0);
+    expect(amount).toBeLessThan(need - free);
+    // Cash and the advance together cover the run at expected prices.
+    expect(free + amount).toBeGreaterThanOrEqual(expectedNeed);
+  });
+
+  it("still holds a run that loses money at market prices to the share cash covers", () => {
+    // Expected cost 36, revenue 20 (x0.9 = 18): cash 9 covers half the gap.
+    expect(
+      salesFundedRunShare({ free: 9, need: 66, expectedNeed: 36, expectedRevenue: 20 })
+    ).toBeCloseTo(0.5);
+    // A clearing price above the ceiling never raises the judged cost.
+    expect(salesFundedRunShare({ free: 0, need: 36, expectedNeed: 90, expectedRevenue: 80 })).toBe(
+      1
+    );
+    expect(
+      salesAdvanceAmount({ free: 9, need: 66, runShare: 0.5, expectedRevenue: 20 })
+    ).toBeCloseTo(9);
+  });
+
+  // Ore's bid ceiling is 6 but it last cleared, and is offered, at 1. At the
+  // ceiling the run costs 20 + 6 + 60 = 86 against 80 x 0.9 = 72 of sales; at
+  // the market it costs 36.
+  const dearCeiling = (changes: Partial<ProductionPlan> = {}) =>
+    mill({
+      expectedUnitRevenue: 8,
+      inputs: [{ commodity: "ore", unitsPerOutput: 1, book: "world", maximumUnitPrice: 6 }],
+      ...changes,
+    });
+  const settle = (salesAdvanceAtClearing?: boolean) =>
+    advanceProducerEconomy({
+      turn: 2,
+      accounts: accounts(4),
+      producers: [dearCeiling()],
+      externalOffers: [ore],
+      externalOrders: [buyer()],
+      clearingPriceByLane: { "ore|world": 1 },
+      ...(salesAdvanceAtClearing != null ? { salesAdvanceAtClearing } : {}),
+    });
+
+  it("off: a run that pays at market prices is held to its cash by the bid ceiling", () => {
+    const run = settle();
+    expect(run.producers[0].producedUnits).toBe(0);
+    expect(run.producers[0].runCutBy).toEqual(["cash"]);
+    // Off and absent are the same settlement.
+    expect(JSON.stringify(settle(false))).toBe(JSON.stringify(run));
+  });
+
+  it("on: the same run is financed by its sales and closes owing nothing", () => {
+    const run = settle(true);
+    const plant = run.producers[0];
+    expect(plant.producedUnits).toBeCloseTo(10);
+    expect(plant.revenue).toBeCloseTo(80);
+    expect(plant.purchases).toBeCloseTo(10);
+    expect(plant.runCutBy).toBeUndefined();
+    expect(owed(run.payables)).toBe(0);
+    expect(cashOf(run.accounts, "corp")).toBeCloseTo(4 + 80 - 10 - 30);
+    for (const account of run.accounts) expect(account.cash).toBeGreaterThanOrEqual(0);
+    expect(total(run.accounts)).toBeCloseTo(total(accounts(4)));
+  });
+
+  it("on: inputs dearer than the last clearing still never close a company below zero", () => {
+    // Ore is now offered at the ceiling: the advance (capped at 72) runs out.
+    const run = advanceProducerEconomy({
+      turn: 2,
+      accounts: accounts(4),
+      producers: [dearCeiling()],
+      externalOffers: [{ ...ore, unitPrice: 6 }],
+      externalOrders: [buyer()],
+      clearingPriceByLane: { "ore|world": 1 },
+      salesAdvanceAtClearing: true,
+    });
+    for (const account of run.accounts) expect(account.cash).toBeGreaterThanOrEqual(0);
+    expect(total(run.accounts)).toBeCloseTo(total(accounts(4)));
+    const plant = run.producers[0];
+    expect(cashOf(run.accounts, "supplier")).toBeCloseTo(plant.purchases);
+  });
+});
+
+describe("expected sales count own-site deliveries (ticket 1785)", () => {
+  // Prod shape: a chemicals line offered 4633.6 units, sold 3111.7 at 829.5 and
+  // delivered 1521.9 to the company's own sites at a captive 819.9. The
+  // delivered units earn nothing in `revenue`, so reading it alone understates
+  // what the run earns by about a third and the cut turn is not rescued.
+  const line = {
+    commodity: "chemicals",
+    offeredUnits: 4633.6,
+    soldUnits: 3111.7,
+    revenue: 2_581_237.8,
+    internalDeliveredUnits: 1521.9,
+    captiveUnitValue: 819.93,
+    realizedUnitPrice: 829.52,
+  };
+  const outputs = [{ commodity: "chemicals", unitsPerOutput: 1 }];
+
+  it("pays the own-site units at their captive value", () => {
+    const withInternal = expectedUnitRevenue(outputs, [line]);
+    const marketOnly = expectedUnitRevenue(outputs, [{ ...line, internalDeliveredUnits: 0 }]);
+    expect(marketOnly).toBeCloseTo(557.0, 0);
+    expect(withInternal).toBeCloseTo(826.4, 0);
+  });
+
+  it("funds a break-even run in full once own-site sales are counted", () => {
+    const need = 700_000;
+    const revenueFor = (unit: number) => unit * 1000;
+    const marketOnly = revenueFor(
+      expectedUnitRevenue(outputs, [{ ...line, internalDeliveredUnits: 0 }])
+    );
+    const withInternal = revenueFor(expectedUnitRevenue(outputs, [line]));
+    expect(salesFundedRunShare({ free: 0, need, expectedRevenue: marketOnly })).toBeLessThan(1);
+    expect(salesFundedRunShare({ free: 0, need, expectedRevenue: withInternal })).toBe(1);
+  });
+});
+
+// Owner rule: spending the company's cash down to zero (or below) never cuts a
+// run that makes money, not even by 0.1%.
+describe("cash never throttles a run that pays for itself", () => {
+  // A plant whose whole site bill scales with the run: a full run costs wages
+  // 20 + site 10 + ore 10 = 40.
+  const plant = (id: string, unitRevenue: number, unitPrice: number): ProductionPlan =>
+    mill({
+      id,
+      idleOperatingCost: 0,
+      expectedUnitRevenue: unitRevenue,
+      outputs: [
+        {
+          commodity: `steel-${id}`,
+          unitsPerOutput: 1,
+          book: "world",
+          policy: { kind: "manual", unitPrice },
+          referenceUnitPrice: unitPrice,
+          storable: false,
+        },
+      ],
+    });
+  const order = (id: string, unitPrice: number): PurchaseOrder => ({
+    id: `buyer-${id}`,
+    accountId: "buyers",
+    commodity: `steel-${id}`,
+    book: "world",
+    units: 10,
+    maximumUnitPrice: unitPrice,
+  });
+  const settle = (
+    cash: number,
+    plants: readonly { id: string; unitRevenue: number; unitPrice: number }[],
+    extra: Partial<Parameters<typeof advanceProducerEconomy>[0]> = {}
+  ) => {
+    const opening = accounts(cash, 100_000);
+    const run = advanceProducerEconomy({
+      turn: 2,
+      accounts: opening,
+      producers: plants.map((p) => plant(p.id, p.unitRevenue, p.unitPrice)),
+      externalOffers: [{ ...ore, units: 10 * plants.length }],
+      externalOrders: plants.map((p) => order(p.id, p.unitPrice)),
+      ...extra,
+    });
+    return { run, opening };
+  };
+  // 0.1% margin: expected sales 40.04 against bills of 40.
+  const thin = { unitRevenue: 4.004, unitPrice: 4.004 };
+
+  it("judges a 0.1% margin as paying, with no share held back", () => {
+    for (const revenueShare of [undefined, 0.97, 0.9])
+      expect(salesFundedRunShare({ free: 0, need: 40, expectedRevenue: 40.04, revenueShare })).toBe(
+        1
+      );
+    // A run judged on expected input prices pays the same way.
+    expect(
+      salesFundedRunShare({ free: 0, need: 400, expectedNeed: 40, expectedRevenue: 40.04 })
+    ).toBe(1);
+  });
+
+  it("runs a paying plant in full at zero cash", () => {
+    const { run, opening } = settle(0, [{ id: "a", unitRevenue: 8, unitPrice: 8 }]);
+    expect(run.producers[0].producedUnits).toBeCloseTo(10);
+    expect(run.producers[0].runCutBy).toBeUndefined();
+    expect(owed(run.payables)).toBe(0);
+    expect(cashOf(run.accounts, "corp")).toBeCloseTo(80 - 40);
+    expect(total(run.accounts)).toBeCloseTo(total(opening));
+  });
+
+  it("runs a 0.1% margin plant in full at zero cash, settling every bill from its sales", () => {
+    for (const salesAdvanceRevenueShare of [undefined, 0.97]) {
+      const { run, opening } = settle(0, [{ id: "a", ...thin }], {
+        ...(salesAdvanceRevenueShare ? { salesAdvanceRevenueShare } : {}),
+      });
+      const p = run.producers[0];
+      expect(p.producedUnits).toBe(10);
+      expect(p.runCutBy).toBeUndefined();
+      expect(p.purchases).toBeCloseTo(10);
+      expect(p.labourPaid).toBeCloseTo(20);
+      expect(p.otherOperatingPaid).toBeCloseTo(10);
+      expect(owed(run.payables)).toBe(0);
+      expect(cashOf(run.accounts, "corp")).toBeCloseTo(0.04);
+      expect(total(run.accounts)).toBeCloseTo(total(opening));
+    }
+  });
+
+  it("runs sixteen thin-margin plants in full when the cash was spent to zero", () => {
+    const plants = Array.from({ length: 16 }, (_, i) => ({ id: `p${i}`, ...thin }));
+    const { run, opening } = settle(0, plants, { salesAdvanceRevenueShare: 0.97 });
+    for (const p of run.producers) {
+      expect(p.producedUnits).toBe(10);
+      expect(p.runCutBy).toBeUndefined();
+    }
+    expect(owed(run.payables)).toBe(0);
+    expect(total(run.accounts)).toBeCloseTo(total(opening));
+  });
+
+  it("keeps a paying plant at full run when a sibling plant loses money", () => {
+    const { run, opening } = settle(0, [
+      { id: "paying", ...thin },
+      { id: "losing", unitRevenue: 3, unitPrice: 3 },
+    ]);
+    const [losing, paying] = [...run.producers].sort((a, b) => (a.id < b.id ? -1 : 1));
+    expect(paying.producedUnits).toBe(10);
+    expect(paying.runCutBy).toBeUndefined();
+    // The losing plant has no cash and no sales that cover it: it stays held.
+    expect(losing.producedUnits).toBe(0);
+    expect(losing.runCutBy).toEqual(["cash"]);
+    for (const account of run.accounts) expect(account.cash).toBeGreaterThanOrEqual(0);
+    expect(total(run.accounts)).toBeCloseTo(total(opening));
+  });
+
+  it("still holds a losing run at zero cash, exactly as before", () => {
+    const { run } = settle(0, [{ id: "a", unitRevenue: 3.9, unitPrice: 3.9 }]);
+    expect(run.producers[0].producedUnits).toBe(0);
+    expect(run.producers[0].runCutBy).toEqual(["cash"]);
+    expect(owed(run.payables)).toBe(0);
+    // With some cash it runs the share that cash covers: 2 / (40 - 0.9 x 39).
+    const cut = settle(2, [{ id: "a", unitRevenue: 3.9, unitPrice: 3.9 }]).run.producers[0];
+    expect(cut.plannedUnits).toBeCloseTo((10 * 2) / (40 - 0.9 * 39), 6);
+    expect(cut.runCutBy).toContain("cash");
+  });
+
+  it("splits a mixed company: paying plants in full, losing ones never below the old share", () => {
+    const shares = salesFundedPlantShares({
+      free: 2,
+      plants: [
+        { need: 40, expectedRevenue: 40.04 },
+        { need: 40, expectedRevenue: 30 },
+      ],
+    });
+    expect(shares.shares[0]).toBe(1);
+    // Old whole-company share: 2 / (80 - 0.9 x 70.04); the losing plant alone: 2 / (40 - 27).
+    const whole = 2 / (80 - 0.9 * 70.04);
+    expect(shares.shares[1]).toBeCloseTo(Math.max(whole, 2 / (40 - 27)), 9);
+    // A losing company's plants all share one run, as before.
+    const losing = salesFundedPlantShares({
+      free: 2,
+      plants: [
+        { need: 40, expectedRevenue: 30 },
+        { need: 40, expectedRevenue: 39 },
+      ],
+    });
+    expect(losing.shares[0]).toBeCloseTo(2 / (80 - 0.9 * 69), 9);
+    expect(losing.shares[1]).toBe(losing.shares[0]);
+    expect(losing.advance).toBeCloseTo(
+      salesAdvanceAmount({ free: 2, need: 80, runShare: losing.shares[0] }),
+      9
+    );
+  });
+
+  it("a paying run whose sales fall short owes the rest as a payable; no money is created", () => {
+    // Expected to pay, but buyers only take half: sales 20 against bills of 40.
+    const { run, opening } = settle(0, [{ id: "a", ...thin }], {
+      externalOrders: [{ ...order("a", thin.unitPrice), units: 5 }],
+    });
+    for (const account of run.accounts) expect(account.cash).toBeGreaterThanOrEqual(0);
+    expect(total(run.accounts)).toBeCloseTo(total(opening));
+    const p = run.producers[0];
+    expect(cashOf(run.accounts, "supplier")).toBeCloseTo(p.purchases);
+    const unpaid = p.labourArrears + p.otherOperatingArrears;
+    expect(unpaid).toBeGreaterThan(0);
+    expect(owed(run.payables)).toBeCloseTo(unpaid);
+    // Every bill is either paid in cash or owed: wages and site bills add up.
+    expect(
+      p.labourPaid + p.labourArrears + p.otherOperatingPaid + p.otherOperatingArrears
+    ).toBeCloseTo((p.producedUnits / 10) * 30, 6);
   });
 });

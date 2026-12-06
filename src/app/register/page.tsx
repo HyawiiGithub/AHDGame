@@ -1,13 +1,13 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { isMissingRequiredEnvError } from "@/lib/env";
+import { isMissingRequiredEnvError } from "@/lib/config/validatedEnv";
 import { getDb } from "@/lib/mongodb";
-import type { GameConfig } from "@/lib/db/types";
 import { computeIntakeStatus, type IntakeStatus } from "@/lib/auth/intakeStatus";
 import { getEraConfig } from "@/components/landing/eraThemes";
 import { getLoginImage } from "@/lib/images/staticCdnAssets";
 import { IntakeClosedPanel } from "@/components/intake/IntakeClosedPanel";
 import RegisterPageClient from "./RegisterPageClient";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
 
 export default async function RegisterPage() {
   // The signup hero must match the world the player is signing up to. This is
@@ -16,11 +16,12 @@ export default async function RegisterPage() {
   // client. Falls back to the Lincoln memorial via `getLoginImage` when the
   // seed year is unknown (worlds seeded before the era system).
   let heroImageUrl: string | undefined;
+  let discordLinkRequired: boolean | null = null;
   let intake: IntakeStatus | null = null;
 
   try {
     const db = await getDb();
-    const config = await db.collection<GameConfig>("gameConfig").findOne(
+    const config = await gameConfigCollection(db).findOne(
       { _id: "default" },
       {
         projection: {
@@ -28,11 +29,13 @@ export default async function RegisterPage() {
           registrationEnabled: 1,
           maintenanceExpectedEnd: 1,
           seedYear: 1,
+          discordLinkRequiredForCharacter: 1,
         },
       }
     );
     heroImageUrl = getLoginImage(getEraConfig(config?.seedYear ?? 1979).year);
     intake = computeIntakeStatus(config);
+    discordLinkRequired = config?.discordLinkRequiredForCharacter === true;
   } catch (error) {
     if (!isMissingRequiredEnvError(error)) {
       console.error("Failed to load register intake state:", error);
@@ -68,7 +71,7 @@ export default async function RegisterPage() {
         actions={
           <Link
             href="/login"
-            className="inline-flex h-10 items-center justify-center rounded-lg border border-card-border bg-card px-5 text-sm font-medium transition-all hover:bg-card-elevated"
+            className="inline-flex h-10 items-center justify-center rounded-lg border border-card-border bg-card px-5 text-body font-medium transition-all hover:bg-card-elevated"
           >
             I already have an account
           </Link>
@@ -77,5 +80,10 @@ export default async function RegisterPage() {
     );
   }
 
-  return <RegisterPageClient heroImageUrl={heroImageUrl} />;
+  return (
+    <RegisterPageClient
+      heroImageUrl={heroImageUrl}
+      initialDiscordLinkRequired={discordLinkRequired}
+    />
+  );
 }

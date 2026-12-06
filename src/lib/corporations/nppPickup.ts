@@ -1,10 +1,10 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
 import { MongoServerError, ObjectId, type Db } from "mongodb";
 import type { Corporation, CorporateSector } from "@/lib/db/types";
-import type { DefenceContract } from "@/lib/db/types/defenceContract";
+
 import type { CountryId } from "@/lib/constants/countries";
 import { COUNTRY_CURRENCY_MAP, getSeedCurrencyCode } from "@/lib/constants/currencies";
 import type { CorporationType, OperatingSectorType } from "@/lib/constants/corporations";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
 import { pickupMeasurementBasis, pickupProductionHistory } from "./nppPickup/rules";
 import { capacityRescaleRatio } from "@/lib/constants/capacityEconomy";
 import { createNppCorporationShell } from "@/lib/admin/spawnNppCorporation";
@@ -19,18 +19,22 @@ import {
   readSectorPlantFields,
 } from "@/lib/corporations/sectorTransferCapex";
 import { hasProtectedConstructionClaim } from "@/lib/corporations/securedConstructionProperty";
-import { restoreSectorsToUnowned } from "@/lib/corporations/restoreSectorsToUnowned";
+import { deleteDisposedSectors } from "@/lib/corporations/deleteDisposedSectors";
 import {
   activeExtractionContractFilter,
   getExtractionContractsCollection,
 } from "@/lib/db/collections/extractionContracts";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { defenceContractsCollection } from "@/lib/db/repositories/defenceContracts";
 
 /**
  * Share of a leaving plant's built capacity an NPP operator takes over. The
- * rest returns to the unowned pool as headroom: real supply is lost there and
- * that demand opens for any builder, so a mass exit still makes room for
- * competitors without blanking the market.
+ * rest stops: that demand goes unmet and shows up as a shortage any builder can
+ * answer, so a mass exit still makes room for competitors without blanking the
+ * market.
  */
 export const NPP_PICKUP_SHARE = 0.75;
 
@@ -45,22 +49,14 @@ export interface SectorDisposalResult {
   unitsPickedUp: number;
 }
 
-function laneFilter(
-  sector: Pick<CorporateSector, "sectorType" | "industryModel" | "mediaDiscriminator">
-) {
+function laneFilter(sector: Pick<CorporateSector, "sectorType">) {
   return {
     sectorType: sector.sectorType,
-    industryModel: sector.industryModel ?? null,
-    mediaDiscriminator: sector.mediaDiscriminator ?? null,
   };
 }
 
 function laneOf(sector: CorporateSector): OperatingSectorType {
-  return getOperatingSectorType(
-    sector.sectorType as CorporationType,
-    sector.industryModel,
-    sector.mediaDiscriminator
-  ) as OperatingSectorType;
+  return sector.sectorType as CorporationType as OperatingSectorType;
 }
 
 function builtStock(sector: CorporateSector): number {
@@ -84,7 +80,7 @@ export async function chooseNppPickupReceiver(
   nppCorpIds: ObjectId[],
   now: Date
 ): Promise<Omit<NonNullable<CorporateSector["nppPickup"]>, "key"> | null> {
-  const sectors = db.collection<CorporateSector>("corporateSectors");
+  const sectors = corporateSectorsCollection(db);
   const candidates = nppCorpIds.filter((id) => !id.equals(owner._id));
 
   const inState = await sectors
@@ -131,18 +127,15 @@ export async function chooseNppPickupReceiver(
   if (!currencyCode) return null;
   const lane = laneOf(sector);
   const existingNames = (
-    await db
-      .collection<Corporation>("corporations")
+    await corporationsCollection(db)
       .find({ countryId: hostCountry as CountryId })
       .project<{ name: string }>({ name: 1 })
       .toArray()
   ).map((c) => c.name);
   const shell = await createNppCorporationShell(db, {
     name: chooseNppCorporationName(hostCountry, lane, existingNames, Math.random),
+    realName: "sector",
     type: sector.sectorType as CorporationType,
-    industryModel: (sector.industryModel ?? null) as CorporateSector["industryModel"] & null,
-    mediaDiscriminator: (sector.mediaDiscriminator ??
-      null) as CorporateSector["mediaDiscriminator"] & null,
     countryId: hostCountry as CountryId,
     headquartersState: sector.stateId,
     currencyCode,
@@ -165,56 +158,57 @@ export async function creditNppPickup(
   /** Share of the donor's workers and nameplate that moves with the capacity. */
   share: number = NPP_PICKUP_SHARE
 ): Promise<number> {
-  const sectors = db.collection<CorporateSector>("corporateSectors");
+  const sectors = corporateSectorsCollection(db);
   const workers = Math.round((sector.workers ?? 0) * share);
   const capacityShare = builtStock(sector) > 0 ? carved.capitalStock / builtStock(sector) : 0;
 
-  if (pickup.merge) {
-    const receiver = await sectors.findOne({ _id: pickup.receiverSectorId });
-    if (!receiver) throw new Error("NPP pickup receiver sector disappeared");
-    if (receiver.nppPickupReceipts?.includes(pickup.key)) return 0;
-    // Capacity units are strategy-specific; restate the donor's in the
-    // receiver's basis before folding them in (same rule as a sector move).
-    const ratio = capacityRescaleRatio(
-      sector.sectorType as CorporationType,
-      sector.strategyId,
-      receiver.strategyId,
-      sector.industryModel,
-      sector.mediaDiscriminator
-    );
-    const incomingStock = carved.capitalStock * ratio;
-    const merged = mergeSectorPlantFields(readSectorPlantFields(receiver), {
-      ...readSectorPlantFields(sector),
-      ...carved,
-      capitalStock: incomingStock,
-      ...(carved.operatingCapacityUnits != null
-        ? { operatingCapacityUnits: carved.operatingCapacityUnits * ratio }
-        : {}),
-      buildQueue: [],
+  if (pickup.merge)
+    return withSessionDb(db, async (db) => {
+      const sectors = corporateSectorsCollection(db);
+      const receiver = await sectors.findOne({ _id: pickup.receiverSectorId });
+      if (!receiver) throw new Error("NPP pickup receiver sector disappeared");
+      if (receiver.nppPickupReceipts?.includes(pickup.key)) return 0;
+      // Capacity units are strategy-specific; restate the donor's in the
+      // receiver's basis before folding them in (same rule as a sector move).
+      const ratio = capacityRescaleRatio(
+        sector.sectorType as CorporationType,
+        sector.strategyId,
+        receiver.strategyId
+      );
+      const incomingStock = carved.capitalStock * ratio;
+      const merged = mergeSectorPlantFields(readSectorPlantFields(receiver), {
+        ...readSectorPlantFields(sector),
+        ...carved,
+        capitalStock: incomingStock,
+        ...(carved.plantWearUnits == null ? {} : { plantWearUnits: carved.plantWearUnits * ratio }),
+        ...(carved.operatingCapacityUnits != null
+          ? { operatingCapacityUnits: carved.operatingCapacityUnits * ratio }
+          : {}),
+        buildQueue: [],
+      });
+      const history = pickupProductionHistory({
+        receiver,
+        donor: sector,
+        capacityShare,
+        unitRatio: (ratio * pickupMeasurementBasis(receiver)) / pickupMeasurementBasis(sector),
+      });
+      const result = await sectors.updateOne(
+        { _id: receiver._id, nppPickupReceipts: { $ne: pickup.key } },
+        {
+          $set: {
+            ...merged,
+            ...history,
+            ...(receiver.productOutputCapacityUnits != null
+              ? { productOutputCapacityUnits: merged.operatingCapacityUnits ?? merged.capitalStock }
+              : {}),
+            updatedAt: now,
+          },
+          $inc: { workers },
+          $push: { nppPickupReceipts: { $each: [pickup.key], $slice: -RECEIPT_CAP } },
+        }
+      );
+      return result.modifiedCount === 1 ? incomingStock : 0;
     });
-    const history = pickupProductionHistory({
-      receiver,
-      donor: sector,
-      capacityShare,
-      unitRatio: (ratio * pickupMeasurementBasis(receiver)) / pickupMeasurementBasis(sector),
-    });
-    const result = await sectors.updateOne(
-      { _id: receiver._id, nppPickupReceipts: { $ne: pickup.key } },
-      {
-        $set: {
-          ...merged,
-          ...history,
-          ...(receiver.productOutputCapacityUnits != null
-            ? { productOutputCapacityUnits: merged.operatingCapacityUnits ?? merged.capitalStock }
-            : {}),
-          updatedAt: now,
-        },
-        $inc: { workers },
-        $push: { nppPickupReceipts: { $each: [pickup.key], $slice: -RECEIPT_CAP } },
-      }
-    );
-    return result.modifiedCount === 1 ? incomingStock : 0;
-  }
 
   try {
     await sectors.insertOne({
@@ -223,8 +217,6 @@ export async function creditNppPickup(
       countryId: hostCountry as CountryId,
       stateId: sector.stateId,
       sectorType: sector.sectorType,
-      ...(sector.industryModel ? { industryModel: sector.industryModel } : {}),
-      ...(sector.mediaDiscriminator ? { mediaDiscriminator: sector.mediaDiscriminator } : {}),
       targetGrowthRate: 0,
       currentGrowthRate: 0,
       currentGrowthCost: 0,
@@ -258,18 +250,16 @@ export async function creditNppPickup(
  * Dispose of sectors leaving their owner (abandon, dissolution, restructure
  * liquidation).
  *
- * Before this, every leaving plant returned all of its capacity to the unowned
- * pool. Headroom is bookkeeping, not supply: the plant simply stopped and the
- * market lost that output until someone ordered a build and waited out its
- * window, so one large exit spiked prices across every market it served. Now
- * an NPP operator takes over {@link NPP_PICKUP_SHARE} of each plant's BUILT
- * capacity, system-funded (no cash moves, the leaving owner's refund and payout
- * are unchanged). The remaining share and every undelivered build order return
- * to the pool exactly as before.
+ * A leaving plant's capacity simply stops, and the market loses that output
+ * until someone builds and waits out the window, so one large exit can spike
+ * prices across every market it served. An NPP operator instead takes over
+ * {@link NPP_PICKUP_SHARE} of each plant's BUILT capacity, system-funded (no
+ * cash moves, the leaving owner's refund and payout are unchanged). The
+ * remaining share and every undelivered build order are deleted with the row.
  *
  * Resumable: the receiver is recorded on the leaving row before any capacity
- * moves, credits are guarded by a per-pickup receipt, and the pool restore is
- * itself idempotent.
+ * moves, credits are guarded by a per-pickup receipt, and the row deletion is
+ * idempotent.
  */
 export async function disposeLeavingSectors(
   db: Db,
@@ -290,7 +280,7 @@ export async function disposeLeavingSectors(
   );
 
   if (eligible.length > 0) {
-    const nppCorpIds = await db.collection<Corporation>("corporations").distinct("_id", {
+    const nppCorpIds = await corporationsCollection(db).distinct("_id", {
       ceoType: "npp",
       countryOwnerId: { $exists: false },
       ownershipState: { $ne: "stateOwned" },
@@ -298,8 +288,7 @@ export async function disposeLeavingSectors(
     });
     const hostByState = new Map(
       (
-        await db
-          .collection<{ _id: string; countryId: string }>("states")
+        await statesCollection<{ _id: string; countryId: string }>(db)
           .find({ _id: { $in: [...new Set(eligible.map((s) => s.stateId))] } })
           .project<{ _id: string; countryId: string }>({ countryId: 1 })
           .toArray()
@@ -335,7 +324,7 @@ export async function disposeLeavingSectors(
     // 2. Commit the receivers before any capacity moves, then read back what
     //    won (a concurrent retry may have marked a row first).
     if (proposals.size > 0) {
-      await db.collection<CorporateSector>("corporateSectors").bulkWrite(
+      await corporateSectorsCollection(db).bulkWrite(
         [...proposals].map(([id, proposed]) => ({
           updateOne: {
             filter: { _id: new ObjectId(id), nppPickup: { $exists: false } },
@@ -347,15 +336,14 @@ export async function disposeLeavingSectors(
     }
     const storedMarkers = new Map(
       (
-        await db
-          .collection<CorporateSector>("corporateSectors")
+        await corporateSectorsCollection(db)
           .find({ _id: { $in: eligible.map((s) => s._id) } })
           .project<Pick<CorporateSector, "_id" | "nppPickup">>({ nppPickup: 1 })
           .toArray()
       ).map((row) => [row._id.toHexString(), row.nppPickup])
     );
 
-    // 3. Credit each receiver and queue the kept share for the pool.
+    // 3. Credit each receiver; the kept share is deleted with its row.
     for (const sector of eligible) {
       const id = sector._id.toHexString();
       const pickup = storedMarkers.get(id) ?? sector.nppPickup ?? proposals.get(id);
@@ -368,20 +356,18 @@ export async function disposeLeavingSectors(
       const opening = seedPlantLedger(sector, sector.capitalStock).plantCount;
       const split = splitWholePlantCount(opening, NPP_PICKUP_SHARE);
       const carved = carveSectorPlantFields(fields, NPP_PICKUP_SHARE, split.carved);
-      const kept = carveSectorPlantFields(fields, 1 - NPP_PICKUP_SHARE, split.kept);
 
       result.unitsPickedUp += await creditNppPickup(db, sector, pickup, hostCountry, carved, now);
       recipients.set(pickup.receiverCorporationId.toHexString(), pickup.receiverCorporationId);
       handedOff.push({ sector, pickup });
-      // The pool gets the kept share plus every undelivered order, in full.
-      remainders.push({ ...sector, capitalStock: kept.capitalStock });
+      remainders.push(sector);
     }
 
     await repointContracts(db, owner._id, handedOff, now);
     result.recipientIds = [...recipients.values()];
   }
 
-  if (remainders.length > 0) await restoreSectorsToUnowned(db, remainders, now);
+  if (remainders.length > 0) await deleteDisposedSectors(db, remainders);
   return result;
 }
 
@@ -401,8 +387,7 @@ async function repointContracts(
   if (handedOff.length === 0) return;
   const receiverCountry = new Map(
     (
-      await db
-        .collection<Corporation>("corporations")
+      await corporationsCollection(db)
         .find({ _id: { $in: handedOff.map((h) => h.pickup.receiverCorporationId) } })
         .project<Pick<Corporation, "_id" | "countryId">>({ countryId: 1 })
         .toArray()
@@ -421,7 +406,7 @@ async function repointContracts(
       },
     },
   }));
-  await db.collection<DefenceContract>("defenceContracts").bulkWrite(defenceOps, {
+  await defenceContractsCollection(db).bulkWrite(defenceOps, {
     ordered: false,
   });
 
@@ -433,7 +418,7 @@ async function repointContracts(
   }
   if (extractionReceiverByState.size === 0) return;
   const stillOperating = new Set(
-    await db.collection<CorporateSector>("corporateSectors").distinct("stateId", {
+    await corporateSectorsCollection(db).distinct("stateId", {
       corporationId: ownerId,
       stateId: { $in: [...extractionReceiverByState.keys()] },
       sectorType: "extraction",

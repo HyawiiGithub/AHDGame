@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   demandPlanRunShare,
+  FLOOR_RECOVERY_BAND,
+  FLOOR_RECOVERY_STEP,
+  GLUT_TURNS_TO_FLOOR,
+  glutTurnsThrough,
   liveLineReceipt,
   LOW_USE_RUN_FLOOR,
   nextRunShare,
@@ -8,6 +12,9 @@ import {
   OUTPUT_GROW_STEP,
   OUTPUT_RUN_FLOOR,
   pacedRunShare,
+  planBaseRunShare,
+  planRecoveryRunShare,
+  PLAN_RECOVERY_STEP,
   type PriorReceipt,
   type ReceiptLine,
 } from "./outputResponseRules";
@@ -125,11 +132,11 @@ describe("production follows demand", () => {
   });
 
   it("makes only what sells beyond the stock it holds", () => {
-    // Offered 80 (30 held over), sold 60: plans 66 - 20 = 46.
+    // Offered 80 (30 held over), sold 60: plans 60 - 20 = 40 without probing higher.
     const share = demandPlanRunShare(
       receipt({ producedUnits: 50, offeredUnits: 80, soldUnits: 60 })
     );
-    expect(share).toBeCloseTo(0.46, 12);
+    expect(share).toBeCloseTo(0.4, 12);
   });
 
   it("grows a step when sold out", () => {
@@ -341,13 +348,10 @@ describe("a sold-out line short of inputs holds its plan", () => {
       revenue: 360,
       runCutBy: ["cash"],
     });
-    // 0.5 x 100 x 0.9 x 1.1 expected sales, less the 2 units held.
-    expect(demandPlanRunShare(cut)).toBeCloseTo((0.5 * 100 * 0.9 * 1.1 - 2) / 100, 12);
+    // 0.5 x 100 x 0.9 expected sales, less the 2 units held.
+    expect(demandPlanRunShare(cut)).toBeCloseTo((0.5 * 100 * 0.9 - 2) / 100, 12);
     // The same receipt with no recorded cut reads the low output as weak demand.
-    expect(demandPlanRunShare({ ...cut, runCutBy: undefined })).toBeCloseTo(
-      (18 * 1.1 - 2) / 100,
-      12
-    );
+    expect(demandPlanRunShare({ ...cut, runCutBy: undefined })).toBeCloseTo((18 - 2) / 100, 12);
   });
 
   it("a cut run never plans below what its sales alone would", () => {
@@ -360,5 +364,260 @@ describe("a sold-out line short of inputs holds its plan", () => {
       runCutBy: ["inputs"],
     });
     expect(demandPlanRunShare(over)).toBe(demandPlanRunShare({ ...over, runCutBy: undefined }));
+  });
+});
+
+describe("plan recovery (producerRunPlanStage, ticket 1765)", () => {
+  // A sold-out mine whose cash cut its run to half of what it planned.
+  const cut = receipt({
+    plannedRunShare: 0.4,
+    producedUnits: 20,
+    offeredUnits: 20,
+    soldUnits: 20,
+    revenue: 400,
+    inputsConsumed: 100,
+    runCutBy: ["cash"],
+  });
+
+  it("never plans below what sold last turn, even at a loss (owner invariant)", () => {
+    // Sold out at a price below its running cost: the loss brake fires, but the
+    // plan may not fall under the 0.5 of capacity buyers actually took.
+    const losing = receipt({
+      plannedRunShare: 0.5,
+      producedUnits: 50,
+      offeredUnits: 50,
+      soldUnits: 50,
+      revenue: 100,
+      inputsConsumed: 400,
+    });
+    expect(planRecoveryRunShare(losing, { demandPlan: true })).toBeGreaterThanOrEqual(0.5);
+    // A partial seller with held stock still plans at least what it sold.
+    const partial = receipt({
+      plannedRunShare: 0.8,
+      producedUnits: 80,
+      offeredUnits: 160,
+      soldUnits: 60,
+      revenue: 600,
+      inputsConsumed: 100,
+    });
+    expect(planRecoveryRunShare(partial, { demandPlan: true })).toBeGreaterThanOrEqual(0.6);
+  });
+
+  it("stage 2: stock beyond the cover lowers the never-below-sales floor", () => {
+    // A gas plant that sold what it made and carried an equal pile on top.
+    const piled = receipt({
+      plannedRunShare: 1,
+      producedUnits: 100,
+      offeredUnits: 260,
+      soldUnits: 100,
+      revenue: 1000,
+      inputsConsumed: 100,
+    });
+    const before = planRecoveryRunShare(piled, { demandPlan: true });
+    const after = planRecoveryRunShare(piled, { demandPlan: true, stockCoverTurns: 1 });
+    // Held 160 against a one-turn cover of 100: 60 excess, floor (100 - 60) / 100.
+    expect(before).toBeGreaterThanOrEqual(1);
+    expect(after).toBeLessThan(before);
+    expect(after).toBeGreaterThanOrEqual(0.4);
+    // No pile beyond the cover: the floor is unchanged.
+    const lean = receipt({
+      plannedRunShare: 0.5,
+      producedUnits: 50,
+      offeredUnits: 90,
+      soldUnits: 50,
+      revenue: 100,
+      inputsConsumed: 400,
+    });
+    expect(
+      planRecoveryRunShare(lean, { demandPlan: true, stockCoverTurns: 1 })
+    ).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it("stage 3: a sold-out line selling below its running cost steps down below its sales", () => {
+    // Sold all 50 it made at 2 a unit; inputs 1, wages 2 and site 1 a unit.
+    const losing = receipt({
+      plannedRunShare: 0.5,
+      producedUnits: 50,
+      offeredUnits: 50,
+      soldUnits: 50,
+      revenue: 100,
+      inputsConsumed: 50,
+      labourPaid: 100,
+      otherOperatingPaid: 50,
+    });
+    const held = planRecoveryRunShare(losing, { demandPlan: true });
+    const cut = planRecoveryRunShare(losing, { demandPlan: true, lossCutBelowSales: true });
+    expect(held).toBeGreaterThanOrEqual(0.5);
+    expect(cut).toBeCloseTo(0.5 * (1 - OUTPUT_CUT_STEP), 10);
+    // A sold-out line that pays its running costs keeps growing.
+    const paying = receipt({ ...losing, revenue: 400 });
+    expect(
+      planRecoveryRunShare(paying, { demandPlan: true, lossCutBelowSales: true })
+    ).toBeGreaterThan(0.5);
+  });
+
+  it("an input or cash cut does not lower the next plan", () => {
+    for (const runCutBy of [["cash"], ["inputs"]]) {
+      const next = planRecoveryRunShare({ ...cut, runCutBy }, { demandPlan: true });
+      expect(next).toBeGreaterThanOrEqual(0.4);
+      expect(next).toBeCloseTo(0.4 + PLAN_RECOVERY_STEP, 10);
+    }
+    // The flag-off rules restart from the cut output instead.
+    expect(nextRunShare(cut)).toBeCloseTo(0.2 * (1 + OUTPUT_GROW_STEP), 10);
+  });
+
+  it("a plant short of an input every turn keeps its plan instead of ratcheting down", () => {
+    let plan = 0.6;
+    for (let turn = 0; turn < 10; turn++) {
+      const prior = receipt({
+        plannedRunShare: plan,
+        producedUnits: plan * 100 * 0.5,
+        offeredUnits: plan * 100 * 0.5,
+        soldUnits: plan * 100 * 0.5,
+        revenue: plan * 100 * 0.5 * 10,
+        inputsConsumed: plan * 100 * 0.5 * 2,
+        runCutBy: ["inputs"],
+      });
+      const next = planRecoveryRunShare(prior, { demandPlan: true });
+      expect(next).toBeGreaterThanOrEqual(plan);
+      plan = next;
+    }
+    expect(plan).toBe(1);
+  });
+
+  it("a loss cut steps down from the plan, not from the cut output", () => {
+    const losing = { ...cut, revenue: 20, inputsConsumed: 100 };
+    expect(planRecoveryRunShare(losing)).toBeCloseTo(0.4 * (1 - OUTPUT_CUT_STEP), 10);
+  });
+
+  it("one glut turn steps down; only a second glut turn in a row drops to the floor", () => {
+    const glut = receipt({
+      plannedRunShare: 0.8,
+      producedUnits: 80,
+      offeredUnits: 80,
+      soldUnits: 1,
+    });
+    expect(glutTurnsThrough(glut)).toBe(1);
+    expect(planRecoveryRunShare(glut)).toBeCloseTo(0.8 * (1 - OUTPUT_CUT_STEP), 10);
+    const second = { ...glut, priorGlutTurns: GLUT_TURNS_TO_FLOOR - 1 };
+    expect(glutTurnsThrough(second)).toBe(GLUT_TURNS_TO_FLOOR);
+    expect(planRecoveryRunShare(second, { floor: LOW_USE_RUN_FLOOR })).toBe(LOW_USE_RUN_FLOOR);
+    // A turn that sold resets the streak.
+    expect(glutTurnsThrough({ ...second, soldUnits: 80 })).toBe(0);
+    // The flag-off rule floors on the first glut turn.
+    expect(nextRunShare(glut)).toBe(OUTPUT_RUN_FLOOR);
+  });
+
+  it("recovers from the floor to a full run in about seven turns", () => {
+    let plan = LOW_USE_RUN_FLOOR;
+    let turns = 0;
+    while (plan < 1 && turns < 50) {
+      const units = plan * 100;
+      plan = planRecoveryRunShare(
+        receipt({
+          plannedRunShare: plan,
+          producedUnits: units,
+          offeredUnits: units,
+          soldUnits: units,
+          revenue: units * 10,
+          inputsConsumed: units * 2,
+        }),
+        { floor: LOW_USE_RUN_FLOOR, demandPlan: true }
+      );
+      turns++;
+    }
+    expect(turns).toBe(7);
+  });
+
+  it("shortage growth still grows faster than the step", () => {
+    const soldOut = receipt({ plannedRunShare: 0.5, producedUnits: 50 });
+    expect(planRecoveryRunShare(soldOut, { soldOutGrowth: 1.6 })).toBeCloseTo(0.8, 10);
+  });
+
+  it("falls back to the produced share when the receipt has no plan", () => {
+    expect(planBaseRunShare(receipt())).toBe(0.5);
+    expect(planRecoveryRunShare(receipt())).toBeCloseTo(0.5 + PLAN_RECOVERY_STEP, 10);
+  });
+
+  it("paces a fall from the plan when asked", () => {
+    expect(pacedRunShare(0.1, cut, 0.25, OUTPUT_RUN_FLOOR, true)).toBeCloseTo(0.3, 10);
+    expect(pacedRunShare(0.1, cut, 0.25)).toBeCloseTo(0.15, 10);
+  });
+
+  it("partial sell-through still plans from expected sales on the demand plan", () => {
+    const partial = receipt({ plannedRunShare: 0.5, producedUnits: 50, soldUnits: 25 });
+    expect(
+      planRecoveryRunShare(partial, { demandPlan: true, floor: LOW_USE_RUN_FLOOR })
+    ).toBeCloseTo(
+      // Expected sales less held stock would be (25 * 1.1 - 25) / 100, but the
+      // owner invariant keeps the plan at what sold: 25 of 100.
+      Math.max((25 * 1.1 - 25) / 100, 0.25),
+      10
+    );
+  });
+});
+
+describe("floor recovery in a slightly oversupplied market", () => {
+  const floorPlant = (over: Partial<PriorReceipt> = {}) =>
+    receipt({
+      activeUnits: 100,
+      producedUnits: 1,
+      offeredUnits: 1,
+      soldUnits: 0.92,
+      revenue: 9.2,
+      inputsConsumed: 2,
+      plannedRunShare: LOW_USE_RUN_FLOOR,
+      ...over,
+    });
+  const demand = (r: PriorReceipt) => demandPlanRunShare(r, LOW_USE_RUN_FLOOR);
+  const recovery = (r: PriorReceipt) =>
+    planRecoveryRunShare(r, { floor: LOW_USE_RUN_FLOOR, demandPlan: true });
+
+  it("a floor plant at 92% sell-through steps up a small share, not to full", () => {
+    for (const run of [demand, recovery]) {
+      expect(run(floorPlant())).toBeCloseTo(LOW_USE_RUN_FLOOR + FLOOR_RECOVERY_STEP, 12);
+    }
+  });
+
+  it("never steps past the band", () => {
+    const r = floorPlant({
+      producedUnits: 4.9,
+      offeredUnits: 4.9,
+      soldUnits: 4.5,
+      plannedRunShare: 0.049,
+    });
+    expect(demand(r)).toBeLessThanOrEqual(FLOOR_RECOVERY_BAND);
+  });
+
+  it("a plant above the band is untouched", () => {
+    const r = floorPlant({
+      producedUnits: 20,
+      offeredUnits: 20,
+      soldUnits: 18.4,
+      plannedRunShare: 0.2,
+    });
+    expect(demand(r)).toBeLessThan(0.2);
+  });
+
+  it("low sell-through gets no step", () => {
+    expect(demand(floorPlant({ soldUnits: 0.6 }))).toBe(LOW_USE_RUN_FLOOR);
+  });
+
+  it("losing money per unit gets no step", () => {
+    expect(demand(floorPlant({ revenue: 0.5, inputsConsumed: 5 }))).toBe(LOW_USE_RUN_FLOOR);
+  });
+
+  it("stock piling up gets no step", () => {
+    expect(
+      demand(
+        floorPlant({
+          activeUnits: 1000,
+          offeredUnits: 6,
+          producedUnits: 0.2,
+          soldUnits: 5.4,
+          revenue: 54,
+        })
+      )
+    ).toBe(LOW_USE_RUN_FLOOR);
   });
 });

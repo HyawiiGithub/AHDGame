@@ -20,26 +20,19 @@ export const STALE_MARKET_MODE_STAMP_UNSET: Readonly<Record<string, "">> = Objec
  * Per-world state the turn engine, admin routes and rollout scripts stamp onto
  * `gameConfig`, cleared on reset.
  *
- * `gameConfig` is never dropped (see RESET_DROP_COLLECTIONS in runCoreSeed.ts),
- * so anything anchored to the outgoing world's turn counter outlives it unless
- * it is listed here. A fresh seed never writes any of these keys, so absent is
- * exactly the state a new world starts from. Measured on a world reset at turn
- * 1329: `retailDemandTransitionStartTurn: 514` kept Retail capacity frozen until
- * turn 706, and `commodityNominalPriceIndex: 1.957` divided every commodity
- * price ratio from turn 2 because the index never re-anchors backwards.
+ * `gameConfig` is never dropped on reset, so anything anchored to the outgoing
+ * world's turn counter outlives it unless listed here. A fresh seed never
+ * writes these keys, so absent is exactly the state a new world starts from.
  *
  * Same shape and rationale as `STALE_PROGRESS_GAME_STATE_UNSET` on `gameState`:
- * an explicit `$unset` list, not a blanket drop, so the operational fields
- * beside them survive. Every turn-anchored GameConfig field is either listed
- * here or in TURN_ANCHORED_GAME_CONFIG_KEPT, enforced by
- * coreGameConfigUpdate.test.ts. ⚠️ The market-guard *configuration* knobs
+ * an explicit `$unset` list, not a blanket drop, so operational fields beside
+ * them survive. Every turn-anchored GameConfig field is either listed here or
+ * in TURN_ANCHORED_GAME_CONFIG_KEPT, enforced by
+ * coreGameConfigUpdate.test.ts. The market-guard *configuration* knobs
  * (`marketGuardEnabled`, `marketGuardDropPct`, `marketGuardGraceTurns`) are
  * admin settings, not per-world state, and must NOT be listed here.
  */
 export const STALE_PER_WORLD_GAME_CONFIG_UNSET: Readonly<Record<string, "">> = Object.freeze({
-  // One-time entertainment removal migration stamp: a turn on the old world's
-  // counter. A new world runs the (no-op) migration once and restamps it.
-  entertainmentCommodityRemovedAtTurn: "",
   // Funded producer market switch turn: a turn on the old world's counter. A
   // new world needs its own opening conversion before it can be set again.
   producerMarketLiveFromTurn: "",
@@ -63,9 +56,21 @@ export const STALE_PER_WORLD_GAME_CONFIG_UNSET: Readonly<Record<string, "">> = O
   inputDemandRealPhaseStartTurn: "",
   // Trade-registers-in-full ramp start (operator-set turn on the old world).
   tradeConvergenceFullStartTurn: "",
+  // Household spending power phase-in start, stamped by the corporation turn.
+  // A new world restamps it on its first economy turn.
+  householdSpendingPowerStartTurn: "",
+  // Consumer economy phase-in start (operator-set turn on the old world).
+  producerConsumerEconomyStartTurn: "",
+  // Extraction rebalance phase-in start (operator-set turn on the old world).
+  producerExtractionRebalanceStartTurn: "",
+  // Retired store changeover schedule; clear any value left from it.
+  storeTransition: "",
   marketGuardReferenceFundamentalMcap: "",
   marketGuardReferenceTurn: "",
   marketGuardTrippedAt: "",
+  // Era baseline tech mode belongs to the old world's late start. A new world
+  // has no era baseline: absent means pre-start-decade tech gives no bonus.
+  legacyTechMode: "",
   // Retail demand unwind window (src/lib/market/retailDemandTransition.ts).
   // Capacity expansion is refused until start + turns.
   retailDemandTransitionStartTurn: "",
@@ -79,16 +84,13 @@ export const STALE_PER_WORLD_GAME_CONFIG_UNSET: Readonly<Record<string, "">> = O
   economyMarketProgramActivatedBy: "",
   economyMarketProgramActivatedTurn: "",
   economyMarketProgramActivatedCommit: "",
-  // Freight rollout provenance and ramp. A ramp start past the new turn holds
-  // the active freight effect at zero (src/lib/logistics/settlement.ts).
-  freightSettlementModeUpdatedBy: "",
-  freightSettlementModeUpdatedAt: "",
-  freightSettlementModeUpdatedTurn: "",
+  economyMarketProgramCommit: "",
+  // A ramp start past the new turn holds the freight effect at zero
+  // (src/lib/logistics/settlement.ts).
   freightSettlementRampStartTurn: "",
   freightSettlementRampTurns: "",
   // Governance plans whose start and review turns belong to the old world. The
   // admin routes refuse to re-enable against a plan that starts in the future.
-  freightSettlementIntervention: "",
   shortageResponsiveSourcingIntervention: "",
   indexFundBondLiquidityIntervention: "",
   equityLiquidityFacilityIntervention: "",
@@ -111,8 +113,16 @@ export const TURN_ANCHORED_GAME_CONFIG_KEPT: Readonly<Record<string, string>> = 
   marketGovernorRampTurns: "admin tuning knob (a duration, not an anchor)",
   marketGuardGraceTurns: "admin tuning knob (a duration, not an anchor)",
   marketGovernorGlideTurns: "admin tuning knob (a duration, not an anchor)",
+  householdSpendingPowerRampTurns: "admin tuning knob (a duration, not an anchor)",
+  producerDemandScaleRampHoldTurns: "admin tuning knob (a duration, not an anchor)",
   producerCreditRunTurns: "admin tuning knob (a duration, not an anchor)",
   producerCreditStuckTurns: "admin tuning knob (a duration, not an anchor)",
+  capacityBuildReserveTurns:
+    "admin tuning knob (turns of running bills kept as cash, not an anchor)",
+  nppShortageGrowthFinanceMaxPaybackTurns: "admin tuning knob (a duration, not an anchor)",
+  nppInsolvencyGraceTurns: "admin tuning knob (a duration, not an anchor)",
+  nppShortageGrowthFinanceMaxExposureProfitTurns:
+    "admin tuning knob (turns of profit as a loan limit, not an anchor)",
   centralBankPricingPhaseIn:
     "rewritten to {} from the reference config by the core seed; the engine restamps it on the first economy turn",
   marketSystemModeUpdatedTurn: "cleared by STALE_MARKET_MODE_STAMP_UNSET with the tier provenance",

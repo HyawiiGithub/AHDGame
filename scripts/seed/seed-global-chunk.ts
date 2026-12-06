@@ -86,12 +86,6 @@ async function run() {
     await seedPartyBudgets(db, false, log);
   }
 
-  // 8. Unowned sectors
-  {
-    const { seedUnownedSectors } = await import("@/lib/admin/seed/seedUnownedSectors");
-    await seedUnownedSectors(db, log);
-  }
-
   // 9. Indexes
   {
     const { seedIndexes } = await import("@/lib/admin/seed/seedIndexes");
@@ -145,7 +139,7 @@ async function run() {
       ensureDEElections,
       ensureUKRegionalCouncilElections,
       DEFAULT_DURATIONS,
-    } = await import("@/lib/turn/perpetualElections");
+    } = await import("@/lib/elections/scheduling");
     await ensurePerpetualElections(now, 1);
     await ensureUKElections(now);
     await ensureJPElections(now);

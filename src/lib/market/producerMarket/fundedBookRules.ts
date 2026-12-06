@@ -1,21 +1,7 @@
-/**
- * Reachable books rebuilt from the funded market itself.
- *
- * The commodity price phase used to build every country's reachable book from
- * MODELLED trade: `buildReachableBooks` counted a country's imports and
- * exports from the gravity clearing, so a country the model shipped gas to
- * looked supplied even when no funded buyer there could reach a seller. The
- * funded market already knows what its buyers ordered and what actually
- * changed hands across borders, so on a funded turn the book is rebuilt from
- * those orders and fills instead.
- *
- * Units are the price phase's per-turn basis (funded orders and fills scaled
- * by TURNS_PER_DAY when the rows are persisted), the same basis the funded
- * ledger uses, so `reachableDemandUnits` and the price knee read the book the
- * market actually cleared on.
- *
- * Pure: rows in, books out. No DB and no money.
- */
+// Reachable books rebuilt from funded orders and fills rather than modelled
+// trade, so a country looks supplied only when a funded buyer there could
+// actually reach a seller. Units are the price phase's per-turn basis, the
+// same basis the funded ledger uses. Pure: rows in, books out.
 import type { CountryId } from "@/lib/constants/countries";
 import type { CommodityType } from "@/lib/constants/commodities";
 import type { ReachableBooks } from "@/lib/trade/reachableBook";
@@ -33,6 +19,44 @@ export interface FundedCountryBookRow {
   imports: number;
   /** Units sold to a buyer in another country. */
   exports: number;
+  /**
+   * Measurement only; the price phase does not read these.
+   * `requested`: units buyers asked for, counting a reservation and its
+   * public fallback once (`demand` adds both). `funded`: the part of
+   * `requested` buyers' shared cash could pay for at their limit prices.
+   * `filled`: units buyers in the country actually received.
+   */
+  requested?: number;
+  funded?: number;
+  filled?: number;
+  /**
+   * Measurement only: the part of `requested` that households placed as
+   * same-turn substitution after their first choice sold out (spillover).
+   * Fill and shortage views subtract it to read first-choice demand. Absent
+   * when no spillover order was placed in the row.
+   */
+  spilloverRequested?: number;
+  /**
+   * Who the units came from and went to, by kind of account, on the same
+   * basis (marketAttributionRules). Each split adds up to its total.
+   */
+  supplyBy?: import("./marketAttributionRules").UnitsByKind;
+  demandBy?: import("./marketAttributionRules").UnitsByKind;
+  requestedBy?: import("./marketAttributionRules").UnitsByKind;
+  filledBy?: import("./marketAttributionRules").UnitsByKind;
+  /**
+   * Part of the company supply that is plants' unsold stock from earlier
+   * turns offered again, same basis; absent when none (carriedStockByBook).
+   */
+  carriedStock?: number;
+}
+
+/** Compact regional-only market measurements, in settlement units per turn. */
+export interface FundedRegionalBookRow {
+  stateId: string;
+  commodity: string;
+  funded: number;
+  filled: number;
 }
 
 const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -63,9 +87,11 @@ export function fundedReachableBooks(
   const wanted = new Set<string>(commodities);
   for (const row of rows) {
     if (!known.has(row.countryId) || !wanted.has(row.commodity)) continue;
-    const finite = (value: number) => (Number.isFinite(value) && value > 0 ? value : 0);
+    const finite = (value: number | undefined) =>
+      typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
     const supply = finite(row.supply);
-    const demand = finite(row.demand);
+    const rawDemand = finite(row.demand);
+    const demand = Math.max(0, rawDemand - Math.min(rawDemand, finite(row.spilloverRequested)));
     const imports = finite(row.imports);
     const exports = finite(row.exports);
     if (supply === 0 && demand === 0 && imports === 0 && exports === 0) continue;

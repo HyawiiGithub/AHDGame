@@ -5,7 +5,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
 import { clearMarketJsonCache } from "./useMarketJson";
 
-vi.mock("@/contexts/AuthDataContext", () => ({ useAuthMe: () => ({ navData: null }) }));
+vi.mock("@/contexts/AuthDataContext", () => ({
+  useAuthMe: () => ({ navData: null }),
+  useHasSession: () => true,
+}));
 vi.mock("@/hooks/useGameEvents", () => ({ useGameTurnStatus: () => null }));
 vi.mock("@/contexts/RegisteredCountriesContext", () => ({
   useEnabledCountries: () => ["US", "UK", "JP"],
@@ -132,21 +135,47 @@ describe("MarketHub", () => {
     expect(screen.getByRole("tab", { name: "Overview" }).getAttribute("aria-selected")).toBe(
       "true"
     );
-    expect(screen.getByTestId("market-chart")).toBeTruthy();
+    expect(await screen.findByTestId("market-chart")).toBeTruthy();
     expect(screen.queryByText("Market index")).toBeNull();
     expect(screen.queryByText("Open supply offers")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Hide chart" }));
+    const toggle = screen.getByRole("button", { name: "Hide chart" });
+    await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(toggle);
     expect(screen.queryByTestId("market-chart")).toBeNull();
     expect(window.localStorage.getItem("market.chartOpen")).toBe("0");
     await waitFor(() => expect(calls.some((u) => u.startsWith("/api/bonds"))).toBe(true));
+  });
+
+  it("counts open Supply Deals from all sources on Overview", async () => {
+    search = "";
+    render(<MarketHub />);
+
+    expect(await screen.findByText("7 open across all sources")).toBeTruthy();
+    expect(
+      calls.some((url) => url.startsWith("/api/supply-offers") && url.includes("kind=all"))
+    ).toBe(true);
   });
 
   it("restores a collapsed chart from storage", async () => {
     search = "";
     window.localStorage.setItem("market.chartOpen", "0");
     render(<MarketHub />);
-    await waitFor(() => expect(screen.queryByTestId("market-chart")).toBeNull());
-    expect(screen.getByRole("button", { name: "Show chart" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide chart" }).hasAttribute("disabled")).toBe(true);
+    await waitFor(() => expect(calls.some((u) => u.startsWith("/api/bonds"))).toBe(true));
+    const toggle = await screen.findByRole("button", { name: "Show chart" });
+    expect(toggle.hasAttribute("disabled")).toBe(false);
+    expect(screen.queryByTestId("market-chart")).toBeNull();
+  });
+
+  it("renders the server commodity preview without fetching full listings on hydration", async () => {
+    search = "";
+    render(<MarketHub previews={{ stocks: [], movers: [commodity("oil", 120)], capped: [] }} />);
+    expect(screen.getByRole("link", { name: /oil/ })).toBeTruthy();
+    await waitFor(() => expect(calls.some((u) => u.startsWith("/api/bonds"))).toBe(true));
+    expect(calls.some((u) => u.startsWith("/api/commodities"))).toBe(false);
+    expect(calls.some((u) => u.includes("preview=5") && u.startsWith("/api/stock-exchange"))).toBe(
+      false
+    );
   });
 
   it("does not fetch bonds or funds on an unrelated tab", async () => {
@@ -179,7 +208,9 @@ describe("MarketHub", () => {
   it("restores exchange selection on the chart and writes the selected venue to the URL", async () => {
     search = "tab=stocks";
     render(<MarketHub />);
-    expect(screen.getByTestId("market-chart").getAttribute("data-exchange")).toBe("global");
+    expect((await screen.findByTestId("market-chart")).getAttribute("data-exchange")).toBe(
+      "global"
+    );
     fireEvent.click(screen.getAllByRole("button", { name: "NYSE" })[0]);
     expect(replace).toHaveBeenCalledWith("/market?tab=stocks&exchange=US", { scroll: false });
     await waitFor(() => expect(screen.getByText("No listed corporations yet.")).toBeTruthy());
@@ -188,7 +219,7 @@ describe("MarketHub", () => {
   it("restores a selected exchange from the URL and loads compare totals only when requested", async () => {
     search = "tab=stocks&exchange=JP";
     render(<MarketHub />);
-    expect(screen.getByTestId("market-chart").getAttribute("data-exchange")).toBe("JP");
+    expect((await screen.findByTestId("market-chart")).getAttribute("data-exchange")).toBe("JP");
     await waitFor(() => expect(screen.getByText("No listed corporations yet.")).toBeTruthy());
     const initialNikkeiRequests = calls.filter((url) => url.includes("exchange=nikkei")).length;
     expect(initialNikkeiRequests).toBe(1);
@@ -225,9 +256,9 @@ describe("MarketHub", () => {
   it("shows volume, value and a premium chip for an offer", async () => {
     search = "tab=supply";
     render(<MarketHub />);
-    await waitFor(() => expect(screen.getByText("+10%")).toBeTruthy(), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByText("Market +10%")).toBeTruthy(), { timeout: 5000 });
     expect(screen.getByText("Offering")).toBeTruthy();
-    expect(screen.getByText("~A660")).toBeTruthy();
+    expect(screen.getByText("~A22")).toBeTruthy();
   });
 
   it("falls back to the overview for an unknown tab", () => {

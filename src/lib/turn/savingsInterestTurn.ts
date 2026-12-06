@@ -1,3 +1,4 @@
+import { withTurnValueSettlement } from "./withTurnValueSettlement";
 import { creditIncomeAfterTax } from "@/lib/budget/incomePayout";
 /**
  * Savings earn interest from their currency's central bank and settle quarterly.
@@ -7,7 +8,7 @@ import { creditIncomeAfterTax } from "@/lib/budget/incomePayout";
 import { getPresetMonetaryScope } from "@/lib/monetaryPolicy/presetMonetaryScope";
 import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
 import type { Db } from "mongodb";
-import type { Character, CentralBank, SavingsLedgerEntry } from "@/lib/db/types";
+import type { Character, SavingsLedgerEntry } from "@/lib/db/types";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { loadTxThresholds, emitTxBulk } from "@/lib/financialTxLog/emit";
 import type { CountryId } from "@/lib/constants/countries";
@@ -19,7 +20,7 @@ import {
   interestEligibleBalance,
   roundSavingsAmount,
   SAVINGS_CREDIT_INTERVAL_TURNS,
-} from "@/lib/currency/savingsInterest";
+} from "@/lib/currency/rules/savingsInterest";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
 import { savingsReadsAuthoritative } from "@/lib/banking/rules/policy";
 import { buildSavingsInterestAccrualBulkOp } from "@/lib/currency/characterFunds";
@@ -27,6 +28,12 @@ import { getNppAutonomyLevel, nppAutonomyLevelAtLeast } from "@/lib/nppAutonomy/
 import { processNppSavingsInterest } from "@/lib/turn/nppSavingsInterest";
 import { loadBankingPolicy } from "@/lib/banking/policy";
 import { ensureCentralBankPricingPhaseIn } from "@/lib/monetaryPolicy/centralBankPricing";
+import { getCharactersCollection } from "@/lib/db/collections/characters";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { savingsAccountsCollection } from "@/lib/db/repositories/savingsAccounts";
+import type { Document } from "mongodb";
+import { savingsLedgerCollection } from "@/lib/db/repositories/savingsLedger";
 
 const DEFAULT_PRIME = 2.5;
 
@@ -37,7 +44,9 @@ const DEFAULT_PRIME = 2.5;
  */
 async function bookCentralBankInterestCreation(
   db: Db,
-  interestByCountry: Map<CountryId, number>
+  interestByCountry: Map<CountryId, number>,
+  turn: number,
+  rerunSafe: boolean
 ): Promise<void> {
   const rows = [...interestByCountry.entries()].filter(([, amount]) => amount > 0);
   if (rows.length === 0) return;
@@ -50,15 +59,20 @@ async function bookCentralBankInterestCreation(
     byBankId.set(bankId, (byBankId.get(bankId) ?? 0) + amount);
   }
 
-  await db.collection<CentralBank>("centralBanks").bulkWrite(
+  await centralBanksCollection(db).bulkWrite(
     [...byBankId.entries()].map(([bankId, amount]) => ({
       updateOne: {
-        filter: { _id: bankId },
+        // Booked once per bank and turn: the stamp rides the same update.
+        filter: {
+          _id: bankId,
+          ...(rerunSafe ? { savingsInterestBookedTurn: { $ne: turn } } : {}),
+        },
         update: {
           $inc: {
             netMoneyCreatedLifetime: Math.round(amount * 100) / 100,
             savingsInterestPaidLifetime: Math.round(amount * 100) / 100,
           },
+          ...(rerunSafe ? { $set: { savingsInterestBookedTurn: turn } } : {}),
         },
       },
     }))
@@ -79,7 +93,18 @@ async function bookCentralBankInterestCreation(
  */
 export async function processSavingsInterestTurn(
   db: Db,
-  turn: number
+  turn: number,
+  _rerunSafe = false
+): Promise<{ charactersProcessed: number; totalInterest: number }> {
+  return withTurnValueSettlement(db, "savings-interest", turn, (db) =>
+    settleSavingsInterestTurn(db, turn, true)
+  );
+}
+
+async function settleSavingsInterestTurn(
+  db: Db,
+  turn: number,
+  rerunSafe: boolean
 ): Promise<{ charactersProcessed: number; totalInterest: number }> {
   const centralBankPricing = await ensureCentralBankPricingPhaseIn(db, turn);
   const forexEnabled = await isForexEnabled();
@@ -87,10 +112,8 @@ export async function processSavingsInterestTurn(
   // mirrored onto the account record; the character fields stay as the
   // projection existing readers use.
   const bankingPolicy = await loadBankingPolicy(db);
-  const accountsAuthoritative = bankingPolicy.savingsAccounts === "authoritative";
 
-  const banks = await db
-    .collection<CentralBank>("centralBanks")
+  const banks = await centralBanksCollection(db)
     .find({})
     .project({ _id: 1, primeRate: 1, nationalSavingsBalance: 1, inflationHistory: 1 })
     .toArray();
@@ -136,12 +159,14 @@ export async function processSavingsInterestTurn(
 
     // Phase 1: accrue this turn's interest into the pending bucket
     const accrualFilter = {
+      savingsAccrualTurn: { $ne: turn },
       $or: FOREX_ACTIVE_CURRENCIES.map((c) => ({
         [`currencyBalances.savings.${c}`]: { $gt: 0 },
       })),
     };
-    const accrualCharacters = await db
-      .collection<Character>("characters")
+    const accrualCharacters = await (
+      await getCharactersCollection(db)
+    )
       .find(accrualFilter)
       .project({ _id: 1, currencyBalances: 1 })
       .toArray();
@@ -186,13 +211,18 @@ export async function processSavingsInterestTurn(
         );
         if (interest <= 0) continue;
         perCharInc[`currencyBalances.pendingSavingsInterest.${currency}`] = interest;
-        if (accountsAuthoritative) {
+        if (savingsReadsAuthoritative(bankingPolicy, currency)) {
           accountAccrualOps.push({
             updateOne: {
-              filter: { ownerType: "character", ownerId: char._id, currency },
+              filter: {
+                ownerType: "character",
+                ownerId: char._id,
+                currency,
+                ...(rerunSafe ? { accrualTurn: { $ne: turn } } : {}),
+              },
               update: {
                 $inc: { accruedInterest: interest, version: 1 },
-                $set: { updatedAt: new Date() },
+                $set: { updatedAt: new Date(), ...(rerunSafe ? { accrualTurn: turn } : {}) },
               },
             },
           });
@@ -204,16 +234,28 @@ export async function processSavingsInterestTurn(
         perCharFilter[`currencyBalances.savingsHolder.${currency}`] = holder ?? null;
       }
       if (Object.keys(perCharInc).length > 0) {
+        // The stamp lands in the same update as the accrual, so running this
+        // turn's accrual again after a process death skips what already applied.
+        if (rerunSafe) perCharFilter.savingsAccrualTurn = { $ne: turn };
         accrualOps.push({
-          updateOne: { filter: perCharFilter, update: { $inc: perCharInc } },
+          updateOne: {
+            filter: perCharFilter,
+            update: rerunSafe
+              ? { $inc: perCharInc, $set: { savingsAccrualTurn: turn } }
+              : { $inc: perCharInc },
+          },
         });
       }
     }
     if (accrualOps.length > 0) {
-      await db.collection("characters").bulkWrite(accrualOps);
+      const accrued = await charactersCollection(db).bulkWrite(accrualOps);
+      if (accrued.matchedCount !== accrualOps.length)
+        throw new Error("Savings accrual source changed");
     }
     if (accountAccrualOps.length > 0) {
-      await db.collection("savingsAccounts").bulkWrite(accountAccrualOps);
+      const accrued = await savingsAccountsCollection<Document>(db).bulkWrite(accountAccrualOps);
+      if (accrued.matchedCount !== accountAccrualOps.length)
+        throw new Error("Savings account accrual source changed");
     }
 
     // Write national savings balances to centralBanks for inflationRecalc to read.
@@ -233,7 +275,7 @@ export async function processSavingsInterestTurn(
       },
     }));
     if (nationalSavingsOps.length > 0) {
-      await db.collection<CentralBank>("centralBanks").bulkWrite(nationalSavingsOps);
+      await centralBanksCollection(db).bulkWrite(nationalSavingsOps);
     }
 
     // Phase 2 (quarterly): flush pending → savings balance, log ledger transaction
@@ -244,8 +286,9 @@ export async function processSavingsInterestTurn(
           [`currencyBalances.pendingSavingsInterest.${c}`]: { $gt: 0 },
         })),
       };
-      const creditCharacters = await db
-        .collection<Character>("characters")
+      const creditCharacters = await (
+        await getCharactersCollection(db)
+      )
         .find(creditFilter)
         .project({ _id: 1, currencyBalances: 1 })
         .toArray();
@@ -286,7 +329,7 @@ export async function processSavingsInterestTurn(
           );
           perCharInc[`currencyBalances.savings.${currency}`] = amount;
           perCharInc[`currencyBalances.interestEarned.${currency}`] = amount;
-          if (accountsAuthoritative) {
+          if (savingsReadsAuthoritative(bankingPolicy, currency)) {
             accountCreditOps.push({
               updateOne: {
                 filter: { ownerType: "character", ownerId: char._id, currency },
@@ -337,7 +380,7 @@ export async function processSavingsInterestTurn(
           destination: "currencyBalances.savings." + entry.currencyCode,
           interest: {
             pendingPath: "currencyBalances.pendingSavingsInterest." + entry.currencyCode,
-            authoritative: accountsAuthoritative,
+            authoritative: savingsReadsAuthoritative(bankingPolicy, entry.currencyCode),
             centralBankId: getBankId(getCountryIdForCurrency(entry.currencyCode)),
           },
         }));
@@ -347,16 +390,17 @@ export async function processSavingsInterestTurn(
         // Booked AFTER the credit lands: crediting first and failing here
         // understates money created, which is recoverable from the ledger;
         // booking first and failing there overstates it, which is not.
-        await bookCentralBankInterestCreation(db, interestPaidByCountry);
+        await bookCentralBankInterestCreation(db, interestPaidByCountry, turn, rerunSafe);
       }
       if (ledgerBatch.length > 0) {
-        await db.collection("savingsLedger").insertMany(ledgerBatch);
+        await savingsLedgerCollection<Document>(db).insertMany(ledgerBatch);
 
         // Emit savings_interest tx log entries for each quarterly credit
         const thresholds = await loadTxThresholds(db);
         const charIds = [...new Set(ledgerBatch.map((e) => e.characterId))];
-        const nameDocs = await db
-          .collection<Character>("characters")
+        const nameDocs = await (
+          await getCharactersCollection(db)
+        )
           .find({ _id: { $in: charIds } })
           .project({ _id: 1, name: 1 })
           .toArray();
@@ -380,11 +424,9 @@ export async function processSavingsInterestTurn(
       }
     }
 
-    // v3 full-agency: accrue/compound interest on autonomous NPP savings in an
-    // isolated pass (same forex two-phase model, writing to `npps`). Gated so
-    // the player path is unaffected below v3.
-    // v3 AND ABOVE — a strict `=== "v3"` here used to switch NPP savings
-    // interest back off the moment the level was raised to v4.
+    // v3+: accrue/compound interest on autonomous NPP savings in an isolated
+    // pass (same two-phase forex model, writing to `npps`). Must be a minimum
+    // version gate, not `=== "v3"`, or raising the autonomy level disables it.
     if (nppAutonomyLevelAtLeast(await getNppAutonomyLevel(db), "v3")) {
       await processNppSavingsInterest(
         db,
@@ -392,7 +434,8 @@ export async function processSavingsInterestTurn(
         resolvePrime,
         resolveInflation,
         resolvePoolTotal,
-        centralBankPricing.depositBonusPercentPoints
+        centralBankPricing.depositBonusPercentPoints,
+        rerunSafe
       );
     }
 
@@ -403,8 +446,9 @@ export async function processSavingsInterestTurn(
   // Legacy path (non-forex): per-turn credit, unchanged
   // ─────────────────────────────────────────
   const legacyFilter = { $or: [{ savingsOnHand: { $gt: 0 } }] };
-  const characters = await db
-    .collection<Character>("characters")
+  const characters = await (
+    await getCharactersCollection(db)
+  )
     .find(legacyFilter)
     .project({ _id: 1, name: 1, countryId: 1, savingsOnHand: 1, currencyBalances: 1 })
     .toArray();
@@ -474,9 +518,9 @@ export async function processSavingsInterestTurn(
   );
   for (const [index, credit] of legacySettled.entries())
     ledgerBatch[index].balanceAfter -= credit.gross - credit.net;
-  await bookCentralBankInterestCreation(db, legacyInterestByCountry);
+  await bookCentralBankInterestCreation(db, legacyInterestByCountry, turn, rerunSafe);
   if (ledgerBatch.length > 0) {
-    await db.collection("savingsLedger").insertMany(ledgerBatch);
+    await savingsLedgerCollection<Document>(db).insertMany(ledgerBatch);
 
     // Emit savings_interest tx log entries (legacy path — per-turn credit)
     const thresholds = await loadTxThresholds(db);
@@ -499,7 +543,7 @@ export async function processSavingsInterestTurn(
     );
   }
   if (legacyNationalBalance.size > 0) {
-    await db.collection<CentralBank>("centralBanks").bulkWrite(
+    await centralBanksCollection(db).bulkWrite(
       [...legacyNationalBalance.entries()].map(([cid, balance]) => ({
         updateOne: {
           filter: { _id: getBankId(cid) },

@@ -1,9 +1,12 @@
 import type { BankLoan } from "@/lib/db/types/bank";
 import type { CorporateSector, SectorBuildOrder } from "@/lib/db/types/corporation";
-import { unownedPoolCredit } from "@/lib/market/unownedPoolDraw";
-import { deliveredFraction, queueUndeliveredCost } from "@/lib/corporations/buildDelivery";
+import {
+  deliveredFraction,
+  queueUndeliveredCost,
+  resolveBuildSettledTurn,
+} from "@/lib/corporations/buildDelivery";
 import { CAPACITY_BUILD_CANCEL_REFUND } from "@/lib/constants/capacityEconomy";
-import { seedPlantLedger } from "@/lib/corporations/plantLedger";
+import { rollbackConstruction } from "@/lib/corporations/rules/constructionRollback";
 import { allocateConstructionCancellation } from "./constructionFinance";
 import { oid, type BankingTransition, type TransitionProjection } from "./boundary";
 import type { ConstructionBuildClaim } from "./constructionBuild";
@@ -21,13 +24,13 @@ export interface ConstructionCancellationQuote {
   nextStatus: BankLoan["status"];
   bookDelta: number;
   destination: "bank" | "insurance";
-  poolCredit?: TransitionProjection;
   rollback?: {
     capitalStock: number;
     operatingCapacityUnits: number;
     capacityBookAnchor: number;
     plantCount: number;
     plantUnitRemainder: number;
+    plantWearUnits?: number;
     constructionInProgressAnchor: number;
   };
   completed?: boolean;
@@ -45,6 +48,7 @@ export function quoteConstructionCancellation(input: {
   now?: Date;
   fullRefund?: boolean;
   sector?: CorporateSector;
+  wholePlants?: boolean;
 }): ConstructionCancellationQuote | null {
   const { claim, loan, queue, turn } = input;
   const orderIndex = queue.findIndex(
@@ -78,34 +82,16 @@ export function quoteConstructionCancellation(input: {
     loan.outstanding
   );
   const nextOutstanding = Math.max(0, loan.outstanding - repayPrincipal);
-  const pool = claim.effects?.pool;
-  const pipeline = pool
-    ? unownedPoolCredit(
-        pool.bucket,
-        (pool.units ?? queue[orderIndex].unitsOrdered) *
-          (input.fullRefund ? 1 : 1 - deliveredFraction(queue[orderIndex], turn)),
-        input.now ?? claim.effects!.quotedAt,
-        pool.eraUnitScale
-      )
-    : null;
   const sector = input.sector;
-  const processedTurn = Math.min(turn, sector?.operatingCapacityTurn ?? turn - 1);
-  const delivered =
-    input.fullRefund && sector ? deliveredFraction(queue[orderIndex], processedTurn) : 0;
-  const stock = Math.max(
-    0,
-    (sector?.capitalStock ?? 0) - queue[orderIndex].unitsOrdered * delivered
+  const processedTurn = resolveBuildSettledTurn(
+    turn,
+    sector?.buildDeliverySettledTurn,
+    sector?.operatingCapacityTurn
   );
   const rollback =
     input.fullRefund && sector
       ? {
-          capitalStock: stock,
-          operatingCapacityUnits: stock,
-          capacityBookAnchor: Math.max(
-            0,
-            (sector.capacityBookAnchor ?? 0) - queue[orderIndex].costPaidAnchor * delivered
-          ),
-          ...seedPlantLedger(sector, stock),
+          ...rollbackConstruction(sector, [queue[orderIndex]], turn, input.wholePlants),
           constructionInProgressAnchor: queueUndeliveredCost(
             queue.filter((_, index) => index !== orderIndex),
             processedTurn
@@ -113,16 +99,6 @@ export function quoteConstructionCancellation(input: {
         }
       : undefined;
   return {
-    ...(pipeline && pool
-      ? {
-          poolCredit: {
-            collection: "unownedSectors",
-            filter: { _id: oid(pool.id) },
-            pipelineUpdate: pipeline as Record<string, unknown>[],
-            note: "Return only the cancelled undelivered market claim once",
-          },
-        }
-      : {}),
     ...(rollback ? { rollback } : {}),
     key: `construction:${claim.claimId}:cancel:${turn}`,
     turn,
@@ -218,7 +194,6 @@ export function cancellationPayoutTransition(
       update: { $inc: { "bankCharter.totalLoans": quote.bookDelta } },
       note: "Reduce the original lender's live loan book by funded principal recovery",
     });
-  if (quote.poolCredit) projections.push(quote.poolCredit);
   projections.push({
     collection: "corporateSectors",
     filter: { ...sectorIdentity, "constructionFinancing.escrowLocal": 0 },
@@ -287,20 +262,13 @@ export function quoteConversionCancellationSupplement(input: {
   sector: CorporateSector;
   turn: number;
   now: Date;
+  wholePlants?: boolean;
 }): ConstructionCancellationQuote | null {
   const { previous, claim, loan, sector, turn, now } = input;
   if (previous.rollback || previous.refundLocal >= claim.collateralCostLocal) return null;
   const order = previous.queueBefore.find((order) => order.constructionClaimId === claim.claimId);
   if (!order) return null;
-  const pool = claim.effects?.pool;
-  const creditUnits = (pool?.units ?? order.unitsOrdered) * deliveredFraction(order, previous.turn);
-  const adjustedClaim = {
-    ...claim,
-    status: "building" as const,
-    ...(claim.effects && pool
-      ? { effects: { ...claim.effects, pool: { ...pool, units: creditUnits } } }
-      : {}),
-  };
+  const adjustedClaim = { ...claim, status: "building" as const };
   const full = quoteConstructionCancellation({
     claim: adjustedClaim,
     loan,
@@ -311,11 +279,16 @@ export function quoteConversionCancellationSupplement(input: {
         sector.operatingCapacityTurn ?? previous.turn - 1,
         previous.turn
       ),
+      buildDeliverySettledTurn: Math.min(
+        sector.buildDeliverySettledTurn ?? sector.operatingCapacityTurn ?? previous.turn - 1,
+        previous.turn
+      ),
     },
     turn,
     now,
     destination: previous.destination,
     fullRefund: true,
+    wholePlants: input.wholePlants,
   });
   if (!full) return null;
   const refundLocal = claim.collateralCostLocal - previous.refundLocal;
@@ -340,7 +313,7 @@ export function quoteConversionCancellationSupplement(input: {
       ...full.rollback!,
       constructionInProgressAnchor: queueUndeliveredCost(
         sector.buildQueue ?? [],
-        sector.operatingCapacityTurn ?? turn - 1
+        resolveBuildSettledTurn(turn, sector.buildDeliverySettledTurn, sector.operatingCapacityTurn)
       ),
     },
   };

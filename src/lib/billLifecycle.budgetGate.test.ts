@@ -1,3 +1,10 @@
+vi.mock("@/lib/db/sessionDb", () => ({
+  withSessionDb: (_db: unknown, work: (db: unknown) => Promise<unknown>) => work(_db),
+  afterCommit: (_db: unknown, effect: () => Promise<unknown>) => effect(),
+  unboundDb: (db: unknown) => db,
+  boundSession: () => undefined,
+}));
+
 /**
  * Audit S6 — the previously-bypassed national enactment paths (pocket-sign and
  * veto-override) now run budget validation. Uses the REAL billEnactment module
@@ -30,7 +37,7 @@ vi.mock("@/lib/discordWebhooks", () => ({
   sendCountryGameEvent: vi.fn().mockResolvedValue(undefined),
   DISCORD_COLORS: { billEnacted: 0x00ff00 },
 }));
-vi.mock("@/lib/archetypeAffinities", () => ({
+vi.mock("@/lib/policyShiftImpacts", () => ({
   calculateShiftImpacts: vi.fn().mockReturnValue({}),
 }));
 vi.mock("@/lib/budget/revenue", () => ({

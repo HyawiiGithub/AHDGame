@@ -81,11 +81,7 @@ export function TheaterWarRoom({
   const frontReports = state.reports.filter((r) => r.theaterId === frontId);
   const conflict = state.conflicts.find((c) => c.id === frontId) ?? null;
 
-  // Who this nation may declare on HERE — the opposing side's roster at the selected
-  // front, resolved server-side. This used to be a global 9-country table filtered by
-  // bloc, which offered an East German player its own Warsaw Pact allies (and a "USSR"
-  // entry that is not a country) while hiding the NATO belligerents it was actually
-  // fighting. Targets belong to a front, not to the world.
+  // Targets are the opposing side's roster at the selected front, resolved server-side. Targets belong to a front, not to the world.
   const targets = conflict?.enemyCountries ?? [];
   const [target, setTarget] = useState<string>(targets[0] ?? "");
   // Switching fronts can strand a target that is not a belligerent at the new one; the
@@ -178,7 +174,7 @@ export function TheaterWarRoom({
                 <span
                   style={{
                     fontFamily: MIL_FONT.heading,
-                    fontSize: 13,
+                    fontSize: 12,
                     fontWeight: 600,
                     color: MIL_COLOR.text,
                   }}
@@ -298,7 +294,7 @@ export function TheaterWarRoom({
                   <div
                     style={{
                       fontFamily: MIL_FONT.heading,
-                      fontSize: 17,
+                      fontSize: 16,
                       fontWeight: 700,
                       marginTop: 2,
                       color: s.c,
@@ -423,7 +419,7 @@ export function TheaterWarRoom({
                   style={{
                     flex: "1 1 140px",
                     fontFamily: MIL_FONT.sans,
-                    fontSize: 13,
+                    fontSize: 12,
                     color: MIL_COLOR.text,
                     background: MIL_COLOR.panel,
                     border: `1px solid ${MIL_COLOR.border}`,
@@ -448,7 +444,7 @@ export function TheaterWarRoom({
                     flex: "2 1 200px",
                     fontFamily: MIL_FONT.sans,
                     fontWeight: 700,
-                    fontSize: 13,
+                    fontSize: 12,
                     color: "#fff",
                     background: MIL_COLOR.red,
                     border: "none",

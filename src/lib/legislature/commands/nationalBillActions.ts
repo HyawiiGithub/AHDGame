@@ -1,3 +1,15 @@
+import { isUsFloorLeadershipCountry } from "@/lib/countries/us/elections/floorLeadership";
+import { afterCommit, unboundDb } from "@/lib/db/sessionDb";
+import { notifyBillsVoteOpen } from "@/lib/turn/billLifecycle/lifecycleHelpers";
+import {
+  floorOpeningFields,
+  pendingFloorChamber,
+  seatedPlayerFloorLeader,
+} from "@/lib/congress/floorLeadership";
+import { congressLeadersCollection } from "@/lib/db/repositories/congressLeaders";
+import { withAtomicStatusResult } from "@/lib/api/withAtomicStatusResult";
+import { applyV2BillVotePolicyShift } from "@/lib/legislature/v2VotePolicyShift";
+import { billVotePositions } from "@/lib/legislature/votePositions";
 /**
  * National deputies vote and act on bills through their active offices.
  * performNationalBillAction preserves voting windows and costs while refusing
@@ -24,16 +36,26 @@ import { buildEmbeddedVoteTallyUpdate } from "@/lib/votes/embeddedVoteTally";
 import { isVotingDeadlinePassed } from "@/lib/legislature/billVotingWindow";
 import { getGameState } from "@/lib/gameState";
 import { loadRuntimeCountryOffices } from "@/lib/countries/runtimeOffices";
-import type { Bill, Character, ElectedOfficial, PoliticalParty } from "@/lib/db/types";
+import type { Bill, Character } from "@/lib/db/types";
 import { isBannedParty } from "@/lib/turn/onePartyConstraints";
 import { getCountryState } from "@/lib/countryState";
-import { isPolicyProvision } from "@/lib/db/types/legislation";
 import { statMultiplier } from "@/lib/stats/statMultiplier";
 import { NEUTRAL_STAT, USE_GROWTH_INCREMENT } from "@/lib/stats/statsConstants";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import type { Document } from "mongodb";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { billsCollection } from "@/lib/db/repositories/bills";
+import { statePoliciesCollection } from "@/lib/db/repositories/statePolicies";
+import { cabinetMembersCollection } from "@/lib/db/repositories/cabinetMembers";
 
 export type NationalBillActionInput =
+  | { action: "designate_confidence" }
+  | { action: "open_floor_vote" }
+  | { action: "decline_floor_vote" }
   | { action: "vote"; vote: "for" | "against" | "abstain" }
   | { action: "veto_override_vote"; vote: "for" | "against" }
   | { action: "cosponsor" }
@@ -43,6 +65,17 @@ export type NationalBillActionInput =
   | { action: "filibuster" };
 
 export async function performNationalBillAction(
+  db: Db,
+  params: Parameters<typeof performNationalBillActionInTransaction>[1]
+): Promise<LegislatureCommandResult> {
+  return withAtomicStatusResult(db, async (db) => {
+    const bill = await billsCollection(db).findOne({ _id: params.bill._id });
+    if (!bill) return { status: 404, body: { error: "Bill not found" } };
+    return performNationalBillActionInTransaction(db, { ...params, bill });
+  });
+}
+
+async function performNationalBillActionInTransaction(
   db: Db,
   {
     authUser,
@@ -74,6 +107,73 @@ export async function performNationalBillAction(
     getOfficeTypeForChamber(countryId, key, preset, config)
   );
   const action = input.action;
+  if (action === "designate_confidence") {
+    const { designateConfidenceBill } =
+      await import("@/lib/countries/uk/confidence/billConfidence");
+    return designateConfidenceBill(db, bill, character._id, currentTurn, now);
+  }
+  if (action === "open_floor_vote" || action === "decline_floor_vote") {
+    const chamber = pendingFloorChamber(bill);
+    if (!isUsFloorLeadershipCountry(countryId) || !chamber)
+      return { status: 409, body: { error: "This bill is not awaiting a floor vote." } };
+    const leader = await seatedPlayerFloorLeader(db, chamber);
+    if (!leader?.equals(character._id))
+      return {
+        status: 403,
+        body: { error: "Only the seated chamber majority leader can decide this vote." },
+      };
+    // Fence a concurrent leadership replacement in the same transaction.
+    const fenced = await congressLeadersCollection<Document>(db).updateOne(
+      {
+        role: chamber === "house" ? "majority_leader_house" : "majority_leader_senate",
+        characterId: character._id,
+      },
+      { $inc: { floorVoteRevision: 1 } }
+    );
+    const seated = await electedOfficialsCollection<Document>(db).updateOne(
+      {
+        characterId: character._id,
+        officeType: chamber,
+        isNPP: { $ne: true },
+        $and: [
+          { $or: [{ countryId: "US" }, { countryId: { $exists: false } }] },
+          { $or: [{ seatsHeld: { $gt: 0 } }, { seatsHeld: { $exists: false } }] },
+        ],
+      },
+      { $inc: { floorVoteRevision: 1 } }
+    );
+    if (seated.matchedCount !== 1)
+      return { status: 409, body: { error: "Your chamber seat changed. Please refresh." } };
+    if (fenced.matchedCount !== 1)
+      return { status: 409, body: { error: "Chamber leadership changed. Please refresh." } };
+    const opened = await billsCollection(db).updateOne(
+      { _id: bill._id, status: bill.status, floorLeadershipGate: true, currentChamber: chamber },
+      {
+        $set:
+          action === "open_floor_vote"
+            ? floorOpeningFields(bill, now, currentTurn)
+            : {
+                status: "floor_denied",
+                floorDenial: { chamber, leaderId: character._id, decidedAt: now },
+                updatedAt: now,
+              },
+      }
+    );
+    if (opened.modifiedCount !== 1)
+      return { status: 409, body: { error: "The bill has changed. Please refresh." } };
+    if (action === "open_floor_vote") {
+      await afterCommit(db, () =>
+        notifyBillsVoteOpen(unboundDb(db), [{ bill, chamberType: chamber }])
+      );
+    }
+    return {
+      status: 200,
+      body: {
+        message:
+          action === "open_floor_vote" ? "Floor voting is now open." : "Floor vote declined.",
+      },
+    };
+  }
   if (
     (config.legislature.lowerChamber.elected === false ||
       config.legislature.lowerChamber.seats < 1) &&
@@ -92,9 +192,10 @@ export async function performNationalBillAction(
   // lifts the banned-party restriction.
   const runtimeState = await getCountryState(db, countryId);
   if (runtimeState.governmentType === "onePartyState" && character.party) {
-    const voterParty = await db
-      .collection<PoliticalParty>("politicalParties")
-      .findOne({ sequentialId: parseInt(character.party, 10), countryId });
+    const voterParty = await politicalPartiesCollection(db).findOne({
+      sequentialId: parseInt(character.party, 10),
+      countryId,
+    });
     // RUNTIME shape, not `config`. `isBannedParty` re-tests `isOnePartyState`
     // itself, and the static config never learns about a conversion — so passing
     // it here would make this whole guard inert for a country converted at
@@ -157,7 +258,10 @@ export async function performNationalBillAction(
       const isPM = govFormation?.pmCharacterId?.equals(character._id) ?? false;
       const cabinetMember = isPM
         ? null
-        : await db.collection("cabinetMembers").findOne({ characterId: character._id, countryId });
+        : await cabinetMembersCollection<Document>(db).findOne({
+            characterId: character._id,
+            countryId,
+          });
 
       if (!isPM && !cabinetMember) {
         return {
@@ -173,7 +277,7 @@ export async function performNationalBillAction(
         };
       }
 
-      const voteResult = await db.collection<Bill>("bills").updateOne(
+      const voteResult = await billsCollection(db).updateOne(
         {
           _id: bill._id,
           status: "cabinet_review",
@@ -224,7 +328,7 @@ export async function performNationalBillAction(
       };
     }
     const officeTypeFilter = isConcurrent ? { $in: chamberOfficeTypes } : chamberOfficeType;
-    const official = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+    const official = await electedOfficialsCollection(db).findOne({
       characterId: character._id,
       officeType: officeTypeFilter,
       countryId,
@@ -273,7 +377,7 @@ export async function performNationalBillAction(
     }
 
     if (isOtherChamber || concurrentField === "otherChamberVotes") {
-      const voteResult = await db.collection<Bill>("bills").updateOne(
+      const voteResult = await billsCollection(db).updateOne(
         // BOTH filters accept `active_both`: the upper voter reaches this branch and the
         // lower voter the one below, so teaching only one leaves half the chamber with
         // "this bill changed before your vote could be recorded".
@@ -305,7 +409,7 @@ export async function performNationalBillAction(
         "otherChamberWhippedFromVote"
       );
     } else {
-      const voteResult = await db.collection<Bill>("bills").updateOne(
+      const voteResult = await billsCollection(db).updateOne(
         {
           _id: bill._id,
           status: isConcurrent ? "active_both" : isJpOverride ? "override_shugiin" : "active",
@@ -362,19 +466,39 @@ export async function performNationalBillAction(
         : bill.whippedFromVote?.[charKey]
     );
     const ledgerEntry = bill.policyShiftLedger?.[charKey];
-    if (shouldApplyVoteShift(previousVote, ledgerEntry)) {
+    if (
+      bill.provisions?.some((p) => p.type === "reset_law") ||
+      shouldApplyVoteShift(previousVote, ledgerEntry)
+    ) {
       try {
-        await applyBillVotePolicyShift(db, {
+        const applyShift = bill.provisions?.some((p) => p.type === "reset_law")
+          ? (input: Parameters<typeof applyBillVotePolicyShift>[1]) =>
+              applyV2BillVotePolicyShift(
+                db,
+                input,
+                votesInOtherChamber ? "otherChamberVotes" : "votes"
+              )
+          : (input: Parameters<typeof applyBillVotePolicyShift>[1]) =>
+              applyBillVotePolicyShift(db, input);
+        await applyShift({
           collection: "bills",
           billId: bill._id,
           characterId: character._id,
-          provisions: (bill.provisions ?? []).filter(isPolicyProvision),
+          provisions: billVotePositions(bill.provisions ?? []),
           vote,
           currentPolicies: character.policies,
           ledgerEntry,
         });
       } catch (error) {
         console.warn("[policyShift] Failed to apply policy shift from congress vote:", error);
+        if (bill.provisions?.some((p) => p.type === "reset_law"))
+          return {
+            status: 503,
+            body: {
+              error:
+                "Your vote was recorded, but its policy position update is pending. Please retry your vote.",
+            },
+          };
       }
     }
 
@@ -403,7 +527,7 @@ export async function performNationalBillAction(
       };
     }
 
-    const memberOfEither = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+    const memberOfEither = await electedOfficialsCollection(db).findOne({
       characterId: character._id,
       officeType: { $in: chamberOfficeTypes },
       countryId,
@@ -417,7 +541,7 @@ export async function performNationalBillAction(
 
     const charKey = character._id.toString();
     const overrideWeight = memberOfEither.seatsHeld ?? 1;
-    const voteResult = await db.collection<Bill>("bills").updateOne(
+    const voteResult = await billsCollection(db).updateOne(
       { _id: bill._id, status: "veto_override" },
       buildEmbeddedVoteTallyUpdate({
         voteField: "vetoOverrideVotes",
@@ -449,6 +573,34 @@ export async function performNationalBillAction(
       outcome: "ok",
     });
 
+    if (bill.provisions?.some((p) => p.type === "reset_law")) {
+      try {
+        await applyV2BillVotePolicyShift(
+          db,
+          {
+            collection: "bills",
+            billId: bill._id,
+            characterId: character._id,
+            provisions: billVotePositions(bill.provisions),
+            vote,
+            currentPolicies: character.policies,
+            ledgerEntry: bill.policyShiftLedger?.[charKey],
+          },
+          "vetoOverrideVotes"
+        );
+      } catch (error) {
+        console.warn("[policyShift] Failed to apply policy shift from override vote:", error);
+        if (bill.provisions?.some((p) => p.type === "reset_law"))
+          return {
+            status: 503,
+            body: {
+              error:
+                "Your vote was recorded, but its policy position update is pending. Please retry your vote.",
+            },
+          };
+      }
+    }
+
     return { status: 200, body: { message: `Override vote recorded: ${vote}.` } };
   }
 
@@ -469,7 +621,7 @@ export async function performNationalBillAction(
         body: { error: "Cannot co-sponsor a bill that is no longer active." },
       };
     }
-    const official = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+    const official = await electedOfficialsCollection(db).findOne({
       characterId: character._id,
       officeType: { $in: chamberOfficeTypes },
       countryId,
@@ -481,7 +633,7 @@ export async function performNationalBillAction(
       };
     }
 
-    await db.collection<Bill>("bills").updateOne(
+    await billsCollection(db).updateOne(
       { _id: bill._id },
       {
         $push: { coSponsors: { characterId: character._id, characterName: character.name } },
@@ -520,7 +672,7 @@ export async function performNationalBillAction(
       };
     }
 
-    await db.collection<Bill>("bills").updateOne(
+    await billsCollection(db).updateOne(
       { _id: bill._id },
       {
         $pull: { coSponsors: { characterId: character._id } },
@@ -542,9 +694,10 @@ export async function performNationalBillAction(
         },
       };
     }
-    await db
-      .collection<Bill>("bills")
-      .updateOne({ _id: bill._id }, { $set: { status: "withdrawn", updatedAt: now } });
+    await billsCollection(db).updateOne(
+      { _id: bill._id },
+      { $set: { status: "withdrawn", updatedAt: now } }
+    );
 
     await captureBillStatusChanged({
       db,
@@ -574,7 +727,7 @@ export async function performNationalBillAction(
   }
 
   if (action === "presidential_action") {
-    const presOfficial = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+    const presOfficial = await electedOfficialsCollection(db).findOne({
       characterId: character._id,
       officeType: "president",
       countryId,
@@ -602,7 +755,7 @@ export async function performNationalBillAction(
   }
 
   if (action === "filibuster") {
-    if (countryId !== "US") {
+    if (!countryHasFeature("usLib", countryId)) {
       return {
         status: 400,
         body: { error: "Filibuster is only available in the US Senate." },
@@ -634,7 +787,7 @@ export async function performNationalBillAction(
       };
     }
 
-    const senateOfficial = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+    const senateOfficial = await electedOfficialsCollection(db).findOne({
       characterId: character._id,
       officeType: "senate",
       countryId,
@@ -643,9 +796,10 @@ export async function performNationalBillAction(
       return { status: 403, body: { error: "Only US Senators can invoke the filibuster." } };
     }
 
-    const filibusterPolicy = await db
-      .collection("statePolicies")
-      .findOne({ stateId: "federal", legislationTypeId: "senate_filibuster_rules" });
+    const filibusterPolicy = await statePoliciesCollection<Document>(db).findOne({
+      stateId: "federal",
+      legislationTypeId: "senate_filibuster_rules",
+    });
     if (filibusterPolicy && filibusterPolicy.effectDirection === -1) {
       return {
         status: 409,
@@ -696,7 +850,7 @@ export async function performNationalBillAction(
       invokedAt: now,
     };
 
-    const spendResult = await db.collection("characters").updateOne(
+    const spendResult = await charactersCollection<Document>(db).updateOne(
       {
         _id: character._id,
         actions: { $gte: filibusterActionCost },
@@ -718,7 +872,7 @@ export async function performNationalBillAction(
       };
     }
 
-    const filibusterResult = await db.collection<Bill>("bills").updateOne(
+    const filibusterResult = await billsCollection(db).updateOne(
       {
         _id: bill._id,
         "filibusterInvocations.characterId": { $ne: character._id.toString() },
@@ -753,12 +907,10 @@ export async function performNationalBillAction(
     );
 
     if (filibusterResult.modifiedCount === 0) {
-      await db
-        .collection("characters")
-        .updateOne(
-          { _id: character._id },
-          { $inc: { actions: filibusterActionCost, politicalInfluence: filibusterNpiCost } }
-        );
+      await charactersCollection<Document>(db).updateOne(
+        { _id: character._id },
+        { $inc: { actions: filibusterActionCost, politicalInfluence: filibusterNpiCost } }
+      );
       return {
         status: 409,
         body: {
@@ -768,9 +920,10 @@ export async function performNationalBillAction(
     }
 
     if (bill.sponsorId) {
-      const sponsorChar = await db
-        .collection<Character>("characters")
-        .findOne({ _id: bill.sponsorId }, { projection: { userId: 1 } });
+      const sponsorChar = await charactersCollection(db).findOne(
+        { _id: bill.sponsorId },
+        { projection: { userId: 1 } }
+      );
       if (sponsorChar) {
         await createNotification({
           userId: sponsorChar.userId,

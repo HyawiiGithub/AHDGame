@@ -1,13 +1,9 @@
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
 import type { Db } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
-import {
-  OPERATING_SECTOR_TYPES,
-  operatingSectorIdentity,
-  type OperatingSectorType,
-} from "@/lib/constants/corporations";
+import { OPERATING_SECTOR_TYPES, type OperatingSectorType } from "@/lib/constants/corporations";
 import { batchSpawnNppCorporations, NPP_CAPITAL_STATES } from "@/lib/admin/spawnNppCorporation";
 import { loadPrivateEnterpriseBlockedCountries } from "@/lib/economy/queries/privateEnterpriseGate";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 export interface WorldsimCorporationBootstrapOptions {
   /** Scope-filtered country ids the caller wants seeded (e.g. runWorld's sim scope). */
@@ -20,7 +16,7 @@ export interface WorldsimCorporationBootstrapOptions {
 export interface WorldsimCorporationBootstrapResult {
   countriesSeeded: number;
   spawnedByCountry: Record<string, number>;
-  /** Requested slots that could not be filled from the remaining unowned pool. */
+  /** Requested slots that could not be spawned. */
   unfilledByCountry: Record<string, number>;
   /** Planned economies skipped BEFORE any spawn attempt (zero attempts, zero noise). */
   skippedBlocked: string[];
@@ -35,8 +31,8 @@ export interface WorldsimCorporationBootstrapResult {
 /**
  * Sim-only NPP corporation bootstrap for the headless world harness
  * (scripts/sim/runWorld.ts). Preset bootstrap may seed historical producers or
- * finance NPPs. This sim-only augmentation fills remaining producer slots from
- * conserved unowned capacity, once, using the production admin spawn tool.
+ * finance NPPs. This sim-only augmentation fills remaining producer slots at the
+ * standard opening size, once, using the production admin spawn tool.
  *
  * Eligibility is determined BEFORE any creation attempt, using the same
  * marketization-dial gate the production creation paths enforce
@@ -80,16 +76,13 @@ export async function bootstrapWorldsimCorporations(
     // country. A country-wide existence check used to skip the entire 17-sector
     // sweep in that case, leaving pure-NPP worlds without producers. Fill only
     // the missing slots so a partial bootstrap and a retry are both safe.
-    const existing = await db
-      .collection<{ type: string }>("corporations")
+    const existing = await corporationsCollection<{ type: string }>(db)
       .find({ ceoType: "npp", countryId })
-      .project<{ type: string; industryModel?: string | null; mediaDiscriminator?: string | null }>(
-        { type: 1, industryModel: 1, mediaDiscriminator: 1 }
-      )
+      .project<{ type: string }>({ type: 1 })
       .toArray();
     const existingByType = new Map<string, number>();
     for (const corp of existing) {
-      const lane = getOperatingSectorType(corp.type, corp.industryModel, corp.mediaDiscriminator);
+      const lane = corp.type;
       existingByType.set(lane, (existingByType.get(lane) ?? 0) + 1);
     }
     const missing = OPERATING_SECTOR_TYPES.map((type) => ({
@@ -111,15 +104,11 @@ export async function bootstrapWorldsimCorporations(
       for (const [count, sectorTypes] of typesByCount) {
         const spawned = await batchSpawnNppCorporations(db, countryId, {
           sectorMarkets: sectorTypes.map((lane) => {
-            const identity = operatingSectorIdentity(lane);
             return {
-              type: identity.sectorType,
-              industryModel: identity.industryModel,
-              mediaDiscriminator: identity.mediaDiscriminator,
+              type: lane,
             };
           }),
           perSectorCount: count,
-          limitToUnownedPool: true,
         });
         spawnedCount += spawned.length;
       }
@@ -127,7 +116,7 @@ export async function bootstrapWorldsimCorporations(
       const unfilled = missing.reduce((sum, { count }) => sum + count, 0) - spawnedCount;
       if (unfilled > 0) {
         result.unfilledByCountry[countryId] = unfilled;
-        log(`  ${countryId}: ${unfilled} requested NPP slots lacked unowned capacity`);
+        log(`  ${countryId}: ${unfilled} requested NPP slots could not be spawned`);
       }
       if (spawnedCount > 0) {
         log(`  ${countryId}: spawned ${spawnedCount} NPP corporations`);

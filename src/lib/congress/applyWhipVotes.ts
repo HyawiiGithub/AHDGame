@@ -1,3 +1,4 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
 /**
  * Immediately apply whip-influenced NPP votes to bills, leadership
  * elections, and confidence votes. Called from both national and state
@@ -16,9 +17,7 @@ import type {
   ElectedOfficial,
   LegislationType,
   NPP,
-  NPPVotePrediction,
   SpeakerNomination,
-  SpeakerVacateMotion,
   StateBill,
   StateDemographics,
 } from "@/lib/db/types";
@@ -28,7 +27,7 @@ import {
   nppVacateMotionVote,
 } from "@/lib/congress/speaker/nppVacateVote";
 import { loadImpeachmentFallbackContext, nppImpeachmentVote } from "@/lib/impeachment/autoVoteNpps";
-import type { Impeachment, ImpeachmentVoteValue } from "@/lib/db/types/impeachment";
+import type { ImpeachmentVoteValue } from "@/lib/db/types/impeachment";
 import type { GovernmentFormation } from "@/lib/db/types/governmentFormation";
 import { computeCrossPressureForces, verdictFromForces } from "@/lib/turn/npp/crossPressure";
 import {
@@ -36,12 +35,20 @@ import {
   getPMAppointmentVotesCollection,
   getNoConfidenceVotesCollection,
 } from "@/lib/db/collections/governmentFormation";
-import { castLeadershipVote } from "@/lib/turn/npp/leadershipVoting";
+import {
+  castLeadershipVoteBatch,
+  type LeadershipVoteIntent,
+} from "@/lib/turn/npp/leadershipVoting";
 import { resolveNppWhipSuccess, type NppWhipMode } from "@/lib/partyWhips/whipSuccess";
 import {
   loadCabinetDiscipline,
   cabinetDisciplineForParty,
 } from "@/lib/resetCabinet/loadDiscipline";
+import { billsCollection } from "@/lib/db/repositories/bills";
+import { stateBillsCollection } from "@/lib/db/repositories/stateBills";
+import { impeachmentsCollection } from "@/lib/db/repositories/impeachments";
+import { speakerVacateMotionsCollection } from "@/lib/db/repositories/speakerVacateMotions";
+import { nppVotePredictionsCollection } from "@/lib/db/repositories/nppVotePredictions";
 
 interface ApplyWhipResult {
   fellInLine: number;
@@ -172,7 +179,7 @@ export async function applyWhipVotesToBill(
   /**
    * On a CONCURRENT bill these forks are per-OFFICIAL, not per-bill.
    *
-   * The same shape as `applyPlayerWhipToBill` MINUS the snapshot — this function writes
+   * Each official is routed to their own chamber tally. This function writes
    * no `whippedFromVote`. Routing an upper-chamber official through the lower branch
    * would put their vote and weight in the lower tally, letting the bill pass on the
    * other house's votes.
@@ -246,9 +253,7 @@ export async function applyWhipVotesToBill(
     if (!npp) continue;
 
     // Country guard: an NPP may only be whipped onto its own country's bill.
-    // Defense-in-depth against the cross-country party sequentialId collision
-    // (bug #0699) — callers country-scope their official query, but this keeps
-    // the invariant local to the writer.
+    // Keeps the invariant local to the writer even though callers country-scope.
     if ((npp.countryId ?? "US") !== (bill.countryId ?? "US")) continue;
 
     // Re-resolve the NPP's vote with the new whip applied via cross-pressure.
@@ -344,7 +349,7 @@ export async function applyWhipVotesToBill(
     if (abstainKey) incFields[abstainKey] = b.ab;
   }
 
-  await db.collection<Bill>("bills").updateOne(
+  await billsCollection(db).updateOne(
     { _id: bill._id, status: bill.status },
     {
       $set: setFields,
@@ -356,7 +361,7 @@ export async function applyWhipVotesToBill(
   // reflects the post-whip state. One upsert per NPP per bill.
   if (predictionOps.length > 0) {
     const now = new Date();
-    await db.collection<NPPVotePrediction>("nppVotePredictions").bulkWrite(
+    await nppVotePredictionsCollection(db).bulkWrite(
       predictionOps.map((op) => ({
         updateOne: {
           filter: { nppId: op.nppId, billId: bill._id },
@@ -515,13 +520,14 @@ export async function applyWhipVotesToStateBill(
     incFields.votesAbstain = incAbstain - decAbstain;
   }
 
-  await db
-    .collection<StateBill>("stateBills")
-    .updateOne({ _id: bill._id, status: bill.status }, { $set: setFields, $inc: incFields });
+  await stateBillsCollection(db).updateOne(
+    { _id: bill._id, status: bill.status },
+    { $set: setFields, $inc: incFields }
+  );
 
   if (predictionOps.length > 0) {
     const now = new Date();
-    await db.collection<NPPVotePrediction>("nppVotePredictions").bulkWrite(
+    await nppVotePredictionsCollection(db).bulkWrite(
       predictionOps.map((op) => ({
         updateOne: {
           filter: { nppId: op.nppId, stateBillId: bill._id },
@@ -569,10 +575,32 @@ export async function applyWhipVotesToLeadership(
   mode: NppWhipMode = "hard",
   statecraftBonus = 0
 ): Promise<ApplyWhipResult> {
+  return withSessionDb(db, (db) =>
+    settleWhipVotesToLeadership(
+      db,
+      candidacyId,
+      nominationCollection,
+      nppOfficials,
+      nppMap,
+      mode,
+      statecraftBonus
+    )
+  );
+}
+
+async function settleWhipVotesToLeadership(
+  db: Db,
+  candidacyId: ObjectId,
+  nominationCollection: string,
+  nppOfficials: ElectedOfficial[],
+  nppMap: Map<string, NPP>,
+  mode: NppWhipMode = "hard",
+  statecraftBonus = 0
+): Promise<ApplyWhipResult> {
   // Fetch active nominations for re-vote handling. House/Senate leadership
   // nominations share one collection across roles — scope to the target's role
   // so whipping Majority Whip cannot steal Pro Tempore / Majority Leader votes
-  // (ticket #1046). Speaker nominations have no role and stay election-wide.
+  //. Speaker nominations have no role and stay election-wide.
   const openNominations = await db
     .collection<SpeakerNomination>(nominationCollection)
     .find({ status: { $in: ["open", "voting"] } })
@@ -592,6 +620,7 @@ export async function applyWhipVotesToLeadership(
   let fellInLine = 0;
   let ignored = 0;
   const now = new Date();
+  const intents: LeadershipVoteIntent[] = [];
 
   for (const official of nppOfficials) {
     if (!official.nppId) continue;
@@ -620,33 +649,26 @@ export async function applyWhipVotesToLeadership(
         continue;
       }
 
-      await castLeadershipVote(
-        db,
-        nominationCollection,
-        raceNominations,
-        nppKey,
-        fallbackNomination._id,
-        now,
-        official.seatsHeld ?? 1
-      );
+      intents.push({
+        voterKey: nppKey,
+        nominationId: fallbackNomination._id,
+        seatWeight: official.seatsHeld ?? 1,
+      });
 
       ignored++;
       continue;
     }
 
-    await castLeadershipVote(
-      db,
-      nominationCollection,
-      raceNominations,
-      nppKey,
-      candidacyId,
-      now,
-      official.seatsHeld ?? 1
-    );
+    intents.push({
+      voterKey: nppKey,
+      nominationId: candidacyId,
+      seatWeight: official.seatsHeld ?? 1,
+    });
 
     fellInLine++;
   }
 
+  await castLeadershipVoteBatch(db, nominationCollection, intents, now);
   return { fellInLine, ignored };
 }
 
@@ -778,20 +800,12 @@ export async function applyWhipVotesToGovernmentVote(
 }
 
 /**
- * Cast votes for NPPs on an open motion to vacate the Speaker's chair.
- *
- * Whip direction "for" means vacate, "against" means keep the Speaker, which
- * matches the ballot values stored on the motion, so no translation is needed.
- *
- * Unlike leadership elections this OVERWRITES an NPP's existing ballot: the
- * motion may already carry auto-cast votes from a closing window, and a whip
- * issued afterwards must be able to move them. The motion caches no tally
- * fields (`computeCongressLeadershipTally` derives them from `votes` on read),
- * so there is no counter bookkeeping to keep in step.
- *
- * Hard whips are binding, matching the other leadership-style targets. Soft
- * whips keep the probabilistic compliance gate and fall back to the bloc's own
- * vacate heuristic when an NPP resists.
+ * Casts NPP votes on an open vacate motion. Whip direction "for" means
+ * vacate, matching ballot values, so no translation is needed. Overwrites
+ * existing ballots (a whip must be able to move auto-cast votes); no tally
+ * fields are cached, so there is no bookkeeping to keep in step. Hard whips
+ * bind; soft whips use the probabilistic compliance gate and fall back to
+ * the bloc's vacate heuristic.
  */
 export async function applyWhipVotesToVacateMotion(
   db: Db,
@@ -801,7 +815,7 @@ export async function applyWhipVotesToVacateMotion(
   mode: NppWhipMode = "hard",
   statecraftBonus = 0
 ): Promise<ApplyWhipResult> {
-  const motions = db.collection<SpeakerVacateMotion>("speakerVacateMotions");
+  const motions = speakerVacateMotionsCollection(db);
   const motion = await motions.findOne({ _id: "current" });
   if (!motion || motion.status !== "voting") return { fellInLine: 0, ignored: 0 };
 
@@ -859,19 +873,16 @@ export async function applyWhipVotesToVacateMotion(
 /**
  * Cast votes for NPPs on an open impeachment, at whichever stage it is in.
  *
- * Whip "for" means remove ("aye"), "against" means acquit ("nay"). The third
- * ballot value, "abstain", is only ever reached through an NPP's own fallback
- * heuristic; a whip never directs one.
+ * Whip "for" means remove ("aye"), "against" means acquit ("nay"). Whip never
+ * directs "abstain".
  *
- * This OVERWRITES an existing NPP ballot. `processImpeachmentLifecycle` gives
- * every bloc a graded vote on the first turn tick after filing, so by the time
- * a chair whips, votes already exist; skip-if-voted would make the whip a
- * no-op on nearly every case. The cached `*VotesFor/Against/Abstain` counters
- * are display-only (resolution recomputes from live seats via
- * `tallyImpeachmentChamber`), but they are kept in step anyway.
+ * This OVERWRITES an existing NPP ballot: every bloc already has a graded vote
+ * from processImpeachmentLifecycle, so skip-if-voted would make the whip a
+ * near no-op. Cached *VotesFor/Against/Abstain counters are display-only
+ * (resolution recomputes via tallyImpeachmentChamber) but kept in step.
  *
  * Hard whips are binding. Soft whips keep the probabilistic compliance gate and
- * fall back to the bloc's own impeachment heuristic when an NPP resists.
+ * fall back to the bloc's own impeachment heuristic on resistance.
  */
 export async function applyWhipVotesToImpeachment(
   db: Db,
@@ -882,7 +893,7 @@ export async function applyWhipVotesToImpeachment(
   mode: NppWhipMode = "hard",
   statecraftBonus = 0
 ): Promise<ApplyWhipResult> {
-  const impeachments = db.collection<Impeachment>("impeachments");
+  const impeachments = impeachmentsCollection(db);
   const impeachment = await impeachments.findOne({ _id: impeachmentId });
   if (!impeachment || (impeachment.stage !== "house" && impeachment.stage !== "senate")) {
     return { fellInLine: 0, ignored: 0 };

@@ -7,6 +7,7 @@ import {
   buildCorpNavTabs,
   corpNavLocation,
   corpTabIdFor,
+  isCeoOfficeBlocked,
 } from "./CorporationTabGroups";
 import { CORP_TABS, CEO_TAB, DEALS_TAB, STRUCTURE_TAB } from "./CorporationPageConstants";
 import type { CorpTabId } from "./CorporationPageTypes";
@@ -18,6 +19,16 @@ function resolveToTabId(tabParam: string | null, subParam: string | null = null)
   const r = resolveSuperTabs(allNav, tabParam, subParam, CORP_LEGACY_TAB_MAP, "overview");
   return corpTabIdFor(ALL_CORP_TABS, r.superTab, r.subTab);
 }
+
+it("puts Supply chain between Commodities and Tech in Operations", () => {
+  const ids = CORP_GROUPS.find((g) => g.id === "operations")!.tabIds;
+  expect(ids.indexOf("supply-chain")).toBe(ids.indexOf("commodities") + 1);
+  expect(ids.indexOf("tech")).toBe(ids.indexOf("supply-chain") + 1);
+  expect(corpNavLocation(ALL_CORP_TABS, "supply-chain")).toEqual({
+    superTab: "operations",
+    subTab: "supply-chain",
+  });
+});
 
 describe("corporation tab grouping", () => {
   it("keeps the top-level tab count small enough not to need sideways scrolling", () => {
@@ -163,5 +174,32 @@ describe("corporation tab grouping", () => {
         "sectors",
       ]);
     });
+
+    it("lets a direct shareholder see every tab including shares", () => {
+      const access = getPrivateCorpTabAccess({
+        isPrivate: true,
+        isCeo: false,
+        viewerIsControllingParentCeo: false,
+        viewerIsShareholder: true,
+        modViewEnabled: false,
+      });
+
+      expect(access).toBe("shareholder");
+      expect(filterPrivateCorpBaseTabs(CORP_TABS, access).map((tab) => tab.id)).toEqual(
+        CORP_TABS.map((tab) => tab.id)
+      );
+    });
+  });
+});
+
+describe("isCeoOfficeBlocked", () => {
+  it("flags a CEO Office link opened by someone who is not the CEO", () => {
+    expect(isCeoOfficeBlocked("ceo", false)).toBe(true);
+    expect(isCeoOfficeBlocked("settings", false)).toBe(true);
+  });
+  it("stays quiet for the CEO and for other tabs", () => {
+    expect(isCeoOfficeBlocked("ceo", true)).toBe(false);
+    expect(isCeoOfficeBlocked("shares", false)).toBe(false);
+    expect(isCeoOfficeBlocked(null, false)).toBe(false);
   });
 });

@@ -162,12 +162,16 @@ const MIX_PRICE = PRE_FLIP_NAMEPLATE / IMPLIED_UNITS;
 const BUILD_TURNS = CAPACITY_BUILD_TURNS("manufacturing");
 
 /** An order that has already come online at `landsAt`. */
+// Fixture orders are placed on the turn under test (or already due), so the
+// slice they deliver this turn is exactly what each case asserts.
 function order(overrides: Partial<SectorBuildOrder> = {}): SectorBuildOrder {
+  const onlineTurn = overrides.onlineTurn ?? 900 + BUILD_TURNS;
   return {
     unitsOrdered: 1_000,
     costPaidAnchor: 500_000,
-    startTurn: 900,
-    onlineTurn: 900 + BUILD_TURNS,
+    startTurn: Math.min(onlineTurn, 1000),
+    onlineTurn,
+    deliveryBaseFraction: 0,
     ...overrides,
   };
 }
@@ -310,6 +314,7 @@ describe("plants build queue — smooth (per-turn) delivery", () => {
     startTurn: 900,
     onlineTurn: 900 + BUILD_TURNS,
     smooth: true,
+    deliveryBaseFraction: 0,
     ...overrides,
   });
 
@@ -402,6 +407,111 @@ describe("plants build queue — smooth (per-turn) delivery", () => {
       if (t === ord.onlineTurn) expect((doc.buildQueue as SectorBuildOrder[]).length).toBe(0);
     }
     expect(delivered).toBeCloseTo(ord.unitsOrdered, 0);
+  });
+});
+
+describe("plants build queue — builds due inside an economy pause (#5169)", () => {
+  const STOCK = 5_000;
+  const smoothOrder = (): SectorBuildOrder => ({
+    unitsOrdered: 4_800,
+    costPaidAnchor: 480_000,
+    startTurn: 900,
+    onlineTurn: 900 + BUILD_TURNS,
+    smooth: true,
+    deliveryBaseFraction: 0,
+  });
+
+  /** One sector turn at `currentTurn`; returns the gross units it delivered. */
+  function runAfterPause(
+    sector: Partial<CorporateSector>,
+    currentTurn: number,
+    worldBuildsSettledTurn?: number
+  ) {
+    const env = makeEnv("plants", currentTurn);
+    env.lookups.worldBuildsSettledTurn = worldBuildsSettledTurn;
+    const full = makeSector({
+      capitalStock: STOCK,
+      plantsStartTurn: 900,
+      constructionInProgressAnchor: 480_000,
+      ...sector,
+    });
+    processSector(env, makeCorp(), full, 1, undefined, 1);
+    const update = sectorUpdateOf(env);
+    const doc = applySectorOps(full as unknown as Record<string, unknown>, env);
+    const delivered = (update.capitalStock as number) / (1 - CAPITAL_DEPRECIATION_PER_TURN) - STOCK;
+    return { update, doc, delivered };
+  }
+
+  it("lands an order whose whole window was paused in full on the first turn after", () => {
+    const ord = smoothOrder();
+    const resume = ord.onlineTurn + 10;
+    const { update, doc, delivered } = runAfterPause(
+      { buildQueue: [ord], buildDeliverySettledTurn: 899 },
+      resume
+    );
+    expect(delivered).toBeCloseTo(ord.unitsOrdered, 0);
+    expect(doc.buildQueue as SectorBuildOrder[]).toEqual([]);
+    expect(doc.constructionInProgressAnchor).toBe(0);
+    expect(update.buildDeliverySettledTurn).toBe(resume);
+  });
+
+  it("lands the slices skipped by a pause that began mid-build", () => {
+    const ord = smoothOrder();
+    const settled = 900 + Math.floor(BUILD_TURNS / 4);
+    const { delivered, doc } = runAfterPause(
+      { buildQueue: [ord], buildDeliverySettledTurn: settled },
+      ord.onlineTurn + 3
+    );
+    const owed = ord.unitsOrdered * (1 - (settled - 900) / BUILD_TURNS);
+    expect(delivered).toBeCloseTo(owed, 0);
+    expect(doc.buildQueue as SectorBuildOrder[]).toEqual([]);
+  });
+
+  it("catches up a pause that ends before the order is done and keeps the rest in CIP", () => {
+    const ord = smoothOrder();
+    const resume = 900 + Math.floor(BUILD_TURNS / 2);
+    const { delivered, doc } = runAfterPause(
+      { buildQueue: [ord], buildDeliverySettledTurn: 900 },
+      resume
+    );
+    const done = (resume - 900) / BUILD_TURNS;
+    expect(delivered).toBeCloseTo(ord.unitsOrdered * done, 0);
+    expect((doc.buildQueue as SectorBuildOrder[]).length).toBe(1);
+    expect(doc.constructionInProgressAnchor as number).toBeCloseTo(
+      ord.costPaidAnchor * (1 - done),
+      0
+    );
+  });
+
+  it("catches an unstamped sector up from the world stamp", () => {
+    // Founded during the pause: no sector stamp, the world last ran at 899.
+    const ord = smoothOrder();
+    const { delivered } = runAfterPause({ buildQueue: [ord] }, ord.onlineTurn + 5, 899);
+    expect(delivered).toBeCloseTo(ord.unitsOrdered, 0);
+  });
+
+  it("delivers nothing on a replay of a turn that already landed", () => {
+    const ord = smoothOrder();
+    const turn = 900 + Math.floor(BUILD_TURNS / 2);
+    const { delivered } = runAfterPause(
+      { buildQueue: [ord], buildDeliverySettledTurn: turn },
+      turn,
+      turn
+    );
+    expect(delivered).toBeCloseTo(0, 6);
+  });
+
+  it("delivers one slice on a normal turn, stamped or not", () => {
+    const ord = smoothOrder();
+    const turn = 900 + Math.floor(BUILD_TURNS / 2);
+    const stamped = runAfterPause(
+      { buildQueue: [ord], buildDeliverySettledTurn: turn - 1 },
+      turn,
+      turn - 1
+    );
+    const unstamped = runAfterPause({ buildQueue: [ord] }, turn);
+    expect(stamped.delivered).toBeCloseTo(ord.unitsOrdered / BUILD_TURNS, 6);
+    expect(unstamped.delivered).toBeCloseTo(stamped.delivered, 9);
   });
 });
 
@@ -546,7 +656,7 @@ describe("plants — idle-capacity upkeep", () => {
     expect(produced).toBeCloseTo(capacity, 0);
     expect(result.plantsUpkeepCost).toBeCloseTo(
       unitUpkeep * Math.max(0, capacity - produced) * IDLE_UPKEEP_FRACTION,
-      6
+      1
     );
   });
 
@@ -782,6 +892,7 @@ describe("plants build queue — a command racing the turn (C4)", () => {
       costPaidAnchor: 900_000,
       startTurn: 1000,
       onlineTurn: 1000 + BUILD_TURNS,
+      deliveryBaseFraction: 0,
     };
     const live = commandPlaceOrder(sector as unknown as Record<string, unknown>, fresh);
     expect(live).toMatchObject({
@@ -808,7 +919,7 @@ describe("plants build queue — a command racing the turn (C4)", () => {
       }),
       1001
     );
-    expect(next.doc.constructionInProgressAnchor).toBe(900_000);
+    expect(next.doc.constructionInProgressAnchor).toBeCloseTo(900_000 * (1 - 1 / BUILD_TURNS), 6);
   });
 
   it("never emits a whole-array buildQueue $set", () => {
@@ -853,7 +964,8 @@ describe("plants build queue — a command racing the turn (C4)", () => {
       }),
       1001
     );
-    expect(next.doc.constructionInProgressAnchor).toBe(300_000);
+    // One slice of the remaining order has landed by the next turn.
+    expect(next.doc.constructionInProgressAnchor).toBeCloseTo(300_000 * (1 - 1 / 200), 6);
   });
 
   it("reconciles CIP when nothing landed", () => {

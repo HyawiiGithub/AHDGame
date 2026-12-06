@@ -1,6 +1,6 @@
 import { getDb } from "@/lib/mongodb";
 import { findMergedRegionMetricsMany } from "@/lib/macroMetrics/merge";
-import type { State } from "@/lib/db/types";
+
 import type { GovernmentApproval } from "@/lib/db/types/governmentApproval";
 import { getEraContext } from "@/lib/era/context";
 import {
@@ -15,10 +15,13 @@ import {
 } from "@/lib/country/recomputeNationalApproval";
 import {
   isPoliticalApprovalCountry,
+  loadPoliticalApprovalBases,
   type PoliticalApprovalBases,
 } from "@/lib/politicalLegislation/politicalApprovalProvider";
 import type { CountryId } from "@/lib/constants/countries";
 import { buildApprovalBreakdown } from "@/lib/country/rules/approvalBreakdown";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { governmentApprovalsCollection } from "@/lib/db/repositories/governmentApprovals";
 
 export interface NationalApprovalData {
   governmentApproval: number;
@@ -46,11 +49,10 @@ export async function loadNationalApproval(
   // governmentApprovals lookup is independent of stateMetrics — fetch in parallel
   const [allStates, approvalDoc] = await Promise.all([
     prefetched?.allStates ??
-      db
-        .collection<State>("states")
+      statesCollection(db)
         .find({ countryId }, { projection: { _id: 1, population: 1 } })
         .toArray(),
-    db.collection<GovernmentApproval>("governmentApprovals").findOne({ _id: countryId }),
+    governmentApprovalsCollection(db).findOne({ _id: countryId }),
   ]);
   const stateIds = allStates.map((s) => s._id);
   // SP5: merged two-store view. Scoped to the country like `snapshotApprovalHistory`
@@ -87,13 +89,17 @@ export async function loadNationalApproval(
     approvalDoc?.approvalRating == null ||
     approvalDoc.approvalBase == null ||
     approvalDoc.activeRegionalModifiers == null;
+  const effectiveBases =
+    needsLive && isPoliticalApprovalCountry(countryId, true) && bases === undefined
+      ? await loadPoliticalApprovalBases(db, countryId)
+      : bases;
   const live =
     needsLive && isPoliticalApprovalCountry(countryId, true)
-      ? await recomputePoliticalNationalApproval(db, countryId, inputs, bases)
+      ? await recomputePoliticalNationalApproval(db, countryId, inputs, effectiveBases)
       : null;
   const nationalModifiers = approvalDoc
     ? (approvalDoc.activeNationalModifiers ?? [])
-    : [PUBLIC_EXPECTATIONS_MODIFIER];
+    : [PUBLIC_EXPECTATIONS_MODIFIER, ...(effectiveBases?.nationalModifiers ?? [])];
   const modifiers = [
     ...(approvalDoc?.activeRegionalModifiers ??
       live?.regionalModifiers ??
@@ -108,7 +114,8 @@ export async function loadNationalApproval(
 
   const { stateAverage, nationalAdjustments } = buildApprovalBreakdown(
     governmentApproval,
-    nationalModifiers
+    nationalModifiers,
+    approvalDoc?.stateAverage
   );
 
   return {

@@ -1,8 +1,10 @@
 "use client";
 
+import { heroObjectPosition } from "@/lib/images/heroFocus";
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import Image from "next/image";
+import dynamic from "next/dynamic";
 import BackButton from "@/components/BackButton";
 import { HeroImage } from "@/components/HeroImage";
 import { Avatar } from "@/components/Avatar";
@@ -40,8 +42,16 @@ import type { OverviewCounts } from "@/lib/country/overviewCounts";
 import { fetchJson } from "@/lib/observability/fetchJson";
 import { NationalIdeologyBand, type NationalAxesData } from "./components/NationalIdeologyBand";
 import { ExploreDirectory, type DirectoryGroup } from "./components/ExploreDirectory";
+import { EconomyAtAGlance } from "./components/EconomyAtAGlance";
 import { buildCountryDirectory } from "./components/countryDirectory";
 import { useCountryDisplayName } from "@/contexts/RegisteredCountriesContext";
+
+// Below the header, so the compact chart and its request load with the section
+// rather than in the first paint.
+const NationalHistoryPanel = dynamic(
+  () => import("@/components/economy/NationalHistoryPanel").then((m) => m.NationalHistoryPanel),
+  { ssr: false }
+);
 
 function BetaBanner({ countryName }: { countryName: string }) {
   return (
@@ -79,7 +89,7 @@ const STATUS_WORD: Record<CountryAvailabilityState, string> = {
   hidden: "Under development",
 };
 
-const SECTION_HEADING = "text-heading-lg font-semibold tracking-tight text-foreground";
+const SECTION_HEADING = "text-heading font-semibold tracking-tight text-foreground";
 const NAV_BUTTON =
   "rounded-md border border-card-border px-4 py-2 text-body font-medium text-foreground transition-colors hover:bg-card-elevated";
 
@@ -329,7 +339,7 @@ function LeaderStatItem({
   );
 }
 
-/** Government approval. Red only below 40%, where a government is in trouble. */
+/** Government approval. Amber below 40%, where a government is in trouble; red is for money lost and errors. */
 function ApprovalStat({
   countryId,
   data,
@@ -346,7 +356,7 @@ function ApprovalStat({
       ) : data?.approval != null ? (
         <span
           className={`text-body-lg font-semibold tabular-nums ${
-            data.approval < 40 ? "text-error" : "text-foreground"
+            data.approval < 40 ? "text-warning" : "text-foreground"
           }`}
         >
           <ApprovalTooltip
@@ -355,6 +365,8 @@ function ApprovalStat({
             modifiers={data.approvalModifiers}
             href={approvalUrl(countryId)}
           />
+          {/* Colour alone does not carry the meaning. */}
+          {data.approval < 40 && <span className="ml-1 text-body-sm font-medium">low</span>}
         </span>
       ) : (
         <span className="text-body-lg text-muted">No data</span>
@@ -454,7 +466,8 @@ export default function CountryOverviewClient({
                   src={bannerImage}
                   alt={name}
                   fill
-                  className="object-cover object-center"
+                  className="object-cover"
+                  style={{ objectPosition: heroObjectPosition(bannerImage) }}
                   sizes="(max-width: 1280px) 100vw, 1280px"
                   priority
                 />
@@ -473,7 +486,7 @@ export default function CountryOverviewClient({
                     unoptimized={bypassNextImageOptimization(config.heroImage)}
                   />
                 )}
-                <h1 className="min-w-0 break-words text-display font-bold tracking-tight text-foreground sm:text-[2.25rem] sm:leading-tight">
+                <h1 className="min-w-0 break-words text-display font-bold tracking-tight text-foreground sm:text-display sm:leading-tight">
                   {name}
                 </h1>
               </div>
@@ -560,6 +573,18 @@ export default function CountryOverviewClient({
         {/* Descriptor blurb */}
         <p className="max-w-3xl text-body-lg leading-relaxed text-muted">{config.descriptor}</p>
 
+        {/* National history: the compact sparkline form of the economy page's
+            chart, for every country including economy-only ones. */}
+        <NationalHistoryPanel
+          countryId={countryId}
+          compact
+          liveGdpMillions={counts?.gdpMillions ?? null}
+        />
+
+        {/* The figures a player checks before opening anything, each with its
+            recent direction. Same payload as the economy page. */}
+        <EconomyAtAGlance countryId={countryId} />
+
         {/* National ideology: equal-weight axes over implemented national laws */}
         <NationalIdeologyBand countryId={countryId} data={axesData} loading={axesLoading} />
 
@@ -584,6 +609,16 @@ export default function CountryOverviewClient({
         <div className="flex flex-wrap items-center gap-3">
           <Link href="/world" className={NAV_BUTTON}>
             Back to world
+          </Link>
+          <Link href="/world/conflicts" className={NAV_BUTTON}>
+            Wars and peace
+          </Link>
+          <Link
+            href={`/country/${countryId.toLowerCase()}/executive`}
+            className={NAV_BUTTON}
+            title="Declare war, make peace and handle alliances from the Foreign affairs tab"
+          >
+            Foreign affairs
           </Link>
           {countryId === COUNTRY_CLIENT_CONFIGS.US.id && (
             <Link href="/dashboard" className={NAV_BUTTON}>

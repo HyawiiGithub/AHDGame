@@ -1,39 +1,22 @@
 /**
- * A7 (first half), listing standards.
+ * Listing standards: the qualification bar for index inclusion (free-float
+ * minimum, relative size minimum, solvency screen).
  *
- * Index eligibility is currently mechanical: be public, have a price, be in the
- * right country and sector. Nothing else. A shell corporation with two shares
- * outstanding and no business qualifies for the same index as a national
- * champion, and index funds will dutifully buy it.
+ * The size bar is relative to the candidate pool's MEDIAN cap on purpose: an
+ * absolute floor would be meaningless in a modern world and impossible in a
+ * 1953 one, while a median-relative bar means "not a rounding error next to
+ * your peers" in every era with no per-era constant.
  *
- * That matters more than it looks, because funds absorb public float. Inclusion
- * is a large, automatic, price-insensitive buyer, and today it is handed out on
- * no basis at all.
- *
- * Listing standards are the qualification bar: a free-float minimum, a size
- * minimum measured against the index's own median rather than an absolute
- * number, and a solvency screen. Clear them and the index buys you. Fall below
- * and it sells.
- *
- * ## The size bar is RELATIVE, deliberately
- *
- * An absolute ₳ floor would be wrong in two directions at once: meaningless in
- * a modern world, and impossible in a 1953 one where the whole economy is
- * smaller. Measuring against the median candidate makes the bar mean the same
- * thing, "not a rounding error next to your peers", in every era, with no
- * per-era constant to maintain.
- *
- * ## Exclusion is not instant
- *
- * A corporation that dips below the bar for one turn is not dumped. It must
- * fail for `GRACE_TURNS` consecutive observations. Without that, ordinary
- * price noise around the threshold would make funds churn the same position in
- * and out every turn, paying spread each way, the fund's holders would pay for
- * the volatility of the bar rather than of the business.
+ * Exclusion is not instant. A constituent must fail for `GRACE_TURNS`
+ * consecutive observations, otherwise price noise around the threshold would
+ * churn the position every turn and charge holders the spread each way.
  */
 
-/** Minimum share of a corporation's stock that must be in public hands. */
-export const MIN_FREE_FLOAT_RATIO = 0.15;
+/** Minimum public float for a new index constituent. */
+export const MIN_FREE_FLOAT_RATIO = 0.1;
+
+/** Minimum public float for companies that are already in the index. */
+export const MIN_INCUMBENT_FREE_FLOAT_RATIO = 0.075;
 
 /** Minimum market cap as a multiple of the candidate pool's MEDIAN cap. */
 export const MIN_RELATIVE_SIZE = 0.05;
@@ -94,20 +77,23 @@ export function medianMarketCap(candidates: ListingCandidate[]): number {
  * over survivors only would be circular, dropping the small half raises the
  * median, which drops more, which raises it again.
  */
-export function applyListingStandards(candidates: ListingCandidate[]): ListingVerdict[] {
+export function applyListingStandards(
+  candidates: ListingCandidate[],
+  incumbentIds: ReadonlySet<string> = new Set()
+): ListingVerdict[] {
   const median = medianMarketCap(candidates);
   const sizeFloor = median * MIN_RELATIVE_SIZE;
 
   return candidates.map((candidate) => {
     const failures: ListingFailure[] = [];
+    const minFloat = incumbentIds.has(candidate.corporationId)
+      ? MIN_INCUMBENT_FREE_FLOAT_RATIO
+      : MIN_FREE_FLOAT_RATIO;
 
     // Fail OPEN on unknown float, see the field doc. A malformed number is a
     // different thing from an absent one and does fail.
     if (candidate.freeFloatRatio !== undefined) {
-      if (
-        !Number.isFinite(candidate.freeFloatRatio) ||
-        candidate.freeFloatRatio < MIN_FREE_FLOAT_RATIO
-      ) {
+      if (!Number.isFinite(candidate.freeFloatRatio) || candidate.freeFloatRatio < minFloat) {
         failures.push("free_float");
       }
     }
@@ -119,7 +105,7 @@ export function applyListingStandards(candidates: ListingCandidate[]): ListingVe
 
     const ratios: number[] = [];
     if (failures.includes("free_float") && Number.isFinite(candidate.freeFloatRatio)) {
-      ratios.push((candidate.freeFloatRatio as number) / MIN_FREE_FLOAT_RATIO);
+      ratios.push((candidate.freeFloatRatio as number) / minFloat);
     }
     if (failures.includes("size") && sizeFloor > 0) {
       ratios.push(candidate.marketCapAnchor / sizeFloor);
@@ -241,7 +227,7 @@ export function isMateriallyInsolvent(
 export function describeFailure(failure: ListingFailure): string {
   switch (failure) {
     case "free_float":
-      return `Less than ${Math.round(MIN_FREE_FLOAT_RATIO * 100)}% of shares are in public hands.`;
+      return `Public float is below the index requirement of ${MIN_FREE_FLOAT_RATIO * 100}% for entry or ${MIN_INCUMBENT_FREE_FLOAT_RATIO * 100}% for retention.`;
     case "size":
       return "Too small relative to the rest of the index.";
     case "insolvent":

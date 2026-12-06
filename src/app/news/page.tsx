@@ -1,3 +1,7 @@
+import { Suspense } from "react";
+import Link from "next/link";
+import type { WireEvent } from "@/lib/wireEvent";
+import { wireEventsCollection } from "@/lib/db/repositories/wireEvents";
 import type { Metadata } from "next";
 import { NewsPageClient } from "./NewsPageClient";
 import { publicPageMetadata } from "@/lib/siteMetadata";
@@ -5,17 +9,17 @@ import { getDb } from "@/lib/mongodb";
 import { getNewsFeed } from "@/lib/news/queries/newsQueries";
 import { getAuthUser } from "@/lib/auth";
 import { getCharacterByUserId } from "@/lib/db/characterLookup";
-import { isOnboardingChecklistEnabled } from "@/lib/onboarding/featureFlag";
 import { isOnboardingDismissed } from "@/lib/onboarding/checklist";
 import { OnboardingStepTracker } from "@/components/onboarding/OnboardingStepTracker";
 import { withPublicNewsVisibility } from "@/lib/news/publicModeration";
 import type { NewsPost } from "@/lib/db/types";
+import { newsPostsCollection } from "@/lib/db/repositories/newsPosts";
 
 export async function generateMetadata(): Promise<Metadata> {
   const base = publicPageMetadata({
     title: "News & events | A House Divided",
     description:
-      "In-character news wire, player posts, and headlines from the live simulation in the US, UK, Soviet Union, and East Germany. Refreshes as the hourly game clock advances.",
+      "In-character news wire, player posts, and headlines from the live simulation. Refreshes as the hourly game clock advances.",
     pathname: "/news",
   });
 
@@ -24,7 +28,7 @@ export async function generateMetadata(): Promise<Metadata> {
   // query failure must not take the page down, so default to indexable.
   try {
     const db = await getDb();
-    const visiblePostCount = await db.collection<NewsPost>("newsPosts").countDocuments(
+    const visiblePostCount = await newsPostsCollection(db).countDocuments(
       withPublicNewsVisibility({
         parentId: { $exists: false },
         feedType: { $ne: "advertisement" },
@@ -42,13 +46,12 @@ export async function generateMetadata(): Promise<Metadata> {
 }
 
 /**
- * Whether to record the "read-wire" onboarding step for this viewer: flag on,
- * has a character, checklist not dismissed, and the step not yet stored.
+ * Whether to record the "read-wire" onboarding step for this viewer: has a
+ * character, checklist not dismissed, and the step not yet stored.
  */
 async function shouldTrackReadWire(userId: string | undefined): Promise<boolean> {
   if (!userId) return false;
   try {
-    if (!(await isOnboardingChecklistEnabled())) return false;
     const db = await getDb();
     const character = await getCharacterByUserId(db, userId);
     if (!character) return false;
@@ -57,6 +60,42 @@ async function shouldTrackReadWire(userId: string | undefined): Promise<boolean>
   } catch {
     return false;
   }
+}
+
+async function CrisisWire() {
+  const events = await wireEventsCollection<WireEvent>(await getDb())
+    .find(
+      { type: { $in: ["crisis_start", "crisis_end", "crisis_outcome"] } },
+      { projection: { headline: 1, href: 1, type: 1 }, sort: { timestamp: -1 }, limit: 6 }
+    )
+    .toArray();
+  if (events.length === 0) return null;
+
+  return (
+    <section className="rounded-xl border border-card-border bg-card p-4">
+      <h2 className="text-body font-semibold text-foreground">Crisis wire</h2>
+      <ul className="mt-2 space-y-1 text-body text-muted">
+        {events.map((event) => (
+          <li key={event._id.toString()}>
+            <span className="mr-2 font-medium text-foreground">
+              {event.type === "crisis_start"
+                ? "Started"
+                : event.type === "crisis_end"
+                  ? "Ended"
+                  : "Update"}
+            </span>
+            {event.href ? (
+              <Link className="underline underline-offset-2" href={event.href}>
+                {event.headline}
+              </Link>
+            ) : (
+              event.headline
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 }
 
 export default async function NewsPage({
@@ -83,7 +122,17 @@ export default async function NewsPage({
   return (
     <div className="min-h-screen bg-background pb-16">
       {trackReadWire && <OnboardingStepTracker step="read-wire" />}
-      <NewsPageClient authorId={authorId} initialPosts={initialData.posts} />
+      <NewsPageClient
+        authorId={authorId}
+        initialPosts={initialData.posts}
+        crisisWire={
+          authorId ? null : (
+            <Suspense fallback={null}>
+              <CrisisWire />
+            </Suspense>
+          )
+        }
+      />
     </div>
   );
 }

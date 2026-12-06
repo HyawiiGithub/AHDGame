@@ -1,21 +1,12 @@
 "use client";
 
-// AccountDossier — the investigator's one-screen cockpit for a single
-// account (forensics v2 plan, Wave 2 "dossier UI"). Self-contained: given a
-// `userId` it fetches GET /api/admin/players/[userId]/dossier and renders
-// the full footprint — identity + devices, sessions, money (totals, flow
-// graph, recent txs), alt links/rings, and the recent-action audit stream.
+// One-screen investigator cockpit for a single account: fetches the
+// dossier API and renders identity, sessions, money, linked accounts and
+// recent actions. Clicking a linked account re-centers the dossier and
+// pushes a breadcrumb.
 //
-// Pivoting: clicking a linked account re-centers the dossier on that user
-// and pushes a breadcrumb trail, so an investigator can walk a ring
-// account-by-account and step back. The `context` prop mirrors the sibling
-// admin Players sub-tabs ("admin" unlocks raw PII server-side; "moderator"
-// gets the masked footprint) — masking itself is enforced by the API.
-//
-// Wiring (coordinator): `import AccountDossier from
-// "@/components/admin/players/dossier/AccountDossier"` and render
-// `<AccountDossier userId={selectedUserId} context={context} />`. No other
-// props are required.
+// Masking is enforced by the API: `context` only selects which sub-tab
+// footprint to request ("admin" raw PII, "moderator" masked).
 
 import { useCallback, useEffect, useState } from "react";
 import { DossierHeader } from "./DossierHeader";
@@ -90,11 +81,11 @@ export default function AccountDossier({ userId, context = "admin" }: AccountDos
       {/* Pivot breadcrumb — only once the investigator has stepped off the
           original account. */}
       {trail.length > 1 && (
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+        <div className="flex flex-wrap items-center gap-2 text-body-sm text-muted">
           <button
             type="button"
             onClick={back}
-            className="flex items-center gap-1.5 rounded-md text-sm text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 motion-reduce:transition-none"
+            className="flex items-center gap-1.5 rounded-md text-body text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 motion-reduce:transition-none"
           >
             <svg
               className="h-4 w-4"
@@ -131,13 +122,13 @@ export default function AccountDossier({ userId, context = "admin" }: AccountDos
       )}
 
       {error ? (
-        <div className="rounded-xl border border-red-500/30 bg-red-500/5 px-4 py-10 text-center text-sm text-red-400">
+        <div className="rounded-xl border border-red-500/30 bg-red-500/5 px-4 py-10 text-center text-body text-red-400">
           {error}
           <div>
             <button
               type="button"
               onClick={() => setReloadNonce((n) => n + 1)}
-              className="mt-3 inline-flex h-9 items-center rounded-lg border border-card-border px-3 text-xs text-foreground transition-colors hover:bg-card-elevated motion-reduce:transition-none"
+              className="mt-3 inline-flex h-9 items-center rounded-lg border border-card-border px-3 text-body-sm text-foreground transition-colors hover:bg-card-elevated motion-reduce:transition-none"
             >
               Retry
             </button>

@@ -4,6 +4,11 @@ import type { Corporation } from "@/lib/db/types/corporation";
 import type { State } from "@/lib/db/types";
 import { errorResponse } from "@/lib/api/errors";
 import { directingParentCorporationId } from "@/lib/corporations/subsidiaries/authorization";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { isCeoActor, type CeoActor } from "@/lib/corporations/ceoActor";
+
+export { isCeoActor, type CeoActor };
 
 /**
  * Returns the canonical URL path segment for a corporation document.
@@ -49,9 +54,9 @@ export async function resolveCorporation(
   const effectiveProjection = inclusion
     ? projection
     : { editorialStance: 0 as const, ...projection };
-  const corporation = await db
-    .collection<Corporation>("corporations")
-    .findOne(query, { projection: effectiveProjection });
+  const corporation = await corporationsCollection(db).findOne(query, {
+    projection: effectiveProjection,
+  });
   if (!corporation) {
     return {
       ok: false,
@@ -61,9 +66,10 @@ export async function resolveCorporation(
 
   // Backfill countryId from HQ state for pre-migration corporations
   if (!corporation.countryId && corporation.headquartersState) {
-    const hqState = await db
-      .collection<State>("states")
-      .findOne({ _id: corporation.headquartersState }, { projection: { countryId: 1 } });
+    const hqState = await statesCollection(db).findOne(
+      { _id: corporation.headquartersState },
+      { projection: { countryId: 1 } }
+    );
     if (hqState?.countryId) {
       corporation.countryId = hqState.countryId;
     }
@@ -73,15 +79,11 @@ export async function resolveCorporation(
 }
 
 /**
- * Check that the given userId matches the corporation CEO.
+ * Check that the acting character is the corporation CEO.
  * Returns a 403 NextResponse if not authorized, or null if OK.
  */
-export function requireCeo(corporation: Corporation, userId: string): NextResponse | null {
-  if (
-    corporation.ceoVacant === true ||
-    !corporation.userId ||
-    corporation.userId.toString() !== userId
-  ) {
+export function requireCeo(corporation: Corporation, actor: CeoActor): NextResponse | null {
+  if (!isCeoActor(corporation, actor)) {
     return errorResponse(403, "Only the CEO can perform this action");
   }
   return null;
@@ -98,12 +100,13 @@ export type CeoOrParentAuthorization =
 export async function requireCeoOrDirectingParent(
   db: Db,
   corporation: Corporation,
-  userId: string
+  actor: CeoActor
 ): Promise<CeoOrParentAuthorization> {
-  const ceoCheck = requireCeo(corporation, userId);
+  const { userId } = actor;
+  const ceoCheck = requireCeo(corporation, actor);
   if (!ceoCheck) return { ok: true, directingParentId: null };
   if (!ObjectId.isValid(userId)) return { ok: false, response: ceoCheck };
-  const parentId = await directingParentCorporationId(db, new ObjectId(userId), corporation);
+  const parentId = await directingParentCorporationId(db, actor, corporation);
   if (!parentId) return { ok: false, response: ceoCheck };
   return { ok: true, directingParentId: parentId };
 }

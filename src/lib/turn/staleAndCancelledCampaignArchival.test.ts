@@ -1,3 +1,10 @@
+vi.mock("@/lib/db/sessionDb", () => ({
+  withSessionDb: (_db: unknown, work: (db: unknown) => Promise<unknown>) => work(_db),
+  afterCommit: (_db: unknown, effect: () => Promise<unknown>) => effect(),
+  unboundDb: (db: unknown) => db,
+  boundSession: () => undefined,
+}));
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId, type Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -46,7 +53,7 @@ describe("stale / cancelled election sweeps — campaign archival", () => {
     stubFind("elections", [{ _id: electionId }]);
     stubElectionCandidates(db, [{ _id: candidacyId, electionId, characterId, status: "active" }]);
 
-    const { cleanupStaleElectionCandidates } = await import("./perpetualElections/engine");
+    const { cleanupStaleElectionCandidates } = await import("@/lib/elections/scheduling/engine");
     await cleanupStaleElectionCandidates(NOW);
 
     expect(db.collectionMocks.campaigns!.updateMany).toHaveBeenCalled();
@@ -64,7 +71,7 @@ describe("stale / cancelled election sweeps — campaign archival", () => {
     stubFind("elections", [{ _id: electionId }, { _id: runoffId }]);
     stubElectionCandidates(db, [{ _id: candidacyId, electionId, characterId, status: "active" }]);
 
-    const { cleanupStaleElectionCandidates } = await import("./perpetualElections/engine");
+    const { cleanupStaleElectionCandidates } = await import("@/lib/elections/scheduling/engine");
     await cleanupStaleElectionCandidates(NOW);
 
     expect(db.collectionMocks.electionCandidates!.updateMany).not.toHaveBeenCalled();

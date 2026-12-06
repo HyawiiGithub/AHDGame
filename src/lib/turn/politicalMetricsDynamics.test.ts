@@ -1,3 +1,12 @@
+vi.mock("@/lib/turn/withTurnValueSettlement", () => ({
+  withTurnValueSettlement: async (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => Promise<unknown>
+  ) => work(db),
+}));
+import { historyAppendInfo } from "@/lib/test-utils/historyAppendInfo";
 import type { Db } from "mongodb";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -6,6 +15,7 @@ import { lawTargets } from "@/lib/politicalLegislation/dynamics";
 import { processPoliticalMetricsDynamics } from "./politicalMetricsDynamics";
 import { TIER2_SOURCES } from "@/lib/politicalMetrics/macroFamilySources";
 import { ENGINE_PATHS_BY_FAMILY } from "@/lib/politicalMetrics/engineTerm";
+import { foldCabinetResidualsBySource } from "@/lib/politicalMetrics/cabinetResidual";
 
 vi.mock("@/lib/mongodb", () => ({ getDb: vi.fn() }));
 
@@ -75,7 +85,9 @@ describe("processPoliticalMetricsDynamics", () => {
     ]) {
       db.collection(name);
     }
-    db.collectionMocks.politicalCabinetContribution.findOne = vi.fn().mockResolvedValue(null);
+    db.collectionMocks.politicalCabinetContribution.find = vi
+      .fn()
+      .mockImplementation(() => cursorOf([]));
   });
 
   function wire({
@@ -91,10 +103,10 @@ describe("processPoliticalMetricsDynamics", () => {
   }) {
     db.collectionMocks.macroMetrics.find = vi
       .fn()
-      .mockImplementation((filter?: { countryId?: string }) =>
+      .mockImplementation((filter?: { countryId?: string | { $in: string[] } }) =>
         cursorOf(
-          (macroDocs as Array<{ countryId?: string }>).filter(
-            (d) => d.countryId === filter?.countryId
+          (macroDocs as Array<{ countryId?: string }>).filter((d) =>
+            matchesCountry(d.countryId, filter?.countryId)
           )
         )
       );
@@ -107,10 +119,10 @@ describe("processPoliticalMetricsDynamics", () => {
       ]);
     db.collectionMocks.politicalMetrics.find = vi
       .fn()
-      .mockImplementation((filter?: { countryId?: string }) =>
+      .mockImplementation((filter?: { countryId?: string | { $in: string[] } }) =>
         cursorOf(
-          (metricsDocs as Array<{ countryId?: string }>).filter(
-            (d) => d.countryId === filter?.countryId
+          (metricsDocs as Array<{ countryId?: string }>).filter((d) =>
+            matchesCountry(d.countryId, filter?.countryId)
           )
         )
       );
@@ -254,7 +266,7 @@ describe("processPoliticalMetricsDynamics", () => {
     const values = flatValues(50);
     wire({
       metricsDocs: [
-        { _id: "KAN", countryId: "JP", values },
+        { _id: "FR_ARA", countryId: "FR", values },
         { _id: "BY", countryId: "DE", values },
       ],
     });
@@ -269,7 +281,7 @@ describe("processPoliticalMetricsDynamics", () => {
     // undefined the phase would throw; if the residual were wrong the whole
     // board would drift toward 0 on the first turn after deploy.
     const values = flatValues(50);
-    wire({ metricsDocs: [{ _id: "KAN", countryId: "JP", values }] });
+    wire({ metricsDocs: [{ _id: "FR_ARA", countryId: "FR", values }] });
     await processPoliticalMetricsDynamics(db as unknown as Db, 5);
     const ops = db.collectionMocks.politicalMetrics.bulkWrite.mock.calls[0][0] as Array<{
       updateOne: {
@@ -320,12 +332,11 @@ describe("processPoliticalMetricsDynamics", () => {
         { _id: "R1", countryId: "UK", values, residuals: equilibriumResiduals("UK", values) },
       ],
     });
-    db.collectionMocks.politicalCabinetContribution.findOne = vi.fn().mockResolvedValue({
-      _id: "UK",
-      countryId: "UK",
-      contribution: { [family]: 5 },
-      turn: 4,
-    });
+    db.collectionMocks.politicalCabinetContribution.find = vi
+      .fn()
+      .mockImplementation(() =>
+        cursorOf([{ _id: "UK", countryId: "UK", contribution: { [family]: 5 }, turn: 4 }])
+      );
 
     const result = await processPoliticalMetricsDynamics(db as unknown as Db, 5);
     expect(result.regionsDrifted).toBeGreaterThanOrEqual(1);
@@ -343,6 +354,32 @@ describe("processPoliticalMetricsDynamics", () => {
     expect(op.updateOne.update.$set.cabinetResiduals[family]).toBeGreaterThan(4);
     // …and the value drifts UP toward the cabinet-lifted target (was 50).
     expect(op.updateOne.update.$set.values[family]).toBeGreaterThan(50);
+  });
+
+  it("folds cabinet drift once per elapsed turn on a cadence update", async () => {
+    const values = flatValues(50);
+    const family = unmodelledFamilies(values)[0];
+    wire({
+      metricsDocs: [
+        { _id: "R1", countryId: "UK", values, residuals: equilibriumResiduals("UK", values) },
+      ],
+    });
+    db.collectionMocks.politicalCabinetContribution.find = vi
+      .fn()
+      .mockImplementation(() =>
+        cursorOf([{ _id: "UK", countryId: "UK", contribution: { [family]: 5 }, turn: 7 }])
+      );
+    await processPoliticalMetricsDynamics(db as never, 7, 4);
+    const ops = db.collectionMocks.politicalMetrics.bulkWrite.mock.calls[0][0] as Array<{
+      updateOne: {
+        update: { $set: { cabinetResidualsBySource: Record<string, Record<string, number>> } };
+      };
+    }>;
+    let expected: Record<string, Record<string, number>> = {};
+    for (let step = 0; step < 4; step++) {
+      expected = foldCabinetResidualsBySource(expected, { legacy: { [family]: 5 } });
+    }
+    expect(ops[0].updateOne.update.$set.cabinetResidualsBySource).toEqual(expected);
   });
 
   /**
@@ -368,17 +405,21 @@ describe("processPoliticalMetricsDynamics", () => {
         },
       ],
     });
-    db.collectionMocks.politicalCabinetContribution.findOne = vi.fn().mockResolvedValue({
-      _id: "UK",
-      countryId: "UK",
-      contribution: { [family]: 5 },
-      regional: { R1: { [family]: 2 } },
-      sources: {
-        settings: { contribution: { [family]: 5 }, regional: {} },
-        estates: { contribution: {}, regional: { R1: { [family]: 2 } } },
-      },
-      turn: 4,
-    });
+    db.collectionMocks.politicalCabinetContribution.find = vi.fn().mockImplementation(() =>
+      cursorOf([
+        {
+          _id: "UK",
+          countryId: "UK",
+          contribution: { [family]: 5 },
+          regional: { R1: { [family]: 2 } },
+          sources: {
+            settings: { contribution: { [family]: 5 }, regional: {} },
+            estates: { contribution: {}, regional: { R1: { [family]: 2 } } },
+          },
+          turn: 4,
+        },
+      ])
+    );
 
     await processPoliticalMetricsDynamics(db as unknown as Db, 5);
     const op = (db.collectionMocks.politicalMetrics.bulkWrite as ReturnType<typeof vi.fn>).mock
@@ -421,13 +462,17 @@ describe("processPoliticalMetricsDynamics", () => {
         },
       ],
     });
-    db.collectionMocks.politicalCabinetContribution.findOne = vi.fn().mockResolvedValue({
-      _id: "UK",
-      countryId: "UK",
-      contribution: {},
-      regional: { R1: { [family]: 5 } },
-      turn: 4,
-    });
+    db.collectionMocks.politicalCabinetContribution.find = vi.fn().mockImplementation(() =>
+      cursorOf([
+        {
+          _id: "UK",
+          countryId: "UK",
+          contribution: {},
+          regional: { R1: { [family]: 5 } },
+          turn: 4,
+        },
+      ])
+    );
 
     await processPoliticalMetricsDynamics(db as unknown as Db, 5);
     const ops = (db.collectionMocks.politicalMetrics.bulkWrite as ReturnType<typeof vi.fn>).mock
@@ -537,16 +582,18 @@ describe("trend history (§5)", () => {
     ]) {
       db.collection(name);
     }
-    db.collectionMocks.politicalCabinetContribution.findOne = vi.fn().mockResolvedValue(null);
+    db.collectionMocks.politicalCabinetContribution.find = vi
+      .fn()
+      .mockImplementation(() => cursorOf([]));
     const values = flatValues(50);
     // The phase derives its country list from the collection, so a fixture
     // without `distinct` would process nothing at all.
     db.collectionMocks.politicalMetrics.distinct = vi.fn().mockResolvedValue(["UK"]);
     db.collectionMocks.politicalMetrics.find = vi
       .fn()
-      .mockImplementation((filter?: { countryId?: string }) => ({
+      .mockImplementation((filter?: { countryId?: string | { $in: string[] } }) => ({
         toArray: vi.fn().mockResolvedValue(
-          filter?.countryId === "UK"
+          matchesCountry("UK", filter?.countryId)
             ? [
                 {
                   _id: "R1",
@@ -575,16 +622,15 @@ describe("trend history (§5)", () => {
 
   it("appends a pop-weighted national snapshot with the 365 cap on the 24-turn cadence", async () => {
     await processPoliticalMetricsDynamics(db as unknown as Db, 48);
-    const call = (db.collectionMocks.politicalMetricsHistory.updateOne as ReturnType<typeof vi.fn>)
-      .mock.calls[0];
-    expect(call[0]).toEqual({ _id: "UK" });
-    const update = call[1] as {
-      $push: {
-        entries: { $each: Array<{ turn: number; values: Record<string, number> }>; $slice: number };
-      };
-    };
-    expect(update.$push.entries.$slice).toBe(-365);
-    const entry = update.$push.entries.$each[0];
+    const call = (db.collectionMocks.politicalMetricsHistory.bulkWrite as ReturnType<typeof vi.fn>)
+      .mock.calls[0][0][0].updateOne;
+    expect(call.filter).toEqual({ _id: "UK" });
+    const update = call.update as Array<{ $set: { entries: unknown } }>;
+    const publication = historyAppendInfo<{ turn: number; values: Record<string, number> }>(
+      update[0].$set.entries
+    );
+    expect(publication.cap).toBe(365);
+    const entry = publication.point;
     expect(entry.turn).toBe(48);
     // The snapshot is the POST-DRIFT population-weighted mean, 1M vs 3M. Taken
     // from the values actually written rather than from a hand-computed target:
@@ -615,7 +661,7 @@ describe("trend history (§5)", () => {
 
   it("does not append off-cadence", async () => {
     await processPoliticalMetricsDynamics(db as unknown as Db, 47);
-    expect(db.collectionMocks.politicalMetricsHistory.updateOne).not.toHaveBeenCalled();
+    expect(db.collectionMocks.politicalMetricsHistory.bulkWrite).not.toHaveBeenCalled();
   });
 });
 
@@ -652,19 +698,21 @@ describe("Bridge B — macro conditions bend the political equilibrium", () => {
     db.collectionMocks.politicalMetrics.distinct = vi.fn().mockResolvedValue(["US"]);
     db.collectionMocks.politicalMetrics.find = vi
       .fn()
-      .mockImplementation((f?: { countryId?: string }) => ({
-        toArray: vi.fn().mockResolvedValue(f?.countryId === "US" ? [doc] : []),
+      .mockImplementation((f?: { countryId?: string | { $in: string[] } }) => ({
+        toArray: vi.fn().mockResolvedValue(matchesCountry("US", f?.countryId) ? [doc] : []),
       }));
     db.collectionMocks.statePolicies.find = vi
       .fn()
       .mockImplementation(() => ({ toArray: vi.fn().mockResolvedValue([]) }));
     db.collectionMocks.macroMetrics.find = vi
       .fn()
-      .mockImplementation((f?: { countryId?: string }) => ({
+      .mockImplementation((f?: { countryId?: string | { $in: string[] } }) => ({
         toArray: vi
           .fn()
           .mockResolvedValue(
-            (macroDocs as Array<{ countryId?: string }>).filter((d) => d.countryId === f?.countryId)
+            (macroDocs as Array<{ countryId?: string }>).filter((d) =>
+              matchesCountry(d.countryId, f?.countryId)
+            )
           ),
       }));
     return processPoliticalMetricsDynamics(db as unknown as Db, 100).then(() => {
@@ -796,3 +844,13 @@ describe("engine term — funded services bend the political equilibrium", () =>
     expect(ops[0].updateOne.update.$set.residuals).toBeUndefined();
   });
 });
+
+function matchesCountry(
+  country: string | undefined,
+  condition: string | { $in: string[] } | undefined
+): boolean {
+  if (condition === undefined) return true;
+  return typeof condition === "object"
+    ? condition.$in.includes(country ?? "")
+    : country === condition;
+}

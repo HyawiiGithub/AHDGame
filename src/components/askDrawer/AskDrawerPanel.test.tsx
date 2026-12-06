@@ -78,7 +78,8 @@ describe("AskDrawerPanel", () => {
     expect(screen.getByText("Reading the union code")).toBeTruthy();
     expect(screen.queryByText("Searching the wiki")).toBeNull();
     expect(document.querySelector("[data-ask-deck]")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    expect(screen.queryByText(/^2 steps$/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show 2" }));
     expect(screen.getByText("Searching the wiki")).toBeTruthy();
     expect(document.querySelector("[data-keir-mood]")?.getAttribute("data-keir-mood")).toBe(
       "reading"
@@ -264,6 +265,8 @@ describe("AskDrawerPanel chat layout", () => {
     const pill = screen.getByRole("button", { name: /^Sources/ });
     expect(pill.textContent).toContain("2");
     fireEvent.click(pill);
+    expect(screen.getByRole("heading", { name: "Sources 2" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Code and documentation" })).toBeTruthy();
     expect(screen.getByText("Approval wiki page")).toBeTruthy();
     expect(screen.getByText("Live game data read")).toBeTruthy();
     expect(screen.getByText("Party approval")).toBeTruthy();

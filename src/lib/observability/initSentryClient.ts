@@ -7,15 +7,55 @@ import * as Sentry from "@sentry/nextjs";
 
 import {
   isMarketPollingTeardown,
+  isPageTranslated,
+  isTranslatorDomRecursion,
   isValuelessNonErrorRejection,
 } from "@/lib/observability/sentryFilters";
-import { isTauriAclRefusalMessage, isTauriShell } from "@/lib/clientShell/tauriAclFallback";
+import {
+  isTauriAclRefusalMessage,
+  isTauriShell,
+  tauriAclRefusedCommand,
+} from "@/lib/clientShell/tauriAclFallback";
 import { scrubSentryEvent } from "@/lib/observability/scrubSentryEvent";
+import { getClientPlayerContext } from "@/lib/observability/clientPlayerContext";
 import {
   dropSentryLog,
   SENTRY_DATA_COLLECTION,
   SENTRY_TRACE_LIFECYCLE,
 } from "@/lib/observability/sentryPrivacy";
+
+export { addBreadcrumb, captureException } from "@sentry/nextjs";
+
+/**
+ * Attach the signed-in player's opaque ids so staff can find a player's own
+ * errors from a player report. Applied at send time, after the SDK has loaded.
+ */
+export function withPlayerContext<T extends Sentry.ErrorEvent>(event: T): T {
+  const player = getClientPlayerContext();
+  if (!player) return event;
+  event.user = { id: player.userId };
+  event.tags = {
+    ...event.tags,
+    ...(player.characterId ? { "character.id": player.characterId } : {}),
+    ...(player.countryId ? { "country.id": player.countryId } : {}),
+    "user.staff": player.staff === true,
+  };
+  return event;
+}
+
+/** Replays an error the pre-SDK shim caught, through the SDK's normal pipeline. */
+export function captureQueuedError(entry: { kind: string; reason: unknown }): void {
+  if (
+    typeof window !== "undefined" &&
+    isTauriShell(window) &&
+    tauriAclRefusedCommand(entry.reason) !== null
+  ) {
+    return;
+  }
+  const hint = { mechanism: { type: `auto.browser.queued.${entry.kind}`, handled: false } };
+  if (entry.reason instanceof Error) Sentry.captureException(entry.reason, hint);
+  else Sentry.captureMessage(String(entry.reason), "error");
+}
 
 export function initSentryClient(): typeof Sentry.captureRouterTransitionStart {
   // Browser bundles only receive NEXT_PUBLIC_* environment variables.
@@ -49,7 +89,6 @@ export function initSentryClient(): typeof Sentry.captureRouterTransitionStart {
       "GET /api/players/online",
       "GET /api/client-status",
       "GET /api/client-nav",
-      "POST /api/analytics/pageview",
     ],
 
     // Drop logs until SaaS volume and cost have been measured.
@@ -57,7 +96,7 @@ export function initSentryClient(): typeof Sentry.captureRouterTransitionStart {
 
     // Errors that originate entirely in browser extensions / injected third-party
     // scripts. These are never actionable from our code and were the bulk of the
-    // client-side noise in GlitchTip (crypto-wallet injectors, Firefox reader
+    // client-side noise in the error tracker (crypto-wallet injectors, Firefox reader
     // mode, privacy-mode storage blocks, ad scripts, reference-manager add-ons).
     ignoreErrors: [
       // Crypto-wallet extensions fighting over window.ethereum
@@ -90,25 +129,29 @@ export function initSentryClient(): typeof Sentry.captureRouterTransitionStart {
       "NetworkError when attempting to fetch resource.",
       "The network connection was lost.",
       "cancelled",
+      // Firefox and Safari spelling of an aborted or offline fetch.
+      /^(TypeError: )?network error$/i,
+      // RSC payload stream cut off by navigation or a dropped connection.
+      /^(Error: )?Connection closed\.$/,
+      // Fetch aborted during unmount or route navigation without a custom reason.
+      /^(AbortError: )?signal is aborted without reason$/,
+      // Analytics beacon timing out on a slow connection; the page is unaffected.
+      /PostHog request timed out/,
+      // A third-party script or extension calling Google Analytics, which we do
+      // not load.
+      "gtag is not defined",
     ],
 
     // Drop anything whose top frame is an extension URL or a known third-party ad
     // host — these stacks contain no frames in our bundles.
-    denyUrls: [
-      /^chrome-extension:\/\//,
-      /^moz-extension:\/\//,
-      /^safari-(web-)?extension:\/\//,
-      /googlesyndication\.com/,
-      /googletagmanager\.com/,
-      /\/pagead\//,
-    ],
+    denyUrls: [/^chrome-extension:\/\//, /^moz-extension:\/\//, /^safari-(web-)?extension:\/\//],
 
     // Filter out errors from browser extensions and third-party scripts
     beforeSend(event: Sentry.ErrorEvent, hint) {
-      const message = event.exception?.values?.[0]?.value ?? "";
+      const message = event.exception?.values?.[0]?.value ?? event.message ?? "";
       if (isMarketPollingTeardown(event)) return null;
 
-      // Value-less non-Error promise rejections (GlitchTip AHD-89, 98 events):
+      // Value-less non-Error promise rejections:
       // a promise rejected with no reason (undefined/null/empty), so the SDK
       // synthesises a placeholder event with no stack and no actionable payload.
       // Every production occurrence is WebKit (Safari / iOS) rejecting in-flight
@@ -138,8 +181,13 @@ export function initSentryClient(): typeof Sentry.captureRouterTransitionStart {
       if (message.includes("removeChild") && message.includes("not a child")) return null;
       if (message.includes("insertBefore") && message.includes("not a child")) return null;
       if (message.includes("The object can not be found here")) return null;
+      if (
+        typeof document !== "undefined" &&
+        isTranslatorDomRecursion(message, isPageTranslated(document.documentElement))
+      )
+        return null;
 
-      return scrubSentryEvent(event);
+      return scrubSentryEvent(withPlayerContext(event));
     },
 
     // Drop navigation transactions that were cancelled because the user hid the tab

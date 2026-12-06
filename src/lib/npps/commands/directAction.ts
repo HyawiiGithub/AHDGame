@@ -1,18 +1,10 @@
+import { withSessionDb, runWithDbSession } from "@/lib/db/sessionDb";
 import { ObjectId, type ClientSession, type Db } from "mongodb";
 import { getHomeCurrency, loadCharacterFxRate } from "@/lib/currency/characterFunds";
 import { CURRENCY_SYMBOLS } from "@/lib/constants/currencies";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
-import { runWithOptionalTransaction } from "@/lib/db/runWithOptionalTransaction";
-import type {
-  CapitalActionLog,
-  Character,
-  Election,
-  ElectionCandidate,
-  GameState,
-  NPP,
-  NPPEndorsement,
-  NPPRelationship,
-} from "@/lib/db/types";
+
+import type { CapitalActionLog } from "@/lib/db/types";
 import {
   buildCapitalActionPlan,
   validateCapitalAction,
@@ -27,16 +19,18 @@ import { evaluateRequestedEndorsement } from "@/lib/npps/queries/directAction";
 import { isSameCountry } from "@/lib/api/sameCountry";
 import { statMultiplier } from "@/lib/stats/statMultiplier";
 import { NEUTRAL_STAT } from "@/lib/stats/statsConstants";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { electionsCollection } from "@/lib/db/repositories/elections";
+import { electionCandidatesCollection } from "@/lib/db/repositories/electionCandidates";
+
+import { nppRelationshipsCollection } from "@/lib/db/repositories/nppRelationships";
+import { capitalActionLogsCollection } from "@/lib/db/repositories/capitalActionLogs";
 
 export class DirectActionBalanceConflictError extends Error {}
 
-interface DirectActionRollbackSnapshot {
-  relationship: NPPRelationship | null;
-  endorsementElectionId?: ObjectId;
-  endorsements?: NPPEndorsement[];
-}
-
-export async function applyNppDirectAction(
+async function applyNppDirectActionInTransaction(
   db: Db,
   {
     nppId,
@@ -61,8 +55,8 @@ export async function applyNppDirectAction(
   const forexEnabled = await isForexEnabled();
   const relationshipKey = `${characterId.toString()}_${nppId.toString()}`;
   const [npp, characterDoc, relationshipDoc, gameStateDoc] = await Promise.all([
-    db.collection<NPP>("npps").findOne({ _id: nppId }),
-    db.collection<Character>("characters").findOne(
+    nppsCollection(db).findOne({ _id: nppId }),
+    charactersCollection(db).findOne(
       { _id: characterId },
       {
         projection: {
@@ -76,10 +70,8 @@ export async function applyNppDirectAction(
         },
       }
     ),
-    db.collection<NPPRelationship>("nppRelationships").findOne({ _id: relationshipKey }),
-    db
-      .collection<GameState>("gameState")
-      .findOne({ _id: "current" }, { projection: { currentTurn: 1 } }),
+    nppRelationshipsCollection(db).findOne({ _id: relationshipKey }),
+    gameStateCollection(db).findOne({ _id: "current" }, { projection: { currentTurn: 1 } }),
   ]);
 
   if (!npp) return { error: "NPP not found", status: 404 } as const;
@@ -124,7 +116,7 @@ export async function applyNppDirectAction(
   }
 
   if (action === "request_endorsement") {
-    const candidacy = await db.collection<ElectionCandidate>("electionCandidates").findOne({
+    const candidacy = await electionCandidatesCollection(db).findOne({
       _id: new ObjectId(candidacyId!),
       characterId,
       status: "active",
@@ -133,9 +125,7 @@ export async function applyNppDirectAction(
       return { error: "Selected candidacy is not active.", status: 400 } as const;
     }
 
-    const election = await db
-      .collection<Election>("elections")
-      .findOne({ _id: candidacy.electionId });
+    const election = await electionsCollection(db).findOne({ _id: candidacy.electionId });
     if (!election) {
       return { error: "Selected candidacy is not active.", status: 400 } as const;
     }
@@ -191,7 +181,7 @@ export async function applyNppDirectAction(
     session?: ClientSession,
     onActionSpent?: () => void
   ): Promise<{ actions: number; funds: number }> => {
-    const characterUpdate = await db.collection<Character>("characters").findOneAndUpdate(
+    const characterUpdate = await charactersCollection(db).findOneAndUpdate(
       {
         _id: characterId,
         actions: { $gte: plan.actionCost },
@@ -213,7 +203,7 @@ export async function applyNppDirectAction(
 
     onActionSpent?.();
 
-    await db.collection<NPPRelationship>("nppRelationships").updateOne(
+    await nppRelationshipsCollection(db).updateOne(
       { _id: relationshipKey },
       {
         $set: {
@@ -235,20 +225,20 @@ export async function applyNppDirectAction(
     const context: CapitalActionLog["context"] = {};
     if (plan.sideEffects.createEndorsement) {
       const candidacyOid = new ObjectId(plan.sideEffects.createEndorsement.candidacyId);
-      const candidacy = await db
-        .collection<ElectionCandidate>("electionCandidates")
-        .findOne({ _id: candidacyOid, status: "active" }, session ? { session } : undefined);
+      const candidacy = await electionCandidatesCollection(db).findOne(
+        { _id: candidacyOid, status: "active" },
+        session ? { session } : undefined
+      );
       if (candidacy) {
         const [election, candidateCountAtDecision] = await Promise.all([
-          db
-            .collection<Election>("elections")
-            .findOne({ _id: candidacy.electionId }, session ? { session } : undefined),
-          db
-            .collection<ElectionCandidate>("electionCandidates")
-            .countDocuments(
-              { electionId: candidacy.electionId, status: "active" },
-              session ? { session } : undefined
-            ),
+          electionsCollection(db).findOne(
+            { _id: candidacy.electionId },
+            session ? { session } : undefined
+          ),
+          electionCandidatesCollection(db).countDocuments(
+            { electionId: candidacy.electionId, status: "active" },
+            session ? { session } : undefined
+          ),
         ]);
 
         if (election) {
@@ -273,7 +263,7 @@ export async function applyNppDirectAction(
       plan.sideEffects.favorabilityDelta !== undefined ||
       plan.sideEffects.politicalInfluenceDelta !== undefined
     ) {
-      await db.collection<NPP>("npps").updateOne(
+      await nppsCollection(db).updateOne(
         { _id: nppId },
         {
           $set: {
@@ -286,7 +276,7 @@ export async function applyNppDirectAction(
       );
     }
 
-    await db.collection<CapitalActionLog>("capitalActionLogs").insertOne(
+    await capitalActionLogsCollection(db).insertOne(
       {
         _id: new ObjectId(),
         characterId,
@@ -310,80 +300,8 @@ export async function applyNppDirectAction(
     };
   };
 
-  const remainingBalances = await runWithOptionalTransaction(
-    async (session) => applyDirectAction(session),
-    async () => {
-      const rollbackSnapshot: DirectActionRollbackSnapshot = { relationship: relationshipDoc };
-      if (plan.sideEffects.createEndorsement) {
-        const candidacy = await db.collection<ElectionCandidate>("electionCandidates").findOne({
-          _id: new ObjectId(plan.sideEffects.createEndorsement.candidacyId),
-        });
-        if (candidacy) {
-          rollbackSnapshot.endorsementElectionId = candidacy.electionId;
-          rollbackSnapshot.endorsements = await db
-            .collection<NPPEndorsement>("nppEndorsements")
-            .find({ nppId, electionId: candidacy.electionId })
-            .toArray();
-        }
-      }
-
-      let actionSpent = false;
-      try {
-        return await applyDirectAction(undefined, () => {
-          actionSpent = true;
-        });
-      } catch (error) {
-        if (actionSpent) {
-          await db.collection<Character>("characters").updateOne(
-            { _id: characterId },
-            {
-              $inc: {
-                actions: plan.actionCost,
-                [campaignFundsField]: fundCostLocal,
-              },
-            }
-          );
-        }
-        if (rollbackSnapshot.relationship) {
-          await db
-            .collection<NPPRelationship>("nppRelationships")
-            .replaceOne({ _id: relationshipKey }, rollbackSnapshot.relationship, {
-              upsert: true,
-            });
-        } else {
-          await db
-            .collection<NPPRelationship>("nppRelationships")
-            .deleteOne({ _id: relationshipKey });
-        }
-        if (
-          plan.sideEffects.favorabilityDelta !== undefined ||
-          plan.sideEffects.politicalInfluenceDelta !== undefined
-        ) {
-          await db.collection<NPP>("npps").updateOne(
-            { _id: nppId },
-            {
-              $set: {
-                favorability: npp.favorability,
-                politicalInfluence: npp.politicalInfluence,
-                updatedAt: npp.updatedAt,
-              },
-            }
-          );
-        }
-        if (rollbackSnapshot.endorsementElectionId) {
-          await db.collection<NPPEndorsement>("nppEndorsements").deleteMany({
-            nppId,
-            electionId: rollbackSnapshot.endorsementElectionId,
-          });
-          if ((rollbackSnapshot.endorsements?.length ?? 0) > 0) {
-            await db
-              .collection<NPPEndorsement>("nppEndorsements")
-              .insertMany(rollbackSnapshot.endorsements!);
-          }
-        }
-        throw error;
-      }
-    }
+  const remainingBalances = await runWithDbSession(db, async (session) =>
+    applyDirectAction(session)
   );
 
   const homeCurrency = getHomeCurrency(characterDoc);
@@ -410,4 +328,11 @@ export async function applyNppDirectAction(
       delta: relationshipDelta,
     },
   } as const;
+}
+
+export async function applyNppDirectAction(
+  db: Db,
+  input: Parameters<typeof applyNppDirectActionInTransaction>[1]
+) {
+  return withSessionDb(db, (tx) => applyNppDirectActionInTransaction(tx, input));
 }

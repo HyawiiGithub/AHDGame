@@ -4,17 +4,14 @@
  * The statute book, at NATIONAL or STATE scope.
  *
  * Both scopes read the same endpoint and receive the same
- * `PolicyRecordResponse[]`; only the renderer used to differ, and the state one
- * had drifted — its own eight-entry domain-label table against this file's
- * seventeen, no titles, no provenance, no axis summary. One component removes
- * the class of bug rather than the two instances of it.
+ * `PolicyRecordResponse[]`, so one component keeps their rendering in sync.
  */
 
 import { useMemo, useState } from "react";
 import type { CountryId } from "@/lib/constants/countriesCore";
 import type { PolicyRecordResponse } from "@/lib/policy/types";
 import type { StateTaxRates } from "@/lib/db/types/budget";
-import { computeDomainAxes, computeNationalAxes } from "@/lib/policy/nationalAxes";
+import { computeDomainAxes, computeNationalAxes, isLawRecord } from "@/lib/policy/nationalAxes";
 import { Skeleton } from "@/components/ui";
 import { PolicyMasthead, type PolicyView } from "./PolicyMasthead";
 import { TitlesRail } from "./TitlesRail";
@@ -69,7 +66,7 @@ export function PolicyBook({
       [...byDomain.entries()].map(([domain, domainRecords]) => ({
         domain,
         records: domainRecords,
-        count: domainRecords.length,
+        count: domainRecords.filter(isLawRecord).length,
         axes: domainAxes.get(domain) ?? {
           economic: null,
           social: null,
@@ -81,7 +78,8 @@ export function PolicyBook({
     [byDomain, domainAxes]
   );
 
-  const statuteCount = records.filter((record) => record.recordType !== "tariff").length;
+  const statuteCount = records.filter(isLawRecord).length;
+  const tariffSubsidyCount = records.length - statuteCount;
   const lastEnacted = useMemo(() => {
     const stamps = Object.values(recordPayload?.provenance ?? {});
     if (stamps.length === 0) return null;
@@ -110,6 +108,7 @@ export function PolicyBook({
         <PolicyMasthead
           countryId={countryId}
           statuteCount={statuteCount}
+          tariffSubsidyCount={tariffSubsidyCount}
           titleCount={domains.length}
           lastEnactedStamp={lastEnacted}
           axes={loading ? null : axes}
@@ -136,7 +135,7 @@ export function PolicyBook({
           scopeName={scope === "state" ? region?.name : undefined}
         />
       ) : records.length === 0 && !showTaxFallback ? (
-        <div className="rounded-xl border border-card-border bg-card p-12 text-center text-sm italic text-muted">
+        <div className="rounded-xl border border-card-border bg-card p-12 text-center text-body italic text-muted">
           {emptyText}
         </div>
       ) : (
@@ -162,6 +161,7 @@ export function PolicyBook({
               domains={domains}
               record={recordPayload}
               homeStateMetricBase={homeStateMetricBase}
+              openDomain={activeDomain}
             />
           </div>
         </div>

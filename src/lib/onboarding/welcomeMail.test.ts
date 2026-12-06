@@ -12,7 +12,7 @@ const BASE = {
 describe("buildWelcomeMailBody", () => {
   it("labels anchor amounts with ₳ when no home currency is given (legacy)", () => {
     const body = buildWelcomeMailBody(BASE);
-
+    expect(body).toContain("opening figures");
     expect(body).toContain("₳250,000 in campaign funds");
     expect(body).toContain("pays out ₳50,000");
     expect(body).toContain("every hour");
@@ -43,6 +43,20 @@ describe("buildWelcomeMailBody", () => {
 
     expect(body).toContain("£187,500 in campaign funds");
     expect(body).toContain("pays out £37,500");
+  });
+
+  it("greets a Canadian player in Canadian dollars with a home province", () => {
+    const body = buildWelcomeMailBody({
+      ...BASE,
+      countryId: "CA",
+      currencyCode: "CAD",
+      localStartingFunds: 342_500,
+      localRewardAmount: 68_500,
+    });
+
+    expect(body).toContain("a home province");
+    expect(body).toContain("C$342,500 in campaign funds");
+    expect(body).toContain("pays out C$68,500");
   });
 
   it("falls back to anchor amounts when locals are missing", () => {

@@ -5,15 +5,15 @@ import type {
   ElectedOfficial,
   Character,
   StateDemographics,
-  DemographicCategory,
   OfficeType,
 } from "@/lib/db/types";
 import type { Layer1Config } from "@/lib/seeds/stateDemographics";
-import type { ArchetypeRegionCensus } from "@/lib/seeds/regionCensusData";
+import type { IntlRegionCensus } from "@/lib/seeds/regionCensusData";
 import type { CountryId } from "@/lib/constants/countries";
 
 import type { ActiveModifier } from "@/lib/utils/approvalModifiers";
 import type { RegionPartyPosition } from "@/lib/demographics/preferredParty";
+import type { RegionLeanDisplay } from "@/lib/regionLean/scale";
 
 export interface PartyOrgDisplay {
   _id: string;
@@ -81,13 +81,18 @@ export interface SerializedOfficial extends Omit<ElectedOfficial, "_id" | "chara
   partyAbbreviation?: string | null;
 }
 
-export interface SerializedPlayer extends Omit<Character, "_id" | "userId" | "factionId"> {
+export interface SerializedPlayer extends Pick<
+  Character,
+  | "sequentialId"
+  | "name"
+  | "avatarUrl"
+  | "countryId"
+  | "homeState"
+  | "currentOffice"
+  | "party"
+  | "politicalInfluence"
+> {
   _id: string;
-  userId: string;
-  /** Stringified ObjectId (or null). The raw ObjectId cannot cross the
-   *  server / client boundary because Next.js rejects objects with
-   *  `toJSON()` methods passed to Client Components. */
-  factionId?: string | null;
   borderKey?: string | null;
   tintColor?: string | null;
   isAdmin?: boolean;
@@ -113,7 +118,7 @@ export interface SerializedGovernor {
   nppSequentialId?: number | null;
 }
 
-export type { Layer1Config, ArchetypeRegionCensus };
+export type { Layer1Config, IntlRegionCensus };
 
 export interface TurnoutResponse {
   stateId: string;
@@ -133,8 +138,7 @@ export interface StatePageTabsProps {
   players: SerializedPlayer[];
   npps: NPPDisplaySimple[];
   demographics: SerializedStateDemographics | null;
-  categories: DemographicCategory[];
-  censusData: Layer1Config | ArchetypeRegionCensus | null;
+  censusData: Layer1Config | IntlRegionCensus | null;
   calculatedLeans: { economicLean: number; socialLean: number } | null;
   partyOrg: PartyOrgDisplay[];
   turnoutData?: TurnoutResponse | null;
@@ -185,15 +189,11 @@ export interface StatePageTabsProps {
   /** Region's major parties (with positions) for the Demographics dossier's
    *  preferred-party derivation. Empty/omitted when none resolve. */
   regionParties?: RegionPartyPosition[];
+  /** Party-lean label and tones centred on the main-party even split. */
+  leanDisplay?: RegionLeanDisplay | null;
   /**
    * Per-bucket electorate profile, derived server-side from the same granular
    * units the vote engine uses. Null when the region has no Layer-1 substrate.
    */
   bucketProfile?: BucketProfileSection[] | null;
 }
-
-// PolicyRecordResponse used to live here as a narrower copy of the canonical
-// shape in @/lib/policy/types — it predated the statute book and lacked
-// metricEffects, the field the effect pills render from. The Laws tab now uses
-// the canonical type directly, so the copy is gone rather than left to rot as a
-// second definition someone could pick up by mistake.

@@ -7,6 +7,7 @@ import { ruRegions1953 } from "./data/ruRegions1953";
 import { sovietUnionRegions1991 } from "./data/sovietUnionRegions1991";
 import { ruRegions2027 } from "./data/ruRegions2027";
 import { ruStateMetrics } from "./data/ruStateMetrics";
+import { buildColdWarRepublicCensus } from "./data/coldWarRepublicCensus";
 import {
   RU_ADJACENCY_MAP,
   RU_INCOME_ANCHORS,
@@ -21,21 +22,14 @@ import {
 /**
  * Where Russia is, and who lives there.
  *
- * ⚠ HEAVY. Every era of census, metric and region data is imported as a VALUE. A
- * registry that needs one string imports `./geographyFacts` instead, which has
- * no value imports at all -- `countryContinents.ts` once held `JP: "Asia"` at
- * zero cost, was repointed at a heavy module, and began pulling 108 KB into
- * every client bundle that read a continent.
+ * HEAVY: imports every era of census, metric and region data by value.
+ * Registries needing one string must import `./geographyFacts` instead.
  *
- * ⚠ EVERY BUNDLE IS REFERENCED, NEVER INLINED, and `===` is what proves it. An
- * early revision of Japan's geography generated copies from the snapshot; deep
- * equality passed and Japan had two sources for every region.
+ * Bundles are referenced, never inlined; use `===` to verify identity.
  *
- * ⚠ THE PRESET KEYS COME FROM THE SNAPSHOT, plus the authored 2027
- * Russian Federation substrate. Russia authors 2 census
- * eras, 1 metric eras, 0 anchor eras and 4 region eras. The gaps are real:
- * an unauthored era inherits, and inventing a key for it would turn a fallback
- * into an authored value.
+ * Preset keys come from the snapshot plus authored 2027. Russia authors
+ * 2 census, 1 metric, 0 anchor and 4 region eras; gaps inherit and must
+ * not gain invented keys.
  */
 
 const regionNames: Record<string, string> = Object.fromEntries(
@@ -43,8 +37,8 @@ const regionNames: Record<string, string> = Object.fromEntries(
 );
 
 const censusBundles = {
-  "1953-default": ruRegionCensusData1953,
-  "1979-default": ruRegionCensusData,
+  "1953-default": { ...ruRegionCensusData1953, ...buildColdWarRepublicCensus("1953-default") },
+  "1979-default": { ...ruRegionCensusData, ...buildColdWarRepublicCensus("1979-default") },
 };
 
 const metricPresetBundles = {

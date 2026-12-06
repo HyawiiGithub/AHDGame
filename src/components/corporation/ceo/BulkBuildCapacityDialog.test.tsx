@@ -146,3 +146,72 @@ it("drops a stale preview when the selection changes and shows server errors", a
     expect.objectContaining({ rule: { kind: "percent", percent: 25 } })
   );
 });
+
+it("warns how much of next turn's run the build would cut before the confirm button", async () => {
+  const onRequest = vi.fn<BulkBuildRequestFn>(async () => ({
+    ok: true,
+    data: {
+      mode: "preview",
+      cashLocal: 500,
+      readyCount: 1,
+      readyCostLocal: 450,
+      cashAfterLocal: 50,
+      runCutPercent: 26,
+      rows: [row("s1", "US-AL", "ready", 450)],
+    },
+  }));
+  render(
+    <BulkBuildCapacityDialog
+      open
+      onClose={() => {}}
+      sectors={sectors}
+      homeCountry="US"
+      countryLabel={(c) => c}
+      fmt={(n) => `$${n}`}
+      cashLocal={500}
+      onRequest={onRequest}
+      onApplied={() => {}}
+    />
+  );
+  fireEvent.click(screen.getByText("Preview 3 sectors"));
+  await waitFor(() =>
+    expect(
+      screen.getByText("After this build your cash is $50; next turn's run would be cut about 26%.")
+    ).toBeTruthy()
+  );
+});
+
+it.each(["-5", "1.5", "1e2", "9999"])(
+  "keeps invalid facilities %s without changing the build request",
+  (raw) => {
+    const onRequest = vi.fn<BulkBuildRequestFn>();
+    render(
+      <BulkBuildCapacityDialog
+        open
+        onClose={() => {}}
+        sectors={sectors}
+        homeCountry="US"
+        countryLabel={(c) => c}
+        fmt={(n) => String(n)}
+        cashLocal={10000}
+        onRequest={onRequest}
+        onApplied={() => {}}
+      />
+    );
+    const input = screen.getByLabelText("Facilities per sector");
+    fireEvent.change(input, { target: { value: raw } });
+    expect(input).toHaveProperty("value", raw);
+    expect(screen.getByText("Preview 3 sectors").closest("button")?.disabled).toBe(true);
+    fireEvent.click(screen.getByText("Preview 3 sectors"));
+    expect(onRequest).not.toHaveBeenCalled();
+  }
+);
+it("shows a forecast reason per sector when the sector has no result to project from", async () => {
+  const { rowForecast } = await import("./BulkBuildCapacityDialog");
+  expect(rowForecast(null, 100)).toEqual({ kind: "none", reason: "Forecast unavailable" });
+  const idle = { capacityUnits: 0, mothballed: false } as never;
+  expect(rowForecast(idle, 100)).toEqual({
+    kind: "none",
+    reason: "No forecast yet: no plants running here",
+  });
+});

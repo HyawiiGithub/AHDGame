@@ -1,13 +1,35 @@
+import type { Metadata } from "next";
+import { getTranslations } from "next-intl/server";
 import LoginPageClient from "./LoginPageClient";
-import { isMissingRequiredEnvError } from "@/lib/env";
+import { isMissingRequiredEnvError } from "@/lib/config/validatedEnv";
 import { getDb } from "@/lib/mongodb";
 import type { GameConfig } from "@/lib/db/types";
 import { normalizeMaintenanceMode } from "@/lib/maintenanceStatus";
+import { isMarginOfVictoryLogin } from "@/lib/auth/lakesideLoginReturn";
 import { computeIntakeStatus } from "@/lib/auth/intakeStatus";
 import { getEraConfig } from "@/components/landing/eraThemes";
+import { getCachedLandingData } from "@/lib/landing/cachedLandingData";
 import { getLoginImage } from "@/lib/images/staticCdnAssets";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
 
-export default async function LoginPage() {
+type LoginPageProps = {
+  searchParams: Promise<{ returnTo?: string | string[] }>;
+};
+
+function usesMarginOfVictoryBrand(returnTo?: string | string[]): boolean {
+  return isMarginOfVictoryLogin(typeof returnTo === "string" ? returnTo : null);
+}
+
+export async function generateMetadata({ searchParams }: LoginPageProps): Promise<Metadata> {
+  const t = await getTranslations("auth.login");
+  const marginOfVictory = usesMarginOfVictoryBrand((await searchParams).returnTo);
+  return marginOfVictory
+    ? { title: { absolute: t("movTitle") }, description: t("movDescription") }
+    : { title: t("metaTitle"), description: t("metaDescription") };
+}
+
+export default async function LoginPage({ searchParams }: LoginPageProps) {
+  const marginOfVictory = usesMarginOfVictoryBrand((await searchParams).returnTo);
   let maintenanceMode = false;
   let registrationOpen = true;
   let wireframeColor: string | undefined;
@@ -17,12 +39,10 @@ export default async function LoginPage() {
 
   try {
     const db = await getDb();
-    const config = await db
-      .collection<GameConfig>("gameConfig")
-      .findOne(
-        { _id: "default" },
-        { projection: { maintenanceMode: 1, registrationEnabled: 1, seedYear: 1 } }
-      );
+    const config = await gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { maintenanceMode: 1, registrationEnabled: 1, seedYear: 1 } }
+    );
 
     // The login page only ever needs "is maintenance active at all" — no
     // partial-specific copy here (MaintenancePartialBanner carries the
@@ -33,6 +53,12 @@ export default async function LoginPage() {
     wireframeColor = eraConfig.wireframeColor ?? undefined;
     eraLabel = eraConfig.label;
     eraTagline = eraConfig.loginTagline;
+    // The landing page counts up to the current in-game year, so the plain
+    // "set in YEAR" tagline names the same year instead of the era's start.
+    const landing = await getCachedLandingData().catch(() => null);
+    if (landing && landing.currentYear > eraConfig.year && /set in \d{4}\.$/.test(eraTagline)) {
+      eraTagline = eraTagline.replace(/\d{4}\.$/, `${landing.currentYear}.`);
+    }
     // Pass image only when an era-specific file is on the CDN (wireframe eras render it ghosted behind scanlines)
     // Fallback to Lincoln memorial for unknown/missing seedYear so production worlds seeded before
     // the era system don't get a broken CRT wireframe login.
@@ -45,6 +71,7 @@ export default async function LoginPage() {
 
   return (
     <LoginPageClient
+      marginOfVictory={marginOfVictory}
       initialMaintenanceMode={maintenanceMode}
       registrationOpen={registrationOpen}
       wireframeColor={wireframeColor}

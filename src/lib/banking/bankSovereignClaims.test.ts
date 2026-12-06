@@ -1,3 +1,4 @@
+import { readFundedBankMaturityCash } from "@/lib/turn/bondTurnBankMaturityCash";
 import { ObjectId, type Db } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
 import { createInMemoryDb, type InMemoryDb } from "@/lib/test-utils/inMemoryDb";
@@ -469,8 +470,8 @@ describe("bank sovereign claims", () => {
 
     // Funding receipt, escrow and charter, vault payout, the claim pull off the
     // budget and the journal records. A per-claim probe or a separate charter
-    // read raises this by one each, so the bound is the measured 29 plus one.
-    expect(trips.total(), trips.summary()).toBeLessThanOrEqual(30);
+    // read raises this by one each. Two projected precision reads keep cash deltas exact.
+    expect(trips.total(), trips.summary()).toBeLessThanOrEqual(32);
   });
 
   it("sends a closed or rechartered epoch's recovery to the currency insurance fund", async () => {
@@ -508,6 +509,27 @@ describe("bank sovereign claims", () => {
     expect(memory.collection("bankMoneyMoves").docs).toContainEqual(
       expect.objectContaining({ _id: `${claim.id}:orphan-insurance:13`, status: "applied" })
     );
+  });
+
+  it.each([false, true])("reports actual bank maturity funding once, orphan=%s", async (orphan) => {
+    const claim: BankSovereignClaim = {
+      ...couponClaim(10),
+      kind: "maturity",
+      ledgerShadow: true,
+      treasuryCashLedgerEnabled: true,
+    };
+    const memory = world(claim);
+    await memory
+      .collection("federalBudget")
+      .updateOne({ _id: "federal" }, { $set: { treasuryCashLocal: 100 } });
+    if (orphan) await memory.collection("corporations").deleteOne({ _id: bankId });
+    const db = memory as unknown as Db;
+    await settleBankSovereignClaims(db, budget(memory), 13);
+    expect(await readFundedBankMaturityCash(db, 13)).toEqual({ US: 10 });
+    expect(await readFundedBankMaturityCash(db, 14)).toEqual({});
+    await settleBankSovereignClaims(db, budget(memory), 13);
+    expect(await readFundedBankMaturityCash(db, 13)).toEqual({ US: 10 });
+    expect(budget(memory).treasuryCashLocal).toBe(90);
   });
 
   it("retries an unfunded orphan claim after cash becomes available", async () => {

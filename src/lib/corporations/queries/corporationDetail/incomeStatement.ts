@@ -1,3 +1,4 @@
+import { consolidatedTaxScale } from "@/lib/corporations/rules/sectorTaxes";
 import type { CountryTax } from "./countryStatements";
 import type { Db } from "mongodb";
 import { applyLossCarryforward } from "@/lib/corporations/rules/lossCarryforward";
@@ -13,10 +14,7 @@ import {
   fxRateForCorpFromMap,
   resolveCorpLiquidCurrencyCode,
 } from "@/lib/currency/corporationCapital";
-import {
-  employerPensionCostForTurn,
-  EMPTY_EMPLOYER_PENSION_COST,
-} from "@/lib/pensions/employerPensionCosts";
+import { employerPensionCostForTurn } from "@/lib/pensions/employerPensionCosts";
 import { anchorPerTurnToFinancialDaily } from "@/lib/imf/imfFacilityFinancials";
 import { getLegalStructureForCorp } from "@/lib/corporations/legalStructure";
 import {
@@ -25,6 +23,7 @@ import {
   legalStructureTaxLabel,
   passThroughOwnerTax,
   passThroughReformPhase,
+  netPassThroughProfit,
   passThroughTaxMode,
 } from "@/lib/corporations/rules/passThroughTax";
 import { loadBankingPolicy } from "@/lib/banking/policy";
@@ -59,7 +58,6 @@ export interface IncomeStatementInputs {
   currentTurn: number;
   totals: SectorDetailsResult["totals"];
   wageBillAnchorPerTurnBySectorId: Map<string, number>;
-  labourWagesEnabled: boolean;
   restatement: SectorCurrencyRestatement;
   fxByCurrency: Map<CurrencyCode, number>;
   federalBudgets: FederalBudget[];
@@ -82,6 +80,8 @@ export interface IncomeStatementResult {
   displayFederalTax: number;
   /** Owner tax on pass-through profit collected at source (local, per day). */
   passThroughOwnerTaxLocal: number;
+  /** Home federal tax on bond coupon income, included in displayFederalTax (local, per day). */
+  bondCouponFederalTaxLocal: number;
   /** Banked tax losses that will offset future taxable profit (local). */
   taxLossCarryforwardLocal: number;
   /** Player-facing tax label for this corporation's legal form. */
@@ -101,12 +101,13 @@ export interface IncomeStatementResult {
   bankIncomeLocalPerDay: number;
   bankingIncomeTurn: number | undefined;
   dailyInterestLocal: number;
+  dailyBankLoanInterestLocal: number;
   dailyCouponIncomeLocal: number;
   totalDebtLocal: number;
   totalCostsLocal: number;
   governmentBondSubsidyLocal: number;
-  imfFacilityPaymentDailyLocal: number;
-  imfFacilityReceiptsDailyLocal: number;
+  imfFacilityInterestPaidDailyLocal: number;
+  imfFacilityInterestReceivedDailyLocal: number;
   income: number;
   currentLogisticsStrength: number;
   currentRdScore: number;
@@ -156,6 +157,7 @@ export interface IncomeStatementResult {
     liabilities: {
       dailyCosts: number;
       totalDebt: number;
+      debtBreakdown?: Record<string, number>;
       dailyInterestCost: number;
       bondCount: number;
     };
@@ -168,7 +170,7 @@ export interface IncomeStatementResult {
 }
 
 /**
- * Income statement, corp taxes, bank charter, and balance sheet (#587).
+ * Income statement, corp taxes, bank charter, and balance sheet.
  *
  * Occupational pensions name the two cash legs the pension pass debits twice
  * a turn: the bargained contribution (a price the CEO agreed) and the deficit
@@ -184,7 +186,6 @@ export async function computeIncomeStatement(
     currentTurn,
     totals,
     wageBillAnchorPerTurnBySectorId,
-    labourWagesEnabled,
     restatement,
     fxByCurrency,
     federalBudgets,
@@ -205,8 +206,8 @@ export async function computeIncomeStatement(
     imfReceivableRows,
     imfReceivablesPrincipal,
     dividendIncomeReceivedDaily,
-    imfFacilityPaymentDaily,
-    imfFacilityReceiptsDaily,
+    imfFacilityInterestPaidDaily,
+    imfFacilityInterestReceivedDaily,
     totalDebtAnchor,
     dailyInterestAnchor,
   } = portfolio;
@@ -221,14 +222,12 @@ export async function computeIncomeStatement(
   // cash fall with nothing on the statement to name it. Two lines, not one: the
   // bargained contribution is a price the CEO agreed, the deficit top-up is a
   // consequence the CEO did not.
-  const pensionCostPerTurn = labourWagesEnabled
-    ? await employerPensionCostForTurn(
-        db,
-        corporation._id,
-        currentTurn,
-        wageBillAnchorPerTurnBySectorId
-      )
-    : EMPTY_EMPLOYER_PENSION_COST;
+  const pensionCostPerTurn = await employerPensionCostForTurn(
+    db,
+    corporation._id,
+    currentTurn,
+    wageBillAnchorPerTurnBySectorId
+  );
   const pensionContributionCost = anchorToCorpCapital(
     anchorPerTurnToFinancialDaily(pensionCostPerTurn.contributionAnchorPerTurn),
     pageCorpCcy,
@@ -245,13 +244,14 @@ export async function computeIncomeStatement(
     totalGrowthCosts +
     totalRegulatoryBurden +
     (totals.totalFreightCosts ?? 0) +
+    (totals.totalStoreGoodsCost ?? 0) +
     corporation.marketingBudget +
     logisticsBudget +
     rdBudget +
     ceoSalary +
     pensionContributionCost +
     pensionTopUpCost;
-  const operatingIncome = totalRevenue - operatingCosts;
+  const operatingIncome = totalRevenue + (totals.totalSubsidyReceived ?? 0) - operatingCosts;
 
   const domesticFederalRateByCountry = new Map<string, number>();
   const foreignFederalRateByCountry = new Map<string, number>();
@@ -292,6 +292,19 @@ export async function computeIncomeStatement(
     passThroughPhase,
     corporation
   );
+  const corpCurrency = resolveCorpLiquidCurrencyCode(corporation);
+  const corpFxRate = fxRateForCorpFromMap(corporation, fxByCurrency);
+  const dailyInterestLocal = anchorToCorpCapital(dailyInterestAnchor, corpCurrency, corpFxRate);
+  const dailyBankLoanInterestLocal = anchorToCorpCapital(
+    portfolio.dailyBankLoanInterestAnchor ?? 0,
+    corpCurrency,
+    corpFxRate
+  );
+  // Interest paid on the corporation's own bonds is deductible, apportioned by
+  // revenue share like other overhead (as the turn charges it). National
+  // enterprises have their issuer interest waived, so they deduct nothing.
+  const deductibleBondInterestLocal = corporation.countryOwnerId ? 0 : dailyInterestLocal;
+  const corpLevelTaxCosts = corpLevelCosts + deductibleBondInterestLocal;
   let consolidatedTaxableNet = 0;
 
   let displayFederalTax = 0;
@@ -301,12 +314,19 @@ export async function computeIncomeStatement(
   // pass-through owner taxes added below have no country of their own.
   const sectorTaxByCountry: Record<string, CountryTax> = {};
   const perSectorTax = new Map<string, SectorTaxLine>();
+  const projectedSectorNet = sectorDetails.map(
+    (sd) =>
+      (sd.profit ?? 0) -
+      corpLevelTaxCosts *
+        (sectorRevenueTotal > 0 ? (sd.financialRevenue ?? sd.revenue ?? 0) / sectorRevenueTotal : 0)
+  );
+  const lossOffsetScale = consolidatedTaxScale(projectedSectorNet);
   for (const sd of sectorDetails) {
     const revenueShare =
       sectorRevenueTotal > 0 ? (sd.financialRevenue ?? sd.revenue ?? 0) / sectorRevenueTotal : 0;
-    const sectorNetIncome = (sd.profit ?? 0) - corpLevelCosts * revenueShare;
+    const sectorNetIncome = (sd.profit ?? 0) - corpLevelTaxCosts * revenueShare;
     consolidatedTaxableNet += sectorNetIncome;
-    const sectorTaxable = Math.max(0, sectorNetIncome);
+    const sectorTaxable = Math.max(0, sectorNetIncome) * lossOffsetScale;
     const sectorCountry = sd.countryId ?? corporation.countryId;
     const isDomestic = corporation.countryId === sectorCountry;
     const federalRate =
@@ -335,8 +355,6 @@ export async function computeIncomeStatement(
     });
   }
 
-  const corpCurrency = resolveCorpLiquidCurrencyCode(corporation);
-  const corpFxRate = fxRateForCorpFromMap(corporation, fxByCurrency);
   const bankingPolicy = await bankingPolicyPromise;
   const activeBankCharter =
     corporation.bankCharter?.status === "active" ? corporation.bankCharter : null;
@@ -369,11 +387,10 @@ export async function computeIncomeStatement(
   );
   const bankBookEquityLocal = anchorToCorpCapital(bankBookEquityAnchor, corpCurrency, corpFxRate);
   const bankValuationLocal = anchorToCorpCapital(bankValuationAnchor, corpCurrency, corpFxRate);
-  const dailyInterestLocal = anchorToCorpCapital(dailyInterestAnchor, corpCurrency, corpFxRate);
   const dailyCouponIncomeLocal = anchorToCorpCapital(dailyCouponIncome, corpCurrency, corpFxRate);
 
   const corpHomeCountryFedRate = domesticFederalRateByCountry.get(corporation.countryId) ?? 0;
-  const bondCouponFedTaxLocal = Math.round(
+  let bondCouponFedTaxLocal = Math.round(
     Math.max(0, dailyCouponIncomeLocal) * corpTaxMultiplier * (corpHomeCountryFedRate / 100)
   );
   if (bondCouponFedTaxLocal > 0) {
@@ -391,7 +408,7 @@ export async function computeIncomeStatement(
     const homeBudget = federalBudgets.find((b) => b.countryId === corporation.countryId);
     const hqBudget = hq ? stateBudgetsForTax.find((b) => b._id === hq) : undefined;
     const ownerTax = passThroughOwnerTax({
-      taxableProfit: Math.max(0, consolidatedTaxableNet) + Math.max(0, dailyCouponIncomeLocal),
+      taxableProfit: netPassThroughProfit(consolidatedTaxableNet, dailyCouponIncomeLocal),
       phase: passThroughPhase,
       rates: blendedOwnerRate(
         (corporation.shareholders ?? []).map((sh) => ({
@@ -423,14 +440,19 @@ export async function computeIncomeStatement(
   );
   const lossCarry = applyLossCarryforward(
     consolidatedTaxableNet + Math.max(0, dailyCouponIncomeLocal),
-    lossBankLocal
+    lossBankLocal * TURNS_PER_DAY
   );
   if (lossCarry.taxScale < 1) {
     displayFederalTax = Math.round(displayFederalTax * lossCarry.taxScale);
     displayStateTax = Math.round(displayStateTax * lossCarry.taxScale);
     passThroughOwnerTaxLocal = Math.round(passThroughOwnerTaxLocal * lossCarry.taxScale);
+    bondCouponFedTaxLocal = Math.round(bondCouponFedTaxLocal * lossCarry.taxScale);
     for (const cc of Object.keys(federalTaxByCountry)) {
       federalTaxByCountry[cc] = Math.round(federalTaxByCountry[cc] * lossCarry.taxScale);
+    }
+    for (const tax of perSectorTax.values()) {
+      tax.federalTaxPaid = Math.round(tax.federalTaxPaid * lossCarry.taxScale);
+      tax.stateTaxPaid = Math.round(tax.stateTaxPaid * lossCarry.taxScale);
     }
     for (const tax of Object.values(sectorTaxByCountry)) {
       tax.federal = Math.round(tax.federal * lossCarry.taxScale);
@@ -439,28 +461,29 @@ export async function computeIncomeStatement(
   }
   const taxLossCarryforwardLocal = Math.round(lossBankLocal);
   const corporateTax = displayFederalTax + displayStateTax;
-  const imfFacilityPaymentDailyLocal = anchorToCorpCapital(
-    imfFacilityPaymentDaily,
+  const imfFacilityInterestPaidDailyLocal = anchorToCorpCapital(
+    imfFacilityInterestPaidDaily,
     corpCurrency,
     corpFxRate
   );
-  const imfFacilityReceiptsDailyLocal = anchorToCorpCapital(
-    imfFacilityReceiptsDaily,
+  const imfFacilityInterestReceivedDailyLocal = anchorToCorpCapital(
+    imfFacilityInterestReceivedDaily,
     corpCurrency,
     corpFxRate
   );
   const totalDebtLocal = anchorToCorpCapital(totalDebtAnchor, corpCurrency, corpFxRate);
-  const totalCostsLocal = operatingCosts + dailyInterestLocal;
+  const totalCostsLocal = operatingCosts + dailyInterestLocal + dailyBankLoanInterestLocal;
   const isNatcorp = !!corporation.countryOwnerId;
   const governmentBondSubsidyLocal = isNatcorp ? dailyInterestLocal : 0;
   const income =
     operatingIncome -
     corporateTax +
     dailyCouponIncomeLocal -
-    dailyInterestLocal +
+    dailyInterestLocal -
+    dailyBankLoanInterestLocal +
     governmentBondSubsidyLocal -
-    imfFacilityPaymentDailyLocal +
-    imfFacilityReceiptsDailyLocal +
+    imfFacilityInterestPaidDailyLocal +
+    imfFacilityInterestReceivedDailyLocal +
     dividendIncomeReceivedDaily;
 
   const currentLogisticsStrength = corporation.logisticsStrength ?? 0;
@@ -577,6 +600,12 @@ export async function computeIncomeStatement(
     liabilities: {
       dailyCosts: Math.round(operatingCosts),
       totalDebt: Math.round(totalDebtLocal),
+      debtBreakdown: Object.fromEntries(
+        Object.entries(portfolio.debtBreakdownAnchor ?? {}).map(([key, value]) => [
+          key,
+          anchorToCorpCapital(value, corpCurrency, corpFxRate),
+        ])
+      ),
       dailyInterestCost: Math.round(dailyInterestLocal),
       bondCount: outstandingBonds.length,
     },
@@ -603,6 +632,7 @@ export async function computeIncomeStatement(
     operatingIncome,
     displayFederalTax,
     passThroughOwnerTaxLocal,
+    bondCouponFederalTaxLocal: bondCouponFedTaxLocal,
     taxLossCarryforwardLocal,
     legalStructureTax,
     passThroughPhase,
@@ -618,12 +648,13 @@ export async function computeIncomeStatement(
     bankIncomeLocalPerDay,
     bankingIncomeTurn: activeBankCharter?.lastBankingIncomeTurn ?? undefined,
     dailyInterestLocal,
+    dailyBankLoanInterestLocal,
     dailyCouponIncomeLocal,
     totalDebtLocal,
     totalCostsLocal,
     governmentBondSubsidyLocal,
-    imfFacilityPaymentDailyLocal,
-    imfFacilityReceiptsDailyLocal,
+    imfFacilityInterestPaidDailyLocal,
+    imfFacilityInterestReceivedDailyLocal,
     income,
     currentLogisticsStrength,
     currentRdScore,

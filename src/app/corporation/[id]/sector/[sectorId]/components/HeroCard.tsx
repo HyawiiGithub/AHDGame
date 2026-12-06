@@ -1,13 +1,14 @@
 "use client";
-
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 import Image from "next/image";
 import Link from "next/link";
-import { STATE_FLAGS } from "@/lib/constants";
+import { STATE_FLAGS } from "@/lib/constants/flags";
 import { bypassNextImageOptimization } from "@/lib/images/bypassImageOptimization";
 import { CorporationLogo } from "@/components/corporation/CorporationLogo";
 import { OPERATING_SECTOR_TYPE_LABELS } from "@/lib/constants/corporationsClient";
 import { useCurrency } from "@/contexts/CurrencyContext";
 import { getTypeColor } from "../lib/helpers";
+import { settledSectorRevenuePerTurn } from "../settledRevenue";
 import type {
   SectorData,
   CorporationRef,
@@ -45,11 +46,9 @@ export default function HeroCard({
   corpHref,
   stateHref,
 }: HeroCardProps) {
-  // When a money stat is absent because it was withheld (not because it is
-  // genuinely zero), render a labelled "Hidden" marker with the reason instead
-  // of a bare dash that reads as a real $0. hidden === false (owner/admin) and
-  // pre-label responses both fall through to the ordinary dash placeholder the
-  // rest of the app uses for absent stats.
+  // When a money stat is absent because it was withheld (not zero), render
+  // a labelled "Hidden" marker with the reason instead of a bare dash that
+  // reads as a real $0. Otherwise fall through to the ordinary dash.
   const hiddenCopy =
     financialVisibility?.hidden === true
       ? financialVisibilityCopy(financialVisibility.reason)
@@ -58,7 +57,7 @@ export default function HeroCard({
     <InfoTooltip
       width={260}
       trigger={
-        <span className="inline-flex cursor-help items-center gap-1 border-b border-dotted border-muted/40 text-body-xs font-semibold text-muted">
+        <span className="inline-flex cursor-help items-center gap-1 border-b border-dotted border-muted/40 text-body-sm font-semibold text-muted">
           <EyeOff className="h-3 w-3" aria-hidden />
           {hiddenCopy.short}
         </span>
@@ -84,7 +83,7 @@ export default function HeroCard({
         {STATE_FLAGS[sector.stateId] && (
           <Image
             src={STATE_FLAGS[sector.stateId]}
-            alt={sector.stateId}
+            alt={displayCanadianRegionCode(sector.stateId)}
             width={44}
             height={30}
             className="shrink-0 rounded-md object-cover"
@@ -93,19 +92,19 @@ export default function HeroCard({
         )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight text-foreground">
+            <h1 className="text-heading font-bold tracking-tight text-foreground">
               {sector.displayName ?? sector.sectorLabel}
             </h1>
             {sector.displayName && (
               <span
-                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${getTypeColor(sector.sectorType)}`}
+                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-body-sm font-medium ${getTypeColor(sector.sectorType)}`}
               >
                 {OPERATING_SECTOR_TYPE_LABELS[sector.sectorType]}
               </span>
             )}
             {sector.forSale && (
               <span
-                className="inline-flex items-center rounded-full border border-success/40 bg-success/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-success"
+                className="inline-flex items-center rounded-full border border-success/40 bg-success/10 px-2 py-0.5 text-body-sm font-bold uppercase tracking-wider text-success"
                 title={`Asking price: ${fmtAnchor(sector.forSale.priceAnchor)}`}
               >
                 {sector.forSale.foreclosed ? "Foreclosure sale" : "For sale"} ·{" "}
@@ -113,7 +112,7 @@ export default function HeroCard({
               </span>
             )}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-body-sm">
             <Link
               href={stateHref}
               className="inline-flex items-center gap-1.5 rounded-full border border-card-border bg-card-elevated px-2.5 py-1 text-muted transition-colors hover:border-primary/40 hover:text-foreground"
@@ -148,50 +147,62 @@ export default function HeroCard({
       </div>
 
       {/* Stats strip, scrollable on mobile */}
-      <div className="flex divide-x divide-card-border overflow-x-auto border-t border-card-border">
-        <div className="min-w-[90px] shrink-0 px-4 py-3">
+      {/* Phones: a two-column grid so every figure is readable without sideways
+          scrolling; wider screens keep the single scrolling row. */}
+      <div className="grid grid-cols-2 gap-px border-t border-card-border bg-card-border sm:flex sm:gap-0 sm:divide-x sm:divide-card-border sm:overflow-x-auto sm:bg-transparent">
+        <div className="min-w-0 bg-card px-4 py-3 odd:last:col-span-2 sm:min-w-[90px] sm:shrink-0">
           <span className="block text-body-sm font-medium text-muted">Actual revenue</span>
-          <span className="text-sm font-bold tabular-nums text-success">
+          <span className="text-body font-bold tabular-nums text-success">
             {financials ? (
               <>
-                {fmtMoney(Math.round((financials.realizedRevenue ?? financials.revenue) / 24))}
-                <span className="text-[10px] font-normal text-muted">/turn</span>
+                {fmtMoney(settledSectorRevenuePerTurn(financials))}
+                <span className="text-body-sm font-normal text-muted">/turn</span>
               </>
             ) : (
               hiddenMarker
             )}
           </span>
         </div>
-        <div className="min-w-[90px] shrink-0 px-4 py-3">
+        <div className="min-w-0 bg-card px-4 py-3 odd:last:col-span-2 sm:min-w-[90px] sm:shrink-0">
           <span className="block text-body-sm font-medium text-muted">Net profit</span>
           <span
-            className={`text-sm font-bold tabular-nums ${financials ? (financials.profit >= 0 ? "text-success" : "text-error") : ""}`}
+            className={`text-body font-bold tabular-nums ${financials ? ((financials.siteStatement?.profit ?? financials.profit) >= 0 ? "text-success" : "text-error") : ""}`}
           >
             {financials ? (
               <>
-                {fmtMoney(Math.round(financials.profit / 24))}
-                <span className="text-[10px] font-normal text-muted">/turn</span>
+                {fmtMoney(Math.round((financials.siteStatement?.profit ?? financials.profit) / 24))}
+                <span className="text-body-sm font-normal text-muted">/turn</span>
               </>
             ) : (
               hiddenMarker
             )}
           </span>
         </div>
-        <div className="min-w-[90px] shrink-0 px-4 py-3">
-          <span className="block text-body-sm font-medium text-muted">Eff. Margin</span>
-          <span className="text-sm font-bold tabular-nums text-foreground">
+        <div className="min-w-0 bg-card px-4 py-3 odd:last:col-span-2 sm:min-w-[90px] sm:shrink-0">
+          <span className="block text-body-sm font-medium text-muted">
+            {financials?.siteStatement ? "Pre-tax margin, this sector" : "Eff. Margin"}
+          </span>
+          <span className="text-body font-bold tabular-nums text-foreground">
             {/* Rounded for display: the margin is a computed float, and the raw
                 value renders as "37.40833333333334%" in this narrow stat cell. */}
-            {margins ? `${margins.effective.toFixed(1)}%` : hiddenMarker}
+            {financials?.siteStatement
+              ? financials.siteStatement.netMarginPct == null
+                ? "n/a"
+                : `${financials.siteStatement.netMarginPct.toFixed(1)}%`
+              : margins
+                ? `${margins.effective.toFixed(1)}%`
+                : hiddenMarker}
           </span>
         </div>
-        <div className="min-w-[90px] shrink-0 px-4 py-3">
+        <div className="min-w-0 bg-card px-4 py-3 odd:last:col-span-2 sm:min-w-[90px] sm:shrink-0">
           <span className="block text-body-sm font-medium text-muted">Market share</span>
-          <span className="text-sm font-bold tabular-nums text-primary">{market.marketShare}%</span>
+          <span className="text-body font-bold tabular-nums text-primary">
+            {market.marketShare}%
+          </span>
         </div>
-        <div className="min-w-[90px] shrink-0 px-4 py-3">
+        <div className="min-w-0 bg-card px-4 py-3 odd:last:col-span-2 sm:min-w-[90px] sm:shrink-0">
           <span className="block text-body-sm font-medium text-muted">Workers</span>
-          <span className="text-sm font-bold tabular-nums text-foreground">
+          <span className="text-body font-bold tabular-nums text-foreground">
             {sector.workers != null ? sector.workers.toLocaleString("en-US") : hiddenMarker}
           </span>
         </div>

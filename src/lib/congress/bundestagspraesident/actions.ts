@@ -1,3 +1,6 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
+import { fenceEconomicTurn } from "@/lib/api/withAtomicEconomicCommand";
+import { castLeadershipVoteBatch } from "@/lib/turn/npp/leadershipVoting";
 /**
  * Bundestagspräsident election action handlers — DE parallel of
  * `src/lib/congress/speaker/actions.ts`. Same shape (declare / withdraw /
@@ -13,19 +16,17 @@ import { getBundestagComposition } from "@/lib/congress/bundestagComposition";
 import { getGameTime } from "@/lib/time/gameTime";
 import { isLeadershipElectionClosed } from "@/lib/congress/leadershipElections";
 import { resolveBundestagspraesidentElection } from "./resolveElection";
-import type {
-  BundestagspraesidentElection,
-  BundestagspraesidentNomination,
-  Character,
-  ElectedOfficial,
-  PoliticalParty,
-} from "@/lib/db/types";
+import type { PoliticalParty } from "@/lib/db/types";
 import {
   buildChamberLeadershipContext,
   describeEligibility,
   isPartyEligible,
   POLICY_BY_ROLE,
 } from "@/lib/congress/leadership/rolePolicy";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { bundestagspraesidentNominationsCollection } from "@/lib/db/repositories/bundestagspraesidentNominations";
+import { bundestagspraesidentElectionsCollection } from "@/lib/db/repositories/bundestagspraesidentElections";
 
 const ELECTION_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -43,6 +44,15 @@ export interface ActionContext {
 }
 
 export async function handleBundestagspraesidentAction(ctx: ActionContext): Promise<ActionResult> {
+  if (ctx.action !== "vote") return settleLeadershipAction(ctx);
+  return withSessionDb(ctx.db, async (db) => {
+    const refusal = await fenceEconomicTurn(db);
+    if (refusal) return { success: false, error: refusal.error, status: refusal.status };
+    return settleLeadershipAction({ ...ctx, db });
+  });
+}
+
+async function settleLeadershipAction(ctx: ActionContext): Promise<ActionResult> {
   const { action } = ctx;
 
   if (action === "start_election") return handleStartElection(ctx);
@@ -50,12 +60,12 @@ export async function handleBundestagspraesidentAction(ctx: ActionContext): Prom
 
   // declare, withdraw, vote require character + Bundestag membership
   const { db, bundestag, authUser, nominationId } = ctx;
-  const character = await db.collection<Character>("characters").findOne({
+  const character = await charactersCollection(db).findOne({
     userId: new ObjectId(authUser.userId),
   });
   if (!character) return { success: false, error: "No character", status: 400 };
 
-  const myOfficial = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+  const myOfficial = await electedOfficialsCollection(db).findOne({
     characterId: character._id,
     officeType: "bundestag",
     countryId: "DE",
@@ -68,9 +78,7 @@ export async function handleBundestagspraesidentAction(ctx: ActionContext): Prom
     };
   }
 
-  const election = await db
-    .collection<BundestagspraesidentElection>("bundestagspraesidentElections")
-    .findOne({ _id: "current" });
+  const election = await bundestagspraesidentElectionsCollection(db).findOne({ _id: "current" });
   const gameTime = await getGameTime();
   const isVoting =
     election?.status === "voting" &&
@@ -96,31 +104,30 @@ export async function handleBundestagspraesidentAction(ctx: ActionContext): Prom
         status: 403,
       };
     }
-    const existing = await db
-      .collection<BundestagspraesidentNomination>("bundestagspraesidentNominations")
-      .findOne({ nomineeId: character._id, status: { $in: ["open", "voting"] } });
+    const existing = await bundestagspraesidentNominationsCollection(db).findOne({
+      nomineeId: character._id,
+      status: { $in: ["open", "voting"] },
+    });
     if (existing) {
       return { success: false, error: "You already have an open nomination.", status: 409 };
     }
     const now = new Date();
-    await db
-      .collection<BundestagspraesidentNomination>("bundestagspraesidentNominations")
-      .insertOne({
-        _id: new ObjectId(),
-        nomineeId: character._id,
-        nomineeName: character.name ?? "",
-        nomineeParty: character.party ?? undefined,
-        nomineeCountryId: "DE",
-        nomineeState: myOfficial.state,
-        nominatedById: character._id,
-        nominatedByName: character.name ?? "",
-        status: "open",
-        votesFor: 0,
-        votesAgainst: 0,
-        votes: {},
-        createdAt: now,
-        updatedAt: now,
-      });
+    await bundestagspraesidentNominationsCollection(db).insertOne({
+      _id: new ObjectId(),
+      nomineeId: character._id,
+      nomineeName: character.name ?? "",
+      nomineeParty: character.party ?? undefined,
+      nomineeCountryId: "DE",
+      nomineeState: myOfficial.state,
+      nominatedById: character._id,
+      nominatedByName: character.name ?? "",
+      status: "open",
+      votesFor: 0,
+      votesAgainst: 0,
+      votes: {},
+      createdAt: now,
+      updatedAt: now,
+    });
     return { success: true, message: "You have declared for Bundestagspräsident." };
   }
 
@@ -128,12 +135,10 @@ export async function handleBundestagspraesidentAction(ctx: ActionContext): Prom
     if (!isVoting) {
       return { success: false, error: "No active election to withdraw from.", status: 409 };
     }
-    const result = await db
-      .collection<BundestagspraesidentNomination>("bundestagspraesidentNominations")
-      .updateOne(
-        { nomineeId: character._id, status: { $in: ["open", "voting"] } },
-        { $set: { status: "cancelled", updatedAt: new Date() } }
-      );
+    const result = await bundestagspraesidentNominationsCollection(db).updateOne(
+      { nomineeId: character._id, status: { $in: ["open", "voting"] } },
+      { $set: { status: "cancelled", updatedAt: new Date() } }
+    );
     if (result.matchedCount === 0) {
       return { success: false, error: "No open nomination to withdraw.", status: 404 };
     }
@@ -157,9 +162,7 @@ export async function handleBundestagspraesidentAction(ctx: ActionContext): Prom
     const oid = parseObjectId(nominationId);
     if (!oid) return { success: false, error: "Invalid nomination id.", status: 400 };
     const charKey = character._id.toString();
-    const nom = await db
-      .collection<BundestagspraesidentNomination>("bundestagspraesidentNominations")
-      .findOne({ _id: oid });
+    const nom = await bundestagspraesidentNominationsCollection(db).findOne({ _id: oid });
     if (!nom || (nom.status !== "open" && nom.status !== "voting")) {
       return { success: false, error: "Nomination not accepting votes.", status: 404 };
     }
@@ -168,26 +171,12 @@ export async function handleBundestagspraesidentAction(ctx: ActionContext): Prom
       return { success: false, error: "You already voted for this nomination.", status: 409 };
     }
     const now = new Date();
-    // Move this voter's vote off any prior nomination (one vote per voter).
-    await db
-      .collection<BundestagspraesidentNomination>("bundestagspraesidentNominations")
-      .updateMany(
-        { [`votes.${charKey}`]: { $exists: true } },
-        {
-          $inc: { votesFor: -1 },
-          $unset: { [`votes.${charKey}`]: "" },
-          $set: { updatedAt: now },
-        }
-      );
-    await db
-      .collection<BundestagspraesidentNomination>("bundestagspraesidentNominations")
-      .updateOne(
-        { _id: oid },
-        {
-          $inc: { votesFor: 1 },
-          $set: { [`votes.${charKey}`]: "for", status: "voting", updatedAt: now },
-        }
-      );
+    await castLeadershipVoteBatch(
+      db,
+      "bundestagspraesidentNominations",
+      [{ voterKey: charKey, nominationId: oid, seatWeight: 1 }],
+      now
+    );
     return { success: true, message: "Vote recorded." };
   }
 
@@ -199,9 +188,7 @@ async function handleStartElection(ctx: ActionContext): Promise<ActionResult> {
   if (!authUser.isAdmin) {
     return { success: false, error: "Admin only.", status: 403 };
   }
-  const existing = await db
-    .collection<BundestagspraesidentElection>("bundestagspraesidentElections")
-    .findOne({ _id: "current" });
+  const existing = await bundestagspraesidentElectionsCollection(db).findOne({ _id: "current" });
   if (existing?.status === "voting") {
     return { success: false, error: "An election is already in progress.", status: 409 };
   }
@@ -209,13 +196,11 @@ async function handleStartElection(ctx: ActionContext): Promise<ActionResult> {
   const endsAt = new Date(now.getTime() + ELECTION_DURATION_MS);
   const endsOnTurn = (await getGameTime()).currentTurn + ELECTION_DURATION_MS / 3_600_000;
   // Clear any stale nominations from a prior cycle.
-  await db
-    .collection<BundestagspraesidentNomination>("bundestagspraesidentNominations")
-    .updateMany(
-      { status: { $in: ["open", "voting"] } },
-      { $set: { status: "failed", updatedAt: now } }
-    );
-  await db.collection<BundestagspraesidentElection>("bundestagspraesidentElections").updateOne(
+  await bundestagspraesidentNominationsCollection(db).updateMany(
+    { status: { $in: ["open", "voting"] } },
+    { $set: { status: "failed", updatedAt: now } }
+  );
+  await bundestagspraesidentElectionsCollection(db).updateOne(
     { _id: "current" },
     {
       $set: {

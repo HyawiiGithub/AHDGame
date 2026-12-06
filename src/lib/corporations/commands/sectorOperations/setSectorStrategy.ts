@@ -1,4 +1,5 @@
-import { corporateDiscretionaryCashGuard } from "@/lib/corporations/rules/discretionaryCash";
+import { retoolQuote } from "@/lib/corporations/rules/retoolQuote";
+import { commitSiteCashMutation } from "@/lib/corporations/siteCashMutation";
 import { requireSpendableCorporateCash } from "@/lib/api/corporations/requireSpendableCash";
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
@@ -10,12 +11,9 @@ import {
   resolveCorporation,
   requireCeoOrDirectingParent,
 } from "@/lib/api/corporations/resolveQuery";
-import type { CorporateSector, GameConfig, GameState } from "@/lib/db/types";
-import type { StateResourceCapacity } from "@/lib/db/types/stateResourceCapacity";
 
 import {
   SECTOR_STRATEGIES,
-  getOperatingSectorType,
   STRATEGY_RETOOL_COST_FRACTION,
   STRATEGY_TRANSITION_TURNS,
   STRATEGY_COOLDOWN_TURNS,
@@ -37,11 +35,7 @@ import {
   resolveSectorHostCurrencyCode,
 } from "@/lib/currency/corporationCapital";
 import { distributeConversionSpread } from "@/lib/currency/marketMaker";
-import {
-  COUNTRY_CURRENCY_MAP,
-  SECTOR_FX_SPREAD,
-  type CurrencyCode,
-} from "@/lib/constants/currencies";
+import { SECTOR_FX_SPREAD, type CurrencyCode } from "@/lib/constants/currencies";
 import { readCorpEconomicAnchor } from "@/lib/currency/corpEconomyFields";
 import { insufficientCapitalMessage } from "@/lib/currency/insufficientCapitalMessage";
 import { isExtractionStrategyZeroYield } from "@/lib/corporations/extractionStrategyAvailability";
@@ -49,14 +43,45 @@ import {
   shortageRetoolDecision,
   SHORTAGE_RETOOL_TRANSITION_HEADSTART,
 } from "@/lib/corporations/shortageRetool";
-import type { CommodityPrice } from "@/lib/db/types";
+
 import type { CommodityType } from "@/lib/constants/commodities";
-import { getStrategyAvailability } from "@/lib/constants/techTree";
+import { getStrategyAvailability, sunsetRetoolCostMultiplier } from "@/lib/constants/techTree";
+import {
+  loadPrerequisiteLaneResearch,
+  loadSectorFrontierResearch,
+} from "@/lib/corporations/techTree/frontierResearch";
+import { loadStrategyDiffusionWorld } from "@/lib/corporations/techTree/diffusion";
 import { retoolRescaleFields } from "@/lib/corporations/retoolRescale";
 import { getMarketSystemModeForDb, marketAtLeast } from "@/lib/market/featureFlag";
 import { STARTING_YEAR, TURNS_PER_YEAR } from "@/lib/constants/turnTime";
 import { rejectDuringTurn } from "@/lib/api/rejectDuringTurn";
+import { emitSectorRetoolTx } from "@/lib/corporations/sectorRetoolTxLog";
 import { freeTransitionConversion } from "@/lib/market/producerMarket/transitionRules";
+import {
+  methodAdoptionSurchargeFraction,
+  methodBuildDelayTurns,
+  methodTransitionStartTurn,
+} from "@/lib/corporations/rules/methodAdoption";
+
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { commodityPricesCollection } from "@/lib/db/repositories/commodityPrices";
+import { stateResourceCapacityCollection } from "@/lib/db/repositories/stateResourceCapacity";
+
+const STRATEGY_LOCK_MESSAGE: Record<
+  "era" | "tech" | "research" | "prerequisite" | "sunset" | "diffusion",
+  string
+> = {
+  era: "This production method is not available in this era yet.",
+  tech: "Unlock this production method in the Tech tree first.",
+  research:
+    "This production method needs more research across its sector before anyone can build it.",
+  prerequisite:
+    "This production method depends on research in other sectors that has not happened yet.",
+  sunset: "This production method has been retired and is closed to new sites.",
+  diffusion: "This production method has not reached this country yet.",
+};
 
 interface RouteParams {
   params: Promise<{ id: string; sectorId: string }>;
@@ -99,7 +124,7 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     const cashBlock = requireSpendableCorporateCash(corporation);
     if (cashBlock) return cashBlock;
 
-    const authorized = await requireCeoOrDirectingParent(db, corporation, auth.user.userId);
+    const authorized = await requireCeoOrDirectingParent(db, corporation, auth.user);
     if (!authorized.ok) return authorized.response;
     const { directingParentId } = authorized;
 
@@ -108,20 +133,17 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
       return errorResponse(400, "Invalid sector ID");
     }
 
-    const sector = await db
-      .collection<CorporateSector>("corporateSectors")
-      .findOne({ _id: new ObjectId(sectorId), corporationId: corporation._id });
+    const sector = await corporateSectorsCollection(db).findOne({
+      _id: new ObjectId(sectorId),
+      corporationId: corporation._id,
+    });
 
     if (!sector) {
       return errorResponse(404, "Sector not found");
     }
 
     // Validate strategy exists for this sector type
-    const sectorType = getOperatingSectorType(
-      sector.sectorType,
-      sector.industryModel,
-      sector.mediaDiscriminator
-    );
+    const sectorType = sector.sectorType;
     const strategies = SECTOR_STRATEGIES[sectorType];
     if (!strategies) {
       return errorResponse(400, "No strategies available for this sector type");
@@ -130,9 +152,10 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     const operatingModel = getMediaOperatingModel(strategyId);
     let operatingModelsEnabled = false;
     if (operatingModel) {
-      const config = await db
-        .collection<GameConfig>("gameConfig")
-        .findOne({ _id: "default" }, { projection: { mediaOperatingModelsEnabled: 1 } });
+      const config = await gameConfigCollection(db).findOne(
+        { _id: "default" },
+        { projection: { mediaOperatingModelsEnabled: 1 } }
+      );
       operatingModelsEnabled = config?.mediaOperatingModelsEnabled === true;
       if (!operatingModelsEnabled) {
         return errorResponse(404, "Media operating models are not available.");
@@ -163,7 +186,7 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     }
 
     // Get current turn
-    const gameState = await db.collection<GameState>("gameState").findOne({ _id: "current" });
+    const gameState = await gameStateCollection(db).findOne({ _id: "current" });
     const currentTurn = gameState?.currentTurn ?? 0;
 
     // Funded market: a turn freezes each plant's physical image and rejects a
@@ -183,33 +206,55 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
 
     // Tech-tree production-method gate: modern methods are locked until the
     // world reaches their era and/or the corp unlocks them in the tech tree.
-    // Inert when the feature is off.
-    const techTreesEnabled = gameState?.sectorTechTreesEnabled === true;
+    const techTreesEnabled = true;
     const currentYear =
       gameState?.currentYear ??
       STARTING_YEAR + Math.floor((Math.max(1, currentTurn) - 1) / TURNS_PER_YEAR);
     if (operatingModel && currentYear < operatingModel.availableFromYear) {
       return errorResponse(400, "This business model is not available in this era yet.");
     }
+    // Breakthrough methods also need the sector's world research total.
+    const [sectorResearch, laneResearch, diffusion] = await Promise.all([
+      techTreesEnabled && targetStrategy.researchThreshold != null
+        ? loadSectorFrontierResearch(db, sectorType)
+        : undefined,
+      loadPrerequisiteLaneResearch(db, [targetStrategy], techTreesEnabled),
+      // Some methods follow country diffusion. Player research unlocks are worldwide.
+      loadStrategyDiffusionWorld(db, {
+        preset: gameState?.preset,
+        techTreesEnabled,
+        countryId: sector.countryId,
+        adopter: corporation.ceoType === "npp" ? "npp" : "player",
+      }),
+    ]);
     const availability = getStrategyAvailability(
       {
         type: corporation.type,
-        industryModel: corporation.industryModel,
         unlockedTechNodeIds: corporation.unlockedTechNodeIds,
         techDecadeLane: corporation.techDecadeLane,
       },
       targetStrategy,
       currentYear,
-      techTreesEnabled
+      techTreesEnabled,
+      { sectorResearch, laneResearch, diffusion }
     );
     if (availability.locked) {
+      const message = STRATEGY_LOCK_MESSAGE[availability.reason ?? "tech"];
       return errorResponse(
         400,
-        availability.reason === "era"
-          ? "This production method is not available in this era yet."
-          : "Unlock this production method in the Tech tree first."
+        availability.reason === "diffusion" && availability.opensYear != null
+          ? `${message} It opens here in ${availability.opensYear}.`
+          : message
       );
     }
+    // Retiring a sunset method for one of its named successors is discounted.
+    const sunsetCostMultiplier = techTreesEnabled
+      ? sunsetRetoolCostMultiplier(
+          strategies.find((s) => s.id === currentStrategyId),
+          strategyId,
+          currentYear
+        )
+      : 1;
 
     // Check cooldown
     if (
@@ -222,9 +267,10 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     }
 
     if (sectorType === "extraction") {
-      const capDoc = await db
-        .collection<StateResourceCapacity>("stateResourceCapacity")
-        .findOne({ stateId: sector.stateId }, { projection: { resources: 1 } });
+      const capDoc = await stateResourceCapacityCollection(db).findOne(
+        { stateId: sector.stateId },
+        { projection: { resources: 1 } }
+      );
       const stateResources = capDoc ? (capDoc.resources ?? null) : undefined;
 
       if (isExtractionStrategyZeroYield(targetStrategy, stateResources)) {
@@ -239,8 +285,7 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     // resource in global shortage (s/d < 0.5) waives the retool fee and halves
     // the transition window. Lagged balances from commodityPrices — same
     // one-turn lag as every market input. Self-deactivates as supply recovers.
-    const priceBalanceDocs = await db
-      .collection<CommodityPrice>("commodityPrices")
+    const priceBalanceDocs = await commodityPricesCollection(db)
       .find({}, { projection: { commodity: 1, globalSupply: 1, globalDemand: 1 } })
       .toArray();
     const globalBalances = new Map<CommodityType, { supply: number; demand: number }>(
@@ -259,24 +304,25 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     const corpFxRate = await getCorpFxRate(db, corporation);
     const liquidCode = resolveCorpLiquidCurrencyCode(corporation);
     const sectorHostRate = await getSectorHostFxRate(db, sector, corporation);
-    const retoolCostAnchor =
-      shortageDiscount.qualifies || freeConversion
-        ? 0
-        : readCorpEconomicAnchor(
-            sector.revenue,
-            resolveSectorHostCurrencyCode(sector, corporation),
-            sectorHostRate
-          ) * STRATEGY_RETOOL_COST_FRACTION;
-    // Foreign-sector FX friction (symmetry with the foreign operating-income
-    // spread): retooling a sector in a different-currency country incurs the
-    // reduced sector spread on top of the base cost, routed to the CB system.
-    const corpCcy = (liquidCode ?? null) as CurrencyCode | null;
-    const sectorCcy = (COUNTRY_CURRENCY_MAP[
-      sector.countryId as keyof typeof COUNTRY_CURRENCY_MAP
-    ] ?? null) as CurrencyCode | null;
+    const sectorRevenueAnchor = readCorpEconomicAnchor(
+      sector.revenue,
+      resolveSectorHostCurrencyCode(sector, corporation),
+      sectorHostRate
+    );
+    const corpCcy = liquidCode ?? null;
+    const sectorCcy = resolveSectorHostCurrencyCode(sector, corporation) ?? null;
     const isForeignSector = !!corpCcy && !!sectorCcy && corpCcy !== sectorCcy;
-    const foreignSpreadAnchor = isForeignSector ? retoolCostAnchor * SECTOR_FX_SPREAD : 0;
-    const totalCostAnchor = retoolCostAnchor + foreignSpreadAnchor;
+    const quote = retoolQuote({
+      revenueAnchor: sectorRevenueAnchor,
+      baseFraction: STRATEGY_RETOOL_COST_FRACTION,
+      multiplier: sunsetCostMultiplier,
+      downsideFraction: methodAdoptionSurchargeFraction(targetStrategy),
+      freeConversion,
+      shortageDiscount: shortageDiscount.qualifies,
+      foreignSpreadRate: isForeignSector ? SECTOR_FX_SPREAD : 0,
+    });
+    const totalCostAnchor = quote.retoolCost;
+    const foreignSpreadAnchor = quote.foreignSpread;
     const corpCapitalAnchor = corpLiquidCapitalToAnchor(
       corporation.liquidCapital,
       corporation,
@@ -290,7 +336,10 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
           anchorToCorpLiquidCapital(totalCostAnchor, corporation, corpFxRate),
           corporation.liquidCapital,
           resolveCorpLiquidCurrencyCode(corporation)
-        ) + " (25% of daily revenue, incl. FX on foreign sector)."
+        ) +
+          (sunsetCostMultiplier < 1
+            ? " (discounted conversion from a retired method, incl. FX on foreign sector)."
+            : " (25% of daily revenue, incl. FX on foreign sector).")
       );
     }
 
@@ -312,8 +361,6 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     const plantsEnabled = marketAtLeast(marketMode, "plants");
     const rescale = retoolRescaleFields({
       sectorType: sector.sectorType,
-      industryModel: sector.industryModel,
-      mediaDiscriminator: sector.mediaDiscriminator,
       fromStrategyId: currentStrategyId,
       toStrategyId: strategyId,
       plantsEnabled,
@@ -323,32 +370,60 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
     });
 
     // Apply changes atomically
-    const debit = await db.collection("corporations").updateOne(
-      {
-        _id: corporation._id,
-        liquidCapital: { $gte: retoolCostInCorpCapital },
-        ...corporateDiscretionaryCashGuard(),
+    const changed = await commitSiteCashMutation(db, {
+      corporation,
+      chargeLocal: retoolCostInCorpCapital,
+      now: new Date(),
+      record: async (tx) => {
+        await emitSectorRetoolTx(
+          tx,
+          {
+            corporationId: corporation._id,
+            corporationName: corporation.name ?? "Corporation",
+            corporationSequentialId: corporation.sequentialId,
+            amountLocal: retoolCostInCorpCapital,
+            currencyCode: (liquidCode ?? "USD") as CurrencyCode,
+            turn: currentTurn,
+            createdAt: new Date(),
+            action: "retool",
+            sectorId: sector._id,
+            sectorType: sector.sectorType,
+            fromStrategyId: currentStrategyId,
+            toStrategyId: strategyId,
+          },
+          { atomic: true }
+        );
       },
-      { $inc: { liquidCapital: -retoolCostInCorpCapital }, $set: { updatedAt: new Date() } }
-    );
-    if (debit.matchedCount !== 1)
-      return errorResponse(
-        409,
-        "Insufficient spendable corporate funds, or outstanding taxes and payables."
-      );
-    await Promise.all([
-      db.collection<CorporateSector>("corporateSectors").updateOne(
-        { _id: sector._id },
-        {
+      site: {
+        filter: {
+          _id: sector._id,
+          corporationId: sector.corporationId,
+          strategyId: Object.hasOwn(sector, "strategyId") ? sector.strategyId : { $exists: false },
+          transitionFromStrategyId: Object.hasOwn(sector, "transitionFromStrategyId")
+            ? sector.transitionFromStrategyId
+            : { $exists: false },
+          capitalStock: Object.hasOwn(sector, "capitalStock")
+            ? sector.capitalStock
+            : { $exists: false },
+          buildQueue: Object.hasOwn(sector, "buildQueue") ? sector.buildQueue : { $exists: false },
+          constructionPropertyTransition: { $exists: false },
+          producerCapacity: Object.hasOwn(sector, "producerCapacity")
+            ? sector.producerCapacity
+            : { $exists: false },
+        },
+        update: {
           $set: {
             strategyId,
             transitionFromStrategyId: currentStrategyId,
             // Shortage destinations get a half-window transition: backdating
             // the start turn makes every consumer of the standard progress
             // formula see the shorter ramp without schema changes.
-            transitionStartTurn: shortageDiscount.qualifies
-              ? currentTurn - SHORTAGE_RETOOL_TRANSITION_HEADSTART
-              : currentTurn,
+            // A method with a build time keeps the old one running until built.
+            transitionStartTurn: methodTransitionStartTurn({
+              currentTurn,
+              strategy: targetStrategy,
+              headstart: shortageDiscount.qualifies ? SHORTAGE_RETOOL_TRANSITION_HEADSTART : 0,
+            }),
             transitionCooldownUntilTurn: currentTurn + STRATEGY_COOLDOWN_TURNS,
             // Persist whether the forward rescale actually ran, so a cancel can
             // decide whether to invert it. The helper records the GATE, not
@@ -368,9 +443,10 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
               : {}),
             updatedAt: new Date(),
           },
-        }
-      ),
-    ]);
+        },
+      },
+    });
+    if (!changed) return errorResponse(409, "The sector or treasury changed. Get a new quote.");
 
     // Route the foreign-sector FX spread (already added to the debit) to the CB
     // system — reserve → the sector-country CB; revenue → the corp's CB.
@@ -387,12 +463,14 @@ export async function setSectorStrategy(request: Request, { params }: RouteParam
       strategyName: targetStrategy.name,
       // retoolCost is returned in ₳ so the client can format via
       // formatAmount(retoolCost, corp.liquidCurrencyCode).
-      retoolCost: Math.round(retoolCostAnchor),
+      retoolCost: quote.retoolCost,
       spreadPaid: Math.round(foreignSpreadAnchor),
       transitionTurns: shortageDiscount.qualifies
         ? STRATEGY_TRANSITION_TURNS - SHORTAGE_RETOOL_TRANSITION_HEADSTART
         : STRATEGY_TRANSITION_TURNS,
       cooldownTurns: STRATEGY_COOLDOWN_TURNS,
+      buildDelayTurns: methodBuildDelayTurns(targetStrategy),
+      adoptionSurcharge: quote.downsideCharge,
       freeConversion,
       // Shortage-destination discount metadata (client toast/messaging).
       shortageDiscount: shortageDiscount.qualifies

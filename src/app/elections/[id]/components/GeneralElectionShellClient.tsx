@@ -9,17 +9,12 @@ import {
 } from "@/components/elections/general/PersuasionDrivers";
 import type { DriverDisplayInputs } from "@/lib/elections/computePersuasionDriverDisplay";
 import type { GeneralElectionViewModel } from "@/lib/elections/generalViewModel";
+import { pillClass } from "@/components/ui/selectedState";
 
 /**
  * Per-state drivers for the presidential general: registration influence and
- * persuasion drivers for one state at a time.
- *
- * This used to render its own full `BattlegroundMap` directly above the page's
- * `PresidentialMapWithStateDetail` — two large US maps of the same race, one
- * after the other, with a code comment conceding "the two coexist". The EV map
- * is the canonical one (it carries the electoral votes that decide the race),
- * so the second map is gone and the state picker below drives these panels
- * instead. Every unique feature of the old shell is kept.
+ * persuasion drivers for one state at a time. Driven by the state picker below
+ * the canonical EV map, which is the only US map of this race on the page.
  */
 export function GeneralElectionShellClient({
   viewModel,
@@ -65,16 +60,12 @@ export function GeneralElectionShellClient({
                 type="button"
                 onClick={() => setSelectedStateId(id)}
                 aria-pressed={id === selectedStateId}
-                className={`rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  id === selectedStateId
-                    ? "border-primary/50 bg-primary/15 text-primary"
-                    : "border-card-border bg-background text-muted hover:text-foreground"
-                }`}
+                className={`px-2.5 py-1 text-body-sm ${pillClass(id === selectedStateId)}`}
               >
                 {nameFor(id)}
               </button>
             ))}
-            <span className="self-center text-[11px] text-muted/60">closest races</span>
+            <span className="self-center text-body-sm text-muted/60">closest races</span>
           </div>
         )}
 
@@ -83,7 +74,7 @@ export function GeneralElectionShellClient({
           <select
             value={selectedStateId ?? ""}
             onChange={(e) => setSelectedStateId(e.target.value || null)}
-            className="w-full rounded-lg border border-card-border bg-background px-3 py-2 text-sm sm:max-w-xs"
+            className="w-full rounded-lg border border-card-border bg-background px-3 py-2 text-body sm:max-w-xs"
           >
             {allStateIds.map((id) => (
               <option key={id} value={id}>
@@ -109,7 +100,7 @@ export function GeneralElectionShellClient({
           />
         </div>
       ) : (
-        <div className="rounded-xl border border-dashed border-card-border bg-card p-4 text-xs text-muted">
+        <div className="rounded-xl border border-dashed border-card-border bg-card p-4 text-body-sm text-muted">
           No state data is available for this election yet.
         </div>
       )}

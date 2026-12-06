@@ -2,20 +2,12 @@
  * National sector-mix aggregation for the Economic Outlook surfaces.
  *
  * Read-path only: aggregates each (state, sectorType) market across a country.
- * Below plants it uses the host-state FX basis and the legacy owned-plus-unowned
- * revenue path. Under plants, market size is built plant capacity plus latent
- * output demand from the commodity ledger; authored unowned-sector rows do not
- * set the industry denominator. No writes.
+ * Market size is built plant capacity plus latent output demand from the
+ * commodity ledger. No stored market rows exist. No writes.
  */
 
 import type { Db } from "mongodb";
-import type {
-  CommodityPrice,
-  CorporateSector,
-  GameState,
-  State,
-  UnownedSector,
-} from "@/lib/db/types";
+import type { CommodityPrice, State } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import {
   OPERATING_SECTOR_TYPES,
@@ -30,19 +22,19 @@ import {
 } from "@/lib/constants/commodities";
 import { getEraUnitScale } from "@/lib/constants/sectorSeedEra";
 import {
-  loadFxRatesByCurrency,
+  loadValuationFxRates,
   resolveSectorHostCurrencyCode,
   fxRateForSectorHostFromMap,
 } from "@/lib/currency/corporationCapital";
 import { readCorpEconomicAnchor } from "@/lib/currency/corpEconomyFields";
-import { effectiveMarketAnchor, gdpDerivedMarketAnchor } from "@/lib/corporations/marketShare";
 import { loadWorldPreset } from "@/lib/currency/gdpAnchorRate";
 import { defaultSupplyRates, unitYieldForSupply } from "@/lib/constants/capacityEconomy";
-import {
-  getEffectiveStrategyRatesForOperatingModel,
-  getOperatingSectorType,
-} from "@/lib/constants/sectorStrategies";
-import { getMarketSystemModeForDb, marketAtLeast } from "@/lib/market/featureFlag";
+import { getEffectiveStrategyRates } from "@/lib/constants/sectorStrategies";
+import { withFundedNationalBalances } from "@/lib/market/producerMarket/loadFundedCountryBooks";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { commodityPricesCollection } from "@/lib/db/repositories/commodityPrices";
 
 export interface CountrySectorMixEntry {
   type: OperatingSectorType;
@@ -59,8 +51,6 @@ export interface CountrySectorMixEntry {
 
 interface PlantsSectorMarketInput {
   type: OperatingSectorType;
-  industryModel?: string | null;
-  mediaDiscriminator?: string | null;
   stateId: string;
   revenueAnchor: number;
   capitalStock?: number;
@@ -130,27 +120,9 @@ function stateCommodityBalance(price: CommodityPrice, stateId: string): Commodit
   return { supply: supply ?? 0, demand: demand ?? 0 };
 }
 
-/**
- * Demand that has no current supply. The persisted truncation leg is allocated
- * by the scope's share of visible global demand because the price document
- * records that hidden demand globally, not by country or state. The top-up
- * stays INSIDE the max(0, demand - supply) floor, matching
- * `commodityDemandGap`: a scope whose capped demand already clears against
- * its supply has no latent market even when the commodity is truncated
- * globally. Adding the share outside the floor would book phantom demand in
- * every surplus scope of a capped commodity.
- */
-function latentDemandUnits(
-  price: CommodityPrice,
-  balance: CommodityBalance,
-  demandShareDenominator: number
-): number {
-  const truncated = finiteNonNegative(price.demandTruncatedUnits) ?? 0;
-  const share =
-    demandShareDenominator > 0
-      ? Math.max(0, Math.min(1, balance.demand / demandShareDenominator))
-      : 0;
-  return Math.max(0, balance.demand + truncated * share - balance.supply);
+/** Demand that has no current supply: real `max(0, demand - supply)`. */
+function latentDemandUnits(balance: CommodityBalance): number {
+  return Math.max(0, balance.demand - balance.supply);
 }
 
 function outputRatesForSector(
@@ -159,14 +131,12 @@ function outputRatesForSector(
 ): Partial<Record<CommodityType, number>> {
   const transitionActive =
     sector.transitionFromStrategyId && sector.transitionStartTurn != null && currentTurn != null;
-  return getEffectiveStrategyRatesForOperatingModel(
+  return getEffectiveStrategyRates(
     sector.type,
     sector.strategyId ?? "standard",
     transitionActive ? sector.transitionFromStrategyId : null,
     transitionActive ? sector.transitionStartTurn : null,
-    currentTurn ?? 0,
-    sector.industryModel,
-    sector.mediaDiscriminator
+    currentTurn ?? 0
   ).supply;
 }
 
@@ -193,7 +163,6 @@ function storedCapacityUnits(sector: PlantsSectorMarketInput): number | null {
 
 interface OutputContribution {
   type: OperatingSectorType;
-  industryModel?: string | null;
   /** Output-unit capacity contribution used to split a commodity market. */
   units: number;
   /** ₳ of sector nameplate per one unit of this commodity output. */
@@ -206,20 +175,18 @@ function addOutputWeight(
   weights: OutputWeights,
   commodity: CommodityType,
   type: OperatingSectorType,
-  industryModel: string | null | undefined,
   units: number,
   anchorPerUnit: number
 ): void {
   if (!(units > 0) || !Number.isFinite(units) || !(anchorPerUnit > 0)) return;
   const byType = weights.get(commodity) ?? new Map<string, OutputContribution>();
-  const key = `${type}::${industryModel ?? ""}`;
+  const key = type;
   const previous = byType.get(key);
   const previousUnits = previous?.units ?? 0;
   const totalUnits = previousUnits + units;
   const totalAnchor = previousUnits * (previous?.anchorPerUnit ?? 0) + units * anchorPerUnit;
   byType.set(key, {
     type,
-    industryModel,
     units: totalUnits,
     anchorPerUnit: totalAnchor / totalUnits,
   });
@@ -272,7 +239,7 @@ function addAllocatedLatent(
   nationalWeights: OutputWeights,
   basePrices: Record<CommodityType, number>,
   eraUnitScale: number,
-  bucketKey: (stateId: string, type: OperatingSectorType, industryModel?: string | null) => string
+  bucketKey: (stateId: string, type: OperatingSectorType) => string
 ): void {
   // Convert commodity demand back through the same strategy mix that prices
   // plant capacity. Using the commodity's sticker price directly would break
@@ -293,7 +260,7 @@ function addAllocatedLatent(
   for (const contribution of weights.values()) {
     if (!(contribution.units > 0) || !(contribution.anchorPerUnit > 0)) continue;
     const anchor = ((latentUnits * contribution.units) / totalWeight) * contribution.anchorPerUnit;
-    const key = bucketKey(stateId, contribution.type, contribution.industryModel);
+    const key = bucketKey(stateId, contribution.type);
     target.set(key, (target.get(key) ?? 0) + anchor);
   }
 }
@@ -305,7 +272,7 @@ function buildPlantsMarketAggregation(args: {
   prices: CommodityPrice[];
   eraUnitScale: number;
   currentTurn?: number;
-  bucketKey: (stateId: string, type: OperatingSectorType, industryModel?: string | null) => string;
+  bucketKey: (stateId: string, type: OperatingSectorType) => string;
 }): PlantsMarketAggregation {
   const { sectors, states, prices, eraUnitScale, currentTurn, bucketKey } = args;
   const eraBasePrices = eraScaledBasePrices(eraUnitScale);
@@ -326,7 +293,7 @@ function buildPlantsMarketAggregation(args: {
           : 0
         : Math.max(0, sector.revenueAnchor);
     if (ownedAnchor > 0) {
-      const key = bucketKey(sector.stateId, sector.type, sector.industryModel);
+      const key = bucketKey(sector.stateId, sector.type);
       ownedByBucket.set(key, (ownedByBucket.get(key) ?? 0) + ownedAnchor);
     }
 
@@ -343,22 +310,8 @@ function buildPlantsMarketAggregation(args: {
       if (!(weight > 0)) continue;
       const output = outputUnits * weight;
       const anchorPerOutputUnit = unitYield > 0 ? 1 / unitYield / weight : 0;
-      addOutputWeight(
-        nationalOutputWeights,
-        commodity,
-        sector.type,
-        sector.industryModel,
-        output,
-        anchorPerOutputUnit
-      );
-      addOutputWeight(
-        stateWeights,
-        commodity,
-        sector.type,
-        sector.industryModel,
-        output,
-        anchorPerOutputUnit
-      );
+      addOutputWeight(nationalOutputWeights, commodity, sector.type, output, anchorPerOutputUnit);
+      addOutputWeight(stateWeights, commodity, sector.type, output, anchorPerOutputUnit);
     }
   }
 
@@ -380,16 +333,14 @@ function buildPlantsMarketAggregation(args: {
     if (!price) continue;
     const nationalBalance = nationalCommodityBalance(price, args.countryId, stateIds);
     if (nationalBalance) {
-      const globalDemand = finiteNonNegative(price.globalDemand) ?? 0;
-      const latent = latentDemandUnits(price, nationalBalance, globalDemand);
+      const latent = latentDemandUnits(nationalBalance);
       if (latent > 0) nationalLatentByCommodity.set(commodity, latent);
     }
     const stateLatent = new Map<string, number>();
     for (const state of states) {
       const balance = stateCommodityBalance(price, state.stateId);
       if (!balance) continue;
-      const globalDemand = finiteNonNegative(price.globalDemand) ?? 0;
-      const latent = latentDemandUnits(price, balance, globalDemand);
+      const latent = latentDemandUnits(balance);
       if (latent > 0) stateLatent.set(state.stateId, latent);
     }
     if (stateLatent.size > 0) stateLatentByCommodity.set(commodity, stateLatent);
@@ -456,27 +407,23 @@ export async function aggregateCountrySectorMix(
   db: Db,
   countryId: CountryId
 ): Promise<CountrySectorMixEntry[]> {
-  const [states, sectors, fxByCurrency, preset, marketMode, worldState, prices] = await Promise.all(
-    [
-      db
-        .collection<State>("states")
-        .find({ countryId })
-        .project<Pick<State, "_id" | "name" | "gdp">>({ name: 1, gdp: 1 })
-        .toArray(),
-      db.collection<CorporateSector>("corporateSectors").find({ countryId }).toArray(),
-      loadFxRatesByCurrency(db),
-      loadWorldPreset(db),
-      getMarketSystemModeForDb(db),
-      db
-        .collection<GameState>("gameState")
-        .findOne({ _id: "current" }, { projection: { currentTurn: 1 } }),
-      db.collection<CommodityPrice>("commodityPrices").find({}).toArray(),
-    ]
-  );
-  const plantsMode = marketAtLeast(marketMode, "plants");
-  const unownedDocs = plantsMode
-    ? []
-    : await db.collection<UnownedSector>("unownedSectors").find({ countryId }).toArray();
+  const [states, sectors, fxByCurrency, preset, worldState, storedPrices] = await Promise.all([
+    statesCollection(db)
+      .find({ countryId })
+      .project<Pick<State, "_id" | "name" | "gdp">>({ name: 1, gdp: 1 })
+      .toArray(),
+    corporateSectorsCollection(db).find({ countryId }).toArray(),
+    loadValuationFxRates(db),
+    loadWorldPreset(db),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { currentTurn: 1, worldEpochId: 1 } }
+    ),
+    commodityPricesCollection(db).find({}).toArray(),
+  ]);
+  // The national gap reads the funded country book of the prices' turn when
+  // there is one: stored nationalDemand misses buyers with no state.
+  const prices = await withFundedNationalBalances(db, storedPrices, worldState?.worldEpochId);
   const eraUnitScale = getEraUnitScale(preset);
   const currentTurn =
     typeof worldState?.currentTurn === "number" && Number.isFinite(worldState.currentTurn)
@@ -493,30 +440,21 @@ export async function aggregateCountrySectorMix(
   // Legacy owned revenue per (state, sectorType) bucket, ₳-normalized; and the
   // running sum/count of current growth per sector type for the national mean.
   // Plants replaces the revenue buckets below with physical capacity.
-  const bucketKey = (stateId: string, type: OperatingSectorType, industryModel?: string | null) =>
-    `${stateId}::${type}::${industryModel ?? ""}`;
+  const bucketKey = (stateId: string, type: OperatingSectorType) => `${stateId}::${type}`;
   const ownedByBucket = new Map<string, number>();
-  const growthSumByType = new Map<OperatingSectorType, number>();
-  const growthCountByType = new Map<OperatingSectorType, number>();
   const plantsMarketInputs: PlantsSectorMarketInput[] = [];
   for (const s of sectors) {
     const anchor = readCorpEconomicAnchor(s.revenue, hostCode, hostRate);
-    const operatingType = getOperatingSectorType(
-      s.sectorType,
-      s.industryModel,
-      s.mediaDiscriminator
-    );
+    const operatingType = s.sectorType;
     // Each operating lane is its own outlook row.
     const type = operatingType;
     ownedByBucket.set(
-      bucketKey(s.stateId, type, s.industryModel),
-      (ownedByBucket.get(bucketKey(s.stateId, type, s.industryModel)) ?? 0) + anchor
+      bucketKey(s.stateId, type),
+      (ownedByBucket.get(bucketKey(s.stateId, type)) ?? 0) + anchor
     );
-    if (plantsMode) {
+    {
       plantsMarketInputs.push({
         type,
-        industryModel: s.industryModel,
-        mediaDiscriminator: s.mediaDiscriminator,
         stateId: s.stateId,
         revenueAnchor: anchor,
         capitalStock: s.capitalStock,
@@ -527,42 +465,24 @@ export async function aggregateCountrySectorMix(
         mothballed: s.mothballed,
       });
     }
-    const growth = s.currentGrowthRate ?? s.targetGrowthRate ?? s.growthRate ?? 0;
-    growthSumByType.set(type, (growthSumByType.get(type) ?? 0) + growth);
-    growthCountByType.set(type, (growthCountByType.get(type) ?? 0) + 1);
   }
-  const unownedByBucket = new Map<string, number>();
-  for (const u of unownedDocs) {
-    const operatingType = getOperatingSectorType(
-      u.sectorType,
-      u.industryModel,
-      u.mediaDiscriminator
-    );
-    const type = operatingType;
-    const key = bucketKey(u.stateId, type, u.industryModel);
-    unownedByBucket.set(key, (unownedByBucket.get(key) ?? 0) + (u.revenue ?? 0));
-  }
-
-  const plantsMarket = plantsMode
-    ? buildPlantsMarketAggregation({
-        countryId,
-        sectors: plantsMarketInputs,
-        states: states.map((state) => ({ stateId: state._id, gdp: state.gdp ?? 0 })),
-        prices,
-        eraUnitScale,
-        currentTurn,
-        bucketKey,
-      })
-    : null;
+  const plantsMarket = buildPlantsMarketAggregation({
+    countryId,
+    sectors: plantsMarketInputs,
+    states: states.map((state) => ({ stateId: state._id, gdp: state.gdp ?? 0 })),
+    prices,
+    eraUnitScale,
+    currentTurn,
+    bucketKey,
+  });
 
   // Index each market bucket once. This also includes physical plant-market
-  // buckets created by latent commodity demand, which may have no owned or
-  // unowned row in that state.
+  // buckets created by latent commodity demand, which may have no owned row in
+  // that state.
   const marketBucketKeys = new Set<string>([
     ...ownedByBucket.keys(),
-    ...unownedByBucket.keys(),
-    ...(plantsMarket?.ownedByBucket.keys() ?? []),
-    ...(plantsMarket?.marketByBucket.keys() ?? []),
+    ...plantsMarket.ownedByBucket.keys(),
+    ...plantsMarket.marketByBucket.keys(),
   ]);
   const bucketKeysByStateAndType = indexBucketKeysByStateAndType(marketBucketKeys);
 
@@ -574,37 +494,25 @@ export async function aggregateCountrySectorMix(
       const keys = bucketKeysByStateAndType.get(`${state._id}::${type}`) ?? [
         bucketKey(state._id, type),
       ];
-      let owned = keys.reduce((sum, key) => sum + (ownedByBucket.get(key) ?? 0), 0);
-      const gdpFallback = gdpDerivedMarketAnchor(state.gdp ?? 0, countryId, preset);
-      let market: number;
-      if (!plantsMode) {
-        const unowned = keys.reduce((sum, key) => sum + (unownedByBucket.get(key) ?? 0), 0);
-        market = effectiveMarketAnchor(owned, unowned, gdpFallback);
-      } else {
-        owned = keys.reduce((sum, key) => sum + (plantsMarket?.ownedByBucket.get(key) ?? 0), 0);
-        market = keys.reduce((sum, key) => sum + (plantsMarket?.marketByBucket.get(key) ?? 0), 0);
-      }
+      const owned = keys.reduce((sum, key) => sum + (plantsMarket.ownedByBucket.get(key) ?? 0), 0);
+      const market = keys.reduce(
+        (sum, key) => sum + (plantsMarket.marketByBucket.get(key) ?? 0),
+        0
+      );
       totalMarket += market;
       totalOwned += owned;
       if (market > 0 && (largest == null || market > largest.market)) {
         largest = { stateId: state._id, stateName: state.name, market };
       }
     }
-    const gCount = growthCountByType.get(type) ?? 0;
     return {
       type,
       label: OPERATING_SECTOR_TYPE_LABELS[type],
       totalMarketAnchor: Math.round(totalMarket),
       ownedPercent: totalMarket > 0 ? Math.round((totalOwned / totalMarket) * 1000) / 10 : 0,
       largestState: largest ? { stateId: largest.stateId, stateName: largest.stateName } : null,
-      // `currentGrowthRate` is intentionally zero in plants: capacity moves
-      // through paid build orders, not the legacy growth slider. A displayed
-      // 0.00% therefore looks like a measured national contraction/expansion
-      // when it is actually "not applicable".
-      avgGrowth:
-        !plantsMode && gCount > 0
-          ? Math.round(((growthSumByType.get(type) ?? 0) / gCount) * 100) / 100
-          : null,
+      // Capacity moves through paid build orders, so there is no growth slider mean.
+      avgGrowth: null,
     };
   });
 }

@@ -16,24 +16,40 @@ interface IndividualVote {
 }
 
 interface VoteListTableProps {
-  billId: string;
-  chamber: "origin" | "other";
+  billId?: string;
+  chamber?: "origin" | "other";
   /** Whether to show the seatsHeld column. True for multi-seat chambers (UK Commons, US House, state legislature). False for US Senate. */
   showSeats: boolean;
+  /** Optional preloaded voters list; when provided, skips fetching from the bills API. */
+  initialVoters?: IndividualVote[];
 }
 
 type VoteFilter = "all" | "for" | "against" | "abstain";
 type TypeFilter = "all" | "players" | "npps";
 
-export function VoteListTable({ billId, chamber, showSeats }: VoteListTableProps) {
-  const [voters, setVoters] = useState<IndividualVote[]>([]);
-  const [loading, setLoading] = useState(true);
+export function VoteListTable({
+  billId,
+  chamber = "origin",
+  showSeats,
+  initialVoters,
+}: VoteListTableProps) {
+  const [voters, setVoters] = useState<IndividualVote[]>(initialVoters ?? []);
+  const [loading, setLoading] = useState(initialVoters === undefined);
   const [partyFilter, setPartyFilter] = useState<string>("all");
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
   const [voteFilter, setVoteFilter] = useState<VoteFilter>("all");
   const [query, setQuery] = useState("");
 
   useEffect(() => {
+    if (initialVoters !== undefined) {
+      setVoters(initialVoters);
+      setLoading(false);
+      return;
+    }
+    if (!billId) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     fetch(`/api/congress/bills/${billId}/votes?chamber=${chamber}`)
       .then((res) => res.json())
@@ -49,7 +65,7 @@ export function VoteListTable({ billId, chamber, showSeats }: VoteListTableProps
     return () => {
       cancelled = true;
     };
-  }, [billId, chamber]);
+  }, [billId, chamber, initialVoters]);
 
   const uniqueParties = useMemo(() => {
     const seen = new Map<string, { partyName: string; partyColor: string }>();
@@ -109,7 +125,7 @@ export function VoteListTable({ billId, chamber, showSeats }: VoteListTableProps
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Search members by name…"
-          className="w-full rounded-lg border border-card-border bg-background px-3 py-1.5 text-xs text-foreground placeholder:text-muted/60 focus:outline-none focus:ring-1 focus:ring-primary"
+          className="w-full rounded-lg border border-card-border bg-background px-3 py-1.5 text-body-sm text-foreground placeholder:text-muted/60 focus:outline-none focus:ring-1 focus:ring-primary"
         />
         {/* Party filter */}
         <div className="flex flex-wrap gap-1.5">
@@ -174,16 +190,18 @@ export function VoteListTable({ billId, chamber, showSeats }: VoteListTableProps
       </div>
 
       {/* Result count */}
-      <span className="text-xs text-muted">
+      <span className="text-body-sm text-muted">
         {filtered.length} voter{filtered.length !== 1 ? "s" : ""}
       </span>
 
       {/* Table */}
       {filtered.length === 0 ? (
-        <p className="text-xs text-muted py-4 text-center">No votes match the current filters.</p>
+        <p className="text-body-sm text-muted py-4 text-center">
+          No votes match the current filters.
+        </p>
       ) : (
         <div className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain">
-          <table className="w-full text-xs">
+          <table className="w-full text-body-sm">
             <thead>
               <tr className="border-b border-card-border text-muted">
                 <th className="text-left py-2 pr-4 font-medium">Name</th>
@@ -328,7 +346,7 @@ function FilterPill({
   activeClassName?: string;
   activeStyle?: React.CSSProperties;
 }) {
-  const base = "px-3 py-1 rounded-full text-xs font-medium transition-colors";
+  const base = "px-3 py-1 rounded-full text-body-sm font-medium transition-colors";
 
   if (active) {
     const colorClass = activeClassName ?? (activeStyle ? "" : "bg-primary/20 text-primary");

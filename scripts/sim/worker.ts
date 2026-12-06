@@ -138,9 +138,6 @@ interface SimJob {
   seed: string;
   dbName: string;
   startPolicy?: "immediate" | "window";
-  marketSystemMode?: string;
-  labourSystemMode?: string;
-  freightSettlementMode?: "shadow" | "active";
   canonicalFreightBillingEnabled?: boolean;
   shortageResponsiveSourcingEnabled?: boolean;
   indexFundBondLiquidityEnabled?: boolean;

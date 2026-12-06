@@ -4,6 +4,8 @@ import { useState } from "react";
 import { useCurrency } from "@/contexts/CurrencyContext";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { formatFundsCompact } from "@/lib/utils/formattersCore";
+import { YAxisGrid } from "./YAxisGrid";
+import { axisTickFormatter } from "./axisTicks";
 
 interface HistoryPoint {
   turn: number;
@@ -13,6 +15,7 @@ interface HistoryPoint {
   shortTermStockValue?: number;
   longTermStockValue?: number;
   bondValue?: number;
+  fundValue?: number;
   cashValue?: number;
   liquidCashValue?: number;
   savingsCashValue?: number;
@@ -23,7 +26,7 @@ interface HistoryPoint {
 
 interface Props {
   history: HistoryPoint[];
-  view?: "total" | "stocks" | "shortStocks" | "longStocks" | "bonds" | "cash" | "savings";
+  view?: "total" | "stocks" | "shortStocks" | "longStocks" | "bonds" | "cash" | "savings" | "funds";
 }
 
 const WIDTH = 600;
@@ -40,6 +43,7 @@ const COLORS = {
   stocks: "var(--color-success, #22c55e)",
   shortStocks: "var(--color-info, #3b82f6)",
   longStocks: "var(--color-success, #22c55e)",
+  funds: "var(--color-primary, #8b5cf6)",
   bonds: "var(--color-warning, #f59e0b)",
   cash: "var(--color-info, #3b82f6)",
   savings: "var(--color-primary, #8b5cf6)",
@@ -51,15 +55,17 @@ export function PortfolioChart({ history, view = "total" }: Props) {
 
   // Bucket history starts when measured. Never fabricate old zero-valued points.
   const measuredHistory = history.filter((point) =>
-    view === "shortStocks"
-      ? point.shortTermStockValue !== undefined
-      : view === "longStocks"
-        ? point.longTermStockValue !== undefined
-        : true
+    view === "funds"
+      ? point.fundValue !== undefined
+      : view === "shortStocks"
+        ? point.shortTermStockValue !== undefined
+        : view === "longStocks"
+          ? point.longTermStockValue !== undefined
+          : true
   );
   if (measuredHistory.length < 2) {
     return (
-      <div className="flex h-24 items-center justify-center text-sm text-muted">
+      <div className="flex h-24 items-center justify-center text-body text-muted">
         Not enough data yet. Check back after the next turn.
       </div>
     );
@@ -68,6 +74,7 @@ export function PortfolioChart({ history, view = "total" }: Props) {
   const getAnchor = (p: HistoryPoint): number => {
     if (view === "shortStocks") return p.shortTermStockValue!;
     if (view === "longStocks") return p.longTermStockValue!;
+    if (view === "funds") return p.fundValue!;
     if (view === "stocks") return p.stockValue ?? 0;
     if (view === "bonds") return p.bondValue ?? 0;
     if (view === "cash") return p.cashValue ?? 0;
@@ -109,6 +116,7 @@ export function PortfolioChart({ history, view = "total" }: Props) {
 
   // Y-axis: 5 labels from min to max
   const yLabels = Array.from({ length: 5 }, (_, i) => minVal + (range * i) / 4);
+  const axisFmt = axisTickFormatter(yLabels, symbol);
 
   // X-axis: up to 5 evenly spaced turn labels
   const xLabelIndices: number[] = [];
@@ -143,33 +151,13 @@ export function PortfolioChart({ history, view = "total" }: Props) {
         onMouseLeave={() => setHovered(null)}
       >
         {/* Y-axis grid + labels */}
-        {yLabels.map((v, i) => {
-          const y = toY(v);
-          return (
-            <g key={i}>
-              <line
-                x1={PAD_LEFT}
-                y1={y}
-                x2={WIDTH - PAD_RIGHT}
-                y2={y}
-                stroke="currentColor"
-                strokeWidth={1}
-                strokeDasharray={i === 0 || i === 4 ? undefined : "4 3"}
-                className="text-card-border/60"
-                opacity={0.4}
-              />
-              <text
-                x={PAD_LEFT - 4}
-                y={y + 4}
-                textAnchor="end"
-                fontSize={9}
-                className="fill-muted/70"
-              >
-                {fmt(v)}
-              </text>
-            </g>
-          );
-        })}
+        <YAxisGrid
+          values={yLabels}
+          toY={toY}
+          left={PAD_LEFT}
+          right={WIDTH - PAD_RIGHT}
+          format={axisFmt}
+        />
 
         {/* Area fill */}
         <defs>
@@ -246,7 +234,7 @@ export function PortfolioChart({ history, view = "total" }: Props) {
 
       {/* Tooltip */}
       {hoveredPoint && (
-        <div className="pointer-events-none absolute top-2 right-3 rounded-md border border-card-border bg-card px-2.5 py-1.5 text-xs shadow-card">
+        <div className="pointer-events-none absolute top-2 right-3 rounded-md border border-card-border bg-card px-2.5 py-1.5 text-body-sm shadow-card">
           <span className="text-muted">Turn {hoveredPoint.turn} · </span>
           <span className="font-semibold tabular-nums" style={{ color }}>
             {fmt(hoveredPoint.displayValue)}

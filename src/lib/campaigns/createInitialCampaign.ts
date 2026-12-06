@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isDuplicateKeyError } from "@/lib/api/errors";
 /**
  * Shared helper: builds the initial Campaign doc for a freshly-entered
  * election candidate. Used from:
@@ -13,6 +15,7 @@
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
 import type { Campaign } from "@/lib/db/types";
+import { campaignsCollection } from "@/lib/db/repositories/campaigns";
 
 export interface CreateInitialCampaignArgs {
   db: Db;
@@ -35,15 +38,15 @@ export async function createInitialCampaign({
   party,
   now = new Date(),
 }: CreateInitialCampaignArgs): Promise<ObjectId> {
-  const existing = await db
-    .collection<Campaign>("campaigns")
-    .findOne({ electionId, candidateId }, { projection: { _id: 1, status: 1 } });
+  const existing = await campaignsCollection(db).findOne(
+    { electionId, candidateId },
+    { projection: { _id: 1, status: 1 } }
+  );
   if (existing) {
-    // A re-entering candidate keeps their retained funds/levels: reactivate a
-    // campaign archived by an earlier withdrawal (ticket #1313 archives on
-    // every withdraw path, so entry must undo it). Active rows stay a no-op.
+    // Re-entering candidate keeps retained funds/levels: reactivate a campaign
+    // archived by an earlier withdrawal. Active rows are a no-op.
     if (existing.status === "archived") {
-      await db.collection<Campaign>("campaigns").updateOne(
+      await campaignsCollection(db).updateOne(
         { _id: existing._id },
         {
           $set: { status: "active", archivedAt: null, party, updatedAt: now },
@@ -63,7 +66,12 @@ export async function createInitialCampaign({
   };
 
   const doc: Campaign = {
-    _id: new ObjectId(),
+    _id: new ObjectId(
+      createHash("sha256")
+        .update(`campaign:${electionId}:${candidateId}`)
+        .digest("hex")
+        .slice(0, 24)
+    ),
     electionId,
     candidateId,
     candidateIsNPP,
@@ -101,7 +109,20 @@ export async function createInitialCampaign({
     updatedAt: now,
   };
 
-  await db.collection<Campaign>("campaigns").insertOne(doc);
+  try {
+    await campaignsCollection(db).updateOne(
+      { _id: doc._id, electionId, candidateId },
+      { $setOnInsert: doc },
+      { upsert: true }
+    );
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+    const winner = await campaignsCollection(db).findOne(
+      { _id: doc._id, electionId, candidateId },
+      { projection: { _id: 1 } }
+    );
+    if (!winner) throw error;
+  }
   return doc._id;
 }
 
@@ -125,9 +146,10 @@ export async function ensureCampaignForCandidate({
   party,
   now = new Date(),
 }: CreateInitialCampaignArgs): Promise<ObjectId> {
-  const existing = await db
-    .collection<Campaign>("campaigns")
-    .findOne({ electionId, candidateId }, { projection: { _id: 1, status: 1 } });
+  const existing = await campaignsCollection(db).findOne(
+    { electionId, candidateId },
+    { projection: { _id: 1, status: 1 } }
+  );
 
   if (!existing) {
     return createInitialCampaign({ db, electionId, candidateId, candidateIsNPP, party, now });
@@ -135,7 +157,7 @@ export async function ensureCampaignForCandidate({
 
   // Missing status is treated as active (legacy rows) — no-op.
   if (existing.status === "archived") {
-    await db.collection<Campaign>("campaigns").updateOne(
+    await campaignsCollection(db).updateOne(
       { _id: existing._id },
       {
         $set: { status: "active", archivedAt: null, updatedAt: now },

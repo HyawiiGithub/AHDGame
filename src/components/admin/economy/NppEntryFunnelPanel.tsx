@@ -10,10 +10,7 @@ function pct(share: number | null): string {
   return share == null ? "n/a" : `${(share * 100).toFixed(1)}%`;
 }
 
-// Read-only operator view over the persisted #991 evidence: the NPP entry
-// funnel (one primary reason per candidate) and the state-sector coverage
-// aggregates already embedded in the vital-signs snapshot. This view changes
-// no entry mechanics and manages no experiment flags.
+// Read-only operator view of the NPP entry funnel (one primary reason per candidate) and state-sector coverage from vital-signs. Changes no entry mechanics and no experiment flags.
 export function NppEntryFunnelPanel() {
   const [funnel, setFunnel] = useState<NppMarketEntryFunnel | null>(null);
   const [funnelMissing, setFunnelMissing] = useState(false);
@@ -74,7 +71,7 @@ export function NppEntryFunnelPanel() {
   return (
     <div className="space-y-6 rounded border p-4">
       <div>
-        <h3 className="text-lg font-semibold">NPP entry funnel</h3>
+        <h3 className="text-body-lg font-semibold">NPP entry funnel</h3>
         {funnelMissing || !funnel ? (
           <p>No funnel snapshot yet. It is written by the NPP turn phase.</p>
         ) : (
@@ -103,7 +100,7 @@ export function NppEntryFunnelPanel() {
         )}
       </div>
       <div>
-        <h3 className="text-lg font-semibold">State-sector coverage</h3>
+        <h3 className="text-body-lg font-semibold">State-sector coverage</h3>
         {coverageMissing || !coverage ? (
           <p>No vital-signs snapshot yet.</p>
         ) : (
@@ -135,7 +132,7 @@ export function NppEntryFunnelPanel() {
           </>
         )}
       </div>
-      <p className="text-sm opacity-70">
+      <p className="text-body opacity-70">
         Read-only evidence. This view recomputes nothing and changes no entry mechanics.
       </p>
     </div>

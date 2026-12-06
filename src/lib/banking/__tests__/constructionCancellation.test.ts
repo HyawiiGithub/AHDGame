@@ -112,6 +112,51 @@ function world(outstanding = 75_000, epoch = 2, defaults = false) {
 }
 
 describe("principal-first financed build cancellation", () => {
+  it("keeps whole-plant credit and parking consistent while refunding secured construction", async () => {
+    const w = world();
+    await w.db.collection("corporateSectors").updateOne(
+      { _id: w.sectorId },
+      {
+        $set: {
+          sectorType: "energy",
+          capitalStock: 250,
+          plantCount: 1,
+          plantUnitRemainder: 50,
+          plantWearUnits: 2,
+          activeCapacityPercent: 50,
+          buildDeliverySettledTurn: 12,
+          operatingCapacityTurn: 13,
+          capacityBookAnchor: 250000,
+        },
+      }
+    );
+    expect(
+      await cancelFinancedConstruction({
+        ...w.input,
+        turn: 13,
+        fullRefund: true,
+        wholePlants: true,
+      })
+    ).toMatchObject({
+      ok: true,
+      refunded: 100000,
+      principalRepaid: 75000,
+      ownerRefund: 25000,
+    });
+    expect(await w.db.collection("corporateSectors").findOne({ _id: w.sectorId })).toMatchObject({
+      capitalStock: 250,
+      plantCount: 1,
+      plantUnitRemainder: 0,
+      plantWearUnits: 2,
+      operatingCapacityUnits: 125,
+      capacityBookAnchor: 200000,
+      buildQueue: [],
+    });
+    await cancelFinancedConstruction({ ...w.input, turn: 14, fullRefund: true, wholePlants: true });
+    expect(await w.db.collection("corporations").findOne({ _id: w.borrowerId })).toMatchObject({
+      liquidCapital: 75000,
+    });
+  });
   it("tops up an interrupted partial cancellation to the full original cost on conversion", async () => {
     const w = world();
     await w.db.collection("corporateSectors").updateOne(
@@ -187,7 +232,7 @@ describe("principal-first financed build cancellation", () => {
       bankCharter: { totalLoans: 0, cashReserves: 1075000 },
     });
   });
-  it("returns only the growth portion of a financed mixed replacement build", async () => {
+  it("cancels a claim that still carries a legacy pool leg without touching any pool", async () => {
     const w = world();
     const poolId = new ObjectId();
     w.memory.seed("unownedSectors", [
@@ -196,8 +241,6 @@ describe("principal-first financed build cancellation", () => {
         stateId: "CA",
         countryId: "US",
         sectorType: "manufacturing",
-        industryModel: null,
-        mediaDiscriminator: null,
         headroomUnits: 150,
         revenue: 150_000,
       },
@@ -211,11 +254,7 @@ describe("principal-first financed build cancellation", () => {
             feeLocal: 0,
             pool: {
               id: poolId.toHexString(),
-              bucket: {
-                stateId: "CA",
-                countryId: "US",
-                sectorType: "manufacturing",
-              },
+              bucket: { stateId: "CA", countryId: "US", sectorType: "manufacturing" },
               eraUnitScale: 1,
               units: 35,
             },
@@ -227,7 +266,7 @@ describe("principal-first financed build cancellation", () => {
 
     expect(await cancelFinancedConstruction(w.input)).toMatchObject({ ok: true });
     expect(await w.db.collection("unownedSectors").findOne({ _id: poolId })).toMatchObject({
-      headroomUnits: 185,
+      headroomUnits: 150,
     });
   });
 

@@ -40,7 +40,7 @@ const ctx = (over: Partial<EngineNodeContext>): EngineNodeContext => ({
 
 const payload = (over: Partial<SectorRevenueTaxPayload> = {}): SectorRevenueTaxPayload => ({
   owned: [{ revenue: 1000, currentGrowthRate: 3 }],
-  unowned: [{ revenue: 500 }],
+  background: [{ revenue: 500 }],
   federalSalesTax: 0,
   stateSalesTax: 6,
   countryId: "US",
@@ -49,7 +49,9 @@ const payload = (over: Partial<SectorRevenueTaxPayload> = {}): SectorRevenueTaxP
 
 describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () => {
   it("hands off a young physical history gradually without a measurement cliff", () => {
+    // Owned companies are the whole economy here, so the owned signal is unweighted.
     const inputs = payload({
+      background: [],
       plantsEnabled: true,
       revenueEmaNow: 1100,
       revenueTrendBaseline: { value: 1000, spanTurns: 48 },
@@ -63,6 +65,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
 
   it("does not turn a price-only revenue decline into an output contraction", () => {
     const inputs = payload({
+      background: [],
       plantsEnabled: true,
       revenueEmaNow: 800,
       revenueTrendBaseline: { value: 1000, spanTurns: 48 },
@@ -74,6 +77,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
 
   it("retains an actual output contraction even when nominal revenue is flat", () => {
     const inputs = payload({
+      background: [],
       plantsEnabled: true,
       revenueEmaNow: 1000,
       revenueTrendBaseline: { value: 1000, spanTurns: 48 },
@@ -82,6 +86,20 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
     });
     expect(sectorGrowthNode.compute!(ctx({ providers: { sectorRevenueTax: inputs } }))).toBeCloseTo(
       -5
+    );
+  });
+
+  it("weights owned-company growth by its share of the regional economy", () => {
+    // Owned 1000 of 1500 revenue (2/3) at -5% output growth; background 0.5%.
+    const inputs = payload({
+      plantsEnabled: true,
+      revenueEmaNow: 1000,
+      revenueTrendBaseline: { value: 1000, spanTurns: 48 },
+      outputEmaNow: 950,
+      outputTrendBaseline: { value: 1000, spanTurns: 48 },
+    });
+    expect(sectorGrowthNode.compute!(ctx({ providers: { sectorRevenueTax: inputs } }))).toBeCloseTo(
+      (2 / 3) * -5 + (1 / 3) * 0.5
     );
   });
 
@@ -102,7 +120,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
         providers: {
           sectorRevenueTax: payload({
             owned: [{ revenue: 1000, currentGrowthRate: 2 }],
-            unowned: [],
+            background: [],
           }),
         },
         policyValue: 15,
@@ -116,7 +134,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
   });
 
   it("heals a resolved crisis shock instead of freezing it at the cap", () => {
-    const owned = { owned: [{ revenue: 1000, currentGrowthRate: 2 }], unowned: [] };
+    const owned = { owned: [{ revenue: 1000, currentGrowthRate: 2 }], background: [] };
     let value = 2 - 4;
     let baseline = 2;
     for (let turn = 0; turn < 24; turn++) {
@@ -144,7 +162,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
         providers: {
           sectorRevenueTax: payload({
             owned: [{ revenue: 1000, currentGrowthRate: 20 }],
-            unowned: [],
+            background: [],
           }),
         },
         policyValue: 20,
@@ -169,7 +187,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
             turnsSincePrev: 1,
             revenueEmaNow: 1100,
             revenueTrendBaseline: { value: 1000, spanTurns: 48 },
-            unowned: [],
+            background: [],
           }),
         },
       }),
@@ -191,7 +209,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
             turnsSincePrev: 1,
             revenueEmaNow: 1100,
             revenueTrendBaseline: null,
-            unowned: [],
+            background: [],
           }),
         },
       }),
@@ -214,7 +232,7 @@ describe("sectorGrowthNode (the cyclical signal — old gdpGrowth logic)", () =>
             countryId: "UK",
             federalSalesTax: 20,
             stateSalesTax: 0,
-            unowned: [],
+            background: [],
           }),
         },
       }),
@@ -340,7 +358,7 @@ describe("unemploymentNode", () => {
   });
 });
 
-describe("unemploymentNode — v2-3a labour wage-index Δ → jobs (gated on labourSystemMode ≥ 'macro')", () => {
+describe("unemploymentNode — v2-3a labour wage-index Δ → jobs", () => {
   it("a zero/absent Δ is byte-identical to the pre-v2-3 Okun target (parity)", () => {
     const absent = unemploymentNode.compute!(
       ctx({
@@ -414,7 +432,7 @@ describe("unemploymentNode — v2-3a labour wage-index Δ → jobs (gated on lab
   });
 });
 
-describe("unemploymentNode — v2-3b automation-index Δ → jobs (gated on labourSystemMode ≥ 'macro')", () => {
+describe("unemploymentNode — v2-3b automation-index Δ → jobs", () => {
   it("a zero/absent automation Δ is byte-identical to the pre-v2-3b baseline (parity)", () => {
     const absent = unemploymentNode.compute!(
       ctx({

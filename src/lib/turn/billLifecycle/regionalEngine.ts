@@ -1,3 +1,4 @@
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
 import type { Filter } from "mongodb";
 import { northernIrelandAssemblySuspended } from "@/lib/countries/uk/northernIreland/service";
 import { getDb } from "@/lib/mongodb";
@@ -13,23 +14,25 @@ import { REGIONAL_LIFECYCLE_CONFIG, type RegionalLifecycleConfig } from "./confi
 import { validateStateBudgetImpact } from "@/lib/budget/validation";
 import { captureBillStatusChanged } from "@/lib/analytics/billStatusAnalytics";
 import type { BillLifecycleRuntimeContext } from "./types";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { stateBillsCollection } from "@/lib/db/repositories/stateBills";
+import {
+  loadStatePartyRefundCaps,
+  refundStatePartyStrength,
+} from "@/lib/legislature/commands/refundStatePartyStrength";
 
 /**
- * Regional (state) bill-lifecycle walker — the engine's `level: "regional"`
- * counterpart to `runBillLifecycle`. It is a sibling walker rather than a
- * branch of the national engine because state bills share the stage
- * VOCABULARY (chamberVote → executiveAssent → override) but none of the
- * national mechanics: they live in `stateBills` (not `bills`), have no
- * chamber fields, scope votes per-state (stateId + per-country sub-national
- * officeType), take a per-state override threshold (2/3 of that state's
- * seats), and resolve a per-state executive (seated governor, auto-enact
- * fallback). See docs/superpowers/plans/2026-07-21-unified-bill-lifecycle-
- * phase7-state.md for the decision record.
+ * Regional (state) bill-lifecycle walker: the `level: "regional"` counterpart
+ * to `runBillLifecycle`. It is a sibling, not a branch, because state bills share
+ * the stage vocabulary (chamberVote, executiveAssent, override) but none of the
+ * national mechanics: they live in `stateBills`, have no chamber fields, scope
+ * votes per state (stateId plus per-country sub-national officeType), use a
+ * per-state override threshold of 2/3 of that state's seats, and resolve a
+ * per-state executive (seated governor, auto-enact fallback).
  *
- * Behavior parity contract: this module is a move + parameterize of the
- * former `src/lib/stateBillLifecycle.ts` — scoping (#0836), snapshot
- * freezing (#0982), the transient-claim revert (#2991), and all notification
- * copy are unchanged. `regionalEngine.test.ts` is the characterization guard.
+ * `regionalEngine.test.ts` is the characterization guard for behavior parity.
  */
 
 type DbConn = Awaited<ReturnType<typeof getDb>>;
@@ -40,6 +43,7 @@ interface RegionalResolutionCache {
   states: Map<string, State | null>;
   executives: Map<string, ElectedOfficial | null>;
   characters: Map<string, NotificationCharacter | null>;
+  refundCaps: Map<string, number>;
 }
 
 async function loadRegionalRoster(
@@ -52,8 +56,7 @@ async function loadRegionalRoster(
   const key = `${countryId}:${stateId}:${officeType}`;
   const cached = cache.rosters.get(key);
   if (cached) return cached;
-  const officials = await db
-    .collection<ElectedOfficial>("electedOfficials")
+  const officials = await electedOfficialsCollection(db)
     .find({ countryId, state: stateId, officeType })
     .project<ScopedVoteOfficial>({
       characterId: 1,
@@ -75,9 +78,10 @@ async function loadRegionalState(
 ): Promise<State | null> {
   const key = `${countryId ?? ""}:${stateId}`;
   if (cache.states.has(key)) return cache.states.get(key) ?? null;
-  const state = await db
-    .collection<State>("states")
-    .findOne({ _id: stateId, ...(countryId ? { countryId } : {}) });
+  const state = await statesCollection(db).findOne({
+    _id: stateId,
+    ...(countryId ? { countryId } : {}),
+  });
   cache.states.set(key, state);
   return state;
 }
@@ -91,11 +95,10 @@ async function loadRegionalExecutive(
 ): Promise<ElectedOfficial | null> {
   const key = `${countryId}:${stateId}:${officeType}`;
   if (cache.executives.has(key)) return cache.executives.get(key) ?? null;
-  const official = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+  const official = await electedOfficialsCollection(db).findOne({
     countryId,
     officeType,
     state: stateId,
-    characterId: { $ne: null },
   });
   cache.executives.set(key, official);
   return official;
@@ -108,9 +111,10 @@ async function loadNotificationCharacter(
 ): Promise<NotificationCharacter | null> {
   const key = characterId.toString();
   if (cache.characters.has(key)) return cache.characters.get(key) ?? null;
-  const character = await db
-    .collection<Character>("characters")
-    .findOne({ _id: characterId }, { projection: { _id: 1, userId: 1 } });
+  const character = await charactersCollection(db).findOne(
+    { _id: characterId },
+    { projection: { _id: 1, userId: 1 } }
+  );
   cache.characters.set(key, character);
   return character;
 }
@@ -192,12 +196,13 @@ async function enforceStateBudgetGate(
 export async function finalizeStateBillEnactment(
   db: DbConn,
   bill: StateBill,
-  currentTurn: number
+  currentTurn: number,
+  refundCaps?: ReadonlyMap<string, number>
 ): Promise<StateBillEnactmentOutcome> {
   const rejection = await enforceStateBudgetGate(db, bill);
   if (rejection) {
     const now = new Date();
-    const failed = await db.collection<StateBill>("stateBills").updateOne(
+    const failed = await stateBillsCollection(db).updateOne(
       { _id: bill._id },
       {
         $set: {
@@ -219,24 +224,27 @@ export async function finalizeStateBillEnactment(
       );
     }
     if (bill.sponsorId) {
-      const sponsor = await db
-        .collection<Character>("characters")
-        .findOne({ _id: bill.sponsorId }, { projection: { _id: 1, userId: 1 } });
+      const sponsor = await charactersCollection(db).findOne(
+        { _id: bill.sponsorId },
+        { projection: { _id: 1, userId: 1 } }
+      );
       if (sponsor) {
-        await createNotifications([
-          {
-            userId: sponsor.userId,
-            type: "bill_failed_chamber",
-            title: "Bill Blocked: Insufficient State Funds",
-            message: `"${bill.title}" passed the legislature but the state cannot fund it, so it did not become law.`,
-            metadata: {
-              billId: bill._id.toString(),
-              stateId: bill.stateId,
-              countryId: bill.countryId,
-              recipientCharacterId: sponsor._id.toString(),
+        await afterCommit(db, () =>
+          createNotifications([
+            {
+              userId: sponsor.userId,
+              type: "bill_failed_chamber",
+              title: "Bill Blocked: Insufficient State Funds",
+              message: `"${bill.title}" passed the legislature but the state cannot fund it, so it did not become law.`,
+              metadata: {
+                billId: bill._id.toString(),
+                stateId: bill.stateId,
+                countryId: bill.countryId,
+                recipientCharacterId: sponsor._id.toString(),
+              },
             },
-          },
-        ]);
+          ])
+        );
       }
     }
     console.log(
@@ -249,6 +257,20 @@ export async function finalizeStateBillEnactment(
     effect: "applyLegislationEffect failed (state bill):",
     enactment: "Bill enactment hook failed (state bill):",
   });
+  if (
+    (bill.provisions?.length ?? 0) > 0 ||
+    (bill.legislationTypeId != null && bill.effectDirection != null)
+  ) {
+    await refundStatePartyStrength(
+      db,
+      bill,
+      currentTurn,
+      new Date(),
+      bill.proposalPartyStrength
+        ? refundCaps?.get(bill.proposalPartyStrength.statePartyOrgId)
+        : undefined
+    );
+  }
   return { enacted: true };
 }
 
@@ -270,61 +292,96 @@ export async function processStateBillTimers(
     : await getGameState();
   const currentTurnGov = gameStateGov?.currentTurn ?? 1;
   let billsProcessed = 0;
-  const notificationInputs: NotificationInput[] = [];
   const resolutionCache: RegionalResolutionCache = {
     rosters: new Map(),
     states: new Map(),
     executives: new Map(),
     characters: new Map(),
+    refundCaps: new Map(),
   };
   const { chamberVote, executiveAssent, override } = config.stages;
   const authorityFilter: Filter<StateBill> = (await northernIrelandAssemblySuspended(db))
     ? { $nor: [{ countryId: "UK", stateId: "NIR" }] }
     : {};
+  const refundBills = await stateBillsCollection(db)
+    .find(
+      {
+        ...authorityFilter,
+        status: { $in: [chamberVote.status, executiveAssent.status, override.status] },
+        "proposalPartyStrength.amount": { $gt: 0 },
+        "proposalPartyStrength.refunded": { $ne: true },
+        $or: [
+          { votingEndsOnTurn: { $lte: currentTurnGov } },
+          { votingEndsOnTurn: { $exists: false }, votingEndsAt: { $lte: now } },
+          { governorActionDeadlineOnTurn: { $lte: currentTurnGov } },
+          {
+            governorActionDeadlineOnTurn: { $exists: false },
+            governorActionDeadline: { $lte: now },
+          },
+          { overrideVotingEndsOnTurn: { $lte: currentTurnGov } },
+          { overrideVotingEndsOnTurn: { $exists: false }, overrideVotingEndsAt: { $lte: now } },
+        ],
+      },
+      { projection: { proposalPartyStrength: 1 } }
+    )
+    .toArray();
+  resolutionCache.refundCaps = await loadStatePartyRefundCaps(
+    db,
+    refundBills.flatMap((bill) => (bill.proposalPartyStrength ? [bill.proposalPartyStrength] : [])),
+    now
+  );
 
   // 1. Close voting on bills where the voting deadline has passed.
   // Use findOneAndUpdate to atomically claim each bill before processing so
   // concurrent turn runners cannot double-process the same bill (TOCTOU fix).
   // Prefer the game-clock turn deadline; fall back to date for legacy bills.
   for (;;) {
-    const claimed = await db.collection<StateBill>(config.collection).findOneAndUpdate(
-      {
-        ...authorityFilter,
-        status: chamberVote.status,
-        $or: [
-          { votingEndsOnTurn: { $lte: currentTurnGov } },
-          { votingEndsOnTurn: { $exists: false }, votingEndsAt: { $lte: now } },
-        ],
-      },
-      { $set: { status: chamberVote.closingStatus, updatedAt: now } },
-      { returnDocument: "before" }
-    );
-    if (!claimed) break;
-    // Restore the original status so resolveStateBillVoting can compute
-    // pass/fail against the "active" precondition correctly.
-    const bill: StateBill = { ...claimed, status: chamberVote.status };
-    try {
-      await resolveStateBillVoting(
-        db,
-        config,
-        bill,
-        now,
-        notificationInputs,
-        gameStateGov,
-        resolutionCache
+    const processed = await withSessionDb(db, async (db) => {
+      const notificationInputs: NotificationInput[] = [];
+
+      const claimed = await db.collection<StateBill>(config.collection).findOneAndUpdate(
+        {
+          ...authorityFilter,
+          status: chamberVote.status,
+          $or: [
+            { votingEndsOnTurn: { $lte: currentTurnGov } },
+            { votingEndsOnTurn: { $exists: false }, votingEndsAt: { $lte: now } },
+          ],
+        },
+        { $set: { status: chamberVote.closingStatus, updatedAt: now } },
+        { returnDocument: "before" }
       );
-    } catch (err) {
-      // Resolver threw mid-way — revert the transient claim so the bill is
-      // re-picked next turn instead of stranding in vote_closing forever. The
-      // status guard avoids clobbering a status the resolver already advanced. (#2991)
-      await db
-        .collection<StateBill>(config.collection)
-        .updateOne(
-          { _id: claimed._id, status: chamberVote.closingStatus },
-          { $set: { status: chamberVote.status, updatedAt: now } }
+      if (!claimed) return false;
+      // Restore the original status so resolveStateBillVoting can compute
+      // pass/fail against the "active" precondition correctly.
+      const bill: StateBill = { ...claimed, status: chamberVote.status };
+      try {
+        await resolveStateBillVoting(
+          db,
+          config,
+          bill,
+          now,
+          notificationInputs,
+          gameStateGov,
+          resolutionCache
         );
-      throw err;
-    }
+      } catch (err) {
+        // Resolver threw mid-way: revert the transient claim so the bill is
+        // re-picked next turn instead of stranding in vote_closing forever. The
+        // status guard avoids clobbering a status the resolver already advanced.
+        await db
+          .collection<StateBill>(config.collection)
+          .updateOne(
+            { _id: claimed._id, status: chamberVote.closingStatus },
+            { $set: { status: chamberVote.status, updatedAt: now } }
+          );
+        throw err;
+      }
+
+      await afterCommit(db, () => createNotifications(notificationInputs));
+      return true;
+    });
+    if (!processed) break;
     billsProcessed++;
   }
 
@@ -332,93 +389,109 @@ export async function processStateBillTimers(
   // Atomically transition status to "enacted" so no second caller can claim
   // the same bill in a concurrent turn run.
   for (;;) {
-    const claimed = await db.collection<StateBill>(config.collection).findOneAndUpdate(
-      {
-        ...authorityFilter,
-        status: executiveAssent.status,
-        $or: [
-          { governorActionDeadlineOnTurn: { $lte: currentTurnGov } },
-          {
-            governorActionDeadlineOnTurn: { $exists: false },
-            governorActionDeadline: { $lte: now },
-          },
-        ],
-      },
-      {
-        $set: {
-          status: executiveAssent.onTimeoutStatus,
-          governorAction: "signed",
-          enactedAt: now,
-          updatedAt: now,
+    const processed = await withSessionDb(db, async (db) => {
+      const notificationInputs: NotificationInput[] = [];
+
+      const claimed = await db.collection<StateBill>(config.collection).findOneAndUpdate(
+        {
+          ...authorityFilter,
+          status: executiveAssent.status,
+          $or: [
+            { governorActionDeadlineOnTurn: { $lte: currentTurnGov } },
+            {
+              governorActionDeadlineOnTurn: { $exists: false },
+              governorActionDeadline: { $lte: now },
+            },
+          ],
         },
-      },
-      { returnDocument: "before" }
-    );
-    if (!claimed) break;
-    await recordStateBillStatusChange(
-      db,
-      claimed,
-      claimed.status,
-      executiveAssent.onTimeoutStatus,
-      currentTurnGov,
-      claimed.votesFor - claimed.votesAgainst
-    );
-    const autoSignOutcome = await finalizeStateBillEnactment(
-      db,
-      { ...claimed, status: executiveAssent.onTimeoutStatus },
-      currentTurnGov
-    );
-    if (autoSignOutcome.enacted) {
-      console.log(`[StateBill] Auto-signed bill ${claimed._id} (governor deadline passed)`);
-    }
+        {
+          $set: {
+            status: executiveAssent.onTimeoutStatus,
+            governorAction: "signed",
+            enactedAt: now,
+            updatedAt: now,
+          },
+        },
+        { returnDocument: "before" }
+      );
+      if (!claimed) return false;
+      await recordStateBillStatusChange(
+        db,
+        claimed,
+        claimed.status,
+        executiveAssent.onTimeoutStatus,
+        currentTurnGov,
+        claimed.votesFor - claimed.votesAgainst
+      );
+      const autoSignOutcome = await finalizeStateBillEnactment(
+        db,
+        { ...claimed, status: executiveAssent.onTimeoutStatus },
+        currentTurnGov,
+        resolutionCache.refundCaps
+      );
+      if (autoSignOutcome.enacted) {
+        console.log(`[StateBill] Auto-signed bill ${claimed._id} (governor deadline passed)`);
+      }
+
+      await afterCommit(db, () => createNotifications(notificationInputs));
+      return true;
+    });
+    if (!processed) break;
     billsProcessed++;
   }
 
   // 3. Close override voting.
   // Atomically claim each bill to prevent double-processing.
   for (;;) {
-    const claimed = await db.collection<StateBill>(config.collection).findOneAndUpdate(
-      {
-        ...authorityFilter,
-        status: override.status,
-        $or: [
-          { overrideVotingEndsOnTurn: { $lte: currentTurnGov } },
-          {
-            overrideVotingEndsOnTurn: { $exists: false },
-            overrideVotingEndsAt: { $lte: now },
-          },
-        ],
-      },
-      { $set: { status: override.closingStatus, updatedAt: now } },
-      { returnDocument: "before" }
-    );
-    if (!claimed) break;
-    const bill: StateBill = { ...claimed, status: override.status };
-    try {
-      await resolveOverrideVoting(
-        db,
-        config,
-        bill,
-        now,
-        notificationInputs,
-        gameStateGov,
-        resolutionCache
+    const processed = await withSessionDb(db, async (db) => {
+      const notificationInputs: NotificationInput[] = [];
+
+      const claimed = await db.collection<StateBill>(config.collection).findOneAndUpdate(
+        {
+          ...authorityFilter,
+          status: override.status,
+          $or: [
+            { overrideVotingEndsOnTurn: { $lte: currentTurnGov } },
+            {
+              overrideVotingEndsOnTurn: { $exists: false },
+              overrideVotingEndsAt: { $lte: now },
+            },
+          ],
+        },
+        { $set: { status: override.closingStatus, updatedAt: now } },
+        { returnDocument: "before" }
       );
-    } catch (err) {
-      // Revert the transient override claim on failure so it re-resolves next
-      // turn instead of stranding in override_closing. (#2991)
-      await db
-        .collection<StateBill>(config.collection)
-        .updateOne(
-          { _id: claimed._id, status: override.closingStatus },
-          { $set: { status: override.status, updatedAt: now } }
+      if (!claimed) return false;
+      const bill: StateBill = { ...claimed, status: override.status };
+      try {
+        await resolveOverrideVoting(
+          db,
+          config,
+          bill,
+          now,
+          notificationInputs,
+          gameStateGov,
+          resolutionCache
         );
-      throw err;
-    }
+      } catch (err) {
+        // Revert the transient override claim on failure so it re-resolves next
+        // turn instead of stranding in override_closing. (#2991)
+        await db
+          .collection<StateBill>(config.collection)
+          .updateOne(
+            { _id: claimed._id, status: override.closingStatus },
+            { $set: { status: override.status, updatedAt: now } }
+          );
+        throw err;
+      }
+
+      await afterCommit(db, () => createNotifications(notificationInputs));
+      return true;
+    });
+    if (!processed) break;
     billsProcessed++;
   }
 
-  await createNotifications(notificationInputs);
   return { billsProcessed };
 }
 
@@ -442,12 +515,11 @@ async function resolveStateBillVoting(
   const officeType = config.officeTypeFor(countryId);
   const officials = await loadRegionalRoster(db, cache, countryId, bill.stateId, officeType);
 
-  // Scope votes to the chamber's CURRENT seat holders before deciding pass/fail
-  // (bug #0836) and freeze the result the decision used so a later sub-national
-  // election cannot recompute this concluded bill's tally against a new chamber
-  // (#0982). Same shared vote-core the national engine resolves through; the
-  // stateId pins the roster lookup to this bill's chamber, and the stored
-  // aggregate + raw map are frozen when no current-holder votes survive.
+  // Scope votes to the chamber's current seat holders before deciding pass/fail,
+  // and freeze the result used so a later sub-national election cannot
+  // recompute a concluded bill's tally against a new chamber. stateId pins the
+  // roster lookup to this bill's chamber; the aggregate and raw map are frozen
+  // when no current-holder votes survive.
   const { totals, snapshot: voteSnapshot } = await resolvePhaseVotes(
     db,
     bill,
@@ -496,7 +568,7 @@ async function resolveStateBillVoting(
       executiveOfficeKey
     );
 
-    if (governor && governor.characterId) {
+    if (governor) {
       const advanced = await db.collection<StateBill>(config.collection).updateOne(
         { _id: bill._id },
         {
@@ -521,7 +593,9 @@ async function resolveStateBillVoting(
         );
       }
 
-      const govChar = await loadNotificationCharacter(db, cache, governor.characterId);
+      const govChar = governor.characterId
+        ? await loadNotificationCharacter(db, cache, governor.characterId)
+        : null;
       if (govChar) {
         notificationInputs.push({
           userId: govChar.userId,
@@ -567,7 +641,8 @@ async function resolveStateBillVoting(
       const autoEnactOutcome = await finalizeStateBillEnactment(
         db,
         { ...bill, status: chamberVote.onPassNoExecutiveStatus, voteSnapshot },
-        currentTurn
+        currentTurn,
+        cache.refundCaps
       );
       budgetGateRejected = !autoEnactOutcome.enacted;
     }
@@ -712,7 +787,8 @@ async function resolveOverrideVoting(
         // veto, not the stale original chamber vote on the pre-claim bill.
         voteSnapshot: overrideVoteSnapshot,
       },
-      currentTurnOverride
+      currentTurnOverride,
+      cache.refundCaps
     );
     // Notify sponsor of override success (skipped when the budget gate blocked
     // enactment — the gate already notified the sponsor of the rejection).

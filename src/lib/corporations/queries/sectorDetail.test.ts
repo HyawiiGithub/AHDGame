@@ -11,6 +11,9 @@ let db: MockDb;
 beforeEach(async () => {
   vi.clearAllMocks();
   db = createMockDb();
+  db.collection("exchangeRates").find.mockReturnValue({
+    toArray: async () => [{ currencyCode: "USD", rate: 1 }],
+  });
   db.collection("corporations");
   db.collection("corporateSectors");
 
@@ -27,7 +30,6 @@ describe("getCorporationSectorDetail", () => {
       sequentialId: 6,
       name: "Vehicle Corp",
       type: "manufacturing",
-      industryModel: "vehicles",
       countryId: "US",
       liquidCurrencyCode: "USD",
     });
@@ -37,7 +39,6 @@ describe("getCorporationSectorDetail", () => {
       stateId: "MI",
       countryId: "US",
       sectorType: "manufacturing",
-      industryModel: "vehicles",
       strategyId: "standard",
       revenue: 1_000_000,
     });
@@ -51,7 +52,6 @@ describe("getCorporationSectorDetail", () => {
     expect(response.status).toBe(200);
     expect(data.sector).toMatchObject({
       sectorType: "manufacturing",
-      industryModel: "vehicles",
     });
     expect(db.collectionMocks.sourcingNetworkLoad).toBeUndefined();
   });
@@ -119,6 +119,51 @@ describe("getCorporationSectorDetail", () => {
     expect(db.collectionMocks.sourcingNetworkLoad.find).toHaveBeenCalledWith({});
   });
 
+  it("lists advertising as an input once the world buys it on the funded turn", async () => {
+    const corporationId = new ObjectId();
+    const sectorId = new ObjectId();
+    const ownerUserId = new ObjectId();
+    const { getAuthUser } = await import("@/lib/auth");
+    vi.mocked(getAuthUser).mockResolvedValueOnce({ userId: ownerUserId.toHexString() } as Awaited<
+      ReturnType<typeof getAuthUser>
+    >);
+    db.collectionMocks.corporations.findOne.mockResolvedValue({
+      _id: corporationId,
+      userId: ownerUserId,
+      sequentialId: 6,
+      name: "Steel Corp",
+      type: "manufacturing",
+      countryId: "US",
+      liquidCurrencyCode: "USD",
+    });
+    db.collectionMocks.corporateSectors.findOne.mockResolvedValue({
+      _id: sectorId,
+      corporationId,
+      stateId: "CA",
+      countryId: "US",
+      sectorType: "manufacturing",
+      strategyId: "additive_manufacturing",
+      revenue: 1_000_000,
+    });
+    db.collection("gameState").findOne.mockResolvedValue({
+      _id: "current",
+      worldEpochId: "epoch-1",
+      producerOpening: { worldEpoch: "epoch-1", turn: 10, digest: "d" },
+    });
+
+    const response = await getCorporationSectorDetail(
+      new Request(`http://localhost/api/corporations/6/sectors/${sectorId.toHexString()}`),
+      { params: Promise.resolve({ id: "6", sectorId: sectorId.toHexString() }) }
+    );
+    const data = await response.json();
+
+    expect(response.status).toBe(200);
+    const commodities = (data.commodities?.demands ?? []).map(
+      (d: { commodity: string }) => d.commodity
+    );
+    expect(commodities).toContain("advertising");
+  });
+
   it("redacts financial details for private corps from public viewers but keeps attack info accessible", async () => {
     const corporationId = new ObjectId();
     const ownerUserId = new ObjectId();
@@ -161,6 +206,8 @@ describe("getCorporationSectorDetail", () => {
     expect(data.sector.sectorType).toBe("technology");
     expect(data.sector.stateId).toBe("CA");
     expect(data.isCeo).toBe(false);
+    // A non-extraction company viewing a non-extraction sector is not offered Prospect.
+    expect(data.corporation.canProspect).toBe(false);
     // The withheld figures are labelled so the client shows "why" rather than a
     // bare ", " that reads as $0. Anonymous viewer of a private corp → signed-out.
     expect(data.financialVisibility).toEqual({ hidden: true, reason: "signed-out" });
@@ -358,9 +405,11 @@ describe("getCorporationSectorDetail", () => {
       expect(response.status).toBe(200);
       expect(data.sector.revenue, `isPrivate=${isPrivate}`).not.toBeNull();
       expect(data.financials, `isPrivate=${isPrivate}`).not.toBeNull();
+      // Figures an outsider would not get are labelled as an admin view.
       expect(data.financialVisibility, `isPrivate=${isPrivate}`).toEqual({
         hidden: false,
         reason: "visible",
+        adminView: true,
       });
     }
   });
@@ -504,5 +553,205 @@ describe("getCorporationSectorDetail", () => {
     expect(data.sector.unionId).toBe(unionId.toHexString());
     expect(data.sector.unionName).toBe("United Steelworkers");
     expect(data.sector.unionWageDemand).toBeNull();
+  });
+  it.each([
+    ["a sibling character on the CEO's account", false],
+    ["the CEO character", true],
+  ])("sector financials for %s of a public corp", async (_label, asCeo) => {
+    const { getAuthUser } = await import("@/lib/auth");
+    const corporationId = new ObjectId();
+    const ownerUserId = new ObjectId();
+    const ceoCharacterId = new ObjectId();
+    const siblingCharacterId = new ObjectId();
+    const sectorId = new ObjectId();
+    vi.mocked(getAuthUser).mockResolvedValueOnce({
+      userId: ownerUserId.toHexString(),
+      activeCharacterId: (asCeo ? ceoCharacterId : siblingCharacterId).toHexString(),
+      isAdmin: false,
+      isModerator: false,
+    } as Awaited<ReturnType<typeof getAuthUser>>);
+    db.collectionMocks.corporations.findOne.mockResolvedValue({
+      _id: corporationId,
+      sequentialId: 10,
+      name: "Public Corp",
+      userId: ownerUserId,
+      ceoId: ceoCharacterId,
+      isPrivate: false,
+      countryId: "US",
+      liquidCurrencyCode: "USD",
+    });
+    db.collectionMocks.corporateSectors.findOne.mockResolvedValue({
+      _id: sectorId,
+      corporationId,
+      stateId: "CA",
+      countryId: "US",
+      sectorType: "technology",
+      revenue: 1_000_000,
+    });
+    const response = await getCorporationSectorDetail(
+      new Request(`http://localhost/api/corporations/10/sectors/${sectorId.toHexString()}`),
+      { params: Promise.resolve({ id: "10", sectorId: sectorId.toHexString() }) }
+    );
+    const data = await response.json();
+    expect(response.status).toBe(200);
+    expect(data.isCeo).toBe(asCeo);
+    if (asCeo) {
+      expect(data.sector.revenue).not.toBeNull();
+      expect(data.financials).not.toBeNull();
+    } else {
+      expect(data.sector.revenue).toBeNull();
+      expect(data.financials).toBeNull();
+      expect(data.margins).toBeNull();
+      expect(data.financialVisibility.hidden).toBe(true);
+    }
+  });
+  it.each([0, 100, 200])(
+    "uses the saved internal price in the header and plants statement, income %s",
+    async (income) => {
+      const corporationId = new ObjectId();
+      const sectorId = new ObjectId();
+      const owner = new ObjectId();
+      const { getAuthUser } = await import("@/lib/auth");
+      vi.mocked(getAuthUser).mockResolvedValueOnce({ userId: owner.toString() } as Awaited<
+        ReturnType<typeof getAuthUser>
+      >);
+      db.collectionMocks.corporations.findOne.mockResolvedValue({
+        _id: corporationId,
+        userId: owner,
+        sequentialId: 6,
+        name: "Supplier",
+        type: "manufacturing",
+        countryId: "US",
+        liquidCurrencyCode: "USD",
+      });
+      db.collectionMocks.corporateSectors.findOne.mockResolvedValue({
+        _id: sectorId,
+        corporationId,
+        stateId: "CA",
+        countryId: "US",
+        sectorType: "manufacturing",
+        strategyId: "standard",
+        revenue: 1000,
+        realizedRevenue: 0,
+        capitalStock: 10,
+        producedUnits: 240,
+        soldUnits: 0,
+        currentGrowthCost: 0,
+        plantsPnl: {
+          source: "funded",
+          turn: 12,
+          revenue: 0,
+          totalCost: 2400,
+          profit: -2400,
+          internalSupplyIncome: income * 24,
+        },
+        producerSettlement: {
+          turn: 12,
+          producedUnits: 10,
+          soldUnits: 0,
+          inputsConsumed: 60,
+          labourPaid: 20,
+          otherOperatingPaid: 20,
+          products: [
+            {
+              commodity: "steel",
+              producedUnits: 10,
+              internalDeliveredUnits: 10,
+              askingUnitPrice: 20,
+            },
+          ],
+        },
+      });
+      db.collection("gameConfig").findOne.mockResolvedValue({ marketSystemMode: "plants" });
+      const response = await getCorporationSectorDetail(
+        new Request(`http://localhost/api/corporations/6/sectors/${sectorId}`),
+        { params: Promise.resolve({ id: "6", sectorId: sectorId.toString() }) }
+      );
+      const data = await response.json();
+      expect(response.status).toBe(200);
+      const header = data.financials.siteStatement;
+      const panel = data.plants.pnl.statement;
+      expect(header).toEqual(panel);
+      expect(header).toMatchObject({
+        turn: 12,
+        revenue: income * 24,
+        totalCost: 2400,
+        profit: (income - 100) * 24,
+      });
+      expect(data.plants.pnl.revenueAnchor).toBe(header.revenue);
+      expect(data.plants.pnl.profitAnchor).toBe(header.profit);
+      expect(data.plants.truth.fillAdjustedMarginPct).toBe(header.netMarginPct);
+      const pnl = data.plants.pnl;
+      expect(
+        pnl.revenueAnchor -
+          pnl.inputsAnchor -
+          pnl.labourAnchor -
+          pnl.upkeepAnchor -
+          pnl.complianceAnchor -
+          pnl.otherOperatingAnchor -
+          pnl.growthAndBuildAnchor
+      ).toBeCloseTo(pnl.profitAnchor);
+    }
+  );
+});
+
+describe("getCorporationSectorDetail with a euro-country sibling", () => {
+  it("loads when the owner also runs a sector stored in an era-blind host currency", async () => {
+    // A US corp's French sector is stored in the host's era-blind currency,
+    // which has no live quote. Every page of that corp apportions costs across
+    // all its sectors, so each one has to read that sibling at the era rate.
+    const corporationId = new ObjectId();
+    const sectorId = new ObjectId();
+    db.collection("gameState").findOne.mockResolvedValue({
+      _id: "current",
+      currentYear: 2027,
+      preset: "2027-default",
+    });
+    db.collection("exchangeRates").find.mockReturnValue({
+      toArray: async () => [
+        { currencyCode: "USD", rate: 1 },
+        { currencyCode: "EUR", rate: 0.9 },
+      ],
+    });
+    db.collectionMocks.corporations.findOne.mockResolvedValue({
+      _id: corporationId,
+      sequentialId: 7,
+      name: "Overseas Corp",
+      type: "manufacturing",
+      countryId: "US",
+      liquidCurrencyCode: "USD",
+    });
+    const homeSector = {
+      _id: sectorId,
+      corporationId,
+      stateId: "MI",
+      countryId: "US",
+      sectorType: "manufacturing",
+      strategyId: "standard",
+      revenue: 1_000_000,
+    };
+    const frenchSector = {
+      _id: new ObjectId(),
+      corporationId,
+      stateId: "FR-IDF",
+      countryId: "FR",
+      sectorType: "manufacturing",
+      strategyId: "standard",
+      revenue: 2_000_000,
+    };
+    db.collectionMocks.corporateSectors.findOne.mockResolvedValue(homeSector);
+    db.collectionMocks.corporateSectors.find.mockReturnValue({
+      project: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      toArray: vi.fn().mockResolvedValue([homeSector, frenchSector]),
+    });
+
+    const response = await getCorporationSectorDetail(
+      new Request(`http://localhost/api/corporations/7/sectors/${sectorId.toHexString()}`),
+      { params: Promise.resolve({ id: "7", sectorId: sectorId.toHexString() }) }
+    );
+
+    expect(response.status).toBe(200);
   });
 });

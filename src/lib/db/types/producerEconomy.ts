@@ -10,7 +10,17 @@ export interface ProducerEconomyAccount {
   /** Stable identity within a world, including the world's epoch. */
   _id: string;
   worldEpoch: string;
-  kind: "households" | "publicBuyer" | "investmentBuyer" | "operatingPayee";
+  kind:
+    | "households"
+    | "publicBuyer"
+    | "investmentBuyer"
+    | "operatingPayee"
+    /** A background country's macro economy trading in the funded market. */
+    | "backgroundEconomy"
+    /** The rest of a plant country's economy buying spare output (wideEconomyStage). */
+    | "wideEconomy"
+    /** Import tariffs collected for one country this turn, swept to its treasury (producerTariffStage). */
+    | "tariffCollector";
   countryId: string;
   stateId?: string;
   currency: string;
@@ -23,6 +33,8 @@ export interface ProducerEconomyAccount {
 
 /** The sector's authoritative, per-turn, anchor-valued operating receipt. */
 export interface ProducerSectorSettlement extends ProducerOperatingResult {
+  /** Host publication counts the zero-sales streak once per operating receipt. */
+  zeroSalesCounted?: boolean;
   worldEpoch: string;
   turn: number;
 }

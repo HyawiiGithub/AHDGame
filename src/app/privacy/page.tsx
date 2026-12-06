@@ -16,14 +16,14 @@ export default function PrivacyPolicyPage() {
     <div className="min-h-screen bg-background pb-16">
       <div className="mx-auto max-w-4xl px-4 sm:px-6 py-10">
         <div className="mb-8">
-          <h1 className="text-3xl font-bold tracking-tight">Privacy policy</h1>
-          <p className="mt-2 text-sm text-muted">Effective date: {EFFECTIVE_DATE}</p>
+          <h1 className="text-display font-bold tracking-tight">Privacy policy</h1>
+          <p className="mt-2 text-body text-muted">Effective date: {EFFECTIVE_DATE}</p>
         </div>
 
         <div className="rounded-xl border border-card-border bg-card p-6 sm:p-8 space-y-8">
           <section>
-            <h2 className="text-lg font-bold mb-3">1. Introduction</h2>
-            <p className="text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">1. Introduction</h2>
+            <p className="text-body text-muted leading-relaxed">
               This Privacy Policy describes how A House Divided (&ldquo;we&rdquo;, &ldquo;us&rdquo;,
               or &ldquo;our&rdquo;) collects, uses, and handles your information when you use our
               website and game at{" "}
@@ -36,8 +36,8 @@ export default function PrivacyPolicyPage() {
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">2. Information We Collect</h2>
-            <div className="space-y-4 text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">2. Information We Collect</h2>
+            <div className="space-y-4 text-body text-muted leading-relaxed">
               <div>
                 <p className="font-semibold text-foreground mb-1">Account data</p>
                 <p>
@@ -72,6 +72,16 @@ export default function PrivacyPolicyPage() {
                 </p>
               </div>
               <div>
+                <p className="font-semibold text-foreground mb-1">IP address and VPN check</p>
+                <p>
+                  We store the IP addresses you sign in and play from, and use them to detect
+                  multi-account abuse. We also check whether a connection comes from a VPN by
+                  comparing your IP address against public lists kept on our own servers. Your IP
+                  address is not sent to any outside service for this check. Players on a VPN can
+                  view their account but cannot take game actions unless staff have allowed it.
+                </p>
+              </div>
+              <div>
                 <p className="font-semibold text-foreground mb-1">Usage and performance data</p>
                 <p>
                   We record first-party page views on our own servers (path, timestamp, and an
@@ -87,6 +97,13 @@ export default function PrivacyPolicyPage() {
                   selected milestones such as account and character creation. We use an account ID
                   without your name or email to understand onboarding and feature use. PostHog is
                   disabled in singleplayer.
+                </p>
+                <p className="mt-2">
+                  If you have not accepted optional analytics, PostHog counts anonymous page views
+                  only: the page address, the site that referred you, any campaign tags in the link,
+                  and coarse browser details such as browser and screen size. This sets no cookies,
+                  uses no browser storage, does not identify you and records no sessions. After you
+                  accept, tracking starts on your next page load.
                 </p>
                 <p className="mt-2">
                   Separately, and whether or not you accept optional analytics, our servers send
@@ -117,8 +134,8 @@ export default function PrivacyPolicyPage() {
           </section>
 
           <section id="cookies">
-            <h2 className="text-lg font-bold mb-3">3. Cookies</h2>
-            <div className="space-y-3 text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">3. Cookies</h2>
+            <div className="space-y-3 text-body text-muted leading-relaxed">
               <div>
                 <p className="font-semibold text-foreground mb-1">Authentication cookie</p>
                 <p>
@@ -131,7 +148,7 @@ export default function PrivacyPolicyPage() {
                 <p className="font-semibold text-foreground mb-1">Anonymous traffic cookie</p>
                 <p>
                   We may set an HTTP-only cookie named{" "}
-                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-xs">
+                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-body-sm">
                     __ahd_track
                   </code>{" "}
                   with a random identifier. It is used for duplicate-account signals and aggregate
@@ -143,14 +160,14 @@ export default function PrivacyPolicyPage() {
                 <p>
                   If you arrive from another website or a tagged link, we may set an HTTP-only
                   cookie named{" "}
-                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-xs">
+                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-body-sm">
                     __ahd_src
                   </code>{" "}
                   for up to 30 days. It holds only the referring site&apos;s domain (for example
                   reddit.com), any campaign tags in the link, and the date. If you create an
                   account, that summary is saved with it so we can see which channels bring new
                   players. A short-lived{" "}
-                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-xs">
+                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-body-sm">
                     ahd-new-account
                   </code>{" "}
                   cookie naming your sign-in provider is also set for 15 minutes after a new Google,
@@ -167,34 +184,20 @@ export default function PrivacyPolicyPage() {
                 </p>
               </div>
               <div>
-                <p className="font-semibold text-foreground mb-1">
-                  Consent and advertising preferences
-                </p>
+                <p className="font-semibold text-foreground mb-1">Consent preferences</p>
                 <p>
-                  When required for visitors in regulated regions, we use Google&apos;s Privacy
-                  &amp; Messaging consent platform to present advertising and analytics choices. On
-                  pages where that message is active, you can reopen it from the footer&apos;s{" "}
+                  You can review or change your analytics choice at any time from the footer&apos;s{" "}
                   <span className="font-semibold text-foreground">
                     Privacy &amp; cookie settings
                   </span>{" "}
-                  link to review or revoke your choices.
-                </p>
-              </div>
-              <div>
-                <p className="font-semibold text-foreground mb-1">
-                  Third-party advertising cookies
-                </p>
-                <p>
-                  Google and other third-party vendors use cookies to serve ads based on a
-                  user&apos;s prior visits to this and other websites. See section 6 below for how
-                  to opt out.
+                  link.
                 </p>
               </div>
               <div>
                 <p className="font-semibold text-foreground mb-1">Display preference cookie</p>
                 <p>
                   We store your UI layout preference in a cookie named{" "}
-                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-xs">
+                  <code className="rounded bg-card-elevated px-1 py-0.5 font-mono text-body-sm">
                     ahd-display-mode
                   </code>
                   . This contains no personal data.
@@ -204,25 +207,26 @@ export default function PrivacyPolicyPage() {
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">4. How We Use Your Data</h2>
-            <ul className="list-disc pl-5 space-y-1 text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">4. How We Use Your Data</h2>
+            <ul className="list-disc pl-5 space-y-1 text-body text-muted leading-relaxed">
               <li>To create and operate your account and in-game character</li>
               <li>To run and simulate the game world</li>
-              <li>To detect and prevent multi-account abuse using browser fingerprinting</li>
               <li>
-                To display advertisements, including player-run banners and ads served by Google
+                To detect and prevent multi-account abuse using browser fingerprinting, IP addresses
+                and VPN checks
               </li>
+              <li>To display player-run banner advertisements</li>
               <li>To monitor site performance and diagnose errors</li>
             </ul>
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">5. Third-Party Services</h2>
-            <p className="text-sm text-muted leading-relaxed mb-4">
+            <h2 className="text-heading font-bold mb-3">5. Third-Party Services</h2>
+            <p className="text-body text-muted leading-relaxed mb-4">
               We use the following third-party services. Each has its own privacy policy.
             </p>
             <div className="overflow-x-auto">
-              <table className="w-full text-sm border-collapse">
+              <table className="w-full text-body border-collapse">
                 <thead>
                   <tr className="border-b border-card-border">
                     <th className="py-2 pr-4 text-left font-semibold text-foreground">Service</th>
@@ -245,28 +249,10 @@ export default function PrivacyPolicyPage() {
                       label: "discord.com/privacy",
                     },
                     {
-                      name: "Google AdSense",
-                      purpose: "Advertising; uses cookies based on your prior visits",
-                      url: "https://policies.google.com/technologies/ads",
-                      label: "policies.google.com/technologies/ads",
-                    },
-                    {
-                      name: "Google Privacy & Messaging",
-                      purpose: "Consent collection and revocation where required",
-                      url: "https://support.google.com/adsense/answer/10924669",
-                      label: "support.google.com/adsense/privacy-messaging",
-                    },
-                    {
                       name: "PostHog",
                       purpose: "Optional product analytics",
                       url: "https://posthog.com/privacy",
                       label: "posthog.com/privacy",
-                    },
-                    {
-                      name: "Google Analytics",
-                      purpose: "Traffic and product analytics",
-                      url: "https://policies.google.com/privacy",
-                      label: "policies.google.com/privacy",
                     },
                     {
                       name: "Google reCAPTCHA",
@@ -302,66 +288,8 @@ export default function PrivacyPolicyPage() {
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">6. Advertising and Personalization</h2>
-            <div className="space-y-3 text-sm text-muted leading-relaxed">
-              <p>
-                We participate in Google AdSense. Third-party vendors, including Google, use cookies
-                to serve ads based on a user&apos;s prior visits to this and other websites.
-                Google&apos;s use of advertising cookies — including the DoubleClick (DART) cookie —
-                enables it and its partners to serve ads to our users based on their visit to this
-                site and/or other sites on the Internet.
-              </p>
-              <p>
-                You can opt out of personalized advertising by visiting{" "}
-                <a
-                  href="https://www.google.com/settings/ads"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary hover:underline"
-                >
-                  Google ads settings
-                </a>
-                . You can also opt out of a third-party vendor&apos;s use of cookies for
-                personalized advertising by visiting{" "}
-                <a
-                  href="https://www.aboutads.info/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary hover:underline"
-                >
-                  aboutads.info
-                </a>
-                . For more information about how Google uses data when you use our partners&apos;
-                sites or apps, see{" "}
-                <a
-                  href="https://policies.google.com/technologies/partner-sites"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary hover:underline"
-                >
-                  policies.google.com/technologies/partner-sites
-                </a>
-                .
-              </p>
-              <p>
-                In addition to Google, we work with other advertising partners who may also use
-                cookies to serve ads based on your prior activity. Our{" "}
-                <a
-                  href="/ads.txt"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary hover:underline"
-                >
-                  ads.txt
-                </a>{" "}
-                file lists the authorized sellers of advertising on this site.
-              </p>
-            </div>
-          </section>
-
-          <section>
-            <h2 className="text-lg font-bold mb-3">7. Data Retention</h2>
-            <p className="text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">6. Data Retention</h2>
+            <p className="text-body text-muted leading-relaxed">
               Account and gameplay data is retained for as long as your account is active. You may
               delete your account at any time from the{" "}
               <Link href="/settings" className="text-primary hover:underline">
@@ -372,8 +300,8 @@ export default function PrivacyPolicyPage() {
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">8. Children&apos;s Privacy</h2>
-            <p className="text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">7. Children&apos;s Privacy</h2>
+            <p className="text-body text-muted leading-relaxed">
               A House Divided is not directed at children under the age of 13. We do not knowingly
               collect personal information from anyone under 13. If you believe a person under 13
               has provided us with personal information, please contact us via Discord and we will
@@ -382,17 +310,17 @@ export default function PrivacyPolicyPage() {
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">9. Your Rights</h2>
-            <div className="space-y-3 text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">8. Your Rights</h2>
+            <div className="space-y-3 text-body text-muted leading-relaxed">
               <p>
                 You may delete your account and associated data at any time via the{" "}
                 <Link href="/settings" className="text-primary hover:underline">
                   Settings page
                 </Link>
-                . For consent choices tied to our Google consent message, use the{" "}
+                . To change your analytics consent, use the{" "}
                 <span className="font-semibold text-foreground">Privacy &amp; cookie settings</span>{" "}
-                link in the site footer on pages where that message is shown. For other data access
-                or deletion requests, contact us on our{" "}
+                link in the site footer. For other data access or deletion requests, contact us on
+                our{" "}
                 <a
                   href="https://discord.gg/DmF8zJJuqN"
                   target="_blank"
@@ -410,9 +338,9 @@ export default function PrivacyPolicyPage() {
                 If you are located in these regions, you have the right to access, correct, export,
                 restrict the processing of, and delete your personal data, and to withdraw consent
                 at any time (via the Privacy &amp; cookie settings link). Where we rely on consent —
-                for example, for personalized advertising — we ask for it before the relevant
-                cookies are set, using Google&apos;s certified consent management platform. You also
-                have the right to lodge a complaint with your local supervisory authority.
+                for example, for optional analytics — we ask for it before the relevant cookies are
+                set. You also have the right to lodge a complaint with your local supervisory
+                authority.
               </p>
               <p>
                 <span className="font-semibold text-foreground">
@@ -421,17 +349,16 @@ export default function PrivacyPolicyPage() {
                 You have the right to know what personal information we collect (described in
                 section 2), to request its deletion, and to opt out of the &ldquo;sale&rdquo; or
                 &ldquo;sharing&rdquo; of personal information as those terms are defined by
-                California law. We do not sell personal information for money; third-party
-                advertising cookies may constitute &ldquo;sharing,&rdquo; which you can opt out of
-                via the Privacy &amp; cookie settings link or the opt-out resources in section 6. We
-                do not discriminate against users who exercise these rights.
+                California law. We do not sell personal information for money, and you can withdraw
+                analytics consent at any time via the Privacy &amp; cookie settings link. We do not
+                discriminate against users who exercise these rights.
               </p>
             </div>
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">10. Contact</h2>
-            <p className="text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">9. Contact</h2>
+            <p className="text-body text-muted leading-relaxed">
               For privacy-related questions, email us at{" "}
               <a href="mailto:admin@ahousedividedgame.com" className="text-primary hover:underline">
                 admin@ahousedividedgame.com
@@ -450,8 +377,8 @@ export default function PrivacyPolicyPage() {
           </section>
 
           <section>
-            <h2 className="text-lg font-bold mb-3">11. Changes to This Policy</h2>
-            <p className="text-sm text-muted leading-relaxed">
+            <h2 className="text-heading font-bold mb-3">10. Changes to This Policy</h2>
+            <p className="text-body text-muted leading-relaxed">
               We may update this Privacy Policy from time to time. The effective date at the top of
               this page will be updated to reflect any changes. Continued use of the service after
               changes are posted constitutes your acceptance of the updated policy.
@@ -459,7 +386,7 @@ export default function PrivacyPolicyPage() {
           </section>
         </div>
 
-        <p className="mt-6 text-center text-xs text-muted">
+        <p className="mt-6 text-center text-body-sm text-muted">
           See also:{" "}
           <Link href="/terms" className="text-primary hover:underline">
             Terms of service

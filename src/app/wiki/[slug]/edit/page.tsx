@@ -2,6 +2,8 @@ import { redirect, notFound } from "next/navigation";
 import { getAuthUserWithCharacter } from "@/lib/auth";
 import { getDb } from "@/lib/mongodb";
 import { WikiEditorClient } from "@/components/wiki/WikiEditorClient";
+import { wikiPagesCollection } from "@/lib/db/repositories/wikiPages";
+import type { Document } from "mongodb";
 
 interface EditPageProps {
   params: Promise<{ slug: string }>;
@@ -24,7 +26,7 @@ export default async function WikiEditPage({ params }: EditPageProps) {
   }
 
   const db = await getDb();
-  const page = await db.collection("wikiPages").findOne({ slug });
+  const page = await wikiPagesCollection<Document>(db).findOne({ slug });
 
   if (!page) {
     notFound();
@@ -40,12 +42,33 @@ export default async function WikiEditPage({ params }: EditPageProps) {
     redirect(`/wiki/${slug}`);
   }
 
+  // An author's earlier edit that is still waiting, or was declined, is where
+  // they pick up again, not the live text.
+  const pending = page.pendingEdit as
+    | {
+        title: string;
+        description: string;
+        content: string;
+        tags: string[];
+        category?: string;
+        difficulty?: "beginner" | "intermediate" | "advanced";
+        rejection?: { reason: string };
+      }
+    | undefined;
+  const editSource = pending && !canPublishDirectly ? pending : page;
+  const pendingNotice =
+    pending && !canPublishDirectly
+      ? pending.rejection
+        ? `A moderator did not approve your last edit: ${pending.rejection.reason} Your text is below. The live page is unchanged.`
+        : "Your last edit is waiting for review. Its text is below. Saving replaces it. The live page is unchanged."
+      : undefined;
+
   return (
     <div className="min-h-screen bg-background pb-16">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 py-8">
+      <div className="mx-auto max-w-[1100px] px-4 py-7 sm:px-8">
         <div className="mb-6">
-          <h1 className="text-2xl font-bold text-foreground">Edit wiki page</h1>
-          <p className="mt-1 text-sm text-muted">
+          <h1 className="text-heading font-bold text-foreground">Edit wiki page</h1>
+          <p className="mt-1 text-body text-muted">
             {canPublishDirectly
               ? "Edit and publish changes immediately."
               : "Submit changes for admin review."}
@@ -56,13 +79,14 @@ export default async function WikiEditPage({ params }: EditPageProps) {
           mode="edit"
           isAdmin={canPublishDirectly}
           initialSlug={slug}
+          pendingNotice={pendingNotice}
           initialData={{
-            title: page.title,
-            description: page.description,
-            content: page.content,
-            category: page.category,
-            tags: page.tags || [],
-            difficulty: page.difficulty,
+            title: editSource.title,
+            description: editSource.description,
+            content: editSource.content,
+            category: editSource.category ?? page.category,
+            tags: editSource.tags || [],
+            difficulty: editSource.difficulty,
             featured: page.featured,
             private: page.private,
           }}

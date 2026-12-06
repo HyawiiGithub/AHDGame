@@ -10,6 +10,7 @@ import { partiesUrl } from "@/lib/urls";
 import { makeUSPartyFlavor, compareUSParties } from "@/components/region/regionPartiesUSFlavor";
 import { TabFallback } from "@/components/state/TabFallback";
 import { useWorldFlags } from "@/hooks/useWorldFlags";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 const OverviewTab = dynamic(
   () => import("./state/StatePageTabsOverview").then((m) => ({ default: m.OverviewTab })),
@@ -69,7 +70,6 @@ export function StatePageTabs({
   players,
   npps,
   demographics,
-  categories,
   censusData,
   calculatedLeans,
   partyOrg,
@@ -84,6 +84,7 @@ export function StatePageTabs({
   regionGovernmentApproval = null,
   regionApprovalBase = null,
   regionParties = [],
+  leanDisplay = null,
   bucketProfile = null,
 }: StatePageTabsProps) {
   const { loaded, failed, resetSystemVersions, resetV2Countries } = useWorldFlags();
@@ -110,7 +111,7 @@ export function StatePageTabs({
           regionApprovalBase={regionApprovalBase}
         />
       ) : (
-        <div className="rounded-xl border border-card-border bg-card p-6 text-sm text-muted">
+        <div className="rounded-xl border border-card-border bg-card p-6 text-body text-muted">
           Overview data not yet available for this region. Try the Politics or Economy tab in the
           meantime.
         </div>
@@ -154,7 +155,7 @@ export function StatePageTabs({
             regionName={state.name}
             partyOrg={partyOrg}
             config={
-              stateCountryId === "US"
+              countryHasFeature("usUi", stateCountryId)
                 ? {
                     ...sharedConfig,
                     headingLabel: `State Party Organizations in ${state.name}`,
@@ -231,12 +232,13 @@ export function StatePageTabs({
           <DemographicsAndTurnoutTab
             stateId={state._id}
             demographics={demographics}
-            categories={categories}
             censusData={censusData}
             turnoutData={turnoutData ?? null}
             countryId={state.countryId}
             regionParties={regionParties}
+            leanDisplay={leanDisplay}
             bucketProfile={bucketProfile}
+            population={state.population}
             isAdmin={isAdmin}
           />
         );

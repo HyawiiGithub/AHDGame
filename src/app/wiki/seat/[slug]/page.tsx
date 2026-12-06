@@ -1,3 +1,4 @@
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 import Link from "next/link";
 import { Avatar } from "@/components/Avatar";
 import { notFound } from "next/navigation";
@@ -27,8 +28,8 @@ export default async function WikiSeatPage({ params }: PageProps) {
   if (!data) notFound();
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
-      <nav className="mb-6 flex items-center gap-2 text-sm text-muted">
+    <div className="mx-auto max-w-[860px] px-4 py-7 sm:px-8">
+      <nav className="mb-6 flex items-center gap-2 text-body text-muted">
         <Link href="/wiki" className="hover:text-foreground">
           Wiki
         </Link>
@@ -41,7 +42,9 @@ export default async function WikiSeatPage({ params }: PageProps) {
       </nav>
 
       <header className="mb-8">
-        <h1 className="text-3xl font-bold tracking-tight text-foreground">{data.title}</h1>
+        <h1 className="text-display font-extrabold leading-[1.15] tracking-[-0.03em] text-foreground">
+          {data.title}
+        </h1>
         <p className="mt-2 text-muted">
           {data.type === "governor" &&
             "The governor is the chief executive of the state, with significant powers over appointments and legislation."}
@@ -52,12 +55,14 @@ export default async function WikiSeatPage({ params }: PageProps) {
         </p>
       </header>
 
-      <section className="rounded-xl border border-card-border bg-card/60 p-6">
-        <h2 className="mb-4 text-xl font-semibold text-foreground">Current officeholder(s)</h2>
+      <section className="">
+        <h2 className="mb-4 text-heading font-extrabold tracking-[-0.03em] text-foreground">
+          Current officeholder(s)
+        </h2>
         {data.holders.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-card-border bg-card/40 p-6 text-center">
+          <div className="border-b border-card-border/60 py-2.5 text-center">
             <p className="font-medium text-muted">Vacant</p>
-            <p className="mt-1 text-sm text-muted">
+            <p className="mt-1 text-body text-muted">
               {data.type === "governor"
                 ? "No governor has been elected yet. Governor elections run every 4 years (192 hours) per state."
                 : data.type === "senate"
@@ -70,7 +75,7 @@ export default async function WikiSeatPage({ params }: PageProps) {
             {data.holders.map((h, i) => (
               <div
                 key={h.id || i}
-                className="flex items-center gap-4 rounded-lg border border-card-border bg-card/40 p-4"
+                className="flex items-center gap-4 border-b border-card-border/60 py-2.5"
               >
                 <Avatar
                   url={h.avatarUrl}
@@ -93,17 +98,17 @@ export default async function WikiSeatPage({ params }: PageProps) {
                     )}
                     {h.partyAbbreviation && data.stateId && (
                       <span
-                        className="rounded px-1.5 py-0.5 text-xs font-medium"
+                        className="rounded px-1.5 py-0.5 text-body-sm font-medium"
                         style={{
                           backgroundColor: (h.partyColor ?? "#888") + "30",
                           color: h.partyColor ?? "#888",
                         }}
                       >
-                        {h.partyAbbreviation}-{data.stateId}
+                        {h.partyAbbreviation}-{displayCanadianRegionCode(data.stateId)}
                       </span>
                     )}
                     {h.isNPP && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted">
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-body-sm text-muted">
                         <NppAbbr />
                       </span>
                     )}
@@ -118,7 +123,7 @@ export default async function WikiSeatPage({ params }: PageProps) {
       <footer className="mt-12 border-t border-card-border pt-6">
         <Link
           href={regionUrl(data.countryId ?? "US", data.stateId)}
-          className="text-sm text-muted hover:text-primary"
+          className="text-body text-muted hover:text-primary"
         >
           ← View {data.stateName} state page
         </Link>

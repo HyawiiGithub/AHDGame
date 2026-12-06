@@ -6,7 +6,8 @@ import {
 import { withInjectedCrash } from "@/lib/test-utils/faultyDb";
 import { describe, expect, it, vi } from "vitest";
 import { ObjectId, type Db } from "mongodb";
-import { createInMemoryDb } from "@/lib/test-utils/inMemoryDb";
+import { createTransactionalMemoryDb } from "@/lib/test-utils/transactionalMemoryDb";
+const createInMemoryDb = () => createTransactionalMemoryDb().memory;
 import { settleCorporateTaxPriority } from "./corporateTaxPriority";
 import type { CorpSnapshot } from "./types";
 import { producerCashTransition } from "@/lib/market/producerMarket/cashSettlementRules";
@@ -77,6 +78,69 @@ function fixture(country = "US", currency = "USD", fx = 1) {
   return { memory, db: memory as unknown as Db, id, snapshot };
 }
 describe("corporate tax-first settlement", () => {
+  it("skips receipt and ledger writes for a corporation with no cash activity", async () => {
+    const f = fixture();
+    await f.db.collection("corporations").updateOne(
+      { _id: f.id },
+      {
+        $set: {
+          pendingOperatingCash: 0,
+          federalTaxArrearsAnchorByCountry: {},
+          operatingCashArrearsByCurrency: {},
+        },
+      }
+    );
+    f.snapshot.operatingCashIncomeLocal = 0;
+    f.snapshot.federalTaxByCountryAnchor = new Map();
+    await settleCorporateTaxPriority(f.db, [f.snapshot], 4, now);
+    expect(f.memory.collection("bankMoneyMoves").docs).toHaveLength(0);
+    expect(f.memory.collection("ledgerEntries").docs).toHaveLength(0);
+  });
+
+  it("writes one Treasury mirror per country for a batch", async () => {
+    const f = fixture();
+    const otherId = new ObjectId();
+    await f.db.collection("corporations").insertOne({
+      _id: otherId,
+      liquidCapital: 100,
+      pendingOperatingCash: 0,
+      federalTaxArrearsAnchorByCountry: { US: 50 },
+      operatingCashArrearsByCurrency: { USD: 20 },
+    });
+    await settleCorporateTaxPriority(
+      f.db,
+      [f.snapshot, { ...f.snapshot, corpId: otherId }],
+      4,
+      now
+    );
+    const mirrors = f.memory
+      .collection("ledgerEntries")
+      .docs.filter((entry) => entry.txType === "gov_tax_revenue");
+    expect(mirrors).toHaveLength(1);
+    expect((mirrors[0].legs as { anchorAmount: number }[])[0].anchorAmount).toBe(140);
+  });
+
+  it("witnesses the separate advertising adjustment without applying it to cash twice", async () => {
+    const f = fixture();
+    await f.db
+      .collection("corporations")
+      .updateOne({ _id: f.id }, { $inc: { liquidCapital: -10 } });
+    f.snapshot.operatingCashAdjustmentLocal = -10;
+    await settleCorporateTaxPriority(f.db, [f.snapshot], 4, now);
+    await settleCorporateTaxPriority(f.db, [f.snapshot], 4, now);
+    expect(f.snapshot.operatingCashLedgerOwnedBySettlement).toBe(true);
+    const corp = await f.db.collection("corporations").findOne({ _id: f.id });
+    expect(corp!.liquidCapital).toBe(100);
+    const rows = await f.db.collection("ledgerEntries").find({}).toArray();
+    const primary = rows
+      .flatMap((row) => row.legs)
+      .filter((leg) => leg.account === `corporation:${f.id}:USD` && leg.role === "primary");
+    expect(primary.reduce((sum, leg) => sum + leg.amount, 0)).toBe(corp!.liquidCapital - 100);
+    for (const row of rows)
+      expect(
+        row.legs.reduce((sum: number, leg: { anchorAmount: number }) => sum + leg.anchorAmount, 0)
+      ).toBeCloseTo(0);
+  });
   it.each([
     ["US", "USD", 1],
     ["UK", "GBP", 0.8],
@@ -195,7 +259,7 @@ it.each(["corporations", "federalBudget", "ledgerEntries", "bankMoneyMoves"])(
     const f = fixture();
     const faulty = withInjectedCrash(f.memory, {
       collection,
-      op: "bulkWrite",
+      op: collection === "ledgerEntries" ? "insertMany" : "bulkWrite",
       onCall: 1,
       afterWrite: true,
     });

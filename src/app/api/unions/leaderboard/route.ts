@@ -1,7 +1,7 @@
 /**
  * GET /api/unions/leaderboard: player-run unions (vacant or led), ranked by
  * real membership then treasury (union dues v1). Read-only, no auth required
- * (mirrors other public leaderboards). Gated on `labourSystemMode >= "full"`
+ * (mirrors other public leaderboards).
  * (code-review fix #10/#13).
  *
  * `?country=XX` scopes the list to one country (the page defaults it to the
@@ -10,12 +10,11 @@
  */
 import { NextResponse, type NextRequest } from "next/server";
 import { getDb } from "@/lib/mongodb";
-import { handleRouteError, errorResponse } from "@/lib/api/errors";
-import type { CorporateSector, FederalBudget, Union } from "@/lib/db/types";
+import { handleRouteError } from "@/lib/api/errors";
+import type { CorporateSector, Union } from "@/lib/db/types";
 import { OPERATING_SECTOR_TYPE_LABELS } from "@/lib/constants/corporations";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
-import { isLabourFullMode } from "@/lib/labour/featureFlag";
 import { genericUnionName } from "@/lib/unions/unionNames";
 import { resolveUnionOwners } from "@/lib/unions/unionOwnerDisplay";
 import { unionApproval, unionMembers } from "@/lib/unions/unionDues";
@@ -23,13 +22,12 @@ import { loadCampaignCurrencyRates } from "@/lib/campaigns/campaignCurrency";
 import { UNION_FOUNDING_ACTION_COST, unionFoundingCostLocal } from "@/lib/unions/unionFounding";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
 import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { unionsCollection } from "@/lib/db/repositories/unions";
 
 export async function GET(req: NextRequest) {
   try {
-    if (!(await isLabourFullMode())) {
-      return errorResponse(403, "Player-run unions are not enabled.");
-    }
-
     const db = await getDb();
     // Country ids are upper-case everywhere in the data ("UK"), but callers
     // reach this route with whatever case their URL segment carried, the
@@ -39,7 +37,7 @@ export async function GET(req: NextRequest) {
     const countryParam = req.nextUrl.searchParams.get("country")?.toUpperCase() ?? null;
 
     // Countries that actually have unions, the switcher's options.
-    const availableCountries = (await db.collection<Union>("unions").distinct("countryId"))
+    const availableCountries = (await unionsCollection(db).distinct("countryId"))
       .map((cid) => ({ countryId: cid, countryName: COUNTRY_CONFIGS[cid]?.name ?? cid }))
       .sort((a, b) => a.countryName.localeCompare(b.countryName));
 
@@ -47,8 +45,7 @@ export async function GET(req: NextRequest) {
     // the /unions page can render its banned-state banner and mark suspended
     // rows. federalBudget is small (one doc per country), a full scan with a
     // tight projection is cheap.
-    const bannedBudgets = await db
-      .collection<FederalBudget>("federalBudget")
+    const bannedBudgets = await federalBudgetCollection(db)
       .find({ unionsBanned: true }, { projection: { countryId: 1 } })
       .toArray();
     const bannedCountryIds = new Set(
@@ -67,15 +64,14 @@ export async function GET(req: NextRequest) {
         : {};
     // Sort is applied in JS below, once `members` (real headcount) is known,
     // it isn't a stored field, it's derived from represented sectors.
-    const unions = await db.collection<Union>("unions").find(countryFilter).toArray();
+    const unions = await unionsCollection(db).find(countryFilter).toArray();
 
     // NPP-run unions store `ownerId` against `npps`, not `characters`. Looking
     // only at characters left every NPP presidency labelled "Unknown".
     const [ownersById, memberSectors] = await Promise.all([
       resolveUnionOwners(db, unions, { includeAvatar: true }),
       unions.length
-        ? db
-            .collection<CorporateSector>("corporateSectors")
+        ? corporateSectorsCollection(db)
             .find(
               { representingUnionId: { $in: unions.map((u) => u._id) } },
               { projection: { representingUnionId: 1, workers: 1, unionization: 1 } }
@@ -99,6 +95,7 @@ export async function GET(req: NextRequest) {
         return {
           unionId: u._id.toString(),
           name: u.name ?? genericUnionName(u.countryId, u.sectorType),
+          logoUrl: u.logoUrl ?? null,
           countryId: u.countryId,
           countryName: COUNTRY_CONFIGS[u.countryId]?.name ?? u.countryId,
           sectorType: u.sectorType,

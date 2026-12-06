@@ -1,3 +1,4 @@
+import { applySettlementPayouts } from "@/lib/corporations/applySettlementPayouts";
 /**
  * NPP bond returns credit investment cash, keeping coupon and principal witnesses
  * separate. Atomic stamps identify landed writes, including partial failures.
@@ -9,8 +10,10 @@ import type { CountryId } from "@/lib/constants/countries";
 import { accountId, mintSinkAccount } from "@/lib/ledger/accounts";
 import { isLedgerShadowEnabled } from "@/lib/ledger/featureFlag";
 import { isAnchorBalanced } from "@/lib/ledger/epsilon";
-import type { LedgerEntry, LedgerEntryInput } from "@/lib/ledger/types";
+import type { LedgerEntryInput } from "@/lib/ledger/types";
 import { roundedNppBondReturns } from "./rules";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { ledgerEntriesCollection } from "@/lib/db/repositories/ledgerEntries";
 
 export interface NppBondReturns {
   total: number;
@@ -28,8 +31,7 @@ export interface NppBondCashWitness {
 export async function flushNppBondCashWitnesses(db: Db, pending: NppBondCashWitness[]) {
   if (pending.length === 0) return;
   try {
-    const rows = await db
-      .collection<{ _id: ObjectId; nppBondCashWitnessKey?: string }>("npps")
+    const rows = await nppsCollection<{ _id: ObjectId; nppBondCashWitnessKey?: string }>(db)
       .find(
         {
           _id: { $in: pending.map((p) => p.nppId) },
@@ -43,7 +45,7 @@ export async function flushNppBondCashWitnesses(db: Db, pending: NppBondCashWitn
       .filter((p) => landed.get(p.nppId.toHexString()) === p.key)
       .flatMap((p) => p.entries);
     if (entries.length === 0) return;
-    await db.collection<LedgerEntry>("ledgerEntries").bulkWrite(
+    await ledgerEntriesCollection(db).bulkWrite(
       entries.map(({ id, entry }) => ({
         updateOne: {
           filter: { _id: id },
@@ -63,13 +65,13 @@ export async function payNppBondReturns(
   db: Db,
   payments: ReadonlyMap<string, NppBondReturns>,
   turn: number,
-  now: Date
+  now: Date,
+  options?: { conserveAmounts?: boolean }
 ) {
   if (payments.size === 0) return;
   const shadow = await isLedgerShadowEnabled();
   const recipients = shadow
-    ? await db
-        .collection<{ _id: ObjectId; countryId?: CountryId }>("npps")
+    ? await nppsCollection<{ _id: ObjectId; countryId?: CountryId }>(db)
         .find(
           { _id: { $in: [...payments.keys()].map((id) => new ObjectId(id)) } },
           { projection: { countryId: 1 } }
@@ -81,7 +83,19 @@ export async function payNppBondReturns(
   const pending: NppBondCashWitness[] = [];
   for (const [id, amounts] of payments) {
     const nppId = new ObjectId(id);
-    const rounded = roundedNppBondReturns(amounts.total, amounts.coupon);
+    const rounded = options?.conserveAmounts
+      ? {
+          total: amounts.total,
+          couponAnchor: amounts.coupon,
+          maturityAnchor: amounts.maturity,
+        }
+      : roundedNppBondReturns(amounts.total, amounts.coupon);
+    if (
+      ![rounded.total, rounded.couponAnchor, rounded.maturityAnchor].every(
+        (amount) => Number.isFinite(amount) && amount >= 0
+      )
+    )
+      throw new Error("Invalid NPP bond payout");
     const set: Document = { updatedAt: now };
     if (shadow && countryById.has(id) && rounded.total > 0) {
       const currency: CurrencyCode = COUNTRY_CURRENCY_MAP[countryById.get(id) ?? "US"] ?? "USD";
@@ -132,7 +146,9 @@ export async function payNppBondReturns(
     });
   }
   try {
-    await db.collection("npps").bulkWrite(operations);
+    if (options?.conserveAmounts)
+      await applySettlementPayouts(nppsCollection<Document>(db), operations);
+    else await nppsCollection<Document>(db).bulkWrite(operations);
   } finally {
     await flushNppBondCashWitnesses(db, pending);
   }

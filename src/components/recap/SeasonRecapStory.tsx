@@ -32,7 +32,12 @@ export function SeasonRecapStory({ recap, onClose }: SeasonRecapStoryProps) {
   const story = useMemo(() => buildStory(recap), [recap]);
   const accent = useMemo(() => recapAccent(recap.partyColor), [recap.partyColor]);
   const motion = !usePrefersReducedMotion();
-  const player = useStoryPlayer(story.map((s) => s.ms));
+  // Reduced motion: no auto-advance. Every slide waits for a tap, so nothing
+  // is skipped and the reveal after the question stays up until the player moves on.
+  const player = useStoryPlayer(
+    story.map((s) => s.ms),
+    motion
+  );
   const { index, next, prev, togglePause, paused } = player;
   const slide = story[index];
   const isFinale = slide?.kind === "finale";
@@ -122,15 +127,12 @@ export function SeasonRecapStory({ recap, onClose }: SeasonRecapStoryProps) {
               className="h-[2px] flex-1 overflow-hidden rounded-full bg-white/20"
             >
               {i === index && s.ms > 0 ? (
-                // The active segment's animation is the slide timer.
+                // Visual follower of the player's JS timer; it never advances the story.
                 <div
                   key={index}
+                  ref={player.barRef}
                   className="h-full bg-white"
-                  style={{
-                    animation: `ahdw-progress ${s.ms}ms linear forwards`,
-                    animationPlayState: player.running ? "running" : "paused",
-                  }}
-                  onAnimationEnd={next}
+                  style={{ width: motion ? "0%" : "100%" }}
                 />
               ) : (
                 <div className="h-full bg-white" style={{ width: i <= index ? "100%" : "0%" }} />
@@ -139,9 +141,15 @@ export function SeasonRecapStory({ recap, onClose }: SeasonRecapStoryProps) {
           ))}
         </div>
 
+        {!motion && !isFinale && (
+          <p className="pointer-events-none absolute inset-x-0 bottom-4 z-30 text-center text-body-sm text-white/60">
+            Tap to continue
+          </p>
+        )}
+
         {/* Header */}
         <div className="absolute inset-x-0 top-0 z-30 flex items-center justify-between px-5 pt-7">
-          <span className="text-[13px] font-semibold tracking-tight text-white/80">
+          <span className="text-body-sm font-semibold tracking-tight text-white/80">
             A House Divided
           </span>
           <div className="flex items-center gap-1">
@@ -173,19 +181,20 @@ export function SeasonRecapStory({ recap, onClose }: SeasonRecapStoryProps) {
               type="button"
               aria-label="Previous"
               onClick={prev}
-              className="absolute bottom-0 left-0 top-16 z-10 w-1/3 cursor-default focus:outline-none"
+              className="absolute bottom-0 left-0 top-16 z-10 w-1/3 cursor-default focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             />
             <button
               type="button"
               aria-label="Next"
               onClick={next}
-              className="absolute bottom-0 right-0 top-16 z-10 w-2/3 cursor-default focus:outline-none"
+              className="absolute bottom-0 right-0 top-16 z-10 w-2/3 cursor-default focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             />
           </>
         )}
 
         <div
           key={index}
+          data-slide={slide.kind}
           className={`relative z-20 flex-1 ${isFinale ? "" : "pointer-events-none"}`}
         >
           {isFinale ? (
@@ -197,19 +206,19 @@ export function SeasonRecapStory({ recap, onClose }: SeasonRecapStoryProps) {
                 <button
                   type="button"
                   onClick={share}
-                  className="flex-1 rounded-full bg-white px-5 py-3 text-[15px] font-semibold text-black transition-opacity hover:opacity-90"
+                  className="flex-1 rounded-full bg-white px-5 py-3 text-body font-semibold text-black transition-opacity hover:opacity-90"
                 >
                   {copied ? "Link copied" : "Share"}
                 </button>
                 <a
                   href={`/wrapped/${recap.characterId}/story-image`}
                   download={`${recap.name} ${season} Wrapped.png`}
-                  className="flex-1 rounded-full border border-white/25 px-5 py-3 text-center text-[15px] font-semibold text-white transition-colors hover:bg-white/10"
+                  className="flex-1 rounded-full border border-white/25 px-5 py-3 text-center text-body font-semibold text-white transition-colors hover:bg-white/10"
                 >
                   Save image
                 </a>
               </div>
-              <div className="mt-3 flex justify-between text-[13px] text-white/55">
+              <div className="mt-3 flex justify-between text-body-sm text-white/55">
                 <button
                   type="button"
                   onClick={() => player.goTo(0)}

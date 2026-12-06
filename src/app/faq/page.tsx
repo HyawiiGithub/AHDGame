@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import { publicPageMetadata } from "@/lib/siteMetadata";
-import { AdSenseUnit } from "@/components/AdSenseUnit";
 import { OPERATING_SECTOR_TYPES } from "@/lib/constants/corporations";
 import {
   formatNationChoices,
@@ -19,6 +18,7 @@ export const metadata: Metadata = publicPageMetadata({
 interface FAQItem {
   question: string;
   answer: string;
+  link?: { href: string; label: string };
 }
 
 /**
@@ -83,7 +83,11 @@ function buildFaqs(world: MarketedWorld): FAQItem[] {
     {
       question: "Is there a mobile app?",
       answer:
-        "Not yet. The web app is responsive and works well on mobile browsers. A native app is on the long-term roadmap but not currently in active development.",
+        "Yes. There’s an iPhone app in supported App Store regions and an Android test build. You can also play in a mobile browser.",
+      link: {
+        href: "https://lakesidegames.net/download/a-house-divided/",
+        label: "See mobile downloads",
+      },
     },
     {
       question: "What happens to my data if I stop playing?",
@@ -113,17 +117,11 @@ export default async function FAQPage() {
     <div className="min-h-screen bg-background pb-16">
       <div className="mx-auto max-w-3xl px-4 sm:px-6 py-10">
         <div className="mb-8">
-          <h1 className="text-3xl font-bold tracking-tight">Frequently asked questions</h1>
-          <p className="mt-2 text-sm text-muted">
+          <h1 className="text-display font-bold tracking-tight">Frequently asked questions</h1>
+          <p className="mt-2 text-body text-muted">
             Common questions about gameplay, accounts, and technical support.
           </p>
         </div>
-
-        <AdSenseUnit
-          slot="ahd-faq-top"
-          format="auto"
-          className="min-h-[280px] sm:min-h-[90px] mb-8"
-        />
 
         <div className="space-y-6">
           {FAQS.map((faq, i) => (
@@ -131,7 +129,7 @@ export default async function FAQPage() {
               key={i}
               className="group rounded-xl border border-card-border bg-card p-5 open:bg-card-elevated/30"
             >
-              <summary className="flex cursor-pointer items-center justify-between gap-4 text-base font-semibold text-foreground list-none">
+              <summary className="flex cursor-pointer items-center justify-between gap-4 text-body-lg font-semibold text-foreground list-none">
                 <span>{faq.question}</span>
                 <span className="shrink-0 text-muted transition-transform group-open:rotate-180">
                   <svg
@@ -145,16 +143,20 @@ export default async function FAQPage() {
                   </svg>
                 </span>
               </summary>
-              <p className="mt-3 text-sm text-muted leading-relaxed">{faq.answer}</p>
+              <p className="mt-3 text-body text-muted leading-relaxed">
+                {faq.answer}
+                {faq.link && (
+                  <>
+                    {" "}
+                    <a href={faq.link.href} className="text-primary hover:underline">
+                      {faq.link.label}
+                    </a>
+                  </>
+                )}
+              </p>
             </details>
           ))}
         </div>
-
-        <AdSenseUnit
-          slot="ahd-faq-bottom"
-          format="auto"
-          className="min-h-[280px] sm:min-h-[90px] mt-8"
-        />
       </div>
 
       <script

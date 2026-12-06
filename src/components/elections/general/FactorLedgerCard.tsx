@@ -1,19 +1,16 @@
 "use client";
 
 /**
- * Factor Ledger card — a read-only breakdown of why a presidential candidate is
+ * Factor Ledger card: read-only breakdown of why a presidential candidate is
  * ahead or behind, split into named factors.
  *
- * The viewer picks a candidate; the card renders that candidate's national
- * waterfall from `ElectionResponse.factorLedger` (teed off the engine's own vote
- * math server-side, never recomputed). Each factor is a signed diverging bar in
- * the same visual language as PersuasionDrivers / NationalMoodGauge: positive
- * pushes toward the candidate (party color), negative away (drag red).
+ * Renders the candidate's national waterfall from `ElectionResponse.factorLedger`
+ * (computed server-side, never recomputed). Each factor is a signed diverging
+ * bar: positive toward the candidate (party color), negative away (drag red).
  *
- * Fog-of-war is applied server-side: the factor waterfall is public for every
- * candidate, but `bucketAppeal` (where a candidate's support comes from) is
- * present only for a candidate the viewer owns. Renders nothing when the field
- * is absent (races that ran before the ledger existed).
+ * Fog-of-war: the waterfall is public for every candidate, but `bucketAppeal`
+ * is present only for a candidate the viewer owns. Renders nothing when the
+ * field is absent.
  */
 
 import { useMemo, useState } from "react";
@@ -23,7 +20,7 @@ import type {
   FactorLedgerSnapshot,
   CandidateNationalLedger,
   FactorContribution,
-} from "@/lib/electionEngine/factorLedger";
+} from "@/lib/elections/engine/factorLedger";
 
 export interface FactorLedgerCandidate {
   id: string;
@@ -56,7 +53,7 @@ function CandidateSelect({
         aria-label={label}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="rounded border border-card-border bg-background px-2 py-1 text-xs"
+        className="rounded border border-card-border bg-background px-2 py-1 text-body-sm"
       >
         {options.map((c) => (
           <option key={c.id} value={c.id}>
@@ -82,7 +79,7 @@ function FactorRow({
   const widthPct = maxAbs > 0 ? (Math.abs(f.voteDelta) / maxAbs) * 50 : 0;
   return (
     <div className="flex flex-col gap-0.5">
-      <div className="flex items-baseline justify-between text-xs">
+      <div className="flex items-baseline justify-between text-body-sm">
         <span className="font-semibold">
           {f.label}
           {typeof f.multiplier === "number" ? (
@@ -172,12 +169,12 @@ export function FactorLedgerCard({
   return (
     <div className="rounded-xl border border-card-border bg-card p-4 shadow-sm">
       <div className="mb-2 flex items-baseline justify-between">
-        <h3 className="text-sm font-semibold text-muted">{t("factorLedger.title")}</h3>
+        <h3 className="text-body-lg font-semibold text-muted">{t("factorLedger.title")}</h3>
         <span className="text-body-sm font-medium text-muted">
           {t("factorLedger.recordedTurn", { turn: data.recordedTurn })}
         </span>
       </div>
-      <p className="mb-3 text-xs leading-snug text-muted">{t("factorLedger.subtitle")}</p>
+      <p className="mb-3 text-body-sm leading-snug text-muted">{t("factorLedger.subtitle")}</p>
 
       {selectable.length > 0 && focus ? (
         <div className="mb-3 flex flex-wrap items-end gap-3">
@@ -192,7 +189,7 @@ export function FactorLedgerCard({
 
       {focus ? (
         <>
-          <div className="mb-2 flex items-baseline justify-between text-xs">
+          <div className="mb-2 flex items-baseline justify-between text-body-sm">
             <span className="font-semibold" style={{ color: positiveColor }}>
               {focusName}
             </span>
@@ -205,7 +202,7 @@ export function FactorLedgerCard({
               <FactorRow key={f.key} factor={f} maxAbs={maxAbs} positiveColor={positiveColor} />
             ))}
           </div>
-          <div className="mt-3 flex items-baseline justify-between border-t border-card-border pt-2 text-xs">
+          <div className="mt-3 flex items-baseline justify-between border-t border-card-border pt-2 text-body-sm">
             <span className="font-semibold uppercase tracking-wider text-muted">
               {t("factorLedger.totalVotes")}
             </span>
@@ -223,7 +220,7 @@ export function FactorLedgerCard({
                   `wealth:middle`. Printing them raw asked the reader to learn
                   the model's field names to find out who is behind them. */}
               {bucketAppeal.map((b) => (
-                <div key={b.bucket} className="flex items-baseline justify-between text-xs">
+                <div key={b.bucket} className="flex items-baseline justify-between text-body-sm">
                   <span className="font-semibold">{bucketLabel(b.bucket, countryId)}</span>
                   <span className="tabular-nums text-muted">
                     {(b.appealShare * 100).toFixed(1)}%

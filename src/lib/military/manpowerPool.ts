@@ -6,10 +6,10 @@ import {
 } from "@/lib/db/collections/nationalManpower";
 import { resolveConscriptionStanceFor } from "@/lib/military/conscriptionLaw";
 import { manpowerCeiling, initialManpowerPool } from "@/lib/military/manpower";
+import { statesCollection } from "@/lib/db/repositories/states";
 
 async function populationOf(db: Db, countryId: string): Promise<number> {
-  const states = await db
-    .collection<{ population?: number }>("states")
+  const states = await statesCollection<{ population?: number }>(db)
     .find({ countryId: countryId as CountryId })
     .toArray();
   return states.reduce((a, s) => a + (s.population ?? 0), 0);
@@ -77,6 +77,7 @@ export async function ensureManpowerPool(
 
 /** Guarded draw. False when the pool was short — caller must not proceed. */
 export async function drawManpower(db: Db, countryId: string, men: number): Promise<boolean> {
+  if (!Number.isSafeInteger(men) || men <= 0) return false;
   const res = await getNationalManpowerCollection(db).updateOne(
     { countryId: countryId as CountryId, pool: { $gte: men } },
     { $inc: { pool: -men } }
@@ -84,37 +85,13 @@ export async function drawManpower(db: Db, countryId: string, men: number): Prom
   return res.modifiedCount > 0;
 }
 
-/**
- * Return men to the pool, never above the ceiling. Atomic in both branches — this
- * runs on the recruit rollback path, where a lost update destroys manpower.
- *
- * Branch 1 (common): guarded `$inc` when the full amount fits under the ceiling.
- * Branch 2: the increment would breach the ceiling, so clamp — but ONLY when the
- * pool is actually below it. A pool sitting ABOVE its ceiling is legitimate (a
- * conscription-stance downgrade or population fall lowers the ceiling, and
- * `applyReinforcement` only re-clamps on its own pass), and an unconditional
- * `$set: ceiling` would silently destroy that excess. `$lt: ceiling` makes the
- * clamp a no-op there, which is the safe outcome: the men stay in the pool.
- *
- * No `upsert` — `ensureManpowerPool` above guarantees the document exists, and an
- * upsert here would insert one without the required `mode`.
- */
+/** A single capped addition preserves intervening draws and any existing excess. */
 export async function returnManpower(db: Db, countryId: string, men: number): Promise<void> {
-  if (men <= 0) return;
+  if (!Number.isSafeInteger(men) || men <= 0) return;
   const { ceiling: known } = await ensureManpowerPool(db, countryId);
-  // ensureManpowerPool only computes the ceiling when it had to create the doc;
-  // the return path genuinely needs it, so resolve it here when it did not.
   const ceiling = known ?? (await ceilingFor(db, countryId));
-  const col = getNationalManpowerCollection(db);
-
-  const incremented = await col.updateOne(
-    { countryId: countryId as CountryId, pool: { $lte: ceiling - men } },
-    { $inc: { pool: men } }
-  );
-  if (incremented.modifiedCount > 0) return;
-
-  await col.updateOne(
+  await getNationalManpowerCollection(db).updateOne(
     { countryId: countryId as CountryId, pool: { $lt: ceiling } },
-    { $set: { pool: ceiling } }
+    [{ $set: { pool: { $min: [ceiling, { $add: ["$pool", men] }] } } }]
   );
 }

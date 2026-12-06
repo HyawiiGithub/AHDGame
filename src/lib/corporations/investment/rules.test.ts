@@ -43,6 +43,7 @@ describe("sector investment terms", () => {
         year: 1966,
         eraUnitScale: 1,
         primeRate: 5,
+        buildPriceScale: 1,
       };
       const ordinary = computeBuildCost(args);
       const founding = computeBuildCost({ ...args, founding: true });
@@ -177,6 +178,25 @@ describe("investment cash scenarios", () => {
   it("withholds estimates without an observed run or with invalid inputs", () => {
     expect(forecastSectorInvestment({ ...forecastInput, producedUnits: 0 })).toBeNull();
     expect(forecastSectorInvestment({ ...forecastInput, chargedPerUnitAnchor: NaN })).toBeNull();
+  });
+});
+
+describe("forecast input guard", () => {
+  it("defaults optional inputs instead of blocking the forecast", () => {
+    const result = forecastSectorInvestment({
+      ...forecastInput,
+      policyCreditDailyAnchor: undefined,
+      inputsCostDailyAnchor: undefined,
+      demandGapUnits: undefined,
+    });
+    expect(result).not.toBeNull();
+    const noBuyers = forecastSectorInvestment({ ...forecastInput, demandGapUnits: 0 })!;
+    expect(result![0].soldUnitsDaily).toBe(noBuyers[0].soldUnitsDaily);
+    expect(forecastSectorInvestment({ ...forecastInput, demandGapUnits: NaN })).not.toBeNull();
+  });
+  it("still blocks on a missing required input", () => {
+    expect(forecastSectorInvestment({ ...forecastInput, soldUnits: NaN })).toBeNull();
+    expect(forecastSectorInvestment({ ...forecastInput, capacityUnits: 0 })).toBeNull();
   });
 });
 

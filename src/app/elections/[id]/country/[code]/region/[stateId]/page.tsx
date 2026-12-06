@@ -1,5 +1,10 @@
 "use client";
+import { regionUrl } from "@/lib/urls";
 
+import { CanadianRidingCampaigns } from "@/components/maps/CanadianRidingCampaigns";
+import { isCanadianCommons, isCanada } from "@/lib/countries/ca/localGeographyFacts";
+
+import { canonicalRegionId } from "@/lib/constants/countriesCore";
 import { JP_REGIONS } from "@/lib/countries/jp/data/jpRegionDirectory";
 import { useState, useEffect, use } from "react";
 import Link from "next/link";
@@ -13,9 +18,12 @@ import { useGameEvents, useGameTurnStatus } from "@/hooks/useGameEvents";
 import { useAuthMe } from "@/contexts/AuthDataContext";
 import { DEFAULT_CYCLE_ANCHOR_CONTEXT } from "@/lib/elections/cycleAnchorContext";
 import { UK_REGION_NAMES, RU_REGION_NAMES } from "@/lib/constants/states";
+import { US_STATE_AND_DC_NAMES } from "@/lib/constants/usStateNames";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 interface Election {
   _id: string;
+  id?: string;
   /** US union values plus UK types ("commons", "snap_commons", "regionalCouncil", …). */
   electionType: string;
   state?: string;
@@ -38,12 +46,15 @@ interface CountyResult {
 }
 
 interface CDResult {
+  partyLabel?: string;
+  marginAvailable?: boolean;
   cd: string;
   path: string;
   winner: string;
   party: string;
   margin: number;
-  cookPVI: number;
+  cookPVI?: number;
+  leanStatus?: "unavailable" | "modeled" | "observed";
 }
 
 interface CountyResultsData {
@@ -55,6 +66,8 @@ interface CountyResultsData {
 }
 
 interface CDResultsData {
+  notice?: string;
+  geometryAvailable?: boolean;
   viewBox: string;
   districts: CDResult[];
   candidateNames: Record<string, string>;
@@ -63,6 +76,9 @@ interface CDResultsData {
 }
 
 interface SubdivisionResultEntry {
+  partyLabel?: string;
+  marginAvailable?: boolean;
+  leanStatus?: "unavailable" | "modeled" | "observed";
   id: string;
   name: string;
   path: string;
@@ -76,6 +92,8 @@ interface SubdivisionResultEntry {
 }
 
 interface SubdivisionResultsData {
+  notice?: string;
+  geometryAvailable?: boolean;
   viewBox: string;
   mode: string;
   unitLabel?: string;
@@ -87,59 +105,7 @@ interface SubdivisionResultsData {
   seatsByCandidate?: Record<string, number>;
 }
 
-const STATE_NAMES: Record<string, string> = {
-  AL: "Alabama",
-  AK: "Alaska",
-  AZ: "Arizona",
-  AR: "Arkansas",
-  CA: "California",
-  CO: "Colorado",
-  CT: "Connecticut",
-  DE: "Delaware",
-  FL: "Florida",
-  GA: "Georgia",
-  HI: "Hawaii",
-  ID: "Idaho",
-  IL: "Illinois",
-  IN: "Indiana",
-  IA: "Iowa",
-  KS: "Kansas",
-  KY: "Kentucky",
-  LA: "Louisiana",
-  ME: "Maine",
-  MD: "Maryland",
-  MA: "Massachusetts",
-  MI: "Michigan",
-  MN: "Minnesota",
-  MS: "Mississippi",
-  MO: "Missouri",
-  MT: "Montana",
-  NE: "Nebraska",
-  NV: "Nevada",
-  NH: "New Hampshire",
-  NJ: "New Jersey",
-  NM: "New Mexico",
-  NY: "New York",
-  NC: "North Carolina",
-  ND: "North Dakota",
-  OH: "Ohio",
-  OK: "Oklahoma",
-  OR: "Oregon",
-  PA: "Pennsylvania",
-  RI: "Rhode Island",
-  SC: "South Carolina",
-  SD: "South Dakota",
-  TN: "Tennessee",
-  TX: "Texas",
-  UT: "Utah",
-  VT: "Vermont",
-  VA: "Virginia",
-  WA: "Washington",
-  WV: "West Virginia",
-  WI: "Wisconsin",
-  WY: "Wyoming",
-  DC: "District of Columbia",
-};
+const STATE_NAMES = US_STATE_AND_DC_NAMES;
 
 const DEFAULT_PARTY_COLORS: Record<string, string> = {
   democrat: "#3B82F6",
@@ -238,9 +204,9 @@ function VoteDonut({
                     className="inline-block h-2.5 w-2.5 rounded-sm shrink-0"
                     style={{ backgroundColor: color }}
                   />
-                  <span className="text-sm font-medium truncate">{name}</span>
+                  <span className="text-body font-medium truncate">{name}</span>
                 </div>
-                <span className="text-sm text-muted ml-2 shrink-0">{pct.toFixed(1)}%</span>
+                <span className="text-body text-muted ml-2 shrink-0">{pct.toFixed(1)}%</span>
               </div>
               <div className="h-1.5 bg-card-border rounded-full overflow-hidden">
                 <div
@@ -262,7 +228,7 @@ export default function StateElectionResultsPage({
   params: Promise<{ id: string; code: string; stateId: string }>;
 }) {
   const { id, code, stateId } = use(params);
-  const dbStateId = stateId.toUpperCase();
+  const dbStateId = canonicalRegionId(code.toUpperCase(), stateId.toUpperCase());
   const stateUpper = dbStateId;
   const { navData } = useAuthMe();
   const router = useRouter();
@@ -273,6 +239,7 @@ export default function StateElectionResultsPage({
   const [subdivisionResults, setSubdivisionResults] = useState<SubdivisionResultsData | null>(null);
   const [cdResults, setCDResults] = useState<CDResultsData | null>(null);
   const [districtSquares, setDistrictSquares] = useState<DistrictSquareView[] | null>(null);
+  const [canadianLayer, setCanadianLayer] = useState<"ridings" | "census-divisions">("ridings");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -290,7 +257,12 @@ export default function StateElectionResultsPage({
   };
 
   useEffect(() => {
+    let cancelled = false;
     async function fetchData() {
+      setError("");
+      setSubdivisionResults(null);
+      setCDResults(null);
+      setDistrictSquares(null);
       try {
         const electionRes = await fetch(`/api/elections?id=${encodeURIComponent(id)}&view=full`);
         if (!electionRes.ok) {
@@ -302,24 +274,37 @@ export default function StateElectionResultsPage({
         const electionData: Election = wrapper.election;
         // A US presidential state lives inside the race's own page now: the
         // stage opens the state, zoomed, with its counties beside the map.
-        if (electionData.electionType === "president" && code.toUpperCase() === "US") {
+        if (
+          electionData.electionType === "president" &&
+          countryHasFeature("usUi", code.toUpperCase())
+        ) {
           router.replace(`/elections/${encodeURIComponent(id)}?state=${stateUpper}`);
           return;
         }
+        if (cancelled) return;
         setElection(electionData);
 
-        const isUS = code.toUpperCase() === "US";
+        const isUS = countryHasFeature("usUi", code.toUpperCase());
         if (!isUS) {
           // Non-US: the subdivision registry decides which election types are
           // supported — an unsupported type just 404s into the error state.
           const subRes = await fetch(
-            `/api/elections/${id}/state/${stateUpper}/subdivision-results`
+            `/api/elections/${id}/state/${stateUpper}/subdivision-results${canadianLayer === "census-divisions" && isCanada(code.toUpperCase()) ? "?layer=census-divisions" : ""}`
           );
-          if (subRes.ok) {
-            setSubdivisionResults(await subRes.json());
-          } else {
-            setError("Subdivision data not available");
+          let result = subRes.ok ? await subRes.json() : null;
+          if (
+            isCanada(code.toUpperCase()) &&
+            ["active", "upcoming"].includes(electionData.status) &&
+            (!result || result.subdivisions.length === 0)
+          ) {
+            const projection = await fetch(
+              `/api/elections/${id}/state/${stateUpper}/projected-subdivisions${canadianLayer === "census-divisions" ? "?layer=census-divisions" : ""}`
+            );
+            result = projection.ok ? await projection.json() : null;
           }
+          if (cancelled) return;
+          if (result) setSubdivisionResults(result);
+          else setError("Subdivision data not available for this region and preset");
           setLoading(false);
           return;
         }
@@ -361,14 +346,19 @@ export default function StateElectionResultsPage({
             // rendering below consumes (cd/cookPVI naming).
             const sub: SubdivisionResultsData = await cdRes.json();
             setCDResults({
+              notice: sub.notice,
+              geometryAvailable: sub.geometryAvailable,
               viewBox: sub.viewBox,
               districts: sub.subdivisions.map((s) => ({
                 cd: s.id,
                 path: s.path,
                 winner: s.winner,
                 party: s.party ?? "independent",
+                partyLabel: s.partyLabel,
+                marginAvailable: s.marginAvailable,
                 margin: s.margin,
-                cookPVI: s.leanScalar ?? 0,
+                cookPVI: s.leanScalar,
+                leanStatus: s.leanStatus,
               })),
               candidateNames: sub.candidateNames,
               candidateParties: sub.candidateParties,
@@ -377,9 +367,11 @@ export default function StateElectionResultsPage({
           } else {
             setError("Congressional district data not available");
           }
-          // Live square overlay (present only when redistrictingEnabled). Failure
-          // is non-fatal — the page falls back to the legacy district map.
+          // Live square overlay. Failure is non-fatal: the page falls back to the
+          // legacy district map.
           try {
+            setDistrictSquares(null);
+            if (["resolved", "completed"].includes(electionData.status)) return;
             const sqRes = await fetch(`/api/congressional-districts/${stateUpper}`);
             if (sqRes.ok) {
               const sqData = (await sqRes.json()) as {
@@ -400,7 +392,10 @@ export default function StateElectionResultsPage({
       }
     }
     fetchData();
-  }, [id, stateUpper, code, router, refreshKey]);
+    return () => {
+      cancelled = true;
+    };
+  }, [id, stateUpper, code, router, refreshKey, canadianLayer]);
 
   if (loading) {
     return (
@@ -523,11 +518,11 @@ export default function StateElectionResultsPage({
         <div>
           <Link
             href={`/elections/${id}`}
-            className="text-sm text-primary hover:underline mb-2 inline-block"
+            className="text-body text-primary hover:underline mb-2 inline-block"
           >
             ← Back to election
           </Link>
-          <h1 className="text-3xl font-bold">
+          <h1 className="text-display font-bold">
             {electionYear} {electionTypeTitle} in {stateName}
           </h1>
           <p className="text-muted mt-1">
@@ -539,14 +534,40 @@ export default function StateElectionResultsPage({
         <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
           {/* Map */}
           <div className="rounded-lg border border-card-border bg-card p-4">
-            <h2 className="text-base font-semibold mb-3">
+            <h2 className="text-body-lg font-semibold mb-3">
               {countyResults
                 ? "County results"
                 : subdivisionResults
                   ? `${unitLabel} Results`
                   : "Congressional district results"}
             </h2>
-            <div className="h-[min(70vh,640px)] min-h-[320px] w-full">
+            {isCanada(code.toUpperCase()) &&
+              isCanadianCommons(election.electionType) &&
+              ["active", "upcoming"].includes(election.status) && (
+                <div className="mb-3 flex gap-2" aria-label="Canadian map layer">
+                  {(["ridings", "census-divisions"] as const).map((layer) => (
+                    <button
+                      key={layer}
+                      type="button"
+                      aria-pressed={canadianLayer === layer}
+                      onClick={() => setCanadianLayer(layer)}
+                      className="rounded border border-card-border px-2 py-1 text-body"
+                    >
+                      {layer === "ridings" ? "Federal ridings" : "Census divisions"}
+                    </button>
+                  ))}
+                </div>
+              )}
+            {subdivisionResults?.notice && (
+              <p className="mb-3 text-body text-muted">{subdivisionResults.notice}</p>
+            )}
+            <div
+              className={
+                cdResults?.geometryAvailable === false
+                  ? "w-full"
+                  : "h-[min(70vh,640px)] min-h-[320px] w-full"
+              }
+            >
               {subdivisionResults && (
                 <SubdivisionMap
                   viewBox={subdivisionResults.viewBox}
@@ -567,45 +588,76 @@ export default function StateElectionResultsPage({
                   backgroundStateColors={backgroundStateColors}
                 />
               )}
+              {cdResults?.notice && <p className="mb-3 text-body text-muted">{cdResults.notice}</p>}
               {cdResults &&
-                (districtSquares ? (
-                  <div className="h-full overflow-auto">
-                    <DistrictCardGrid
-                      districts={districtSquares}
-                      redistrictHref={`/country/${code.toLowerCase()}/region/${stateUpper.toLowerCase()}/redistrict`}
-                      campaign={
-                        viewerPartySeqId
-                          ? { countryId: code, stateId: stateUpper, partySeqId: viewerPartySeqId }
-                          : undefined
-                      }
-                    />
-                  </div>
-                ) : (
-                  <SubdivisionMap
-                    viewBox={cdResults.viewBox}
-                    subdivisions={cdResults.districts.map((d) => ({
-                      id: d.cd,
-                      name: d.cd,
-                      path: d.path,
-                      winner: d.winner,
-                      party: d.party,
-                      margin: d.margin,
-                      leanScalar: d.cookPVI,
-                    }))}
-                    candidateNames={cdResults.candidateNames}
-                    candidateParties={cdResults.candidateParties}
-                    partyColors={cdResults.partyColors}
-                    showBackgroundMap={true}
-                    fitToParent={true}
-                  />
-                ))}
+                cdResults.geometryAvailable === false &&
+                cdResults.districts.length > 0 && (
+                  <ul>
+                    {cdResults.districts.map((d) => (
+                      <li key={d.cd}>
+                        {d.cd}: {cdResults.candidateNames[d.winner] ?? "Unknown candidate"}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              {cdResults && cdResults.geometryAvailable !== false && (
+                <SubdivisionMap
+                  viewBox={cdResults.viewBox}
+                  subdivisions={cdResults.districts.map((d) => ({
+                    id: d.cd,
+                    name: d.cd,
+                    path: d.path,
+                    winner: d.winner,
+                    party: d.party,
+                    partyLabel: d.partyLabel,
+                    marginAvailable: d.marginAvailable,
+                    margin: d.margin,
+                    leanScalar: d.cookPVI,
+                    leanStatus: d.leanStatus,
+                  }))}
+                  candidateNames={cdResults.candidateNames}
+                  candidateParties={cdResults.candidateParties}
+                  partyColors={cdResults.partyColors}
+                  showBackgroundMap={true}
+                  fitToParent={true}
+                />
+              )}
             </div>
+            {isCanada(code.toUpperCase()) &&
+              isCanadianCommons(election.electionType) &&
+              ["active", "upcoming"].includes(election.status) &&
+              viewerPartySeqId &&
+              subdivisionResults &&
+              canadianLayer === "ridings" &&
+              subdivisionResults.subdivisions.length > 0 && (
+                <CanadianRidingCampaigns
+                  electionId={election.id ?? election._id}
+                  stateId={stateUpper}
+                  partyId={viewerPartySeqId}
+                  ridings={subdivisionResults.subdivisions}
+                  onCampaign={() => setRefreshKey((key) => key + 1)}
+                />
+              )}
+            {districtSquares && !["resolved", "completed"].includes(election.status) && (
+              <div className="mt-4">
+                <h3 className="mb-2 font-semibold">Current district holders</h3>
+                <DistrictCardGrid
+                  districts={districtSquares}
+                  redistrictHref={`${regionUrl(code.toLowerCase(), stateUpper.toLowerCase())}/redistrict`}
+                  campaign={
+                    viewerPartySeqId
+                      ? { countryId: code, stateId: stateUpper, partySeqId: viewerPartySeqId }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
           </div>
 
           {/* Vote Summary with donut */}
           {(countyResults || subdivisionResults) && sortedCandidates.length > 0 && (
             <div className="rounded-lg border border-card-border bg-card p-4">
-              <h2 className="text-base font-semibold mb-4">Vote summary</h2>
+              <h2 className="text-body-lg font-semibold mb-4">Vote summary</h2>
               <VoteDonut
                 candidates={sortedCandidates}
                 totalVotes={totalVotes}
@@ -613,7 +665,7 @@ export default function StateElectionResultsPage({
                 candidateNames={(countyResults ?? subdivisionResults)!.candidateNames}
                 partyColors={(countyResults ?? subdivisionResults)!.partyColors}
               />
-              <div className="mt-4 pt-4 border-t border-card-border text-xs text-muted space-y-1">
+              <div className="mt-4 pt-4 border-t border-card-border text-body-sm text-muted space-y-1">
                 <div className="flex justify-between">
                   <span>Total votes cast</span>
                   <span className="font-medium text-foreground">
@@ -630,6 +682,11 @@ export default function StateElectionResultsPage({
                 </div>
                 {subdivisionResults && seatChips.length > 0 && (
                   <div className="pt-2 mt-2 border-t border-card-border space-y-1">
+                    <p className="text-body-sm text-muted">
+                      {election && ["active", "upcoming"].includes(election.status)
+                        ? "Projected seats for this election, from each party's current support in every district. They can differ from the seats parties hold today."
+                        : "Seats won in this election."}
+                    </p>
                     {seatChips.map(([cid, seats]) => {
                       const party = (
                         subdivisionResults.candidateParties[cid] ?? "independent"
@@ -669,7 +726,7 @@ export default function StateElectionResultsPage({
           {/* CD seat distribution */}
           {cdResults && (
             <div className="rounded-lg border border-card-border bg-card p-4">
-              <h2 className="text-base font-semibold mb-3">Seat distribution</h2>
+              <h2 className="text-body-lg font-semibold mb-3">Seat distribution</h2>
               <div className="space-y-2">
                 {Object.entries(
                   cdResults.districts.reduce(
@@ -703,16 +760,16 @@ export default function StateElectionResultsPage({
         {subdivisionResults && subdivisionTableRows.length > 0 && (
           <div className="rounded-lg border border-card-border bg-card overflow-hidden">
             <div className="px-5 py-3 border-b border-card-border">
-              <h2 className="text-base font-semibold">{unitLabel} Breakdown</h2>
-              <p className="text-xs text-muted mt-0.5">
+              <h2 className="text-body-lg font-semibold">{unitLabel} Breakdown</h2>
+              <p className="text-body-sm text-muted mt-0.5">
                 Votes distributed by electorate &amp; local party strength · winners match the seat
                 allocation · sorted by total votes
               </p>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-sm">
+              <table className="w-full text-body">
                 <thead>
-                  <tr className="border-b border-card-border text-xs text-muted">
+                  <tr className="border-b border-card-border text-body-sm text-muted">
                     <th className="text-left px-5 py-2.5 font-medium">{unitLabel}</th>
                     <th className="text-left px-3 py-2.5 font-medium">Winner</th>
                     <th className="text-right px-3 py-2.5 font-medium">Margin</th>
@@ -747,7 +804,7 @@ export default function StateElectionResultsPage({
                               className="inline-block h-2 w-2 rounded-full shrink-0"
                               style={{ backgroundColor: winnerColor }}
                             />
-                            <span className="text-xs">{winnerName}</span>
+                            <span className="text-body-sm">{winnerName}</span>
                           </div>
                         </td>
                         <td className="px-3 py-2.5 text-right">
@@ -772,7 +829,7 @@ export default function StateElectionResultsPage({
                           const color = getColor(party, subdivisionResults.partyColors);
                           return (
                             <td key={cid} className="px-3 py-2.5 text-right">
-                              <span style={{ color }} className="text-xs font-medium">
+                              <span style={{ color }} className="text-body-sm font-medium">
                                 {pct.toFixed(1)}%
                               </span>
                             </td>
@@ -791,15 +848,15 @@ export default function StateElectionResultsPage({
         {countyTableRows.length > 0 && (
           <div className="rounded-lg border border-card-border bg-card overflow-hidden">
             <div className="px-5 py-3 border-b border-card-border">
-              <h2 className="text-base font-semibold">County breakdown</h2>
-              <p className="text-xs text-muted mt-0.5">
+              <h2 className="text-body-lg font-semibold">County breakdown</h2>
+              <p className="text-body-sm text-muted mt-0.5">
                 Votes distributed by county population &amp; Cook PVI lean · sorted by total votes
               </p>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-sm">
+              <table className="w-full text-body">
                 <thead>
-                  <tr className="border-b border-card-border text-xs text-muted">
+                  <tr className="border-b border-card-border text-body-sm text-muted">
                     <th className="text-left px-5 py-2.5 font-medium">County</th>
                     <th className="text-left px-3 py-2.5 font-medium">Winner</th>
                     <th className="text-right px-3 py-2.5 font-medium">Margin</th>
@@ -831,7 +888,7 @@ export default function StateElectionResultsPage({
                               className="inline-block h-2 w-2 rounded-full shrink-0"
                               style={{ backgroundColor: winnerColor }}
                             />
-                            <span className="text-xs">{winnerName}</span>
+                            <span className="text-body-sm">{winnerName}</span>
                           </div>
                         </td>
                         <td className="px-3 py-2.5 text-right">
@@ -850,7 +907,7 @@ export default function StateElectionResultsPage({
                                 style={{ width: `${Math.min(100, county.turnoutPct).toFixed(1)}%` }}
                               />
                             </div>
-                            <span className="text-xs text-muted w-10 text-right">
+                            <span className="text-body-sm text-muted w-10 text-right">
                               {county.turnoutPct.toFixed(1)}%
                             </span>
                           </div>
@@ -864,7 +921,7 @@ export default function StateElectionResultsPage({
                           const color = getColor(party, countyResults!.partyColors);
                           return (
                             <td key={cid} className="px-3 py-2.5 text-right">
-                              <span style={{ color }} className="text-xs font-medium">
+                              <span style={{ color }} className="text-body-sm font-medium">
                                 {pct.toFixed(1)}%
                               </span>
                             </td>

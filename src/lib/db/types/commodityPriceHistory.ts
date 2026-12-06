@@ -10,13 +10,15 @@ export interface CommodityPriceHistory {
   globalPrice: number;
   globalSupply: number;
   globalDemand: number;
-  /** See CommodityPrice.demandTruncatedUnits (#1460). */
+  /** See CommodityPrice.demandTruncatedUnits. */
   demandTruncatedUnits?: number;
-  /** See CommodityPrice.latentShortageMultiple (#1460). */
+  /** See CommodityPrice.latentShortageMultiple. */
   latentShortageMultiple?: number;
   /** Per-state prices snapshot. Only states with sector activity are included. */
   statePrices?: Record<string, number>;
   /** Per-country aggregate prices snapshot: countryId -> price */
   nationalPrices?: Record<string, number>;
+  /** Scarcity multiplier applied this turn; absent on older rows. */
+  scarcityMult?: number;
   createdAt: Date;
 }

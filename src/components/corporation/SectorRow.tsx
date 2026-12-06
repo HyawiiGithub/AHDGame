@@ -1,12 +1,14 @@
 "use client";
 
+import { getCountryDisplayName } from "@/lib/country/countryDisplayNames";
+import type { CountryId } from "@/lib/constants/countriesCore";
 import { useWorldFlags } from "@/hooks/useWorldFlags";
 import { useState } from "react";
 import Link from "next/link";
 import { InfoTooltip } from "@/components/InfoTooltip";
 import {
   getSectorStrategies,
-  getStrategyForOperatingModel,
+  getStrategy,
   STRATEGY_TRANSITION_TURNS,
   CANCEL_COST_FRACTION,
 } from "@/lib/constants/sectorStrategies";
@@ -23,6 +25,7 @@ import {
   StatusBadge,
 } from "./SectorRowComponents";
 import { SECTOR_TABLE_GRID, PLANTS_SECTOR_TABLE_GRID } from "./SectorTableHeader";
+import { ModelledMarginMark } from "./ModelledMarginMark";
 import {
   BuildQueueBadge,
   DeliveryLimitedPill,
@@ -38,8 +41,8 @@ import {
 } from "./plantsPresentation";
 import { facilityPlural, facilitySingular } from "@/lib/constants/facilityVocabulary";
 import { plantSizeForSector } from "@/lib/constants/facilityQuantum";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
 import { GROWTH_RATE_TURNS_PER_YEAR } from "@/lib/constants/corporationsClient";
+import { formatPercent } from "@/lib/ui/numbers";
 import { SectorMarginDrilldown } from "./SectorMarginDrilldown";
 import { CapacityChain } from "./sectors/CapacityChain";
 
@@ -58,6 +61,10 @@ export interface SectorRowProps {
   growthUpdatingSectorId?: string | null;
   onMenuToggle: () => void;
   onAbandonSector: (sectorId: string) => void;
+  /** Plants tier, CEO: mothball or reactivate from the actions menu (suggestion 412). */
+  onMothballSector?: (sectorId: string, action: "mothball" | "reactivate") => void;
+  /** Sectors with a mothball or reactivate request in flight. */
+  mothballingSectorIds?: ReadonlySet<string>;
   onStrategyChange?: (sectorId: string, strategyId: string) => void;
   onGrowthChange?: (sectorId: string, newRate: number) => void;
   onCancelTransition?: (sectorId: string) => void;
@@ -87,6 +94,8 @@ export function SectorRow({
   growthUpdatingSectorId,
   onMenuToggle,
   onAbandonSector,
+  onMothballSector,
+  mothballingSectorIds,
   onStrategyChange,
   onGrowthChange,
   onCancelTransition,
@@ -107,25 +116,10 @@ export function SectorRow({
   const [expanded, setExpanded] = useState(false);
 
   const { preset } = useWorldFlags();
-  const operatingSectorType = getOperatingSectorType(
-    sector.sectorType,
-    sector.industryModel,
-    sector.mediaDiscriminator
-  );
-  const strategies = getSectorStrategies(
-    operatingSectorType,
-    mediaOperatingModelsEnabled,
-    null,
-    preset
-  );
+  const operatingSectorType = sector.sectorType;
+  const strategies = getSectorStrategies(operatingSectorType, mediaOperatingModelsEnabled, preset);
   const currentId = sector.strategyId ?? "standard";
-  const currentStrategy = getStrategyForOperatingModel(
-    sector.sectorType,
-    currentId,
-    sector.industryModel,
-    sector.mediaDiscriminator,
-    preset
-  );
+  const currentStrategy = getStrategy(sector.sectorType, currentId, preset);
   const currentStrategyListed = strategies.some((strategy) => strategy.id === currentId);
   const isTransitioning = !!sector.transitionFromStrategyId;
   const isUpdating = strategyUpdatingSectorId === sector._id;
@@ -158,10 +152,10 @@ export function SectorRow({
       ? sector.displayName
       : sector.stateName;
 
-  // Prefer realized revenue (matches the corp-level total's basis, #3001/#3002)
+  // Prefer realized revenue (matches the corp-level total's basis)
   // over the nameplate `revenue` figure for anything shown as "how much this
   // sector makes"; falls back to nameplate pre-reprocessing.
-  const displayRevenue = sector.financialRevenue ?? sector.revenue;
+  const displayRevenue = sector.siteStatement?.revenue ?? sector.financialRevenue ?? sector.revenue;
 
   // `revenue`, `financialRevenue`, `currentGrowthCost`, and `profitMargin` are
   // stripped for private corps viewed by outsiders (redactPrivateSectorRow).
@@ -169,12 +163,10 @@ export function SectorRow({
   const fmtScaled = (val: number | null | undefined) =>
     val == null ? "n/a" : fmtMoney(val * scaleFactor);
 
-  // Revenue reconciliation. The cell shows the realized figure (above), because
-  // that is the basis profit and the effective margin are computed from. But
-  // nameplate is what the market-share and commodity screens talk about, and the
-  // gap between the two was invisible, so the row read as "revenue × margin
-  // does not equal profit" with nothing on screen to explain it (player report,
-  // #gameplay-advisors, 2026-07-30). Reconcile the full chain in the tooltip.
+  // Revenue reconciliation. The cell shows the realized figure, since
+  // profit and effective margin are computed from it. Nameplate is what
+  // market-share and commodity screens reference; the gap between the two
+  // was invisible, so the tooltip reconciles the full chain.
   const nameplate = sector.revenue as number | null | undefined;
   const realized = displayRevenue as number | null | undefined;
   const realizationGap =
@@ -202,7 +194,25 @@ export function SectorRow({
   // `effectiveProfitMargin` divides by sold revenue only, so at a low fill it
   // reads 40%+ while the sector loses money. The raw figure stays in the
   // tooltip. Null when redacted/fogged or below plants.
-  const fillAdjusted = plantsMode ? (sector.fillAdjustedMarginPct ?? null) : null;
+  const fillAdjusted = plantsMode
+    ? sector.siteStatement
+      ? sector.siteStatement.netMarginPct
+      : (sector.fillAdjustedMarginPct ?? null)
+    : null;
+  // Profit with income and charges between the company's own sites counted
+  // (issue 5385). Null without internal lines, so the booked figure shows.
+  const shownProfit = sector.siteStatement?.profit ?? sector.managementProfit ?? sector.profit;
+  // Free transfers: what this site sent to the company's own sites, at its own
+  // asking price. Not booked and excluded from the net margin.
+  const ownSiteMemo =
+    plantsMode && sector.ownSiteMemoValue != null && sector.ownSiteMemoValue > 0 ? (
+      <span
+        className="block font-mono text-body-sm tabular-nums text-muted"
+        title="Estimated value of free deliveries to your own sites. This estimate is separate from revenue, profit and net margin."
+      >
+        {fmtMoney(sector.ownSiteMemoValue * scaleFactor)} to own sites
+      </span>
+    ) : null;
   // The part of the fill shortfall that is a DELIVERY failure. Null outside
   // plants, when redacted/fogged, and until the freight pass writes it.
   const deliveryLimited = plantsMode ? (sector.deliveryLimitedFraction ?? null) : null;
@@ -244,7 +254,7 @@ export function SectorRow({
   const revenueTooltip = (
     <>
       <p className="font-semibold text-foreground mb-1">Nameplate → net profit</p>
-      <div className="space-y-0.5 text-muted text-xs">
+      <div className="space-y-0.5 text-muted text-body-sm">
         <div className="flex justify-between gap-3">
           <span>Nameplate revenue</span>
           <span className="tabular-nums">{fmtScaled(nameplate)}</span>
@@ -263,8 +273,11 @@ export function SectorRow({
           <span className="tabular-nums text-success">{fmtScaled(realized)}</span>
         </div>
         <div className="flex justify-between gap-3">
-          <span>× effective margin</span>
-          <span className="tabular-nums">{sector.effectiveProfitMargin}%</span>
+          <span>× effective margin (outside sales only)</span>
+          <span className="tabular-nums">
+            {sector.effectiveProfitMargin}%
+            <ModelledMarginMark modelled={sector.effectiveMarginModelled} />
+          </span>
         </div>
         <div className="flex justify-between gap-3">
           <span>Operating profit</span>
@@ -278,13 +291,13 @@ export function SectorRow({
         </div>
         <div className="flex justify-between gap-3 border-t border-card-border pt-0.5 font-semibold">
           <span className="text-foreground">Net profit</span>
-          <span className={`tabular-nums ${sector.profit >= 0 ? "text-success" : "text-error"}`}>
-            {fmtMoney(sector.profit * scaleFactor)}
+          <span className={`tabular-nums ${shownProfit >= 0 ? "text-success" : "text-error"}`}>
+            {fmtMoney(shownProfit * scaleFactor)}
           </span>
         </div>
       </div>
       {showRealizationGap && (
-        <p className="mt-1.5 text-[10px] leading-snug text-muted">
+        <p className="mt-1.5 text-body-sm leading-snug text-muted">
           Realization is production policy, commodity prices, throughput and capacity applied to
           your nameplate share. Open the sector for the per-commodity breakdown.
         </p>
@@ -298,6 +311,7 @@ export function SectorRow({
         value={pendingChange?.sectorId === sector._id ? pendingChange.targetStrategyId : currentId}
         onChange={(e) => {
           const newId = e.target.value;
+          if (sector.methodLocks?.[newId]) return;
           if (newId === currentId) {
             setPendingChange(null);
           } else {
@@ -305,7 +319,7 @@ export function SectorRow({
           }
         }}
         disabled={isUpdating || isTransitioning || cooldownRemaining > 0}
-        className={`h-6 rounded border border-card-border bg-background px-1.5 text-xs text-foreground focus:border-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
+        className={`h-6 rounded border border-card-border bg-background px-1.5 text-body-sm text-foreground focus:border-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
           isMobile ? "" : "w-full"
         }`}
         title="Change operating strategy"
@@ -318,17 +332,29 @@ export function SectorRow({
         )}
         {strategies.map((s) => {
           const zeroYield = isUnavailableExtractionStrategy(s);
+          const lock = sector.methodLocks?.[s.id];
+          const lockLabel =
+            lock?.reason === "diffusion" && sector.countryId
+              ? `Opens in ${getCountryDisplayName(sector.countryId as CountryId, preset)} in ${lock.opensYear}`
+              : lock?.reason === "tech"
+                ? "Requires research"
+                : lock?.reason === "era"
+                  ? "Future technology tier"
+                  : lock?.reason === "sunset"
+                    ? "Retired technology"
+                    : zeroYield
+                      ? "no deposits"
+                      : null;
           return (
-            <option key={s.id} value={s.id} disabled={zeroYield}>
-              {s.name}
-              {zeroYield ? " (no deposits)" : ""}
+            <option key={s.id} value={s.id} disabled={zeroYield || !!lock}>
+              {lockLabel ? `${s.name} (${lockLabel})` : s.name}
             </option>
           );
         })}
       </select>
     ) : strategies ? (
       <span
-        className={`block truncate text-xs ${currentId !== "standard" ? "text-foreground" : "text-muted"}`}
+        className={`block truncate text-body-sm ${currentId !== "standard" ? "text-foreground" : "text-muted"}`}
       >
         {currentStrategy.name}
       </span>
@@ -358,7 +384,7 @@ export function SectorRow({
       {isMothballed && <MothballedPill sectorType={sector.sectorType as CorporationType} />}
       {sector.forSale && (
         <span
-          className="shrink-0 text-[11px] font-medium text-success"
+          className="shrink-0 text-body-sm font-medium text-success"
           title={`Listed for sale at ${fmtAnchor(sector.forSale.priceAnchor)}`}
         >
           For sale
@@ -366,7 +392,7 @@ export function SectorRow({
       )}
       {sector.embargoSuspended && (
         <span
-          className="shrink-0 text-[11px] font-medium text-error"
+          className="shrink-0 text-body-sm font-medium text-error"
           title="Suspended by a total trade embargo against your nation. This sector earns no revenue until the embargo is lifted. Consider selling or relocating it."
         >
           Embargoed
@@ -383,12 +409,12 @@ export function SectorRow({
       <div className="flex min-w-0 items-baseline gap-1.5">
         <Link
           href={`/corporation/${corpId}/sector/${sector._id}`}
-          className="truncate text-[13px] font-medium text-foreground hover:underline"
+          className="truncate text-body-sm font-medium text-foreground hover:underline"
           title={sector.displayName ? `${sector.displayName}, ${sector.stateName}` : undefined}
         >
           {sectorName}
         </Link>
-        <span className="shrink-0 text-[11px] text-muted">{sector.sectorLabel}</span>
+        <span className="shrink-0 text-body-sm text-muted">{sector.sectorLabel}</span>
         {markers}
       </div>
     </div>
@@ -418,6 +444,20 @@ export function SectorRow({
     </button>
   );
 
+  // Suggestion 412: mothball without opening the sector page.
+  const canMothball = plantsMode && isCeo && !!onMothballSector;
+  const mothballBusy = mothballingSectorIds?.has(sector._id) ?? false;
+  const mothballLabel = mothballBusy
+    ? isMothballed
+      ? "Reactivating…"
+      : "Mothballing…"
+    : isMothballed
+      ? "Reactivate"
+      : "Mothball";
+  const mothballTitle = isMothballed
+    ? "Bring these plants back into production"
+    : "Stow these plants: they make nothing and still cost upkeep";
+
   const actionsCell = (
     <div className="flex items-center justify-end gap-0.5 text-right">
       {expandButton}
@@ -428,7 +468,7 @@ export function SectorRow({
           aria-expanded={isMenuOpen}
           aria-haspopup="menu"
           aria-label={`Actions for ${sectorName}`}
-          className="px-1 text-sm text-muted hover:text-foreground"
+          className="px-1 text-body text-muted hover:text-foreground"
           title="Actions"
         >
           ⋯
@@ -442,7 +482,7 @@ export function SectorRow({
           <Link
             href={`/corporation/${corpId}/sector/${sector._id}`}
             onClick={onMenuToggle}
-            className="rounded px-2 py-1 text-left text-xs text-foreground hover:bg-card-elevated"
+            className="rounded px-2 py-1 text-left text-body-sm text-foreground hover:bg-card-elevated"
           >
             Details
           </Link>
@@ -450,11 +490,27 @@ export function SectorRow({
             <Link
               href={sectorBuildUrl(corpId, sector._id)}
               onClick={onMenuToggle}
-              className="rounded px-2 py-1 text-left text-xs text-foreground hover:bg-card-elevated"
+              className="rounded px-2 py-1 text-left text-body-sm text-foreground hover:bg-card-elevated"
               title={`Order more capacity for these ${facilityPlural(sector.sectorType as CorporationType)}`}
             >
               Build capacity
             </Link>
+          )}
+          {canMothball && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onMenuToggle();
+                onMothballSector!(sector._id, isMothballed ? "reactivate" : "mothball");
+              }}
+              disabled={mothballBusy}
+              aria-busy={mothballBusy}
+              className="rounded px-2 py-1 text-left text-body-sm text-foreground hover:bg-card-elevated disabled:opacity-50"
+              title={mothballTitle}
+            >
+              {mothballLabel}
+            </button>
           )}
           {isCeo && (
             <button
@@ -464,7 +520,7 @@ export function SectorRow({
                 onAbandonSector(sector._id);
               }}
               disabled={abandoningSectorId === sector._id}
-              className="rounded px-2 py-1 text-left text-xs text-error hover:bg-error/10 disabled:opacity-50"
+              className="rounded px-2 py-1 text-left text-body-sm text-error hover:bg-error/10 disabled:opacity-50"
               title="Abandon sector: an NPP operator takes over most of its plants"
             >
               {abandoningSectorId === sector._id ? "Abandoning…" : "Abandon"}
@@ -476,7 +532,7 @@ export function SectorRow({
   );
 
   const drawerButton =
-    "h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border px-2.5 text-xs";
+    "h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border px-2.5 text-body-sm";
   // The phone row already carries Details, Build capacity and Abandon, so the
   // drawer repeats them on desktop only; the rival split is drawer-only.
   const desktopOnly = "hidden lg:inline-flex";
@@ -507,7 +563,7 @@ export function SectorRow({
       </Link>
       {isCeo &&
         (drawerAbandonConfirm ? (
-          <span className="hidden flex-wrap items-center gap-2 text-xs text-error lg:inline-flex">
+          <span className="hidden flex-wrap items-center gap-2 text-body-sm text-error lg:inline-flex">
             Abandon? An NPP operator takes over most of its plants.
             <button
               type="button"
@@ -541,7 +597,7 @@ export function SectorRow({
     </div>
   );
 
-  const profitTone = sector.profit > 0 ? "text-success" : sector.profit < 0 ? "text-error" : "";
+  const profitTone = shownProfit > 0 ? "text-success" : shownProfit < 0 ? "text-error" : "";
   // The net margin is floored at -999.9 for a sector that sold nothing; past
   // three figures the exact value is in the title, not the column.
   const netMargin =
@@ -549,8 +605,8 @@ export function SectorRow({
       ? null
       : Math.abs(fillAdjusted) > 999
         ? `${fillAdjusted > 0 ? ">" : "<-"}999%`
-        : `${fillAdjusted}%`;
-  const cellNum = "font-mono text-[13px] tabular-nums";
+        : `${fillAdjusted.toFixed(1)}%`;
+  const cellNum = "font-mono text-body-sm tabular-nums";
 
   return (
     <li key={sector._id} className="hover:bg-card-elevated/40">
@@ -593,6 +649,7 @@ export function SectorRow({
               fill={sector.fillRate}
               band={sector.fillRateBand}
               ownSiteShare={sector.ownSiteShare}
+              ownTruckHaulTeu={sector.ownTruckHaulTeu}
               plantCount={plantCount}
               className="items-end"
             />
@@ -628,18 +685,23 @@ export function SectorRow({
             }`}
             title={
               fillAdjusted != null
-                ? `Net margin, profit over revenue after paying for everything made: ${fillAdjusted}%. Effective margin on sold units only: ${sector.effectiveProfitMargin}%.`
-                : `Effective margin applied to this sector's revenue: ${sector.effectiveProfitMargin}%.`
+                ? `Net margin, profit over revenue after paying for everything made: ${formatPercent(fillAdjusted)}. Effective margin on sold units only: ${formatPercent(sector.effectiveProfitMargin)}.`
+                : `Effective margin applied to this sector's revenue: ${formatPercent(sector.effectiveProfitMargin)}.`
             }
           >
-            {netMargin ?? `${sector.effectiveProfitMargin}%`}
+            {netMargin ??
+              (sector.siteStatement ? "n/a" : formatPercent(sector.effectiveProfitMargin))}
+            {netMargin == null && !sector.siteStatement && (
+              <ModelledMarginMark modelled={sector.effectiveMarginModelled} />
+            )}
           </div>
 
           <div className={`${cellNum} text-right ${profitTone}`}>
-            {fmtMoney(sector.profit * scaleFactor)}
+            {fmtMoney(shownProfit * scaleFactor)}
+            {ownSiteMemo}
           </div>
 
-          <div className="text-right font-mono text-xs tabular-nums text-muted">
+          <div className="text-right font-mono text-body-sm tabular-nums text-muted">
             {sector.workers != null ? sector.workers.toLocaleString("en-US") : "n/a"}
           </div>
 
@@ -710,16 +772,17 @@ export function SectorRow({
               .join(" ")}
           >
             {(sector.foreignTariffModifier !== 0 || sector.domesticTariffMalus !== 0) && (
-              <span className="mr-1 font-sans text-[10px] text-warning">tariff</span>
+              <span className="mr-1 font-sans text-body-sm text-warning">tariff</span>
             )}
             {sector.effectiveProfitMargin}%
+            <ModelledMarginMark modelled={sector.effectiveMarginModelled} />
           </div>
 
           <div className={`${cellNum} text-right ${profitTone}`}>
-            {fmtMoney(sector.profit * scaleFactor)}
+            {fmtMoney(shownProfit * scaleFactor)}
           </div>
 
-          <div className="text-right font-mono text-xs tabular-nums text-muted">
+          <div className="text-right font-mono text-body-sm tabular-nums text-muted">
             {sector.workers != null ? sector.workers.toLocaleString("en-US") : "n/a"}
           </div>
 
@@ -733,7 +796,7 @@ export function SectorRow({
           {identityCell}
           <Link
             href={`/corporation/${corpId}/sector/${sector._id}`}
-            className="shrink-0 text-xs text-muted hover:text-foreground"
+            className="shrink-0 text-body-sm text-muted hover:text-foreground"
           >
             Details
           </Link>
@@ -750,7 +813,7 @@ export function SectorRow({
           {plantsMode ? (
             <>
               <div>
-                <dt className="text-[11px] text-muted">Plants</dt>
+                <dt className="text-body-sm text-muted">Plants</dt>
                 <dd
                   className={`${cellNum} ${plantCount > 0 ? "text-foreground" : "text-muted"}`}
                   title={plantCountTitle(sector)}
@@ -765,7 +828,7 @@ export function SectorRow({
                 />
               </div>
               <div>
-                <dt className="text-[11px] text-muted" title={RUNNING_SOLD_HEADING_TITLE}>
+                <dt className="text-body-sm text-muted" title={RUNNING_SOLD_HEADING_TITLE}>
                   {RUNNING_SOLD_HEADING}
                 </dt>
                 <dd>
@@ -775,6 +838,7 @@ export function SectorRow({
                     fill={sector.fillRate}
                     band={sector.fillRateBand}
                     ownSiteShare={sector.ownSiteShare}
+                    ownTruckHaulTeu={sector.ownTruckHaulTeu}
                     plantCount={plantCount}
                   />
                 </dd>
@@ -788,7 +852,7 @@ export function SectorRow({
             <>
               <div>
                 <dt
-                  className="text-[11px] text-muted"
+                  className="text-body-sm text-muted"
                   title={`Growth target is applied over ${GROWTH_RATE_TURNS_PER_YEAR} turns (one game year)`}
                 >
                   Growth target
@@ -806,7 +870,7 @@ export function SectorRow({
                 </dd>
               </div>
               <div>
-                <dt className="text-[11px] text-muted">Active rate</dt>
+                <dt className="text-body-sm text-muted">Active rate</dt>
                 <dd>
                   <ActiveRateDisplay
                     currentRate={sector.currentGrowthRate}
@@ -818,21 +882,22 @@ export function SectorRow({
             </>
           )}
           <div>
-            <dt className="text-[11px] text-muted">Revenue{scaleLabel}</dt>
+            <dt className="text-body-sm text-muted">Revenue{scaleLabel}</dt>
             <dd className={`${cellNum} text-foreground`}>
               {fmtScaled(plantsMode ? realized : displayRevenue)}
             </dd>
             {!plantsMode && sector.currentGrowthCost != null && (
-              <dd className="font-mono text-[11px] tabular-nums text-muted">
+              <dd className="font-mono text-body-sm tabular-nums text-muted">
                 -{fmtScaled(sector.currentGrowthCost)} cost
               </dd>
             )}
           </div>
           <div>
-            <dt className="text-[11px] text-muted">Profit{scaleLabel}</dt>
-            <dd className={`${cellNum} ${profitTone}`}>{fmtMoney(sector.profit * scaleFactor)}</dd>
+            <dt className="text-body-sm text-muted">Profit{scaleLabel}</dt>
+            <dd className={`${cellNum} ${profitTone}`}>{fmtMoney(shownProfit * scaleFactor)}</dd>
+            {ownSiteMemo && <dd>{ownSiteMemo}</dd>}
             <dd
-              className="font-mono text-[11px] tabular-nums text-muted"
+              className="font-mono text-body-sm tabular-nums text-muted"
               title={
                 fillAdjusted != null
                   ? `Net margin: profit over revenue after paying for everything made. Effective margin on sold units only: ${sector.effectiveProfitMargin}%.`
@@ -841,7 +906,9 @@ export function SectorRow({
             >
               {netMargin != null
                 ? `${netMargin} net margin`
-                : `${sector.effectiveProfitMargin}% margin`}
+                : sector.siteStatement
+                  ? "Net margin n/a: no revenue"
+                  : `${sector.effectiveProfitMargin}% margin`}
             </dd>
           </div>
         </dl>
@@ -850,27 +917,41 @@ export function SectorRow({
           {plantsMode && isCeo && (
             <Link
               href={sectorBuildUrl(corpId, sector._id)}
-              className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-foreground bg-foreground px-2.5 text-xs font-medium text-background hover:bg-foreground/90"
+              className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-foreground bg-foreground px-2.5 text-body-sm font-medium text-background hover:bg-foreground/90"
             >
               Build capacity
             </Link>
+          )}
+          {canMothball && (
+            <button
+              type="button"
+              onClick={() =>
+                onMothballSector!(sector._id, isMothballed ? "reactivate" : "mothball")
+              }
+              disabled={mothballBusy}
+              aria-busy={mothballBusy}
+              title={mothballTitle}
+              className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-card-border px-2.5 text-body-sm text-foreground hover:bg-card-elevated disabled:opacity-50"
+            >
+              {mothballLabel}
+            </button>
           )}
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
             aria-expanded={expanded}
-            className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-card-border px-2.5 text-xs text-foreground hover:bg-card-elevated"
+            className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-card-border px-2.5 text-body-sm text-foreground hover:bg-card-elevated"
           >
             {expanded ? "Hide margins" : "Margins"}
           </button>
           {isCeo &&
             (mobileAbandonConfirm ? (
-              <span className="inline-flex items-center gap-2 text-xs text-error">
+              <span className="inline-flex items-center gap-2 text-body-sm text-error">
                 Abandon? An NPP operator takes over most of its plants.
                 <button
                   type="button"
                   onClick={() => setMobileAbandonConfirm(false)}
-                  className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-card-border px-2.5 text-xs text-foreground hover:bg-card-elevated"
+                  className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-card-border px-2.5 text-body-sm text-foreground hover:bg-card-elevated"
                 >
                   Keep
                 </button>
@@ -881,7 +962,7 @@ export function SectorRow({
                     onAbandonSector(sector._id);
                   }}
                   disabled={abandoningSectorId === sector._id}
-                  className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-error/50 px-2.5 text-xs font-medium text-error hover:bg-error/10 disabled:opacity-50"
+                  className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-error/50 px-2.5 text-body-sm font-medium text-error hover:bg-error/10 disabled:opacity-50"
                 >
                   {abandoningSectorId === sector._id ? "Abandoning…" : "Abandon"}
                 </button>
@@ -891,7 +972,7 @@ export function SectorRow({
                 type="button"
                 onClick={() => setMobileAbandonConfirm(true)}
                 disabled={abandoningSectorId === sector._id}
-                className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-error/50 px-2.5 text-xs font-medium text-error hover:bg-error/10 disabled:opacity-50"
+                className="inline-flex h-7 items-center rounded-[calc(var(--corp-rad,6px)-2px)] border border-error/50 px-2.5 text-body-sm font-medium text-error hover:bg-error/10 disabled:opacity-50"
               >
                 {abandoningSectorId === sector._id ? "Abandoning…" : "Abandon"}
               </button>
@@ -918,11 +999,9 @@ export function SectorRow({
         <div className="px-2 pb-3 pt-1">
           <StrategyChangeConfirm
             sectorType={sector.sectorType as CorporationType}
-            industryModel={sector.industryModel}
-            mediaDiscriminator={sector.mediaDiscriminator}
             currentStrategyId={currentId}
             targetStrategyId={pendingChange.targetStrategyId}
-            dailyRevenue={sector.revenue}
+            quoteUrl={`/api/corporations/${encodeURIComponent(corpId)}/sectors/${encodeURIComponent(sector._id)}`}
             mediaOperatingModelsEnabled={mediaOperatingModelsEnabled}
             liquidCurrencyCode={liquidCurrencyCode}
             loading={isUpdating}
@@ -937,12 +1016,12 @@ export function SectorRow({
 
       {/* Cancel transition confirmation */}
       {cancelPending && onCancelTransition && (
-        <div className="flex flex-wrap items-center gap-2 px-2 pb-3 pt-1 text-xs text-error">
+        <div className="flex flex-wrap items-center gap-2 px-2 pb-3 pt-1 text-body-sm text-error">
           Cancel the transition? It costs {fmtMoney(cancelCostDisplay)}.
           <button
             type="button"
             onClick={() => setCancelPending(false)}
-            className="inline-flex h-6 items-center rounded border border-card-border px-2 text-[11px] text-foreground hover:bg-card-elevated"
+            className="inline-flex h-6 items-center rounded border border-card-border px-2 text-body-sm text-foreground hover:bg-card-elevated"
           >
             Keep it
           </button>
@@ -952,7 +1031,7 @@ export function SectorRow({
               onCancelTransition(sector._id);
               setCancelPending(false);
             }}
-            className="inline-flex h-6 items-center rounded border border-error/50 px-2 text-[11px] font-medium text-error hover:bg-error/10"
+            className="inline-flex h-6 items-center rounded border border-error/50 px-2 text-body-sm font-medium text-error hover:bg-error/10"
           >
             Cancel transition
           </button>

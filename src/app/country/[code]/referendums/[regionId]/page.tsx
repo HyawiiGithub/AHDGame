@@ -1,9 +1,19 @@
+import { cohortMember } from "@/lib/referendum/rules/pooledElectorate";
+import { referendumLeadMargin } from "@/lib/referendum/rules/leadMargin";
+import {
+  sovereigntyMemberRegionIds,
+  sovereigntyRegionIn,
+} from "@/lib/referendum/rules/sovereigntyRegions";
 import { getTranslations } from "next-intl/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getDb } from "@/lib/mongodb";
-import { COUNTRY_CONFIGS, getCountryConfig, type CountryId } from "@/lib/constants/countries";
-import type { Bill, PoliticalParty, State, StatePartyOrg } from "@/lib/db/types";
+import {
+  canonicalRegionId,
+  COUNTRY_CONFIGS,
+  getCountryConfig,
+  type CountryId,
+} from "@/lib/constants/countries";
 import { getCurrentTurn } from "@/lib/currentTurn";
 import { getAuthUserWithCharacter } from "@/lib/auth";
 import { getHeadOfGovernmentCharacterId } from "@/lib/api/headOfGovernment";
@@ -34,6 +44,10 @@ import { ConsentBillStatus } from "@/components/referendum/campaignsPanel/Consen
 import { buildConsentBillViews, type ConsentBillView } from "@/lib/referendum/consentBillView";
 import type { ObjectId } from "mongodb";
 import { turnoutTargetLabel } from "@/lib/demographics/turnoutTarget";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { billsCollection } from "@/lib/db/repositories/bills";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
 
 /**
  * Display name for a cohort. Cohorts are Layer-1 buckets
@@ -43,7 +57,16 @@ import { turnoutTargetLabel } from "@/lib/demographics/turnoutTarget";
  * bucket conversion still carry archetype ids, which `turnoutTargetLabel`
  * humanizes rather than rendering blank.
  */
-function cohortName(groupId: string, countryId: string): string {
+function cohortName(
+  groupId: string,
+  countryId: string,
+  memberNames: ReadonlyMap<string, string> = new Map()
+): string {
+  const member = cohortMember(groupId);
+  if (member) {
+    const label = cohortName(groupId.slice(member.length + 1), countryId);
+    return `${memberNames.get(member) ?? member}: ${label}`;
+  }
   if (groupId === "_all") return "All voters";
   return turnoutTargetLabel(groupId, countryId);
 }
@@ -56,7 +79,7 @@ function weightedTurnout(cohorts: { share: number; turnout: number }[]): number 
 }
 
 /** Plain-language summary of a non-campaigning referendum's state. */
-function statusSummary(ref: Referendum, region: string): string {
+function statusSummary(ref: Referendum, region: string, decisionMaker: string): string {
   const yes = ref.result ? `${Math.round(ref.result.finalYesShare)}% Yes` : null;
   if (ref.kind === "peace_agreement") {
     if (ref.status === "completed")
@@ -73,11 +96,11 @@ function statusSummary(ref: Referendum, region: string): string {
     case "settled":
       return `Defeated at the ballot box${yes ? ` — ${yes}` : ""}. The question is settled for now.`;
     case "declined":
-      return "Declined by the Prime Minister.";
+      return `Declined by the ${decisionMaker}.`;
     case "cancelled":
       return "The conversion was blocked — the region did not transfer.";
     case "requested":
-      return "Awaiting the Prime Minister's decision to grant the referendum.";
+      return `Awaiting the ${decisionMaker}'s decision to grant the referendum.`;
     case "granted":
       return "Granted — the campaign is opening.";
     case "polling":
@@ -96,7 +119,7 @@ export default async function ReferendumDetailPage({
   params: Promise<{ code: string; regionId: string }>;
   searchParams: Promise<{ cycle?: string; wire?: string; target?: string; as?: string }>;
 }) {
-  const { code, regionId } = await params;
+  const { code, regionId: rawRegionId } = await params;
   const {
     cycle: cycleParam,
     wire: wireParam,
@@ -104,6 +127,7 @@ export default async function ReferendumDetailPage({
     as: asParam,
   } = await searchParams;
   const countryId = code.toUpperCase() as CountryId;
+  const regionId = canonicalRegionId(countryId, rawRegionId);
   if (!COUNTRY_CONFIGS[countryId]) notFound();
 
   const t = await getTranslations("nav.devolution");
@@ -120,11 +144,22 @@ export default async function ReferendumDetailPage({
   const ref = resolved.referendum;
   const [currentTurn, stateDoc, user, pmId] = await Promise.all([
     getCurrentTurn(db),
-    db.collection<State>("states").findOne({ _id: regionId.toUpperCase(), countryId }),
+    statesCollection(db).findOne({ _id: regionId.toUpperCase(), countryId }),
     getAuthUserWithCharacter(),
     getHeadOfGovernmentCharacterId(db, countryId),
   ]);
-  const regionName = stateDoc?.name ?? regionId.toUpperCase();
+  const sovereignty = sovereigntyRegionIn(countryId, regionId);
+  const regionName = sovereignty?.displayName ?? stateDoc?.name ?? regionId.toUpperCase();
+  const memberIds = sovereigntyMemberRegionIds(regionId);
+  const memberNames = new Map<string, string>(
+    memberIds.length > 1
+      ? (
+          await statesCollection(db)
+            .find({ _id: { $in: memberIds } }, { projection: { name: 1 } })
+            .toArray()
+        ).map((row) => [row._id, row.name])
+      : []
+  );
   const noun = referendumKindLabel(ref.kind);
   const labels = referendumSideLabels(ref.kind);
   const isAdmin = user?.isAdmin === true;
@@ -136,14 +171,12 @@ export default async function ReferendumDetailPage({
       : "auto";
 
   // Org-present parties in the region = the "could declare / undeclared" set.
-  const regionStateParties = await db
-    .collection<StatePartyOrg>("statePartyOrg")
-    .find({ countryId, stateId: regionId.toUpperCase() })
+  const regionStateParties = await statePartyOrgCollection(db)
+    .find({ countryId, stateId: { $in: memberIds } })
     .toArray();
-  const orgPartyIds = regionStateParties.map((sp) => String(sp.partyId));
+  const orgPartyIds = [...new Set(regionStateParties.map((sp) => String(sp.partyId)))];
   const partyDocs = orgPartyIds.length
-    ? await db
-        .collection<PoliticalParty>("politicalParties")
+    ? await politicalPartiesCollection(db)
         .find({ countryId, sequentialId: { $in: orgPartyIds.map(Number) } })
         .toArray()
     : [];
@@ -185,12 +218,12 @@ export default async function ReferendumDetailPage({
   if (ref.status === "campaigning" && user?.character?.party) {
     const viewerParty = String(user.character.party);
     const [viewerPartyDoc, viewerStateParty] = await Promise.all([
-      db
-        .collection<PoliticalParty>("politicalParties")
-        .findOne({ countryId, sequentialId: Number(viewerParty) }),
-      db
-        .collection<StatePartyOrg>("statePartyOrg")
-        .findOne({ countryId, stateId: regionId.toUpperCase(), partyId: viewerParty }),
+      politicalPartiesCollection(db).findOne({ countryId, sequentialId: Number(viewerParty) }),
+      statePartyOrgCollection(db).findOne({
+        countryId,
+        stateId: { $in: memberIds },
+        partyId: viewerParty,
+      }),
     ]);
     if (viewerPartyDoc) {
       viewerIsPartyOfficer = canSpendOnStateParty(viewerPartyDoc, viewerStateParty, user);
@@ -210,7 +243,7 @@ export default async function ReferendumDetailPage({
     const m = modByGroup.get(c.groupId);
     return {
       groupId: c.groupId,
-      name: cohortName(c.groupId, countryId),
+      name: cohortName(c.groupId, countryId, memberNames),
       share: c.share,
       turnout: Math.max(0, Math.min(100, c.turnout + effTurnout(m?.turnoutMod ?? 0))),
       yesLean: Math.max(0, Math.min(100, c.yesLean + effLean(m?.leanMod ?? 0) + uniformLeanShift)),
@@ -287,8 +320,7 @@ export default async function ReferendumDetailPage({
       (x): x is ObjectId => x != null
     );
     if (orderedBillIds.length > 0) {
-      const billDocs = await db
-        .collection<Bill>("bills")
+      const billDocs = await billsCollection(db)
         .find({ _id: { $in: orderedBillIds } })
         .toArray();
       const byId = new Map(billDocs.map((b) => [String(b._id), b]));
@@ -317,7 +349,7 @@ export default async function ReferendumDetailPage({
   // Masthead tiles — the mockup's six while campaigning, all from data we hold.
   const momentum = computeReferendumMomentum(ref.pollHistory);
   const turnoutEst = weightedTurnout(cohortRows);
-  const margin = Math.abs(ref.yesShare - 50);
+  const margin = referendumLeadMargin(ref.yesShare);
   const leader = ref.yesShare >= 50 ? labels.yes : labels.no;
   const campaigningTiles: {
     label: string;
@@ -327,7 +359,11 @@ export default async function ReferendumDetailPage({
   }[] = [
     { label: labels.yes, value: `${Math.round(ref.yesShare)}%`, tone: "yes" },
     { label: labels.no, value: `${Math.round(100 - ref.yesShare)}%`, tone: "no" },
-    { label: "Margin", value: `±${margin.toFixed(1)} pts`, sub: `${leader} ahead` },
+    {
+      label: "Margin",
+      value: `${margin.toFixed(1)} pts`,
+      sub: margin > 0 ? `${leader} ahead` : "Tied",
+    },
     {
       label: "Momentum",
       value: momentum
@@ -355,11 +391,11 @@ export default async function ReferendumDetailPage({
     resolved.nextCycle != null
       ? referendumDetailUrl(countryId, regionId, resolved.nextCycle)
       : null;
-  const navBtn = "rounded-lg border border-card-border bg-card px-3 py-1.5 text-sm";
+  const navBtn = "rounded-lg border border-card-border bg-card px-3 py-1.5 text-body";
 
   return (
     <div className="mx-auto max-w-[1280px] px-7 pb-20 pt-6">
-      <nav className="mb-3 flex items-center gap-2 text-[11.5px]">
+      <nav className="mb-3 flex items-center gap-2 text-body-sm">
         <Link href={referendumsUrl(countryId)} className="text-muted hover:text-foreground">
           Referendums
         </Link>
@@ -410,7 +446,7 @@ export default async function ReferendumDetailPage({
         ) : (
           <span className={`${navBtn} cursor-not-allowed text-muted/40`}>Next ›</span>
         )}
-        <span className="ml-2 text-xs text-muted">
+        <span className="ml-2 text-body-sm text-muted">
           Referendum {resolved.cycle} of {resolved.totalCycles}
         </span>
       </div>
@@ -423,7 +459,7 @@ export default async function ReferendumDetailPage({
             {ref.status === "campaigning" ? (
               <>
                 {ref.kind !== "peace_agreement" && (
-                  <p className="text-xs text-muted">{t("campaignBaselineHelp")}</p>
+                  <p className="text-body-sm text-muted">{t("campaignBaselineHelp")}</p>
                 )}
                 <TugOfWar
                   yesShare={ref.yesShare}
@@ -433,7 +469,7 @@ export default async function ReferendumDetailPage({
                   noLabel={labels.no}
                 />
                 <div className="mt-4 flex items-center justify-between gap-3">
-                  <p className="text-sm text-muted">
+                  <p className="text-body text-muted">
                     Campaign under way.
                     {ref.campaignCloseTurn != null &&
                       ` The vote is held on turn ${ref.campaignCloseTurn}${
@@ -448,10 +484,16 @@ export default async function ReferendumDetailPage({
               </>
             ) : (
               <>
-                <h2 className="mb-2 text-sm font-semibold text-muted">Result</h2>
-                <p className="text-sm text-foreground">{statusSummary(ref, regionName)}</p>
+                <h2 className="mb-2 text-body font-semibold text-muted">Result</h2>
+                <p className="text-body text-foreground">
+                  {statusSummary(
+                    ref,
+                    regionName,
+                    sovereignty?.decisionMakerTitle ?? "Prime Minister"
+                  )}
+                </p>
                 {ref.result && (
-                  <p className="mt-2 text-xs text-muted">
+                  <p className="mt-2 text-body-sm text-muted">
                     Final: {Math.round(ref.result.finalYesShare)}% Yes · turnout{" "}
                     {Math.round(ref.result.turnout)}% · resolved turn {ref.result.resolvedTurn}
                   </p>
@@ -513,6 +555,8 @@ export default async function ReferendumDetailPage({
             campaignCloseTurn={ref.campaignCloseTurn}
             currentTurn={currentTurn}
             isPM={isPM}
+            decisionMaker={sovereignty?.decisionMakerTitle}
+            nationalGovernment={sovereignty?.nationalGovernmentName}
             isAdmin={isAdmin}
             role={role}
             viewerCanDeclare={viewerCanDeclare}

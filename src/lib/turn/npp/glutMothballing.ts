@@ -9,15 +9,21 @@ import {
   GLUT_MOTHBALL_PRICE_RATIO,
   GLUT_RESTART_PRICE_RATIO,
   COST_MOTHBALL_LOSS_TURNS,
+  inManualRestartGrace,
 } from "@/lib/turn/npp/nppCorporationTuning";
 import { glutStaggerEligible } from "@/lib/turn/npp/cohort";
 import {
+  plantShortageScore,
   sectorShortageScore,
   type CommodityPriceRatioFn,
   type PlacementSignals,
 } from "@/lib/turn/npp/marketSignals";
 import { isMarketSaturated, isStuckAtThrottleFloor } from "@/lib/turn/npp/rules/marketSaturation";
-import { nppDemandThrottle } from "@/lib/turn/npp/rules/fundedSellThrough";
+import {
+  nppDemandThrottle,
+  nppSoldShare,
+  type SoldShareWorld,
+} from "@/lib/turn/npp/rules/fundedSellThrough";
 import { chooseCostMothballSector } from "@/lib/turn/npp/costMothball";
 import type { SectorProfitInfo } from "@/lib/turn/npp/sectorProfitability";
 import type { NppCorpDecision } from "./corpDecisionTypes";
@@ -35,6 +41,8 @@ export function buildNppGlutMothballUpdates(args: {
   marketSaturationOf?: PlacementSignals["marketSaturationOf"];
   /** Funded world epoch: the floor reading is sell-through (rules/fundedSellThrough). */
   fundedWorldEpoch?: string;
+  /** Which sold share the glut gate reads; absent reads the legacy `soldFraction`. */
+  soldShareWorld?: SoldShareWorld;
 }): NppCorpDecision["sectorUpdates"] {
   const {
     corporation: corp,
@@ -46,34 +54,23 @@ export function buildNppGlutMothballUpdates(args: {
     priceRatioOf,
     marketSaturationOf,
     fundedWorldEpoch,
+    soldShareWorld = { turn },
   } = args;
   const sectorUpdates: NppCorpDecision["sectorUpdates"] = [];
 
-  // Sections 2a/2b only STOP a glutted sector from growing; nothing ever takes
-  // existing capacity OFF the market. Under plants that matters: NPP plants
-  // seeded at national-economy scale (100k-300k units/day) keep producing
-  // full-tilt into markets clearing at soldFraction 0.01-0.08, pinning every
-  // finished-good price to the log-curve floor and starving player plants of
-  // fill (ticket #1027: chemicals sat 72x oversupplied, advertising 125x).
-  // Negative productionPolicy is the WRONG lever for this (its lean-ops
-  // asymmetry cuts input demand harder than output and worsened gluts, GH
-  // #3370); mothballing is the right one. A mothballed plant is cold on BOTH
-  // sides, so a glutted market loses supply while the extraction inputs it was
-  // hoarding (all in shortage, live fertilizers fill 0.1) are released.
+  // Sections 2a/2b only stop a glutted sector from growing; nothing takes
+  // existing capacity off the market. Seeded NPP plants keep producing into
+  // markets clearing at soldFraction 0.01-0.08, pinning finished-good prices to
+  // the log-curve floor. Negative productionPolicy is the wrong lever (lean-ops
+  // asymmetry cuts inputs harder than output); mothballing is right because a
+  // cold plant frees both its supply and the extraction inputs it hoarded.
   //
-  // Deliberately gradual and self-limiting: a corp is only ELIGIBLE for a
-  // state change on its stagger slot (see GLUT_STATE_CHANGE_STAGGER; young
-  // worlds are wall-to-wall single-sector NPP corps, so per-corp limits alone
-  // are cohort-wide cliffs), at most ONE change per corp per turn, and only
-  // while the sector's own fill is under GLUT_MOTHBALL_FILL_THRESHOLD. As
-  // capacity idles, surviving sellers' fill rises and the trigger stops
-  // firing. A single-sector corp MAY go fully cold: the restart pass prices
-  // its market without needing fill, so cold is recoverable, and exempting
-  // last sectors would exempt essentially the whole glut. Restarts use the
-  // price signal with a wide hysteresis band and are preferred over new
-  // mothballs so a recovering market reactivates before it sheds more.
-  // State-owned corps (countryOwnerId) are exempt: SOEs are policy
-  // instruments, not margin-seekers.
+  // Deliberately gradual: a corp is eligible only on its stagger slot, at most
+  // one change per turn, and only while the sector's fill is below
+  // GLUT_MOTHBALL_FILL_THRESHOLD, so a recovering market stops shedding. A
+  // single-sector corp may go fully cold; the restart pass prices its market
+  // without needing fill. Restarts use the price signal with wide hysteresis
+  // and run before new mothballs. State-owned corps are exempt.
   if (plantsEnabled && !corp.countryOwnerId && glutStaggerEligible(corp._id.toString(), turn)) {
     let stateChangeBudget = 1;
 
@@ -87,8 +84,10 @@ export function buildNppGlutMothballUpdates(args: {
       // precisely because such mines produce nothing, so the price signal
       // would restart it straight back onto a zero-output deposit.
       if (sp.sector.sectorType === "extraction" && sp.sector.capacityUtilization === 0) continue;
-      const ratio = sectorShortageScore(
-        sp.sector.sectorType,
+      // A mothballed mine reopens on its own recipe's prices, not on a
+      // shortage of a resource it does not extract.
+      const ratio = plantShortageScore(
+        sp.sector,
         sp.sector.countryId ?? corp.countryId,
         priceRatioOf
       );
@@ -100,9 +99,17 @@ export function buildNppGlutMothballUpdates(args: {
       if (ratio >= GLUT_RESTART_PRICE_RATIO) {
         sectorUpdates.push({
           filter: { _id: sp.sector._id },
-          // A revived plant re-earns chronic-cost status from zero instead
-          // of mothballing again on its first losing turn (step 5).
-          update: { $set: { mothballed: false, pnlLossTurns: 0, updatedAt: now } },
+          // A revived plant re-earns chronic-cost status, and on a funded
+          // world its low-sale streak, from zero instead of acting again on
+          // its first bad turn.
+          update: {
+            $set: {
+              mothballed: false,
+              pnlLossTurns: 0,
+              ...(fundedWorldEpoch ? { fundedLowSaleTurns: 0 } : {}),
+              updatedAt: now,
+            },
+          },
         });
         stateChangeBudget -= 1;
       }
@@ -113,13 +120,15 @@ export function buildNppGlutMothballUpdates(args: {
       for (const sp of sectorProfits) {
         if (sp.sector.mothballed === true) continue;
         if (divestedSectorIds.includes(sp.sector._id)) continue;
+        // The owner restarted this plant by hand: leave it running for the grace.
+        if (inManualRestartGrace(sp.sector, turn)) continue;
         // Extraction is excluded: every extractable is shortage-side (its
         // fill is ~1 so the gate would never fire) and its output/rationing
         // legs live outside the clearing book this signal reads.
         if (sp.sector.sectorType === "extraction") continue;
-        const fill = sp.sector.soldFraction;
-        // soldFraction is only written under clearing mode; a sector that
-        // has never cleared (mid-build, legacy) is not a candidate.
+        const fill = nppSoldShare(sp.sector, soldShareWorld);
+        // No reading (never cleared, or no current funded sale) is no
+        // evidence of a glut, so the plant is not a candidate.
         if (fill == null || fill >= GLUT_MOTHBALL_FILL_THRESHOLD) continue;
         const ratio = sectorShortageScore(
           sp.sector.sectorType,
@@ -139,6 +148,7 @@ export function buildNppGlutMothballUpdates(args: {
         for (const sp of sectorProfits) {
           if (sp.sector.mothballed === true) continue;
           if (divestedSectorIds.includes(sp.sector._id)) continue;
+          if (inManualRestartGrace(sp.sector, turn)) continue;
           if (sp.sector.sectorType === "extraction") continue;
           if (!isStuckAtThrottleFloor(sp.sector, fundedWorldEpoch)) continue;
           if (
@@ -162,7 +172,8 @@ export function buildNppGlutMothballUpdates(args: {
         const coldest = chooseCostMothballSector(
           sectorProfits,
           divestedSectorIds,
-          COST_MOTHBALL_LOSS_TURNS
+          COST_MOTHBALL_LOSS_TURNS,
+          turn
         );
         if (coldest) {
           sectorUpdates.push({

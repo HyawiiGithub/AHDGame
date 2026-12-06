@@ -1,30 +1,34 @@
 /**
- * Public funding carry-forward (funded-market cutover). A public buyer's budget
- * line is a fixed per-turn outlay. When a commodity is short, that outlay goes
- * partly unfilled and the unspent money used to be burned at close, so the
- * buyer never gained purchasing power when supply finally landed. Here a share
- * of the unfilled part of each line stays in the public wallet and is added to
- * that same line next turn, capped at PUBLIC_CARRY_MAX_TURNS of the line's own fresh outlay (so a line can hold up to 1 + that many turns of fresh outlay in total).
+ * Public funding carry-forward. A public buyer's budget line is a fixed per-turn
+ * outlay. When a commodity is short, the unfilled share of that line stays in
+ * the public wallet and is added to the same line next turn, capped at
+ * PUBLIC_CARRY_MAX_TURNS of the line's fresh outlay.
  *
- * Nothing is minted: carried money was already funded by an earlier turn and is
- * simply not burned. Transition support and decommission grants are paid from
- * what is left after the carry is set aside.
+ * Nothing is minted: carried money was already funded and is simply not burned.
+ * Transition support and decommission grants are paid from what is left after
+ * the carry is set aside.
  *
- * Pure: lines and settled order outcomes in, carry amounts out. Amounts are in
- * the same units as the order's maximumSpend (anchor).
+ * Pure: amounts are in the same units as the order's maximumSpend.
  */
 export const PUBLIC_CARRY_MAX_TURNS = 4;
 export const PUBLIC_CARRY_DEFAULT_SHARE = 0.5;
 
 export type LineCarry = Record<string, number>;
 
-export function carryLineKey(commodity: string, book: string): string {
-  return `${commodity}|${book}`;
+export function carryLineKey(commodity: string, book: string, stateId?: string): string {
+  return stateId ? `${commodity}|${book}|${stateId}` : `${commodity}|${book}`;
 }
 
 /** The id publicOrders gives a public buyer's order for one line. */
-export function publicOrderId(accountId: string, commodity: string, book: string): string {
-  return `public:${accountId}:${commodity}:${book}`;
+export function publicOrderId(
+  accountId: string,
+  commodity: string,
+  book: string,
+  stateId?: string
+): string {
+  return stateId
+    ? `public:${accountId}:${commodity}:${book}:${stateId}`
+    : `public:${accountId}:${commodity}:${book}`;
 }
 
 function positive(x: number | undefined): number {
@@ -33,10 +37,10 @@ function positive(x: number | undefined): number {
 
 /** Adds last turn's carry to the matching lines. Carry for a line that no longer exists is dropped. */
 export function withCarriedLines<
-  T extends { commodity: string; book: string; amountLocal: number },
+  T extends { commodity: string; book: string; stateId?: string; amountLocal: number },
 >(lines: readonly T[], carry: LineCarry | undefined): T[] {
   return lines.map((l) => {
-    const extra = positive(carry?.[carryLineKey(l.commodity, l.book)]);
+    const extra = positive(carry?.[carryLineKey(l.commodity, l.book, l.stateId)]);
     return extra > 0 ? { ...l, amountLocal: l.amountLocal + extra } : { ...l };
   });
 }
@@ -45,6 +49,7 @@ export interface CarryOrder {
   id: string;
   commodity: string;
   book: string;
+  stateId?: string;
   /** The line's order budget this turn: fresh outlay plus carried-in. */
   budget: number;
   /** The line's fresh outlay this turn. */
@@ -64,12 +69,14 @@ export interface CarryOutcome {
  */
 export function nextLineCarry(
   orders: readonly CarryOrder[],
-  outcomes: readonly CarryOutcome[],
+  outcomes: readonly CarryOutcome[] | ReadonlyMap<string, CarryOutcome>,
   share: number
 ): LineCarry {
   const s = Math.min(1, Math.max(0, share));
   if (!(s > 0)) return {};
-  const byId = new Map(outcomes.map((o) => [o.id, o]));
+  const byId: ReadonlyMap<string, CarryOutcome> = Array.isArray(outcomes)
+    ? new Map(outcomes.map((o) => [o.id, o]))
+    : (outcomes as ReadonlyMap<string, CarryOutcome>);
   const out: LineCarry = {};
   for (const o of orders) {
     const r = byId.get(o.id);
@@ -77,7 +84,7 @@ export function nextLineCarry(
     if (!r || !(requested > 0) || !(o.budget > 0)) continue;
     const unfilled = Math.max(0, 1 - positive(r.deliveredUnits) / requested);
     const keep = Math.min(o.budget * unfilled * s, PUBLIC_CARRY_MAX_TURNS * positive(o.fresh));
-    if (keep > 0) out[carryLineKey(o.commodity, o.book)] = keep;
+    if (keep > 0) out[carryLineKey(o.commodity, o.book, o.stateId)] = keep;
   }
   return out;
 }

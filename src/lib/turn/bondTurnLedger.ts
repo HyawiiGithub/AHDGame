@@ -1,13 +1,17 @@
-import { ObjectId, type Db } from "mongodb";
+import { ObjectId, type Db, type Document } from "mongodb";
 import { loadTxThresholds, emitTxBulk } from "@/lib/financialTxLog/emit";
 import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
-import type { Bond, Corporation, Character } from "@/lib/db/types";
+import type { Bond, Character } from "@/lib/db/types";
 import type { ImperialCharacter } from "@/lib/db/types/imperialCharacter";
-import { BOND_UNIT_FACE_VALUE } from "@/lib/db/types/bond";
-import { perTurnCouponPayment } from "@/lib/constants/bonds";
-import { corpCapitalToAnchor } from "@/lib/currency/corporationCapital";
+
 import type { CurrencyCode } from "@/lib/constants/currencies";
-import { resolveBondCurrency } from "./bondTurnHelpers";
+
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
+import { imperialCharactersCollection } from "@/lib/db/repositories/imperialCharacters";
+import { bondHistoryCollection } from "@/lib/db/repositories/bondHistory";
+import { withTurnValueSettlement } from "./withTurnValueSettlement";
 
 // Tx log entry accumulators (resolved to names + emitted after all phases).
 // `charId` carries the holder id in string form for batched name lookup;
@@ -22,29 +26,70 @@ export type PartialTxEntry = Omit<
 export const BOND_HISTORY_INTEREST_INDEX_KEY = { bondId: 1, totalInterestPaid: -1 } as const;
 
 /**
- * Largest `totalInterestPaid` recorded for each bond, the base each new
- * history row accumulates onto.
+ * Largest `totalInterestPaid` recorded for each bond, the base each new history
+ * row accumulates onto.
  *
- * bondHistory gains a row per live bond per turn, so a `$group`/`$max` over it
- * fetches every row the game has ever written for those bonds (about a million
- * documents by the time a world is a few hundred turns old). Sorting on
- * `{ bondId, totalInterestPaid: -1 }` and taking `$first` asks the same
- * question, and with that index Mongo answers it with a DISTINCT_SCAN that
- * reads one key per bond. `$sort` descending orders values the way `$max`
- * compares them (null and missing last), so the two return the same number.
- *
- * The index is hinted so the fast plan is never a planner guess. A world that
- * has not installed it yet rejects the hint with BadValue; that falls back to
- * the original `$max` pipeline, so the answer never depends on the index.
+ * A `$group`/`$max` over bondHistory scans every row ever written. Sorting on
+ * `{ bondId, totalInterestPaid: -1 }` and taking `$first` lets the hinted index
+ * answer with a DISTINCT_SCAN reading one key per bond; `$sort` descending
+ * treats null/missing the same as `$max` does. A world without the index rejects
+ * the hint with BadValue, falling back to the `$max` pipeline, so the answer is
+ * index-independent.
  */
 export async function loadPriorBondInterest(
   db: Db,
-  bondIds: ObjectId[]
+  bondIds: ObjectId[],
+  beforeTurn?: number,
+  settledOnly = false,
+  cadence = 1
 ): Promise<Array<{ _id: ObjectId; maxInterest: number }>> {
-  const collection = db.collection("bondHistory");
-  const match = { $match: { bondId: { $in: bondIds } } };
+  if (bondIds.length === 0) return [];
+  const collection = bondHistoryCollection<Document>(db);
+  const results: Array<{ _id: ObjectId; maxInterest: number }> = [];
+  let remainingIds = bondIds;
+  // Fast path: every settled bond history row uses deterministic _id
+  // `bond-history:${bondId}:${turn}` and stores cumulative settled interest,
+  // so looking up the prior snapshot by primary key avoids scanning the full
+  // bondHistory table for active bonds. Missing cadence rows probe the prior
+  // turn before the aggregate handles newly issued or resumed bonds.
+  if (settledOnly && beforeTurn !== undefined && beforeTurn > 0) {
+    const probe = async (priorTurn: number) => {
+      if (priorTurn < 0 || remainingIds.length === 0) return;
+      const rows = await bondHistoryCollection<{
+        _id: string;
+        bondId?: ObjectId;
+        totalInterestPaid?: number;
+      }>(db)
+        .find(
+          {
+            _id: { $in: remainingIds.map((id) => `bond-history:${id}:${priorTurn}`) },
+            interestPaidSource: "settlement",
+          },
+          { projection: { bondId: 1, totalInterestPaid: 1 } }
+        )
+        .toArray();
+      const found = new Set<string>();
+      for (const row of rows) {
+        if (!row.bondId) continue;
+        results.push({ _id: row.bondId, maxInterest: row.totalInterestPaid ?? 0 });
+        found.add(row.bondId.toString());
+      }
+      remainingIds = remainingIds.filter((id) => !found.has(id.toString()));
+    };
+    await probe(beforeTurn - cadence);
+    if (cadence !== 1) await probe(beforeTurn - 1);
+    if (remainingIds.length === 0) return results;
+  }
+  const match = {
+    $match: {
+      bondId: { $in: remainingIds },
+      ...(beforeTurn === undefined ? {} : { turn: { $lt: beforeTurn } }),
+      ...(settledOnly ? { interestPaidSource: "settlement" } : {}),
+    },
+  };
+  let fallbackRows: Array<{ _id: ObjectId; maxInterest: number }>;
   try {
-    return await collection
+    fallbackRows = await collection
       .aggregate<{ _id: ObjectId; maxInterest: number }>(
         [
           match,
@@ -56,13 +101,14 @@ export async function loadPriorBondInterest(
       .toArray();
   } catch (error) {
     if ((error as { codeName?: string } | null)?.codeName !== "BadValue") throw error;
-    return collection
+    fallbackRows = await collection
       .aggregate<{ _id: ObjectId; maxInterest: number }>([
         match,
         { $group: { _id: "$bondId", maxInterest: { $max: "$totalInterestPaid" } } },
       ])
       .toArray();
   }
+  return results.length > 0 ? [...results, ...fallbackRows] : fallbackRows;
 }
 
 /**
@@ -72,56 +118,63 @@ export async function loadPriorBondInterest(
 export async function snapshotBondHistory(args: {
   db: Db;
   activeBonds: Bond[];
+  priceByBondId?: ReadonlyMap<string, number>;
+  paidInterestAnchorByBond?: ReadonlyMap<string, number>;
   fxByCurrency: Map<CurrencyCode, number>;
   turn: number;
   now: Date;
+  cadence?: number;
 }): Promise<number> {
-  const { db, activeBonds, fxByCurrency, turn, now } = args;
-  // Get updated bonds after all price changes
-  const updatedBonds = await db
-    .collection<Bond>("bonds")
-    .find({ matured: false })
-    .project({ _id: 1, marketPrice: 1 })
-    .toArray();
+  const { db, turn, now } = args;
+  const updatedBonds = args.activeBonds;
 
+  // A bond issued after the previous cadence turn has no prior snapshot.
+  // Avoid the fallback scan for those bonds when snapshots are sparse.
+  const cadence = args.cadence ?? 1;
+  const bondsWithPriorTurns = updatedBonds.filter(
+    (bond) =>
+      bond.issuedAtTurn !== turn && !(cadence > 1 && turn > 2 && bond.issuedAtTurn > turn - cadence)
+  );
   // Calculate cumulative interest paid per bond from existing history
   const existingHistory = await loadPriorBondInterest(
     db,
-    updatedBonds.map((b) => b._id as ObjectId)
+    bondsWithPriorTurns.map((b) => b._id as ObjectId),
+    turn,
+    true,
+    cadence
   );
   const prevInterestMap = new Map(existingHistory.map((h) => [h._id.toString(), h.maxInterest]));
-  const activeBondById = new Map(activeBonds.map((bond) => [bond._id.toString(), bond]));
 
   if (updatedBonds.length > 0) {
     const historyDocs = updatedBonds.map((bond) => {
-      // Find this bond's coupon cost this turn from all active bonds.
-      // `couponPerUnit × totalUnits` is LOCAL (bond.currencyCode per Task-18B).
-      // Anchor-normalize before accumulating `totalInterestPaid` so cross-bond
-      // aggregations at read time can sum in ₳ without mixing currencies. (A16)
-      const originalBond = activeBondById.get(bond._id.toString());
-      const couponPerUnitLocal = originalBond
-        ? perTurnCouponPayment(originalBond.couponRate, BOND_UNIT_FACE_VALUE)
-        : 0;
-      const bondCcy = originalBond ? resolveBondCurrency(originalBond) : undefined;
-      const bondFxRate = bondCcy ? (fxByCurrency.get(bondCcy) ?? 1) : 1;
-      const couponPerUnitAnchor = corpCapitalToAnchor(couponPerUnitLocal, bondCcy, bondFxRate);
-      const totalUnits = originalBond
-        ? originalBond.holders.reduce((sum, h) => sum + h.units, 0)
-        : 0;
-      const turnInterestAnchor = couponPerUnitAnchor * totalUnits;
+      const turnInterestAnchor = args.paidInterestAnchorByBond?.get(String(bond._id)) ?? 0;
       const prevInterest = prevInterestMap.get(bond._id.toString()) ?? 0;
 
       return {
         bondId: bond._id,
         turn,
-        marketPrice: bond.marketPrice,
+        marketPrice: args.priceByBondId?.get(bond._id.toString()) ?? bond.marketPrice,
+        interestPaidSource: "settlement",
         totalInterestPaid: Math.round((prevInterest + turnInterestAnchor) * 100) / 100,
         createdAt: now,
       };
     });
-    // Unordered: a duplicate on a retried turn must not stop the other live
-    // bond snapshots from landing.
-    await db.collection("bondHistory").insertMany(historyDocs, { ordered: false });
+    const docs = historyDocs.map((doc) => ({
+      _id: `bond-history:${doc.bondId}:${doc.turn}`,
+      ...doc,
+    }));
+    try {
+      await bondHistoryCollection<Document & { _id: string }>(db).insertMany(docs, {
+        ordered: false,
+      });
+    } catch (error) {
+      const writeErrors = (error as { writeErrors?: Array<{ code?: number }> }).writeErrors;
+      if (writeErrors?.length) {
+        if (writeErrors.some((writeError) => writeError.code !== 11000)) throw error;
+      } else if ((error as { code?: number }).code !== 11000) {
+        throw error;
+      }
+    }
   }
 
   return updatedBonds.length;
@@ -136,10 +189,13 @@ export async function emitBondTurnLedger(args: {
   govCouponByCountry: Map<string, { total: number; currency: CurrencyCode }>;
   turn: number;
   now: Date;
+  corpNameById?: ReadonlyMap<string, string>;
+  charNameById?: ReadonlyMap<string, string>;
+  fundNameById?: ReadonlyMap<string, string>;
 }): Promise<void> {
   const { db, txBondEntries, govCouponByCountry, turn, now } = args;
   if (txBondEntries.length > 0 || govCouponByCountry.size > 0) {
-    const thresholds = await loadTxThresholds(db);
+    const thresholdsPromise = loadTxThresholds(db);
     // Resolve names. Imperial holders live in imperialCharacters, regulars in
     // characters; pre-fix the resolver only queried `characters`, so imperial
     // bond_coupon/bond_maturity rows shipped with subjectName="" and rendered
@@ -151,7 +207,7 @@ export async function emitBondTurnLedger(args: {
           .map((e) => e.charId)
           .filter(Boolean)
       ),
-    ];
+    ].filter((id) => !args.charNameById?.has(id!));
     const imperialCharIds = [
       ...new Set(
         txBondEntries
@@ -160,66 +216,62 @@ export async function emitBondTurnLedger(args: {
           .filter(Boolean)
       ),
     ];
-    const [regularNameDocs, imperialNameDocs] = await Promise.all([
-      regularCharIds.length > 0
-        ? db
-            .collection<Character>("characters")
-            .find({ _id: { $in: regularCharIds.map((id) => new ObjectId(id!)) } })
-            .project({ _id: 1, name: 1 })
-            .toArray()
-        : Promise.resolve([] as Pick<Character, "_id" | "name">[]),
-      imperialCharIds.length > 0
-        ? db
-            .collection<ImperialCharacter>("imperialCharacters")
-            .find({ _id: { $in: imperialCharIds.map((id) => new ObjectId(id!)) } })
-            .project({ _id: 1, name: 1 })
-            .toArray()
-        : Promise.resolve([] as Pick<ImperialCharacter, "_id" | "name">[]),
-    ]);
-    const regularNameById = new Map(
-      regularNameDocs.map((c) => [c._id.toString(), c.name as string])
-    );
-    const imperialNameById = new Map(
-      imperialNameDocs.map((c) => [c._id.toString(), c.name as string])
-    );
-
-    // Resolve corporation names — bond_coupon to corp holders need a subjectName too.
     const corpSubjectIds = [
       ...new Set(
         txBondEntries
           .filter((e) => e.subjectType === "corporation" && e.subjectId)
           .map((e) => e.subjectId!.toString())
       ),
-    ];
-    const corpNameDocs =
-      corpSubjectIds.length > 0
-        ? await db
-            .collection<Corporation>("corporations")
-            .find({ _id: { $in: corpSubjectIds.map((id) => new ObjectId(id)) } })
-            .project({ _id: 1, name: 1 })
-            .toArray()
-        : [];
-    const corpNameById = new Map(corpNameDocs.map((c) => [c._id.toString(), c.name as string]));
-
-    // #992 tranche 4: fund-subject coupon/maturity rows need a subjectName too.
+    ].filter((id) => !args.corpNameById?.has(id));
     const fundSubjectIds = [
       ...new Set(
         txBondEntries
           .filter((e) => e.subjectType === "fund" && e.subjectId)
           .map((e) => e.subjectId!.toString())
       ),
-    ];
-    const fundNameDocs =
+    ].filter((id) => !args.fundNameById?.has(id));
+    const [regularNameDocs, imperialNameDocs, corpNameDocs, fundNameDocs] = await Promise.all([
+      regularCharIds.length > 0
+        ? charactersCollection(db)
+            .find({ _id: { $in: regularCharIds.map((id) => new ObjectId(id!)) } })
+            .project({ _id: 1, name: 1 })
+            .toArray()
+        : Promise.resolve([] as Pick<Character, "_id" | "name">[]),
+      imperialCharIds.length > 0
+        ? imperialCharactersCollection(db)
+            .find({ _id: { $in: imperialCharIds.map((id) => new ObjectId(id!)) } })
+            .project({ _id: 1, name: 1 })
+            .toArray()
+        : Promise.resolve([] as Pick<ImperialCharacter, "_id" | "name">[]),
+      corpSubjectIds.length > 0
+        ? corporationsCollection(db)
+            .find({ _id: { $in: corpSubjectIds.map((id) => new ObjectId(id)) } })
+            .project({ _id: 1, name: 1 })
+            .toArray()
+        : [],
       fundSubjectIds.length > 0
-        ? await db
-            .collection("indexFunds")
+        ? indexFundsCollection<Document>(db)
             .find({ _id: { $in: fundSubjectIds.map((id) => new ObjectId(id)) } })
             .project({ _id: 1, name: 1 })
             .toArray()
-        : [];
+        : [],
+    ]);
+    const thresholds = await thresholdsPromise;
+    const regularNameById = new Map(
+      regularNameDocs.map((c) => [c._id.toString(), c.name as string])
+    );
+    for (const [id, name] of args.charNameById ?? []) regularNameById.set(id, name);
+    const imperialNameById = new Map(
+      imperialNameDocs.map((c) => [c._id.toString(), c.name as string])
+    );
+
+    const corpNameById = new Map(corpNameDocs.map((c) => [c._id.toString(), c.name as string]));
+    for (const [id, name] of args.corpNameById ?? []) corpNameById.set(id, name);
+
     const fundNameById = new Map(
       fundNameDocs.map((f) => [f._id.toString(), (f.name ?? "") as string])
     );
+    for (const [id, name] of args.fundNameById ?? []) fundNameById.set(id, name);
 
     const resolvedCharEntries = txBondEntries.map(({ charId, isImperial, ...rest }) => ({
       ...rest,
@@ -229,7 +281,7 @@ export async function emitBondTurnLedger(args: {
           : rest.subjectType === "corporation"
             ? (corpNameById.get(rest.subjectId?.toString() ?? "") ?? "")
             : rest.subjectType === "government"
-              ? // Government rows derive their name from countryId — same shape as
+              ? // Government rows derive their name from countryId: same shape as
                 // the gov_coupon_payment rows built below.
                 `${rest.countryId ?? ""} Government`
               : isImperial
@@ -254,6 +306,11 @@ export async function emitBondTurnLedger(args: {
     // ledger and suspect scan run in the same turn pipeline immediately after
     // bondTurn; fire-and-forget emission can be dropped when the cron/request
     // lifecycle closes, leaving holders paid but the audit trail empty.
-    await emitTxBulk(db, [...resolvedCharEntries, ...govEntries], thresholds);
+    await withTurnValueSettlement(db, "bond-financial-log", turn, async (txDb) => {
+      await emitTxBulk(txDb, [...resolvedCharEntries, ...govEntries], thresholds);
+      return true;
+    });
+  } else {
+    await withTurnValueSettlement(db, "bond-financial-log", turn, async () => true);
   }
 }

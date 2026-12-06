@@ -73,19 +73,4 @@ describe("POST .../economy/adjust-growth — the growth slider is dead under pla
     expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
     expect(db.collectionMocks.corporateSectors.updateOne).not.toHaveBeenCalled();
   });
-
-  it("still adjusts growth below plants", async () => {
-    db.collectionMocks.gameConfig.findOne.mockResolvedValue({
-      _id: "default",
-      marketSystemMode: "capital",
-    });
-    db.collectionMocks.centralBanks.findOne.mockResolvedValue({ _id: "US", primeRate: 5 });
-
-    const { POST } = await import("./route");
-    const response = await POST(makeRequest(), ctx);
-
-    expect(response.status).toBe(200);
-    // Capital actually moved, which is what makes the plants case a regression.
-    expect(db.collectionMocks.corporations.updateOne).toHaveBeenCalled();
-  });
 });

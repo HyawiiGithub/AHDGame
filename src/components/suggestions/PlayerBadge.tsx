@@ -1,7 +1,8 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
 import Image from "next/image";
-import { getCountryFlagUrlForEra } from "@/lib/constants";
+import { getCountryFlagUrlForEra } from "@/lib/constants/flags";
 import { useActivePreset } from "@/contexts/RegisteredCountriesContext";
 import { type CountryId } from "@/lib/constants/countriesCore";
 import { getCountryClientConfig } from "@/lib/constants/countryClientConfig";
@@ -20,7 +21,7 @@ export function PlayerBadge({ partyAbbrev, stateCode, countryId, size = "sm" }: 
   const preset = useActivePreset();
   if (!partyAbbrev && !stateCode) return null;
 
-  const textSize = size === "sm" ? "text-[10px]" : "text-xs";
+  const textSize = size === "sm" ? "text-body-sm" : "text-body-sm";
   const flagH = size === "sm" ? "h-3 max-h-3" : "h-3.5 max-h-3.5";
 
   const cfg = countryId ? getCountryClientConfig(countryId) : null;
@@ -30,7 +31,9 @@ export function PlayerBadge({ partyAbbrev, stateCode, countryId, size = "sm" }: 
       <span className="text-muted">(</span>
       {partyAbbrev && <span className="text-foreground/80 font-medium">{partyAbbrev}</span>}
       {partyAbbrev && stateCode && <span className="text-muted">-</span>}
-      {stateCode && <span className="text-foreground/70">{stateCode}</span>}
+      {stateCode && (
+        <span className="text-foreground/70">{displayCanadianRegionCode(stateCode)}</span>
+      )}
       <span className="text-muted">)</span>
       {cfg && (
         <Image

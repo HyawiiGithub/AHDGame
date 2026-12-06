@@ -1,8 +1,17 @@
 import type { ResetRegionalOpeningBoard } from "@/lib/resetFinance/rules/regionalOpeningBoard";
 import type { OpeningLawReference } from "@/lib/resetLegislation/openingLaw";
 import { regionalizeOpeningReferences } from "@/lib/resetLegislation/rules/regionalizeOpeningReferences";
-import type { ResetMetricSnapshot } from "@/lib/resetMetrics/rules/snapshot";
-import type { SecedingCountryId } from "../subRegions";
+import {
+  normalizeNationalMetricBoard,
+  type ResetMetricSnapshot,
+} from "@/lib/resetMetrics/rules/snapshot";
+import type { ResetV2Successor } from "../subRegions";
+import { fiscalOwnerReadings, type FiscalOwnerInput } from "@/lib/resetMetrics/rules/fiscalOwner";
+import {
+  clearCountrySources,
+  splitHousingState,
+  inheritedRegionalObservation,
+} from "./metricContinuity";
 
 export interface SuccessorRegionSeed {
   id: string;
@@ -10,10 +19,12 @@ export interface SuccessorRegionSeed {
 }
 
 export function buildSuccessorMetricRows(input: {
-  countryId: SecedingCountryId;
+  countryId: ResetV2Successor;
   aggregate: ResetMetricSnapshot;
   national: ResetMetricSnapshot;
   regions: readonly SuccessorRegionSeed[];
+  turn?: number;
+  fiscal?: FiscalOwnerInput;
 }): ResetMetricSnapshot[] {
   const { aggregate, countryId, regions } = input;
   const national = input.national;
@@ -22,29 +33,87 @@ export function buildSuccessorMetricRows(input: {
   if (aggregate.scope !== "regional" || regions.length === 0) {
     throw new Error(`${countryId} metric promotion requires a regional aggregate and sub-regions`);
   }
+  const turn = input.turn ?? aggregate.asOfTurn;
+  const population = regions.reduce((sum, row) => sum + row.population, 0);
+  const weights = Object.fromEntries(regions.map((row) => [row.id, row.population / population]));
+  const housing = aggregate.housingState
+    ? splitHousingState(aggregate.housingState, countryId, weights)
+    : {};
+  const fiscal = fiscalOwnerReadings(input.fiscal ?? {});
+  const values: Record<string, number | null> = {
+    "07": fiscal.priceChange,
+    "09": fiscal.balanceToGdp,
+    "10": fiscal.debtToGdp,
+    "57": 0,
+  };
+  const observations = Object.fromEntries(
+    Object.entries(national.observations).map(([id, source]) => {
+      const derived = values[id] !== undefined && values[id] !== null;
+      return [
+        id,
+        {
+          ...source,
+          value: derived ? values[id]! : source.value,
+          status: derived ? ("derived" as const) : ("proxy" as const),
+          source: derived
+            ? "Successor sovereign budget and empty opening force roster"
+            : "Inherited shared-currency and energy-network conditions at independence",
+          note: derived
+            ? "Recomputed for the successor, not the UK's force or fiscal position."
+            : "Inherited starting estimate, not a measurement of the new sovereign. Successor owners update it from current funding and conditions.",
+          lastUpdatedTurn: turn,
+        },
+      ];
+    })
+  );
+  const history = (readings: ResetMetricSnapshot["observations"]) =>
+    Object.fromEntries(
+      Object.entries(readings).map(([id, row]) => [id, [{ turn, value: row.value! }]])
+    );
   return [
-    {
-      ...national,
-      _id: `${countryId}:national`,
-      countryId,
-      scope: "national",
-      regionId: undefined,
-      observations: structuredClone(national.observations),
-      history: structuredClone(national.history),
-    },
-    ...regions.map((region) => ({
-      ...aggregate,
-      _id: `${countryId}:${region.id}`,
-      countryId,
-      regionId: region.id,
-      observations: structuredClone(aggregate.observations),
-      history: structuredClone(aggregate.history),
-    })),
+    normalizeNationalMetricBoard(
+      clearCountrySources({
+        ...national,
+        _id: `${countryId}:national`,
+        countryId,
+        scope: "national",
+        regionId: undefined,
+        sourceTurn: turn,
+        asOfTurn: turn,
+        observations,
+        openingValues: Object.fromEntries(
+          Object.entries(observations).map(([id, row]) => [id, row.value!])
+        ),
+        history: history(observations),
+      })
+    ),
+    ...regions.map((region) =>
+      clearCountrySources({
+        ...aggregate,
+        _id: `${countryId}:${region.id}`,
+        countryId,
+        regionId: region.id,
+        sourceTurn: turn,
+        asOfTurn: turn,
+        observations: Object.fromEntries(
+          Object.entries(aggregate.observations).map(([id, row]) => [
+            id,
+            {
+              ...inheritedRegionalObservation(row, weights[region.id]),
+              observedAtTurn: row.observedAtTurn ?? row.lastUpdatedTurn ?? aggregate.asOfTurn,
+              lastUpdatedTurn: turn,
+            },
+          ])
+        ),
+        history: history(aggregate.observations),
+        ...(housing[region.id] ? { housingState: housing[region.id] } : {}),
+      })
+    ),
   ];
 }
 
 export function buildSuccessorRegionalRows(input: {
-  countryId: SecedingCountryId;
+  countryId: ResetV2Successor;
   aggregate: ResetRegionalOpeningBoard;
   regionalReferences: readonly OpeningLawReference[];
   regions: readonly SuccessorRegionSeed[];
@@ -79,6 +148,16 @@ export function buildSuccessorRegionalRows(input: {
       annualSpending,
       familyOwned,
       otherExistingServices: annualSpending - familyOwned,
+      ...(aggregate.existingServicesByCategory
+        ? {
+            existingServicesByCategory: Object.fromEntries(
+              Object.entries(aggregate.existingServicesByCategory).map(([category, amount]) => [
+                category,
+                amount * share,
+              ])
+            ),
+          }
+        : {}),
       allocatedClaims,
     };
     return {

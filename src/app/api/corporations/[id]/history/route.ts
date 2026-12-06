@@ -5,8 +5,9 @@ import { compressedJson } from "@/lib/api/jsonCompression";
 import { resolveCorporation } from "@/lib/api/corporations/resolveQuery";
 import { getAuthUser } from "@/lib/auth";
 import { shouldRedactCorporationForViewer } from "@/lib/corporations/reservedCorporateHoldings";
-import { getRoundedPublicMarketCap } from "@/lib/corporations/marketQuote";
 import type { CorporationHistory } from "@/lib/db/types";
+import { corporationHistoryCollection } from "@/lib/db/repositories/corporationHistory";
+import { getGameState } from "@/lib/gameState";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -23,10 +24,14 @@ type CorporationHistoryChartRow = Pick<
   | "income"
   | "incomePreDividends"
   | "dividendPaidPerTurn"
+  | "dividendIncomeReceived"
   | "corporateTaxPaid"
   | "federalTaxPaid"
   | "stateTaxPaid"
   | "perTurnBondCouponIncome"
+  | "bondCouponFxFees"
+  | "settledBondCouponIncome"
+  | "settledBondInterestPaid"
   | "perTurnBondInterestExpense"
   | "perTurnBondDragOnNetIncome"
   | "taxPaidByCountry"
@@ -75,7 +80,8 @@ export async function GET(request: Request, { params }: RouteParams) {
         corporation,
         authUser?.userId,
         authUser?.isAdmin === true,
-        modViewEnabled
+        modViewEnabled,
+        authUser?.activeCharacterId
       )
     ) {
       return NextResponse.json(
@@ -108,8 +114,7 @@ export async function GET(request: Request, { params }: RouteParams) {
       : "public, s-maxage=120, stale-while-revalidate=300, no-transform";
 
     if (sparkline) {
-      const sparkPoints = await db
-        .collection<CorporationHistory>("corporationHistory")
+      const sparkPoints = await corporationHistoryCollection(db)
         .aggregate<{ turn: number; sharePrice: number }>([
           { $match: { corporationId: corporation._id } },
           { $sort: { turn: -1, createdAt: -1, _id: -1 } },
@@ -132,8 +137,7 @@ export async function GET(request: Request, { params }: RouteParams) {
     let stride = 1;
     let snapshotTurns = 0;
     if (fullRange) {
-      const countRes = await db
-        .collection<CorporationHistory>("corporationHistory")
+      const countRes = await corporationHistoryCollection(db)
         .aggregate<{ n: number }>([
           { $match: { corporationId: corporation._id } },
           { $group: { _id: "$turn" } },
@@ -176,8 +180,7 @@ export async function GET(request: Request, { params }: RouteParams) {
         ]
       : [{ $sort: { turn: -1 } }, { $limit: 500 }, { $sort: { turn: 1 } }];
 
-    const history = await db
-      .collection<CorporationHistory>("corporationHistory")
+    const history = await corporationHistoryCollection(db)
       .aggregate<CorporationHistoryChartRow>([
         ...dedupeStages,
         ...windowStages,
@@ -193,10 +196,15 @@ export async function GET(request: Request, { params }: RouteParams) {
             income: 1,
             incomePreDividends: 1,
             dividendPaidPerTurn: 1,
+            dividendIncomeReceived: 1,
             corporateTaxPaid: 1,
             federalTaxPaid: 1,
             stateTaxPaid: 1,
             perTurnBondCouponIncome: 1,
+            bondCouponFxFees: 1,
+            settledBondCouponIncome: 1,
+            settledBondInterestPaid: 1,
+            perTurnBondInterestExpense: 1,
             perTurnBondDragOnNetIncome: 1,
             taxPaidByCountry: 1,
             taxPaidByState: 1,
@@ -227,19 +235,22 @@ export async function GET(request: Request, { params }: RouteParams) {
       }
     > = history.map(({ totalShares: _totalShares, createdAt: _createdAt, ...row }) => row);
 
-    // Keep the latest market cap aligned with the live Overview quote. Its
-    // currency basis applies only to market cap; all other amounts remain
-    // snapshots with their original currency and write-time exchange rate.
-    // Explicit null marks a live anchor-currency quote for legacy corporations.
-    const latestPoint = responseHistory[responseHistory.length - 1];
-    if (latestPoint) {
-      latestPoint.marketCap = getRoundedPublicMarketCap(corporation, corporation.totalShares ?? 0);
-      latestPoint.marketCapCurrencyCode = corporation.liquidCurrencyCode ?? null;
-    }
+    // The live balance and turn let the Charts tab tell a reader when the
+    // recorded history has stopped short of the current turn, instead of
+    // presenting the last snapshot's cash as the latest figure.
+    const gameState = await getGameState().catch(() => null);
+    const live =
+      gameState && Number.isFinite(corporation.liquidCapital)
+        ? {
+            turn: gameState.currentTurn,
+            liquidCapital: corporation.liquidCapital,
+            currencyCode: corporation.liquidCurrencyCode ?? null,
+          }
+        : null;
 
     return compressedJson(
       request,
-      { history: responseHistory },
+      { history: responseHistory, live },
       {
         headers: {
           "Cache-Control": historyCacheControl,

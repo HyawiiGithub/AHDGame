@@ -1,55 +1,47 @@
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
+import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import type { Db } from "mongodb";
+import { workerConfig } from "@/lib/config/worker";
+import type { Corporation, TxThresholds } from "@/lib/db/types";
+import type { CurrencyCode } from "@/lib/constants/currencies";
 
 type FundDividendAccruals =
   import("@/lib/indexFunds/dividendPassThrough").FundDividendAccrualInput[];
 
-/**
- * Phase 3c-fund: constituent corp dividends to index funds (75% reinvest /
- * 25% pass-through). Moved out of the corporation turn unchanged; see the
- * comments below for the batching and equivalence evidence.
- */
 export async function settleFundDividendAccruals(
   db: Db,
   fundDividendAccruals: FundDividendAccruals,
-  turn: number | undefined
+  turn: number | undefined,
+  preloaded?: {
+    forexEnabled: boolean;
+    exchangeRatesByCurrency: ReadonlyMap<CurrencyCode, number>;
+    corpById: ReadonlyMap<string, Corporation>;
+    thresholds: TxThresholds;
+    onNonCharacterTxTask?: (task: Promise<void>) => void;
+  }
 ): Promise<void> {
-  if (fundDividendAccruals.length > 0) {
-    const { isIndexFundsEnabled } = await import("@/lib/indexFunds/featureFlag");
-    if (await isIndexFundsEnabled()) {
-      // I/O batching. This step is ~42% of corporationTurn, dominated by ~5k
-      // serial DB round-trips/turn against prod's remote Mongo.
-      // processIndexFundDividendsBatch collapses them into a handful of bulk
-      // ops. It shipped off by default pending evidence it was equivalent;
-      // that evidence now exists, so it is on.
-      //
-      // Equivalence is proved two ways. scripts/perf/dividend-equivalence.ts
-      // runs both paths over identical real state and diffs all six written
-      // collections, including adversarial input (repeated fund/corp keys that
-      // must sum, sub-cent amounts that floor away individually, NaN/Infinity/
-      // negative amounts, zero and negative share counts).
-      //
-      // Measured at 500 accruals: 4,513 Mongo round trips collapse to 110, a
-      // 41x reduction. Wall clock is not the number to quote — on a local
-      // mongod a round trip is ~0.05ms, so the whole saving disappears into
-      // turn-to-turn noise there. Against production's remote Mongo the same
-      // 4,403 saved round trips are worth roughly 4s at 1ms RTT and 13s at
-      // 3ms.
-      //
-      // The two paths are NOT bit-identical and cannot be: N separate `$inc`s
-      // accumulate in a different order than one pre-summed `$inc`, and double
-      // addition is not associative. Measured worst drift is 1.5e-8 absolute /
-      // 3e-15 relative, i.e. a hundred-millionth of one anchor unit, which is
-      // six orders of magnitude below the cent that flooring already discards.
-      // The unit tests in dividendPassThrough.test.ts pin the aggregation
-      // arithmetic that result rests on so CI keeps it honest.
-      //
-      // Set AHD_BATCH_FUND_DIVIDENDS=off to fall back to the per-accrual path
-      // without a deploy, should a discrepancy ever surface in production.
-      if (process.env.AHD_BATCH_FUND_DIVIDENDS !== "off") {
+  if (fundDividendAccruals.length === 0) return;
+  const settledTurn = turn ?? (await getCurrentTurn(db));
+  const batchEnabled = workerConfig.batchFundDividends() !== "off";
+  const { referenceContext, nppById } = batchEnabled
+    ? await import("@/lib/indexFunds/dividendPassThrough").then(async (module) => {
+        const [referenceContext, nppById] = await Promise.all([
+          module.loadFundDividendIncomeContext(db, fundDividendAccruals, settledTurn),
+          module.loadFundDividendNppCountries(db, fundDividendAccruals),
+        ]);
+        return { referenceContext, nppById };
+      })
+    : { referenceContext: undefined, nppById: undefined };
+  return withTurnValueSettlement(db, "fund-dividends", settledTurn, async (db) => {
+    if (fundDividendAccruals.length > 0) {
+      if (batchEnabled) {
         const { processIndexFundDividendsBatch } =
           await import("@/lib/indexFunds/dividendPassThrough");
         await processIndexFundDividendsBatch(db, fundDividendAccruals, {
-          turn: typeof turn === "number" ? turn : undefined,
+          turn: settledTurn,
+          ...preloaded,
+          referenceContext,
+          nppById,
         });
       } else {
         const { processIndexFundDividend } = await import("@/lib/indexFunds/dividendPassThrough");
@@ -91,7 +83,7 @@ export async function settleFundDividendAccruals(
                 accrual.corporationId,
                 accrual.shares,
                 {
-                  turn: typeof turn === "number" ? turn : undefined,
+                  turn: settledTurn,
                   prefetch,
                   payoutKey: String(index),
                 }
@@ -101,5 +93,5 @@ export async function settleFundDividendAccruals(
         );
       }
     }
-  }
+  });
 }

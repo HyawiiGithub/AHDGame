@@ -17,7 +17,6 @@ describe("economic experiment configuration", () => {
   it("preserves explicit false for controlled baseline runs", () => {
     expect(
       economicExperimentConfigSet({
-        freightSettlementMode: "shadow",
         canonicalFreightBillingEnabled: false,
         shortageResponsiveSourcingEnabled: false,
         indexFundBondLiquidityEnabled: false,
@@ -29,7 +28,6 @@ describe("economic experiment configuration", () => {
         nppFragileMarketSupplyEnabled: false,
       })
     ).toEqual({
-      freightSettlementMode: "shadow",
       canonicalFreightBillingEnabled: false,
       shortageResponsiveSourcingEnabled: false,
       indexFundBondLiquidityEnabled: false,
@@ -42,7 +40,6 @@ describe("economic experiment configuration", () => {
     });
     expect(
       economicExperimentCliArgs({
-        freightSettlementMode: "shadow",
         canonicalFreightBillingEnabled: false,
         shortageResponsiveSourcingEnabled: false,
         indexFundBondLiquidityEnabled: false,
@@ -54,7 +51,6 @@ describe("economic experiment configuration", () => {
         nppFragileMarketSupplyEnabled: false,
       })
     ).toEqual([
-      "--freight-settlement=shadow",
       "--canonical-freight-billing=false",
       "--shortage-responsive-sourcing=false",
       "--index-fund-bond-liquidity=false",
@@ -169,11 +165,11 @@ describe("frontier-entry experiment sim wiring (#991)", () => {
   it("keeps the experimental gate out of the all-feature-flags sweep", () => {
     const set = allFeatureFlagsGameStateSet({
       forexEnabled: true,
-      autoSectorSeedEnabled: false,
+      sectorTechTreesEnabled: false,
       nppAutonomyLevel: "v4",
       frontierEntryExperimentEnabled: false,
     });
-    expect(set).toEqual({ forexEnabled: true, autoSectorSeedEnabled: true });
+    expect(set).toEqual({ forexEnabled: true, sectorTechTreesEnabled: true });
     expect(set).not.toHaveProperty("frontierEntryExperimentEnabled");
     expect(set).not.toHaveProperty("nppAutonomyLevel");
   });

@@ -1,6 +1,13 @@
-import { corporateDiscretionaryCashGuard } from "@/lib/corporations/rules/discretionaryCash";
+import { commitSiteCashMutation } from "@/lib/corporations/siteCashMutation";
+import { ownerRestartFields } from "@/lib/corporations/commands/sectorOperations/ownerRestart";
 import { rejectWhileTurnProcessing } from "./turnGuard";
+import {
+  placeStrategyBuildSite,
+  prepareStrategyBuildSite,
+  strategyBuildSiteIdentity,
+} from "./strategyBuildSite";
 import { loadWholePlantsOn } from "@/lib/corporations/wholePlants/stage";
+import { loadPlantBuildPriceScale } from "@/lib/corporations/plantBuildPriceScale";
 import { isWholePlantOrder } from "@/lib/corporations/wholePlants/rules";
 import { plantSizeForSector } from "@/lib/constants/facilityQuantum";
 import {
@@ -20,22 +27,11 @@ import { requireBasicAuth } from "@/lib/api/requireAuth";
 import { parseJsonBody } from "@/lib/api/validate";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
-import type {
-  Character,
-  Corporation,
-  CorporateSector,
-  GameState,
-  GameConfig,
-  SectorBuildOrder,
-  State,
-  StateMetrics,
-  UnownedSector,
-} from "@/lib/db/types";
-import { unownedPoolCredit, unownedPoolDrawdown } from "@/lib/market/unownedPoolDraw";
+import type { Corporation, CorporateSector, GameState, SectorBuildOrder } from "@/lib/db/types";
+import { isStrategyBuildSite } from "@/lib/corporations/sectorLocation";
 import { getSectorTechEffects } from "@/lib/constants/techTree";
 import { getEraUnitScale } from "@/lib/constants/sectorSeedEra";
-import { resolvePresetIdFromGameState } from "@/lib/world/countryReadinessContract";
-import { isSectorTechTreesEnabled } from "@/lib/corporations/techTree/featureFlag";
+import { resolvePresetIdFromGameState } from "@/lib/world/presetId";
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import {
   anchorToCorpLiquidCapital,
@@ -47,6 +43,21 @@ import { safeDistributeConversionSpread } from "@/lib/currency/marketMaker";
 import { corpToSectorCountrySpread } from "@/lib/currency/sectorFxSpread";
 import { insufficientCapitalMessage } from "@/lib/currency/insufficientCapitalMessage";
 import {
+  operatingReserveCheck,
+  operatingReserveMessage,
+} from "@/lib/corporations/rules/operatingReserve";
+import {
+  loadOperatingReserve,
+  type OperatingReserveQuote,
+} from "@/lib/corporations/operatingReserveGuard";
+import { getEffectiveStrategyRates } from "@/lib/constants/sectorStrategies";
+import { loadFundedBuildDemand } from "@/lib/corporations/loadFundedBuildDemand";
+import {
+  demandAdjustedSharePercent,
+  shareCoverages,
+} from "@/lib/corporations/rules/dominanceDemandCoverage";
+import {
+  fetchAttackerDefenderShares,
   fetchCorporationNationalSectorSharePercent,
   fetchSectorCompetitorCount,
   fetchSectorMarketSharePercent,
@@ -69,6 +80,7 @@ import { classifyCorporationManagement } from "@/lib/corporations/balanceAudit/r
 import { getMarketSystemMode, isMarketSystemMode, marketAtLeast } from "@/lib/market/featureFlag";
 import { STARTING_YEAR, TURNS_PER_YEAR } from "@/lib/constants/turnTime";
 import { loadStrengthUpkeepStage, upkeptDominanceShield } from "@/lib/corporations/strengthUpkeep";
+import { loadLegacyTechContext } from "@/lib/corporations/techTree/legacyTechContext";
 import {
   CAPACITY_BUILD_CANCEL_REFUND,
   CAPACITY_BUILD_TURNS,
@@ -85,6 +97,13 @@ import {
   retailCapacityExpansionPaused,
   retailDemandTransitionTurnsRemaining,
 } from "@/lib/market/retailDemandTransition";
+
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
 
 /**
  * Sector capacity commands (plants tier, P3a of the buildable-sectors plan).
@@ -129,6 +148,15 @@ const buildCapacitySchema = z.discriminatedUnion("action", [
     units: z.number().int().min(1).max(MAX_BUILD_UNITS_PER_ORDER),
     /** Price-only: compute and return the cost without charging or queueing. */
     preview: z.boolean().optional(),
+    newSite: z
+      .object({
+        strategyId: z.string().min(1).max(80),
+        requestId: z.string().uuid(),
+        maximumCostAnchor: z.number().finite().positive().optional(),
+      })
+      .optional(),
+    /** The CEO confirmed building past the operating reserve (operatingReserve.ts). */
+    overrideOperatingReserve: z.literal(true).optional(),
     financing: z
       .object({
         bankId: z.string().regex(/^[0-9a-fA-F]{24}$/),
@@ -161,26 +189,12 @@ const buildCapacitySchema = z.discriminatedUnion("action", [
  */
 const MAX_OUTSTANDING_BUILD_ORDERS = 20;
 
-/**
+/*
  * Compare-and-swap guard for the inline `buildQueue`.
- *
  * This command writes the queue with a whole-array `$set` from a snapshot.
- * Without a precondition on the write, two lost updates are live: two
- * concurrent cancels of the same index both refund (money printed), and two
- * concurrent builds drop one order while charging for both. Matching the exact
- * array we read makes both of those writes fail instead of clobbering, and
- * `modifiedCount` tells us which happened.
- *
- * C4: a command racing the turn is guarded by comparing the exact queue it read.
- * The turn pulls delivered orders and is the only writer of stored CIP.
- *
- * The CAS is still exactly right for the command-vs-command races, and it is
- * also what makes a command that overlaps a landing turn fail SAFELY: the pull
- * changes the array, this filter matches nothing, and the caller gets a 409
- * with the money handed back rather than a silent loss.
- *
- * `mothball` / `reactivate` need no CAS: they touch a single scalar
- * (`mothballed`) that the turn only reads, never writes.
+ * Matching the exact array we read prevents lost updates (double refunds,
+ * dropped orders) and makes a command racing a landing turn fail safely
+ * with a 409 instead of clobbering.
  */
 function capacityMutationFilter(sector: CorporateSector): Record<string, unknown> {
   return {
@@ -240,14 +254,17 @@ export async function buildCapacity(request: Request, { params }: RouteParams) {
     // Plants gate. Same read shape as setSectorPricing's clearing gate.
     const mode = await getMarketSystemMode();
     if (!isMarketSystemMode(mode) || !marketAtLeast(mode, "plants")) {
-      return errorResponse(400, "Capacity building is not enabled in this world");
+      return errorResponse(
+        400,
+        "Building is switched off in this world right now, so no capacity can be ordered."
+      );
     }
 
     const resolved = await resolveCorporation(db, id);
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
 
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     if (corporation.ceoType === "npp" && body.action === "build") {
@@ -260,7 +277,7 @@ export async function buildCapacity(request: Request, { params }: RouteParams) {
     if (!ObjectId.isValid(sectorId)) {
       return errorResponse(400, "Invalid sector ID");
     }
-    const sector = await db.collection<CorporateSector>("corporateSectors").findOne({
+    const sector = await corporateSectorsCollection(db).findOne({
       _id: new ObjectId(sectorId),
       corporationId: corporation._id,
     });
@@ -301,13 +318,15 @@ export async function buildCapacity(request: Request, { params }: RouteParams) {
           userId: auth.user.userId,
           units: body.units,
           preview: body.preview,
+          newSite: body.newSite,
           financing: body.financing,
+          overrideOperatingReserve: body.overrideOperatingReserve,
         })
       );
     }
 
     const ctx = await loadCapacityContext(db, corporation, sector);
-    const { currentTurn, countryId, queue, now, corpCurrencyCode, eraUnitScale, poolBucket } = ctx;
+    const { currentTurn, countryId, queue, now, corpCurrencyCode } = ctx;
 
     const blocked = capacityChangeBlock(sector, false);
     if (blocked) return errorResponse(blocked.status, blocked.error);
@@ -318,18 +337,24 @@ export async function buildCapacity(request: Request, { params }: RouteParams) {
     if (body.action === "mothball" || body.action === "reactivate" || body.action === "resize") {
       const mothballed = body.action === "mothball";
       const activeCapacityPercent = body.action === "resize" ? body.activePercent : 100;
+      const restartedByOwner = sector.mothballed === true && !mothballed;
       if (
         (sector.mothballed === true) === mothballed &&
         (sector.activeCapacityPercent ?? 100) === activeCapacityPercent
       ) {
         return errorResponse(400, "Sector already has these capacity settings.");
       }
-      const changed = await db
-        .collection<CorporateSector>("corporateSectors")
-        .updateOne(
-          { _id: sector._id, ...capacityMutationFilter(sector) },
-          { $set: { mothballed, activeCapacityPercent, updatedAt: now } }
-        );
+      const changed = await corporateSectorsCollection(db).updateOne(
+        { _id: sector._id, ...capacityMutationFilter(sector) },
+        {
+          $set: {
+            mothballed,
+            activeCapacityPercent,
+            updatedAt: now,
+            ...(restartedByOwner ? ownerRestartFields(currentTurn) : {}),
+          },
+        }
+      );
       if (changed.matchedCount === 0) {
         return errorResponse(409, "Sector ownership or listing changed. Refresh and try again.");
       }
@@ -407,75 +432,46 @@ export async function buildCapacity(request: Request, { params }: RouteParams) {
       // CAS: the refund below is only paid if THIS request is the one that
       // actually removed the order. A replayed or concurrent cancel of the same
       // index matches nothing and refunds nothing.
-      const cancelWrite = await db.collection<CorporateSector>("corporateSectors").updateOne(
-        { _id: sector._id, ...queueCasFilter(sector) },
-        {
-          $set: {
-            buildQueue: nextQueue,
-            updatedAt: now,
-          },
-        }
-      );
-      if (cancelWrite.modifiedCount !== 1) {
-        return errorResponse(409, "That build queue changed while you were cancelling. Try again.");
-      }
-      if (refundInCorpCapital > 0) {
-        await db
-          .collection<Corporation>("corporations")
-          .updateOne(
-            { _id: corporation._id },
-            { $inc: { liquidCapital: refundInCorpCapital }, $set: { updatedAt: now } }
-          );
-      }
-
-      // Return the cancelled units to the unowned pool (#1145). The order-time
-      // drawdown consumed the whole order; only the part that never became
-      // capacity comes back, because the delivered remainder is still owned and
-      // still counts against market share. Same best-effort discipline as the
-      // drawdown itself.
-      const poolCredit = unownedPoolCredit(poolBucket, cancelledUnits, now, eraUnitScale);
-      if (poolCredit) {
-        await db
-          .collection<UnownedSector>("unownedSectors")
-          .updateOne(
-            {
-              stateId: sector.stateId,
-              sectorType: sector.sectorType,
-              industryModel: sector.industryModel ?? null,
-              mediaDiscriminator: sector.mediaDiscriminator ?? null,
-            },
-            poolCredit,
-            { upsert: true }
-          )
-          .catch((err) => {
-            console.error("[buildCapacity] unowned pool credit failed", err);
-          });
-      }
+      const cancelled = await commitSiteCashMutation(db, {
+        corporation,
+        chargeLocal: -refundInCorpCapital,
+        now,
+        record: async (tx) => {
+          if (refundAnchor > 0) {
+            await emitBuildCapexTx(
+              tx,
+              {
+                corporationId: corporation._id,
+                corporationName: corporation.name,
+                corporationSequentialId: corporation.sequentialId,
+                direction: "refund",
+                amountLocal: Math.abs(refundInCorpCapital),
+                currencyCode: corpCurrencyCode,
+                anchorAmount: refundAnchor,
+                turn: currentTurn,
+                createdAt: now,
+                sectorId: sector._id,
+                sectorType: sector.sectorType,
+                units: cancelledUnits,
+                meta: { orderStartTurn: order.startTurn, orderOnlineTurn: order.onlineTurn },
+              },
+              { atomic: true }
+            );
+          }
+        },
+        site: {
+          filter: { _id: sector._id, ...queueCasFilter(sector) },
+          update: { $set: { buildQueue: nextQueue, updatedAt: now } },
+        },
+      });
+      if (!cancelled)
+        return errorResponse(409, "The build queue or treasury changed. Get a new quote.");
 
       // Shadow-ledger credit leg. Without this the refund is a mint the
       // money-supply reconciler cannot attribute. Post-commit and best-effort:
       // the cash has already moved, so a tx-log failure must not 500 the caller
       // into retrying (which would double-refund) — same discipline as
       // `safeDistributeConversionSpread` and `logEconomicAction` here.
-      if (refundAnchor > 0) {
-        await emitBuildCapexTx(db, {
-          corporationId: corporation._id,
-          corporationName: corporation.name,
-          corporationSequentialId: corporation.sequentialId,
-          direction: "refund",
-          amountLocal: Math.abs(refundInCorpCapital),
-          currencyCode: corpCurrencyCode,
-          anchorAmount: refundAnchor,
-          turn: currentTurn,
-          createdAt: now,
-          sectorId: sector._id,
-          sectorType: sector.sectorType,
-          units: cancelledUnits,
-          meta: { orderStartTurn: order.startTurn, orderOnlineTurn: order.onlineTurn },
-        }).catch((err) => {
-          console.error("[buildCapacity] capex refund tx emit failed", err);
-        });
-      }
 
       void logEconomicAction(db, {
         characterId: corporation.ceoId,
@@ -493,7 +489,6 @@ export async function buildCapacity(request: Request, { params }: RouteParams) {
           message: `Cancelled a ${Math.round(cancelledUnits)}-unit build in ${sector.stateId}`,
         },
       }).catch(() => {});
-
       return NextResponse.json({
         success: true,
         refunded: refundInCorpCapital,
@@ -524,13 +519,6 @@ interface CapacityContext {
   now: Date;
   corpCurrencyCode: CurrencyCode;
   eraUnitScale: number;
-  poolBucket: {
-    stateId: CorporateSector["stateId"];
-    countryId: Corporation["countryId"];
-    sectorType: CorporateSector["sectorType"];
-    industryModel: CorporateSector["industryModel"];
-    mediaDiscriminator: CorporateSector["mediaDiscriminator"];
-  };
 }
 
 async function loadCapacityContext(
@@ -538,28 +526,21 @@ async function loadCapacityContext(
   corporation: Corporation,
   sector: CorporateSector
 ): Promise<CapacityContext> {
-  const gameState = await db.collection<GameState>("gameState").findOne({ _id: "current" });
+  const gameState = await gameStateCollection(db).findOne({ _id: "current" });
   const currentTurn = gameState?.currentTurn ?? 0;
   const currentYear =
     gameState?.currentYear ??
     STARTING_YEAR + Math.floor((Math.max(1, currentTurn) - 1) / TURNS_PER_YEAR);
 
-  // `countryId` keys the unowned-capacity pool below, the prime rate the build
-  // is financed at and the country stamped on the action log, so it has to be
-  // the country the STATE is in, never the country the corporation is
-  // domiciled in. The old order fell through to `corporation.countryId` and
-  // then to a literal "US", which is how two `unownedSectors` docs came to sit
-  // on Ukrainian states under the United States: unreachable to Ukraine, and
-  // counted as US capacity by every reader (ticket #1271).
-  //
-  // The state is read UNCONDITIONALLY and preferred over the sector's stored
-  // value, which is the precedence `getSectorOperatingCountryId` sets for the
-  // rest of the codebase: a stored `countryId` left stale by a region changing
-  // hands is exactly the case that helper exists for, and taking it first
-  // would reintroduce the bug in its other form.
-  const sectorState = await db
-    .collection<State>("states")
-    .findOne({ _id: sector.stateId }, { projection: { countryId: 1 } });
+  // `countryId` keys the build's prime rate and the
+  // action-log country, so it must be the country the STATE is in, never the
+  // corporation's domicile. The state is read UNCONDITIONALLY and preferred over
+  // the sector's stored value, matching `getSectorOperatingCountryId`: a stale
+  // stored `countryId` from a region changing hands is exactly that case.
+  const sectorState = await statesCollection(db).findOne(
+    { _id: sector.stateId },
+    { projection: { countryId: 1 } }
+  );
   // No guard on the result: `CorporateSector.countryId` and
   // `Corporation.countryId` are both required, so the chain always resolves,
   // and the sibling `setSectorGrowth` carries no guard either.
@@ -575,16 +556,7 @@ async function loadCapacityContext(
     // `resolveCorpLiquidCurrencyCode` is optional-typed for null corps; this one
     // is resolved, and the tx log requires a concrete code.
     corpCurrencyCode: resolveCorpLiquidCurrencyCode(corporation) ?? "USD",
-    // Shared by build and cancel: the cancel branch returns cancelled units to
-    // the unowned pool on the same unit basis the drawdown consumed them on.
     eraUnitScale: getEraUnitScale(resolvePresetIdFromGameState(gameState)),
-    poolBucket: {
-      stateId: sector.stateId,
-      countryId,
-      sectorType: sector.sectorType,
-      industryModel: sector.industryModel,
-      mediaDiscriminator: sector.mediaDiscriminator,
-    },
   };
 }
 
@@ -597,12 +569,11 @@ function capacityChangeBlock(
   sector: CorporateSector,
   financedBuild: boolean
 ): { status: number; error: string } | null {
-  // No blanket state-owned block here: the appointed CEO of a National
-  // Corporation legitimately builds, mothballs and manages its capacity
-  // (ticket #1072). `requireCeo` already proved the caller holds THIS corp's
-  // CEO seat, and the sector was fetched constrained to
-  // `corporationId: corporation._id`, so a sector nationalized AWAY from a
-  // former-private CEO no longer matches and cannot reach this handler.
+  // No state-owned block: the appointed CEO of a National Corporation
+  // legitimately manages its capacity. `requireCeo` already proved the caller
+  // holds THIS corp's CEO seat, and the sector was fetched constrained to
+  // `corporationId: corporation._id`, so a sector nationalized away from a
+  // former-private CEO cannot reach this handler.
   if (
     sector.constructionPropertyTransition ||
     ((sector.constructionFinancing?.status === "awaiting_approval" ||
@@ -623,7 +594,12 @@ function capacityChangeBlock(
 
 /** Why a build was refused, so a caller running many builds can react to it. */
 export type CapacityBuildFailure =
-  "blocked" | "queue_full" | "insufficient_cash" | "concurrent_change" | "finance";
+  | "blocked"
+  | "queue_full"
+  | "insufficient_cash"
+  | "operating_reserve"
+  | "concurrent_change"
+  | "finance";
 
 export type CapacityBuildOutcome =
   | {
@@ -636,17 +612,31 @@ export type CapacityBuildOutcome =
       /** The sector already holds the most outstanding orders a build may join. */
       queueFull: boolean;
     }
-  | { ok: false; status: number; code: CapacityBuildFailure; error: string };
+  | {
+      ok: false;
+      status: number;
+      code: CapacityBuildFailure;
+      error: string;
+      /** Reserve figures for an `operating_reserve` refusal, in local currency. */
+      reserve?: OperatingReserveQuote;
+    };
 
 function fail(status: number, code: CapacityBuildFailure, error: string): CapacityBuildOutcome {
   return { ok: false, status, code, error };
 }
 
 function capacityBuildResponse(outcome: CapacityBuildOutcome) {
-  return outcome.ok
-    ? NextResponse.json(outcome.body, { status: outcome.status })
+  if (outcome.ok) return NextResponse.json(outcome.body, { status: outcome.status });
+  return outcome.code === "operating_reserve"
+    ? errorResponse(outcome.status, outcome.error, {
+        code: "OPERATING_RESERVE_SHORT",
+        extra: { ...outcome.reserve },
+      })
     : errorResponse(outcome.status, outcome.error);
 }
+
+export type { OperatingReserveQuote };
+export { loadOperatingReserve };
 
 export interface PlaceCapacityBuildInput {
   /** The resolved corporation. The caller has already proven the user is its CEO. */
@@ -656,7 +646,10 @@ export interface PlaceCapacityBuildInput {
   userId: string;
   units: number;
   preview?: boolean;
+  newSite?: Extract<BuildCapacityBody, { action: "build" }>["newSite"];
   financing?: CapacityBuildFinancing;
+  /** Build past the operating reserve; the CEO confirmed it. */
+  overrideOperatingReserve?: boolean;
 }
 
 /**
@@ -671,7 +664,7 @@ export async function placeCapacityBuild(
   db: Db,
   input: PlaceCapacityBuildInput
 ): Promise<CapacityBuildOutcome> {
-  const { corporation, sector } = input;
+  const { corporation, sector: sourceSector } = input;
   if (corporation.ceoType === "npp")
     return fail(
       403,
@@ -688,11 +681,46 @@ export async function placeCapacityBuild(
     now,
     corpCurrencyCode,
     eraUnitScale,
-    poolBucket,
-  } = await loadCapacityContext(db, corporation, sector);
+  } = await loadCapacityContext(db, corporation, sourceSector);
+  const newSite = input.newSite;
+  let sector = sourceSector;
+  if (newSite) {
+    if (input.financing) return fail(400, "finance", "A new strategy site requires a cash build.");
+    if (!input.preview && newSite.maximumCostAnchor == null)
+      return fail(400, "blocked", "Get a quote for the new site before building.");
+
+    const identity = strategyBuildSiteIdentity(corporation._id, newSite.requestId);
+    if (!input.preview) {
+      const existing = await corporateSectorsCollection(db).findOne(identity, {
+        projection: { _id: 1 },
+      });
+      if (existing)
+        return {
+          ok: true,
+          status: 200,
+          body: { success: true, newSiteId: existing._id.toHexString() },
+          chargedLocal: 0,
+          queueFull: false,
+        };
+    }
+    const prepared = await prepareStrategyBuildSite(db, {
+      identity,
+      corporation,
+      source: sourceSector,
+      strategyId: newSite.strategyId,
+      countryId,
+      gameState,
+      currentTurn,
+      currentYear,
+      now,
+    });
+    if (!prepared.site) return fail(400, "blocked", prepared.error);
+    sector = prepared.site;
+  }
+  const buildQueue = newSite ? [] : queue;
 
   if (sector.sectorType === "retail") {
-    const transition = await db.collection<GameConfig>("gameConfig").findOne(
+    const transition = await gameConfigCollection(db).findOne(
       { _id: "default" },
       {
         projection: {
@@ -723,7 +751,7 @@ export async function placeCapacityBuild(
     status,
     body,
     chargedLocal,
-    queueFull: queue.length >= MAX_OUTSTANDING_BUILD_ORDERS,
+    queueFull: buildQueue.length >= MAX_OUTSTANDING_BUILD_ORDERS,
   });
 
   const { units, preview } = input;
@@ -740,49 +768,57 @@ export async function placeCapacityBuild(
   // Dominance multiplier: fetched the same way setSectorGrowth does, so a
   // dominant sector pays the same premium to build as it does to grow.
   const [marketSharePct, nationalMarketSharePct, competitorCount] = await Promise.all([
-    fetchSectorMarketSharePercent(db, sector, corporation),
+    isStrategyBuildSite(sector)
+      ? fetchAttackerDefenderShares(db, sector, corporation, corporation._id).then(
+          ({ attackerSharePercent }) => attackerSharePercent
+        )
+      : fetchSectorMarketSharePercent(db, sector, corporation),
     fetchCorporationNationalSectorSharePercent(db, {
       corporationId: corporation._id,
       countryId,
       sectorType: sector.sectorType,
-      industryModel: sector.industryModel,
     }),
     fetchSectorCompetitorCount(db, sector, corporation._id),
   ]);
   // How contested the cell is, which scales that dominance toll. Resolved
   // here AND in the sector-detail quote from the same helper, so the price the
   // dialog shows is the price this command charges.
+  // A market the buyers want far more of than anyone delivers is not dominated
+  // by its first seller: measure share against max(supply, funded demand).
+  const buildSupply = getEffectiveStrategyRates(
+    sector.sectorType,
+    sector.strategyId ?? "standard",
+    sector.transitionFromStrategyId,
+    sector.transitionStartTurn,
+    currentTurn
+  ).supply;
+  const fundedBook = await loadFundedBuildDemand(db);
+  const shareCoverage = shareCoverages(fundedBook?.rows(buildSupply, sector.stateId, countryId));
   const ceoChar = corporation.ceoId
-    ? await db
-        .collection<Character>("characters")
-        .findOne({ _id: corporation.ceoId }, { projection: { "stats.businessAcumen": 1 } })
+    ? await charactersCollection(db).findOne(
+        { _id: corporation.ceoId },
+        { projection: { "stats.businessAcumen": 1 } }
+      )
     : null;
   const ceoAcumen = ceoChar?.stats?.businessAcumen ?? NEUTRAL_STAT;
   // Host price level: the sector's OWN state's cost-of-living index, so where
   // you build changes what it costs. Absent metrics ⇒ neutral 1.0 (see
   // `hostBuildPriceIndex`).
-  const hostMetrics = await db
-    .collection<StateMetrics>("macroMetrics")
-    .findOne({ _id: sector.stateId }, { projection: { "economic.costOfLiving": 1 } });
+  const hostMetrics = await macroMetricsCollection(db).findOne(
+    { _id: sector.stateId },
+    { projection: { "economic.costOfLiving": 1 } }
+  );
   const hostCostOfLivingIndex = hostMetrics?.economic?.costOfLiving?.value ?? null;
   // Tech-tree growth-cost reduction, re-homed onto the build price (it bought
   // nothing under plants, where the growth slider is vestigial). Scoped to the
   // corp's primary type exactly as `expandSector` scopes its own discount.
   const techView = {
     type: corporation.type,
-    industryModel: corporation.industryModel,
-    mediaDiscriminator: corporation.mediaDiscriminator,
     unlockedTechNodeIds: corporation.unlockedTechNodeIds,
     techDecadeLane: corporation.techDecadeLane,
   };
-  const techBuildEffects = (await isSectorTechTreesEnabled())
-    ? getSectorTechEffects(
-        techView,
-        sector.sectorType,
-        sector.industryModel,
-        sector.mediaDiscriminator
-      )
-    : null;
+  const legacyTech = await loadLegacyTechContext(db);
+  const techBuildEffects = getSectorTechEffects(techView, sector.sectorType, legacyTech);
   const techBuildCostMultiplier = techBuildEffects?.growthCostMultiplier ?? 1;
   // Strength upkeep: from its shield stage the dominance shield counts only
   // current and previous decade techs and is capped at 50%.
@@ -790,10 +826,9 @@ export async function placeCapacityBuild(
     ? upkeptDominanceShield(
         techView,
         sector.sectorType,
-        sector.industryModel,
-        sector.mediaDiscriminator,
         currentYear,
-        await loadStrengthUpkeepStage(db)
+        await loadStrengthUpkeepStage(db),
+        legacyTech
       )
     : 0;
 
@@ -802,6 +837,7 @@ export async function placeCapacityBuild(
   const commodityDominanceCtx = await loadCommodityDominanceContext(db, {
     corporation,
     sector,
+    newSite: newSite ? sector : undefined,
     turn: currentTurn,
     currentYear,
   });
@@ -811,18 +847,17 @@ export async function placeCapacityBuild(
 
   const cost = computeBuildCost({
     sectorType: sector.sectorType,
-    industryModel: sector.industryModel,
-    mediaDiscriminator: sector.mediaDiscriminator,
     units,
-    // Capacity is priced at the product this sector actually makes. Ordering
-    // into a sector already running a high-RPU strategy used to be charged
-    // the sector-type default price, which is the 326.9x rare-earth subsidy.
+    // Price capacity at the product this sector actually makes, not the sector-type default, which would misapply the rare-earth subsidy.
     strategyId: sector.strategyId ?? null,
     year: currentYear,
     preset: resolvePresetIdFromGameState(gameState),
     eraUnitScale,
-    marketSharePercent: marketSharePct,
-    nationalMarketSharePercent: nationalMarketSharePct,
+    marketSharePercent: demandAdjustedSharePercent(marketSharePct, shareCoverage.local),
+    nationalMarketSharePercent: demandAdjustedSharePercent(
+      nationalMarketSharePct,
+      shareCoverage.national
+    ),
     competitorCount: competitorCount ?? undefined,
     commodityDominanceRatio: commodityDominance?.ratio ?? 0,
     primeRate,
@@ -830,6 +865,7 @@ export async function placeCapacityBuild(
     hostCostOfLivingIndex,
     techGrowthCostMultiplier: techBuildCostMultiplier,
     techDominanceShield,
+    buildPriceScale: await loadPlantBuildPriceScale(db),
   });
   // The same research that discounts the price also shortens the build.
   const buildTurns = techBuildTurns(
@@ -839,6 +875,9 @@ export async function placeCapacityBuild(
   const corpFxRate = await getCorpFxRate(db, corporation);
   const spread = corpToSectorCountrySpread(corporation, countryId, cost.totalAnchor);
   const totalCostAnchor = cost.totalAnchor + spread.spreadAnchor;
+  if (newSite?.maximumCostAnchor != null && totalCostAnchor > newSite.maximumCostAnchor) {
+    return fail(409, "concurrent_change", "The build price changed. Get a new quote.");
+  }
   const corpCapitalAnchor = corpLiquidCapitalToAnchor(
     corporation.liquidCapital,
     corporation,
@@ -875,13 +914,59 @@ export async function placeCapacityBuild(
       requestedUnits: units,
     });
 
+  // Operating reserve: a build may not leave less than a few turns of the
+  // plants' running bills unless the CEO confirms it. A financed build is held
+  // to it for the part the lender does not fund: that part still comes out of
+  // the running cash.
+  const reserveInputs = await loadOperatingReserve(db, corporation._id, currentTurn);
+  const cashPortionAnchor = input.financing
+    ? Math.max(
+        0,
+        totalCostAnchor -
+          corpLiquidCapitalToAnchor(input.financing.principal, corporation, corpFxRate)
+      )
+    : totalCostAnchor;
+  const reserveCheck = reserveInputs
+    ? operatingReserveCheck({
+        cash: corpCapitalAnchor,
+        cost: cashPortionAnchor,
+        billsPerTurn: reserveInputs.billsPerTurnAnchor,
+        turns: reserveInputs.turns,
+      })
+    : null;
+  const reserveQuote: OperatingReserveQuote | null =
+    reserveInputs && reserveCheck
+      ? {
+          reserveTurns: reserveInputs.turns,
+          operatingReserveLocal: Math.round(
+            anchorToCorpLiquidCapital(reserveCheck.reserve, corporation, corpFxRate)
+          ),
+          maxAffordableLocal: Math.floor(
+            anchorToCorpLiquidCapital(reserveCheck.maxAffordable, corporation, corpFxRate)
+          ),
+        }
+      : null;
+
   if (preview) {
     void observe("quote", "quoted");
     return succeed(200, {
+      ...(reserveQuote ? { ...reserveQuote, belowOperatingReserve: !reserveCheck!.ok } : {}),
+      ...(reserveInputs
+        ? {
+            runningBillsLocal: Math.round(
+              anchorToCorpLiquidCapital(reserveInputs.billsPerTurnAnchor, corporation, corpFxRate)
+            ),
+            runRevenueLocal: Math.round(
+              anchorToCorpLiquidCapital(reserveInputs.revenuePerTurnAnchor, corporation, corpFxRate)
+            ),
+          }
+        : {}),
       success: true,
       preview: true,
       units,
       costAnchor: Math.round(cost.totalAnchor),
+      totalCostAnchor,
+      affordable: corpCapitalAnchor >= totalCostAnchor,
       totalCostLocal: anchorToCorpLiquidCapital(totalCostAnchor, corporation, corpFxRate),
       collateralCostLocal: anchorToCorpLiquidCapital(cost.totalAnchor, corporation, corpFxRate),
       currency: corpCurrencyCode,
@@ -913,9 +998,26 @@ export async function placeCapacityBuild(
     // as one lump on `onlineTurn`. See `buildDelivery.ts`. Only orders placed
     // through this path ramp; legacy in-flight orders keep all-at-once landing.
     smooth: true,
+    deliveryBaseFraction: 0,
     ...(wholePlants ? { plantUnits } : {}),
   };
   if (input.financing) {
+    if (reserveCheck && reserveQuote && !reserveCheck.ok && !input.overrideOperatingReserve) {
+      return {
+        ok: false,
+        status: 409,
+        code: "operating_reserve",
+        error: operatingReserveMessage({
+          costLocal: anchorToCorpLiquidCapital(cashPortionAnchor, corporation, corpFxRate),
+          cashLocal: corporation.liquidCapital,
+          reserveLocal: reserveQuote.operatingReserveLocal,
+          maxAffordableLocal: reserveQuote.maxAffordableLocal,
+          turns: reserveQuote.reserveTurns,
+          currencyCode: resolveCorpLiquidCurrencyCode(corporation),
+        }),
+        reserve: reserveQuote,
+      };
+    }
     const policy = await loadBankingPolicy(db);
     if (!policy.constructionFinance)
       return fail(400, "finance", "Construction finance is not enabled");
@@ -935,9 +1037,6 @@ export async function placeCapacityBuild(
       order,
       buildContext: {
         destinationCurrency: currencyForCountry(countryId),
-        bucket: poolBucket,
-        eraUnitScale,
-        growthUnits: units,
       },
     });
     if (!finance.ok) return fail(409, "finance", finance.error);
@@ -952,7 +1051,7 @@ export async function placeCapacityBuild(
     });
   }
 
-  if (queue.length >= MAX_OUTSTANDING_BUILD_ORDERS) {
+  if (buildQueue.length >= MAX_OUTSTANDING_BUILD_ORDERS) {
     void observe("order", "queue_full");
     return fail(
       400,
@@ -977,62 +1076,85 @@ export async function placeCapacityBuild(
     );
   }
 
-  const nextQueue = [...queue, order];
+  if (reserveCheck && reserveQuote && !reserveCheck.ok && !input.overrideOperatingReserve) {
+    return {
+      ok: false,
+      status: 409,
+      code: "operating_reserve",
+      error: operatingReserveMessage({
+        costLocal: anchorToCorpLiquidCapital(totalCostAnchor, corporation, corpFxRate),
+        cashLocal: corporation.liquidCapital,
+        reserveLocal: reserveQuote.operatingReserveLocal,
+        maxAffordableLocal: reserveQuote.maxAffordableLocal,
+        turns: reserveQuote.reserveTurns,
+        currencyCode: resolveCorpLiquidCurrencyCode(corporation),
+      }),
+      reserve: reserveQuote,
+    };
+  }
+
+  const nextQueue = [...buildQueue, order];
 
   // Charge FIRST, with the balance condition IN THE FILTER. The JS check
   // above races: two concurrent builds both read the same starting balance,
   // both pass, and both $inc down through zero. `$gte` makes the loser's
   // write match nothing.
   const costInCorpCapital = anchorToCorpLiquidCapital(totalCostAnchor, corporation, corpFxRate);
-  const debit = await db.collection<Corporation>("corporations").updateOne(
-    {
-      _id: corporation._id,
-      liquidCapital: { $gte: costInCorpCapital },
-      ...corporateDiscretionaryCashGuard(),
-    },
-    { $inc: { liquidCapital: -costInCorpCapital }, $set: { updatedAt: now } }
-  );
-  if (debit.modifiedCount !== 1) {
-    void observe("order", "insufficient_cash");
-    return fail(
-      400,
-      "insufficient_cash",
-      insufficientCapitalMessage(
-        "This build",
-        anchorToCorpLiquidCapital(totalCostAnchor, corporation, corpFxRate),
-        corporation.liquidCapital,
-        resolveCorpLiquidCurrencyCode(corporation)
-      )
-    );
-  }
-  // Then queue the order under the same CAS the cancel path uses. If another
-  // writer (a concurrent build/cancel, or the turn processor) touched the
-  // queue since we read it, our $set would silently erase their work, so
-  // fail instead, and hand the money back rather than charging for an order
-  // that was never queued.
-  const queueWrite = await db.collection<CorporateSector>("corporateSectors").updateOne(
-    { _id: sector._id, ...queueCasFilter(sector) },
-    {
-      $set: {
-        buildQueue: nextQueue,
-        updatedAt: now,
+  const recordPurchase = async (tx: Db) => {
+    await emitBuildCapexTx(
+      tx,
+      {
+        corporationId: corporation._id,
+        corporationName: corporation.name,
+        corporationSequentialId: corporation.sequentialId,
+        direction: "build",
+        amountLocal: Math.abs(anchorToCorpLiquidCapital(cost.totalAnchor, corporation, corpFxRate)),
+        currencyCode: corpCurrencyCode,
+        anchorAmount: cost.totalAnchor,
+        turn: currentTurn,
+        createdAt: now,
+        sectorId: sector._id,
+        sectorType: sector.sectorType,
+        units,
+        meta: { onlineTurn: order.onlineTurn, spreadAnchor: spread.spreadAnchor },
       },
-    }
-  );
-  if (queueWrite.modifiedCount !== 1) {
-    await db
-      .collection<Corporation>("corporations")
-      .updateOne(
-        { _id: corporation._id },
-        { $inc: { liquidCapital: costInCorpCapital }, $set: { updatedAt: now } }
-      );
-    void observe("order", "concurrent_change");
-    return fail(
-      409,
-      "concurrent_change",
-      "That build queue changed while you were ordering. Try again."
+      { atomic: true }
     );
+  };
+  if (newSite) {
+    const placed = await placeStrategyBuildSite(
+      db,
+      sector,
+      order,
+      costInCorpCapital,
+      recordPurchase,
+      corporation
+    );
+    if (placed === "existing") {
+      return succeed(200, { success: true, newSiteId: sector._id.toHexString() });
+    }
+    if (placed === "insufficient_cash") {
+      return fail(409, "insufficient_cash", "Available corporate cash changed. Get a new quote.");
+    }
+  } else {
+    const placed = await commitSiteCashMutation(db, {
+      corporation,
+      chargeLocal: costInCorpCapital,
+      now,
+      record: recordPurchase,
+      site: {
+        filter: { _id: sector._id, ...queueCasFilter(sector) },
+        update: { $set: { buildQueue: nextQueue, updatedAt: now } },
+      },
+    });
+    if (!placed)
+      return fail(
+        409,
+        "concurrent_change",
+        "The build queue or treasury changed. Get a new quote."
+      );
   }
+
   if (spread.spreadAnchor > 0 && spread.from && spread.to) {
     const feeInCorp = Math.round(
       anchorToCorpLiquidCapital(spread.spreadAnchor, corporation, corpFxRate)
@@ -1040,70 +1162,6 @@ export async function placeCapacityBuild(
     await safeDistributeConversionSpread(db, feeInCorp, spread.from, spread.to);
   }
   void observe("order", "placed");
-
-  // ─── Draw the ordered capacity DOWN from the unowned pool (#1145) ────────
-  //
-  // Market share under plants is `owned / (owned + headroomUnits)`. Founding
-  // already consumed headroom (`expandSector`); building on an EXISTING plant
-  // did not, so every post-founding unit counted as owned while leaving the
-  // demand backing it in the pool. The pie therefore read "60% unowned" on a
-  // market the world had already built out, and the expand gate, which reads
-  // a real demand gap, refused to build into it.
-  //
-  // Drawn at ORDER time, not delivery: it is the CLAIM on the market that
-  // consumes headroom, and ordering-time is also what stops two concurrent
-  // builders from each buying the same slice. The cancel path returns the
-  // undelivered remainder, so the two are symmetric.
-  //
-  // Post-commit and best-effort, exactly like the capex leg below: the money
-  // and the queue write have already landed, and a pool-write failure must
-  // not 500 the caller into retrying an order that already exists. Failing
-  // here leaves the pre-existing (leaky) behaviour, never a worse one.
-  const drawdown = unownedPoolDrawdown(poolBucket, units, now, eraUnitScale);
-  if (drawdown) {
-    await db
-      .collection<UnownedSector>("unownedSectors")
-      .updateOne(
-        {
-          stateId: sector.stateId,
-          sectorType: sector.sectorType,
-          industryModel: sector.industryModel ?? null,
-          mediaDiscriminator: sector.mediaDiscriminator ?? null,
-        },
-        drawdown,
-        { upsert: true }
-      )
-      .catch((err) => {
-        console.error("[buildCapacity] unowned pool drawdown failed", err);
-      });
-  }
-
-  // Shadow-ledger debit leg: the cash → CIP reclass. Logged at the CIP
-  // amount (`cost.totalAnchor`), NOT the charged total: the FX spread is a
-  // transaction fee routed to the central banks by
-  // `safeDistributeConversionSpread`, not construction spend, and it is
-  // deliberately excluded from CIP and from the refund base above. Without
-  // this row every build is an unattributed burn in the money-supply
-  // reconciler. Best-effort for the same reason as the refund leg.
-  if (cost.totalAnchor > 0) {
-    await emitBuildCapexTx(db, {
-      corporationId: corporation._id,
-      corporationName: corporation.name,
-      corporationSequentialId: corporation.sequentialId,
-      direction: "build",
-      amountLocal: Math.abs(anchorToCorpLiquidCapital(cost.totalAnchor, corporation, corpFxRate)),
-      currencyCode: corpCurrencyCode,
-      anchorAmount: cost.totalAnchor,
-      turn: currentTurn,
-      createdAt: now,
-      sectorId: sector._id,
-      sectorType: sector.sectorType,
-      units,
-      meta: { onlineTurn: order.onlineTurn, spreadAnchor: spread.spreadAnchor },
-    }).catch((err) => {
-      console.error("[buildCapacity] capex build tx emit failed", err);
-    });
-  }
 
   void logEconomicAction(db, {
     characterId: corporation.ceoId,
@@ -1129,6 +1187,7 @@ export async function placeCapacityBuild(
       units,
       costAnchor: Math.round(cost.totalAnchor),
       chargedAnchor: Math.round(totalCostAnchor),
+      ...(newSite ? { newSiteId: sector._id.toHexString() } : {}),
       onlineTurn: order.onlineTurn,
       constructionInProgressAnchor: Math.round(cipTotal(nextQueue, currentTurn)),
       message: `Build ordered. ${Math.round(units)} units come online in ${buildTurns} turns.`,

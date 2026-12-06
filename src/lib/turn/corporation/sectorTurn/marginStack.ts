@@ -1,14 +1,13 @@
 /**
  * Margin-modifier accumulation: tariffs, subsidies, supply scaling, and the
- * policy stack (#588).
+ * policy stack.
  *
  * Pure computation split out of processSector. All modifiers are additive
- * percentage-point adjustments to sector.profitMargin; the total is soft-capped
- * by softCapEffectiveMargin (negative effective margins are intentional).
- * Includes the P3.5 disaster split partition: the physical leg gates tonnage
- * (returned as disasterOutputFactor) while the not-yet-ramped remainder stays
- * a margin hit (disasterPhysicalDeferred), so the two legs always sum to the
- * pre-P3.5 total. No reads or writes here, only the turn inputs.
+ * percentage-point adjustments to sector.profitMargin; the total is
+ * soft-capped by softCapEffectiveMargin (negative effective margins are
+ * intentional). The disaster split gates tonnage via disasterOutputFactor
+ * while the not-yet-ramped remainder stays a margin hit
+ * (disasterPhysicalDeferred). No reads or writes here, only the turn inputs.
  */
 
 import {
@@ -24,21 +23,19 @@ import {
   TYPE_SWITCH_PENALTY_TURNS,
 } from "@/lib/constants/corporations";
 import {
-  getOperatingSectorType,
   STRATEGY_TRANSITION_TURNS,
   STRATEGY_TRANSITION_MARGIN_PENALTY,
 } from "@/lib/constants/sectorStrategies";
 import { computeBlendedMarginModifiers } from "@/lib/constants/commodities";
 import {
   getForeignTariffMarginModifier,
-  getDomesticTariffMalus,
-  getTariffBlendWeights,
+  type getTariffBlendWeights,
 } from "@/lib/tariffs/tariffEffects";
 import { getSubsidyMarginModifier } from "@/lib/subsidies/subsidyEffects";
 import { politicalSoeInputs } from "@/lib/politicalLegislation/marginAdapter";
 import { computeExportPremium } from "@/lib/trade/exportPremium";
 import { applyExtractionResourceCapacityToSupply } from "@/lib/corporations/extractionResourceSupply";
-import { computeStateMetricMarginModifier } from "@/lib/corporations/sectorMetricMarginProfiles";
+import { computeStateMetricMarginTotals } from "@/lib/corporations/sectorMetricMarginProfiles";
 import {
   computeDisasterPenaltySplit,
   disasterProductionFactor,
@@ -48,6 +45,8 @@ import { isStateOwned } from "@/lib/nationalization/nationalCorporation";
 import { managementOverheadPpForCorp } from "../managementOverhead";
 import { appliedDominanceMarginPenalty } from "@/lib/corporations/rules/dominanceRunningCost";
 import { capSizeCosts } from "@/lib/corporations/rules/sizeCostCap";
+import type { RevenueEffectLegs } from "@/lib/corporations/rules/revenueEffects";
+import { dominanceCostPct, monopolyChargePct } from "@/lib/corporations/rules/dominanceCharges";
 import { resolveSectorMandate } from "@/lib/nationalization/soeMandates";
 import { corpAlignmentModifier } from "@/lib/economicModels/effects";
 import type { getSectorTechEffects } from "@/lib/constants/techTree";
@@ -56,6 +55,7 @@ import type { CorporateSector, Corporation } from "@/lib/db/types";
 import type { PoliticalMetricId } from "@/lib/politicalMetrics/types";
 import type { CorporationLookups } from "../types";
 import type { CommodityType } from "@/lib/constants/commodities";
+import type { getSectorTurnCache } from "./turnCache";
 
 export interface MarginStackInput {
   corp: Pick<
@@ -64,8 +64,6 @@ export interface MarginStackInput {
     | "countryId"
     | "headquartersState"
     | "type"
-    | "industryModel"
-    | "mediaDiscriminator"
     | "secondaryType"
     | "typeSwitchTurn"
     | "countryOwnerId"
@@ -77,8 +75,6 @@ export interface MarginStackInput {
     | "_id"
     | "stateId"
     | "sectorType"
-    | "mediaDiscriminator"
-    | "industryModel"
     | "strategyId"
     | "transitionFromStrategyId"
     | "transitionStartTurn"
@@ -87,6 +83,14 @@ export interface MarginStackInput {
     | "soeMandate"
   >;
   lookups: CorporationLookups;
+  sectorId: string;
+  corpId: string;
+  tariffMarket: {
+    tariffs: CorporationLookups["allTariffs"];
+    weights: ReturnType<typeof getTariffBlendWeights>;
+    domesticMalus: number;
+  };
+  subsidies?: CorporationLookups["activeSubsidies"];
   strategySupply: Partial<Record<CommodityType, number>> | undefined;
   strategyDemand: Partial<Record<CommodityType, number>> | undefined;
   strategyIsTransitioning: boolean;
@@ -98,6 +102,7 @@ export interface MarginStackInput {
   turn: number | undefined;
   currentTurn: number;
   plantsEnabled: boolean;
+  isFunded?: boolean;
   plantsRampLambda: number;
   newNegativeProductionTurns: number;
   newPolicyLevel: number;
@@ -115,6 +120,11 @@ export interface MarginStackInput {
    * to copy the whole lookups object per sector.
    */
   marginLevelTrimPp: number;
+  disasterPenalty?: ReturnType<typeof computeDisasterPenaltySplit>;
+  turnCache?: Pick<
+    ReturnType<typeof getSectorTurnCache>,
+    "stateMetricMarginFor" | "exportPremiumFor" | "managementOverheadFor"
+  >;
 }
 
 export interface MarginStackResult {
@@ -141,7 +151,7 @@ export interface MarginStackResult {
   sovereignDefaultMod: number;
   transitionProgress: number;
   strategyMarginMod: number;
-  stateMetricMargin: ReturnType<typeof computeStateMetricMarginModifier>;
+  stateMetricMargin: ReturnType<typeof computeStateMetricMarginTotals>;
   typeSwitchMod: number;
   dominanceMarginPenalty: number;
   /**
@@ -150,6 +160,14 @@ export interface MarginStackResult {
    * funded sector has no flip to match, so it pays the running share alone.
    */
   fundedSizeLegs: { sprawl: number; overhead: number; dominance: number };
+  /**
+   * Legs a funded turn applies as a share of sold revenue (points, signed).
+   * Empty when revenue effects are off. Economy-wide legs are never here:
+   * funded pricing already carries them.
+   */
+  revenueEffectLegs: RevenueEffectLegs;
+  /** Percent the site's operating costs rise by state dominance. 0 when off. */
+  dominanceCostPct: number;
   negativeProductionMarginPenalty: number;
   expropriationRiskMod: number;
   economicModelAlignmentMod: number;
@@ -166,21 +184,28 @@ function scaleCommodityRates<T extends Partial<Record<string, number>>>(
   rates: T,
   mult: Record<string, number>
 ): T {
-  if (!mult || Object.keys(mult).length === 0) return rates;
-  const out: Record<string, number | undefined> = { ...rates };
-  for (const [commodity, m] of Object.entries(mult)) {
-    if (out[commodity] != null) out[commodity] = (out[commodity] as number) * m;
+  if (!mult) return rates;
+  let out: Record<string, number | undefined> | undefined;
+  for (const commodity in mult) {
+    if (!Object.hasOwn(mult, commodity)) continue;
+    out ??= { ...rates };
+    const rate = out[commodity];
+    if (rate != null) out[commodity] = rate * mult[commodity];
   }
-  return out as T;
+  return out ? (out as T) : rates;
 }
 
 const EMPTY_EXPORT_INTENSITY: ReadonlyMap<CommodityType, number> = new Map();
+const EMPTY_BALANCES: CorporationLookups["globalCommodityBalances"] = new Map();
 
 export function accumulateMarginModifiers(input: MarginStackInput): MarginStackResult {
   const {
     corp,
     sector,
     lookups,
+    sectorId,
+    corpId,
+    tariffMarket,
     strategySupply,
     strategyDemand,
     strategyIsTransitioning,
@@ -192,6 +217,7 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
     turn,
     currentTurn,
     plantsEnabled,
+    isFunded,
     plantsRampLambda,
     newNegativeProductionTurns,
     newPolicyLevel,
@@ -203,13 +229,12 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
     politicalBoard,
     marginLevelTrimPp,
   } = input;
-  const operatingSectorType = getOperatingSectorType(
-    sector.sectorType,
-    sector.industryModel,
-    sector.mediaDiscriminator
-  );
+  const operatingSectorType = sector.sectorType;
+  const revenueEffects = lookups.revenueEffects;
+  const revenueEffectsOn = revenueEffects?.enabled === true;
+  const skipFundedMarginSupply = isFunded && !revenueEffectsOn;
 
-  // P3.5 SEAM — active-disaster penalties are split at their source
+  // P3.5 SEAM - active-disaster penalties are split at their source
   // (disasterMarginPenalty.ts) into a financial leg and a physical leg.
   // The physical leg gates TONNAGE: pre-P3.5 a blackout shipped a full load
   // at a thinner margin. The financial leg is consumed unchanged below in
@@ -218,12 +243,14 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
   // `physicality` (i.e. every crisis spawned before P3.5), the split puts the
   // whole penalty in `marginPenalty` and `disasterProductionFactor` returns
   // exactly 1.
-  const disasterPenalty = computeDisasterPenaltySplit(
-    lookups.activeDisasterEffectsByState.get(sector.stateId) ?? [],
-    { sectorType: operatingSectorType, strategyId: sector.strategyId ?? null },
-    currentTurn,
-    plantsEnabled
-  );
+  const disasterPenalty =
+    input.disasterPenalty ??
+    computeDisasterPenaltySplit(
+      lookups.activeDisasterEffectsByState.get(sector.stateId) ?? [],
+      { sectorType: operatingSectorType, strategyId: sector.strategyId ?? null },
+      currentTurn,
+      plantsEnabled
+    );
   // FLIP-DAY HANDOVER. Fade the physical leg in on `plantsRampLambda`, same
   // rule as every other plants leg. A partition, not a duplication: λ of the
   // penalty drives tonnage, (1 - λ) stays in the margin stack, and the two
@@ -239,79 +266,92 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
   // Blend weights shift toward local commodity data when tariffs are in effect,
   // reflecting that import costs push buyers toward domestic alternatives.
   const foreignTariffMod =
-    getForeignTariffMarginModifier(
-      lookups.allTariffs,
-      sectorCountryId,
-      operatingSectorType,
-      corpCountry,
-      corp._id,
-      lookups.activeFtaPairs
-    ) *
+    (isFunded && lookups.fundedTariffs
+      ? 0
+      : getForeignTariffMarginModifier(
+          tariffMarket.tariffs,
+          sectorCountryId,
+          operatingSectorType,
+          corpCountry,
+          corp._id,
+          lookups.activeFtaPairs
+        )) *
     (1 - techEffects.tariffShield);
-  const domesticTariffMod = getDomesticTariffMalus(
-    lookups.allTariffs,
-    sectorCountryId,
-    operatingSectorType,
-    corpCountry,
-    lookups.ftaCoverage
-  );
+  const domesticTariffMod =
+    isFunded && lookups.fundedTariffs
+      ? 0
+      : sectorCountryId === corpCountry
+        ? tariffMarket.domesticMalus
+        : 0;
   // Subsidy bonus: +7.5pp of margin per qualifying active subsidy (federal and state stack freely)
-  const subsidyMod = getSubsidyMarginModifier(
-    lookups.activeSubsidies,
-    corp.headquartersState,
-    operatingSectorType,
-    sector.stateId,
-    sector.strategyId,
-    sectorCountryId,
-    corpCountry
-  );
-  const { globalWeight, nationalWeight, localWeight } = getTariffBlendWeights(
-    lookups.allTariffs,
-    sectorCountryId,
-    operatingSectorType,
-    lookups.sectorPresenceKeys,
-    lookups.ftaCoverage
-  );
+  const subsidies = input.subsidies ?? lookups.activeSubsidies;
+  const subsidyMod =
+    subsidies.length === 0
+      ? 0
+      : getSubsidyMarginModifier(
+          subsidies,
+          corp.headquartersState,
+          operatingSectorType,
+          sector.stateId,
+          sector.strategyId,
+          sectorCountryId,
+          corpCountry
+        );
+  const { globalWeight, nationalWeight, localWeight } = tariffMarket.weights;
   const nationalBalances =
-    lookups.nationalCommodityBalancesByCountry.get(sectorCountryId) ?? new Map();
+    lookups.nationalCommodityBalancesByCountry.get(sectorCountryId) ?? EMPTY_BALANCES;
   // Commodity shortage modifier: logarithmic penalty for input shortages.
   // The blended modifier uses `strategyRates` so it reflects what the sector
-  // actually produces/consumes on its current strategy — without that
+  // actually produces/consumes on its current strategy - without that
   // override, sectors on non-standard strategies would be priced against
   // SECTOR_DEMAND/SECTOR_SUPPLY (the "standard" recipe).
-  const stateBalances = lookups.rawStateBalances.get(sector.stateId) ?? new Map();
-  const baseSupply = applyExtractionResourceCapacityToSupply(
-    operatingSectorType,
-    strategySupply ?? {},
-    lookups.stateResourceCapacityByState.get(sector.stateId)
-  );
+  const stateBalances = lookups.rawStateBalances.get(sector.stateId) ?? EMPTY_BALANCES;
+  const baseSupply = skipFundedMarginSupply
+    ? (strategySupply ?? {})
+    : applyExtractionResourceCapacityToSupply(
+        operatingSectorType,
+        strategySupply ?? {},
+        lookups.stateResourceCapacityByState.get(sector.stateId)
+      );
   // Tech production-method effects: scale specific commodity output up and
   // input (demand) down. No-op for commodities a node doesn't target.
-  const effectiveSupply = scaleCommodityRates(baseSupply, techEffects.outputRateMult);
-  const effectiveDemand = scaleCommodityRates(strategyDemand ?? {}, techEffects.inputRateMult);
-  const { inputMod: commodityMod, surplusMod } = computeBlendedMarginModifiers(
-    operatingSectorType,
-    wideCommodityBalances,
-    nationalBalances,
-    stateBalances,
-    globalWeight,
-    nationalWeight,
-    localWeight,
-    effectiveSupply,
-    effectiveDemand
-  );
-  // Export reward: a margin premium for producing a commodity this country
-  // actually exports into foreign deficits (export intensity from the prior
-  // turn's trade snapshot, one-turn lag like the commodity balances above).
-  // Empty map before the first trade turn → 0.
-  // Under the trade-exposure embargo the sector's remaining sales are domestic,
-  // so it no longer earns the export-reward margin premium.
-  const exportPremiumMod = embargoTradeExposureActive
-    ? 0
-    : computeExportPremium(
+  const effectiveSupply = skipFundedMarginSupply
+    ? baseSupply
+    : scaleCommodityRates(baseSupply, techEffects.outputRateMult);
+  const effectiveDemand = isFunded
+    ? (strategyDemand ?? {})
+    : scaleCommodityRates(strategyDemand ?? {}, techEffects.inputRateMult);
+  const { inputMod: commodityMod, surplusMod } = input.isFunded
+    ? { inputMod: 0, surplusMod: 0 }
+    : computeBlendedMarginModifiers(
+        operatingSectorType,
+        wideCommodityBalances,
+        nationalBalances,
+        stateBalances,
+        globalWeight,
+        nationalWeight,
+        localWeight,
         effectiveSupply,
-        lookups.exportIntensityByCountry.get(sectorCountryId) ?? EMPTY_EXPORT_INTENSITY
+        effectiveDemand
       );
+  // Export reward: margin premium for commodities this country exports into foreign deficits (export intensity from prior turn's trade snapshot, one-turn lag). Empty map before first trade turn means 0.
+  // Under the trade-exposure embargo, remaining sales are domestic, so no export-reward premium.
+  const exportPremiumMod =
+    embargoTradeExposureActive || skipFundedMarginSupply
+      ? 0
+      : (input.turnCache?.exportPremiumFor(
+          sectorCountryId,
+          operatingSectorType,
+          sector.strategyId ?? "standard",
+          effectiveSupply,
+          !strategyIsTransitioning &&
+            operatingSectorType !== "extraction" &&
+            Object.keys(techEffects.outputRateMult ?? {}).length === 0
+        ) ??
+        computeExportPremium(
+          effectiveSupply,
+          lookups.exportIntensityByCountry.get(sectorCountryId) ?? EMPTY_EXPORT_INTENSITY
+        ));
   // Home state +5%, home nation +2.5%, international 0%
   const homeLocationMod = getHomeLocationMarginBonus(
     sector.stateId,
@@ -323,16 +363,12 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
     lookups.stateSectorSpecializationByState.get(sector.stateId),
     operatingSectorType
   );
-  // Sector type match: +5pp primary, +2.5pp secondary, -15pp mismatch. SOEs are
-  // exempt - a NatCorp is a diversified state holding company, not a
-  // specialized private firm (Bug #0775).
+  // Sector type match: +5pp primary, +2.5pp secondary, -15pp mismatch.
+  // SOEs are exempt: a NatCorp is a diversified state holding company, not a
+  // specialized private firm.
   const sectorTypeMatchMod = isStateOwned(corp)
     ? 0
-    : getSectorTypeMatchModifier(
-        operatingSectorType,
-        getOperatingSectorType(corp.type, corp.industryModel, corp.mediaDiscriminator),
-        corp.secondaryType
-      );
+    : getSectorTypeMatchModifier(operatingSectorType, corp.type, corp.secondaryType);
   // Logistical sprawl: -0.5% per 2 sectors over 15 for a single-type corp
   // (-1.0% per pair if dual-type). Logistics spending raises the threshold
   // (15 at LS 0, 30 at LS 200) and halves the rate at LS 200. SOEs are exempt
@@ -347,14 +383,16 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
       : getSprawlModifier(corpSectorCount, corp.logisticsStrength ?? 0, !!corp.secondaryType);
   // Management overhead grows with total plant count (the whole control group's
   // once groupSizeCostsStage is on); SOEs are exempt like sprawl.
-  const rawManagementOverheadMod = -managementOverheadPpForCorp(corp, lookups);
+  const rawManagementOverheadMod = -(
+    input.turnCache?.managementOverheadFor(corp) ?? managementOverheadPpForCorp(corp, lookups)
+  );
   // National-level macroeconomic modifiers (inflation, debt-to-GDP, deficit)
   const inflationMod = lookups.macroInflationByCountry.get(sectorCountryId) ?? 0;
   const debtToGdpMod = lookups.macroDebtToGdpByCountry.get(sectorCountryId) ?? 0;
   const deficitMod = lookups.macroDeficitByCountry.get(sectorCountryId) ?? 0;
-  // Sovereign-default sector margin penalty (Phase 7) — local + global contagion
+  // Sovereign-default sector margin penalty (Phase 7) - local + global contagion
   // already aggregated per-corp in buildLookups. Defaults to 0 outside a crisis.
-  const sovereignDefaultMod = lookups.sovereignDefaultMarginByCorpId.get(corp._id.toString()) ?? 0;
+  const sovereignDefaultMod = lookups.sovereignDefaultMarginByCorpId.get(corpId) ?? 0;
   // Operating strategy: −5% margin penalty while transitioning between strategies.
   // Penalty scales with progress: no disruption at turn 0, full −5% at turn 12.
   // Falls back to full penalty if transitionStartTurn is missing (legacy safety).
@@ -370,7 +408,7 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
       ? transitionProgress * STRATEGY_TRANSITION_MARGIN_PENALTY
       : STRATEGY_TRANSITION_MARGIN_PENALTY
     : 0;
-  const stateMetricMargin = computeStateMetricMarginModifier({
+  const stateMetricInput = {
     sectorType: operatingSectorType,
     strategyId: sector.strategyId ?? "standard",
     transitionFromStrategyId: sector.transitionFromStrategyId,
@@ -381,43 +419,34 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
     year: lookups.eraYear ?? null,
     // SP4 §4a: political margin overlay for playable regions.
     politicalBaseModifiers: lookups.politicalBaseModifiersByState?.get(sector.stateId) ?? null,
-  });
+  };
+  const stateMetricMargin = input.turnCache
+    ? input.turnCache.stateMetricMarginFor(sector.stateId, operatingSectorType, stateMetricInput)
+    : computeStateMetricMarginTotals(stateMetricInput);
   // Type switch penalty: -10% for 24 turns after switching primary/secondary type
   const typeSwitchPenaltyActive =
     corp.typeSwitchTurn != null &&
     turn != null &&
     turn - corp.typeSwitchTurn < TYPE_SWITCH_PENALTY_TURNS;
   const typeSwitchMod = typeSwitchPenaltyActive ? TYPE_SWITCH_MARGIN_PENALTY : 0;
-  // Dominance margin penalty: 0 at ≤50% share, scales to -15pp at 100%.
+  // Dominance margin penalty: 0 at <=50% share, scales to -15pp at 100%.
   // Models regulatory pressure, customer backlash, and political risk that
   // accumulate as a sector tightens its grip on its (state, sectorType).
-  // SOEs are exempt — a nationalized industry is a state monopoly by design,
-  // so anti-trust/political-risk dominance pressure doesn't fit (Bug #0775).
-  // P3a scoped touch #2a — DOMINANCE TOLL CONSOLIDATION (plants only).
-  // Under plants, dominance is charged ONCE, at build time, as a multiplier on
-  // the capacity price (`computeBuildCost`, which documents the design in full).
-  // Keeping this permanent margin penalty as well would triple-charge the same
-  // condition alongside the revenue tax below, on a tier where capacity is
-  // bought outright rather than accrued off a cheap slider. Dominance under
-  // plants is a barrier to EXPANSION, not a tax on operating.
-  // SOEs remain exempt in every mode (a nationalized industry is a state
-  // monopoly by design, Bug #0775). Non-plants worlds are unchanged.
-  // Under plants the toll is FADED OUT over `plantsRampLambda` rather than
-  // switched off: λ = 0 on the flip turn keeps flip-day numbers byte-identical
-  // for a dominant sector, rising to a full consolidation over the same ramp
-  // every other plants leg uses.
+  // SOEs are exempt (a nationalized industry is a state monopoly by design).
+  // Under plants, dominance is charged once at build time as a multiplier on
+  // capacity price (`computeBuildCost`); this permanent margin penalty is
+  // faded out over `plantsRampLambda` so it does not triple-charge the same
+  // condition alongside the revenue tax. Non-plants worlds are unchanged.
   // Running dominance cost (gameConfig.dominanceRunningCostScale): on plants
-  // worlds a group keeps paying a share of the penalty for as long as it holds
-  // the market, measured on the control group's combined share, so it fades
-  // away as that share falls to the threshold.
+  // worlds a group keeps paying a share of the penalty while it holds the
+  // market, measured on the control group's combined share.
   const running = lookups.dominanceRunningCost;
-  const sectorKey = sector._id.toString();
   const dominanceShares = running
     ? {
-        local: Math.max(sectorMarketSharePct, running.localShareBySectorId.get(sectorKey) ?? 0),
+        local: Math.max(sectorMarketSharePct, running.localShareBySectorId.get(sectorId) ?? 0),
         national: Math.max(
           nationalDominanceSharePct,
-          running.nationalShareBySectorId.get(sectorKey) ?? 0
+          running.nationalShareBySectorId.get(sectorId) ?? 0
         ),
       }
     : { local: sectorMarketSharePct, national: nationalDominanceSharePct };
@@ -440,19 +469,33 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
   const sprawlMod = cappedSize.sprawl;
   const managementOverheadMod = cappedSize.overhead;
   const dominanceMarginPenalty = cappedSize.dominance;
+  const sharesInput = {
+    localSharePct: dominanceShares.local,
+    nationalSharePct: dominanceShares.national,
+    shield: techEffects.dominanceShield,
+    stateOwned: isStateOwned(corp),
+  };
+  // Monopoly charge: a revenue cut that follows the control group's shares.
+  const monopolyChargePp =
+    revenueEffects?.monopolyCharge === true ? -monopolyChargePct(sharesInput) : 0;
+  // Dominance cost: extra operating cost in a state the group dominates.
+  const dominanceCostPctValue =
+    revenueEffects?.dominanceCost === true ? dominanceCostPct(sharesInput) : 0;
   const fundedSizeLegs = capSizeCosts({
     sprawl: rawSprawlMod,
     overhead: rawManagementOverheadMod,
-    dominance: isStateOwned(corp)
-      ? 0
-      : appliedDominanceMarginPenalty({
-          localSharePct: dominanceShares.local,
-          nationalSharePct: dominanceShares.national,
-          shield: techEffects.dominanceShield,
-          plantsEnabled,
-          plantsRampLambda: 1,
-          runningScale: running?.scale ?? 0,
-        }),
+    // With the dominance cost on it replaces the running size cost.
+    dominance:
+      isStateOwned(corp) || revenueEffects?.dominanceCost === true
+        ? 0
+        : appliedDominanceMarginPenalty({
+            localSharePct: dominanceShares.local,
+            nationalSharePct: dominanceShares.national,
+            shield: techEffects.dominanceShield,
+            plantsEnabled,
+            plantsRampLambda: 1,
+            runningScale: running?.scale ?? 0,
+          }),
   });
   // Sustained-negative-production margin penalty: counter-driven, see
   // `getSustainedNegativeProductionPenalty`. Punishes long-term parking at
@@ -465,7 +508,7 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
   // All modifiers are additive percentage-point adjustments to sector.profitMargin.
   // Positive = boost to profitability; negative = drag.
   // The total is uncapped here; effectiveMargin below clamps the result to ≤100,
-  // but negative effective margins are intentional — loss-making sectors drain cash.
+  // but negative effective margins are intentional - loss-making sectors drain cash.
   // See docs/design/corporations.md for modifier magnitudes and balance rationale.
   // Expropriation-risk drag (spec §12.4 feed 1): low investor confidence drags
   // PRIVATE corp margins; SOEs are exempt (the state cannot expropriate itself).
@@ -474,7 +517,7 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
     : getExpropriationRiskMarginModifier(
         lookups.investorConfidenceByCountry?.get(sectorCountryId) ?? null
       );
-  // §6.2 (P7b): corp alignment to the country's (lagged) economic model —
+  // §6.2 (P7b): corp alignment to the country's (lagged) economic model -
   // favored sectors earn higher margins, off-model a mild penalty. 0 when no
   // named model / mixed (parity). Applies to SOEs too: the state's identity favors its
   // own strategic sectors.
@@ -486,7 +529,7 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
   // production haircut (`disasterOutputFactor`); adding it here too would
   // charge the same disaster twice. `disasterPhysicalDeferred` is the part of
   // the physical leg the plants ramp has not taken over yet (all of it on the
-  // flip turn, none of it once λ reaches 1) — it stays a margin hit so the two
+  // flip turn, none of it once λ reaches 1) - it stays a margin hit so the two
   // legs partition the penalty instead of dropping a slice of it.
   const disasterMarginMod = disasterPenalty.marginPenalty + disasterPhysicalDeferred;
   const regionalConditionMarginMod =
@@ -494,6 +537,25 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
   // v3 Phase 6: margin hit while a strike is active. The production leg was
   // already consumed through the shared labour output factor above.
   const strikeMarginMod = strikeMarginModifier;
+  const revenueEffectLegs: RevenueEffectLegs = revenueEffectsOn
+    ? {
+        stateSpecialization: stateSectorSpecializationMod,
+        sectorTypeMatch: sectorTypeMatchMod,
+        homeLocation: homeLocationMod,
+        economicModel: economicModelAlignmentMod,
+        strategy: strategyMarginMod,
+        typeSwitch: typeSwitchMod,
+        // The funded market already charges import tariffs when its stage is on.
+        ...(lookups.fundedTariffs ? {} : { domesticTariff: domesticTariffMod }),
+        ...(lookups.fundedTariffs ? {} : { foreignTariff: foreignTariffMod }),
+        exportPremium: exportPremiumMod,
+        expropriationRisk: expropriationRiskMod,
+        disaster: disasterMarginMod,
+        regionalCondition: regionalConditionMarginMod,
+        strike: strikeMarginMod,
+      }
+    : {};
+  if (monopolyChargePp !== 0) revenueEffectLegs.regulatoryBurden = monopolyChargePp;
   const totalMarginMod =
     stateMetricMargin.cappedTotal +
     commodityMod +
@@ -526,26 +588,27 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
   // corps get 0. Same shared function feeds the budget estimate + display.
   const sectorMetrics = lookups.stateMetricsByState?.get(sector.stateId) ?? null;
   // SP4: playable regions' governance reads come from the political board
-  // (their political stateMetrics are demolished) — legacy scales preserved,
+  // (their political stateMetrics are demolished) - legacy scales preserved,
   // including the corruption inversion (politicalSoeInputs).
   const politicalSoe = politicalBoard ? politicalSoeInputs(politicalBoard) : null;
   const soeMandate = resolveSectorMandate(corp, sector);
-  const nationalizedMarginPenalty = isStateOwned(corp)
-    ? computeSoeEfficiencyPenalty({
-        corruptionIndex:
-          sectorMetrics?.governance?.corruptionIndex?.value ??
-          politicalSoe?.corruptionIndex ??
-          null,
-        governmentTransparency:
-          sectorMetrics?.governance?.governmentTransparency?.value ??
-          politicalSoe?.governmentTransparency ??
-          null,
-        priceControlled: soeMandate.priceControlled === true,
-        employmentGuaranteed: soeMandate.employmentGuaranteed === true,
-        concentrationMultiplier: soeConcentrationMultiplier,
-      })
-    : 0;
-  // Margin can go negative — sectors in terrible commodity markets drain cash.
+  const nationalizedMarginPenalty =
+    isStateOwned(corp) && !(isFunded && plantsEnabled)
+      ? computeSoeEfficiencyPenalty({
+          corruptionIndex:
+            sectorMetrics?.governance?.corruptionIndex?.value ??
+            politicalSoe?.corruptionIndex ??
+            null,
+          governmentTransparency:
+            sectorMetrics?.governance?.governmentTransparency?.value ??
+            politicalSoe?.governmentTransparency ??
+            null,
+          priceControlled: soeMandate.priceControlled === true,
+          employmentGuaranteed: soeMandate.employmentGuaranteed === true,
+          concentrationMultiplier: soeConcentrationMultiplier,
+        })
+      : 0;
+  // Margin can go negative - sectors in terrible commodity markets drain cash.
   // The high side is soft-capped (not a hard min(100)) so a stacked modifier
   // pile asymptotes toward the ceiling instead of pinning it as free profit.
   const effectiveMargin = softCapEffectiveMargin(
@@ -580,6 +643,8 @@ export function accumulateMarginModifiers(input: MarginStackInput): MarginStackR
     typeSwitchMod,
     dominanceMarginPenalty,
     fundedSizeLegs,
+    revenueEffectLegs,
+    dominanceCostPct: dominanceCostPctValue,
     negativeProductionMarginPenalty,
     expropriationRiskMod,
     economicModelAlignmentMod,

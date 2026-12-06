@@ -13,15 +13,12 @@ import { useToast } from "@/contexts/ToastContext";
 import { GeneralVoteCharts, type LineSeries } from "./ElectionDetailCharts";
 import { buildGeneralColors } from "@/lib/utils/politics";
 import type { CandidateDetail, GeneralVotes } from "./ElectionDetailTypes";
-import type { BlendClockRow } from "@/lib/elections/blendDetailViewModel";
-import type { RegionElectorate } from "@/lib/elections/blendRegionViewModel";
 import { KeyInsightsPanel } from "./KeyInsightsPanel";
 import { StateByStateResultsTable } from "./StateByStateResultsTable";
 import { PresidentialWinnerBanner } from "./PresidentialWinnerBanner";
 import { ElectoralCollegeBar } from "./ElectoralCollegeBar";
 import { PresidentialCandidateTable } from "./PresidentialCandidateTable";
 import { CandidateComparisonCards } from "./CandidateComparisonCards";
-import { NonPresidentialResultsPanel } from "./NonPresidentialResultsPanel";
 import { ContingentElectionPanel } from "./ContingentElectionPanel";
 import { ContingentHouseVotePanel } from "./ContingentHouseVotePanel";
 import {
@@ -44,6 +41,7 @@ import { campaignLocalRate, getCampaignCurrency } from "@/lib/campaigns/campaign
 import { formatCurrencyFaceAmount } from "@/lib/currency/formatCurrencyFaceAmount";
 import type { CountryId } from "@/lib/constants/countriesCore";
 import type { CurrencyCode } from "@/lib/constants/currencies";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 /** ×1, one of the batch steps, or "as many as I can pay for right now". */
 type SupportClicks = number | "max";
@@ -52,57 +50,29 @@ export function GeneralElectionPanel({
   tally,
   candidates,
   isEnded,
-  totalSeats,
   electionType = "governor",
-  districted,
-  cycle,
   electionId,
   myCharId,
   myEndorsedCandidateId: initialEndorsedId,
   countryId = "US",
-  afterTally,
-  regionName,
-  countryName,
-  year,
-  clockRows,
-  electorate,
-  partyDisplayById,
   showCollegeSummary = true,
   showTrends = true,
 }: {
   tally: GeneralVotes;
   candidates: CandidateDetail[];
   isEnded: boolean;
-  totalSeats: number | null;
   electionType?:
     "senate" | "house" | "stateSenate" | "governor" | "president" | "commons" | (string & {});
-  cycle?: number;
-  /** Seats decided district by district, not apportioned by statewide share. */
-  districted?: boolean;
   electionId?: string;
   myCharId?: string | null;
   myEndorsedCandidateId?: string | null;
   countryId?: CountryId;
-  /** Rendered between the tally and the trend charts (non-presidential). */
-  afterTally?: React.ReactNode;
-  /** Blend detail chrome — region, country and year for the verdict hero. */
-  regionName?: string;
-  countryName?: string;
-  year?: number | null;
-  /** Deadline rows for the Clock card, built by the caller from the game clock. */
-  clockRows?: BlendClockRow[];
-  /** Region electorate for the turnout fact. */
-  electorate?: RegionElectorate;
-  /** Party abbreviations, from the response's `partyDisplayById`. */
-  partyDisplayById?: Record<string, { abbr: string; color: string }>;
   /**
    * Whether to draw the electoral-college bar and the per-ticket table.
    *
-   * False where a caller has already stated both above this panel — the Blend
-   * general screen leads with the college bar and folds each ticket's numbers
-   * into its hero, so this panel repeated the whole standing a second time
-   * further down the same page. The map, the trends and the resolved-race
-   * displays below are not duplicated and still render.
+   * False where a caller has already stated both above this panel, so the
+   * standing is not repeated on the same page. The map and other displays
+   * still render.
    */
   showCollegeSummary?: boolean;
   /**
@@ -142,9 +112,6 @@ export function GeneralElectionPanel({
   const [supportClicks, setSupportClicks] = useState<SupportClicks>(1);
 
   const isPresident = electionType === "president";
-  // Endorsement used to be presidential-only in this panel even though
-  // `POST /api/elections/[id]/endorse` accepts any race, so a Senate or House
-  // general offered no way to endorse from the page it happens on.
   const canEndorse = !!myCharId && !isEnded && !!electionId;
   const canSupport = isPresident && !!myCharId && !isEnded;
 
@@ -396,11 +363,11 @@ export function GeneralElectionPanel({
         }
       }}
     >
-      <div className="space-y-4 text-sm">
+      <div className="space-y-4 text-body">
         {supportResult ? (
           <div className="space-y-2">
-            <p className="text-success text-sm font-medium">Contribution successful!</p>
-            <p className="text-muted text-xs">
+            <p className="text-success text-body font-medium">Contribution successful!</p>
+            <p className="text-muted text-body-sm">
               Added{" "}
               <span className="text-foreground font-medium">
                 {supportResult.strengthAdded.toFixed(1)}
@@ -419,7 +386,7 @@ export function GeneralElectionPanel({
                 setSupportingCampaignId(null);
                 setSupportResult(null);
               }}
-              className="w-full rounded-lg bg-primary/10 border border-primary/30 px-4 py-2 text-xs font-medium text-primary hover:bg-primary/20 transition-colors"
+              className="w-full rounded-lg bg-primary/10 border border-primary/30 px-4 py-2 text-body-sm font-medium text-primary hover:bg-primary/20 transition-colors"
             >
               Done
             </button>
@@ -439,9 +406,9 @@ export function GeneralElectionPanel({
                       onClick={() => setSupportClicks(opt.value)}
                       disabled={supporting || !opt.enabled}
                       title={opt.enabled ? undefined : "You cannot afford this many"}
-                      className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                      className={`rounded-lg border px-3 py-1.5 text-body-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                         isActive
-                          ? "border-primary/60 bg-primary/15 text-primary"
+                          ? "bg-primary text-primary-foreground border-transparent"
                           : "border-card-border text-muted hover:text-foreground"
                       }`}
                     >
@@ -450,12 +417,12 @@ export function GeneralElectionPanel({
                   );
                 })}
               </div>
-              <p className="mt-1.5 text-[11px] text-muted">
+              <p className="mt-1.5 text-body-sm text-muted">
                 A batch costs exactly what the same number of single contributions would: it just
                 spends them in one go.
               </p>
             </div>
-            <p className="text-muted text-xs">
+            <p className="text-muted text-body-sm">
               {supportPreview ? (
                 <>
                   Spend{" "}
@@ -486,16 +453,16 @@ export function GeneralElectionPanel({
                     strength, which raises the price of the next batch. Say so
                     rather than leaving Confirm mysteriously dead. */}
             {supportPreview && !supportPreview.affordable && (
-              <p className="text-error text-xs">
+              <p className="text-error text-body-sm">
                 You can afford {supportContext?.maxClicks ?? 0} of these right now.
               </p>
             )}
-            <InlineError error={supportError} className="text-error text-xs" />
+            <InlineError error={supportError} className="text-error text-body-sm" />
             <div className="flex gap-2">
               <button
                 onClick={handleSupportConfirm}
                 disabled={supporting || !supportPreview?.affordable}
-                className="flex-1 rounded-lg bg-primary px-3 py-2 text-xs font-medium text-white hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                className="flex-1 rounded-lg bg-primary px-3 py-2 text-body-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:bg-card-border disabled:text-muted disabled:hover:bg-card-border transition-colors"
               >
                 {supporting
                   ? "Contributing..."
@@ -509,7 +476,7 @@ export function GeneralElectionPanel({
                   setSupportError("");
                 }}
                 disabled={supporting}
-                className="flex-1 rounded-lg border border-card-border px-3 py-2 text-xs font-medium text-muted hover:text-foreground transition-colors"
+                className="flex-1 rounded-lg border border-card-border px-3 py-2 text-body-sm font-medium text-muted hover:text-foreground transition-colors"
               >
                 Cancel
               </button>
@@ -519,7 +486,7 @@ export function GeneralElectionPanel({
       </div>
     </Modal>
   );
-  if (countryId === "RU" && electionType === "president")
+  if (countryHasFeature("ruUi", countryId) && electionType === "president")
     return (
       <>
         <RussianPresidentialResultPanel
@@ -646,13 +613,14 @@ export function GeneralElectionPanel({
             onSupport={handleSupportOpen}
             campaignStrengthOverrides={campaignStrengthOverrides}
             showCampaignStrength={isPresident}
+            race={electionId ? { id: electionId, countryId } : undefined}
           />
         )}
 
         {/* Charts */}
         {showTrends && (
           <div className="rounded-xl border border-card-border bg-card p-4 sm:p-5">
-            <div className="text-sm font-semibold mb-3">Election trends</div>
+            <div className="text-body font-semibold mb-3">Election trends</div>
             <GeneralVoteCharts
               snapshots={tally.turnSnapshots}
               series={lineSeries}
@@ -693,45 +661,7 @@ export function GeneralElectionPanel({
     );
   }
 
-  // Non-presidential elections - keep existing layout
-  return (
-    <NonPresidentialResultsPanel
-      sorted={sorted}
-      tally={tally}
-      totalVotesCast={totalVotesCast}
-      isEnded={isEnded}
-      totalSeats={totalSeats}
-      lineSeries={lineSeries}
-      countryId={countryId}
-      electionType={electionType}
-      districted={districted}
-      cycle={cycle}
-      regionName={regionName ?? ""}
-      countryName={countryName ?? ""}
-      year={year ?? null}
-      clockRows={clockRows ?? []}
-      electorate={electorate}
-      partyDisplayById={partyDisplayById}
-      afterTally={afterTally}
-      renderEndorse={
-        canEndorse
-          ? (c) => (
-              <button
-                type="button"
-                onClick={() => handleEndorse(c.id)}
-                disabled={endorsing || c.isYou}
-                title={c.isYou ? "You cannot endorse yourself" : undefined}
-                className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-40 ${
-                  endorsedCandidateId === c.id
-                    ? "border-yellow-500/40 bg-yellow-500/20 text-yellow-400"
-                    : "border-card-border text-muted hover:text-foreground"
-                }`}
-              >
-                {endorsedCandidateId === c.id ? "Endorsed" : "Endorse"}
-              </button>
-            )
-          : undefined
-      }
-    />
-  );
+  // Only the presidency renders on the election page; every other race's
+  // results live in Campaign Manager.
+  return null;
 }

@@ -1,8 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { WikiReviewActions } from "./WikiReviewActions";
 import { LocalTime } from "@/components/time/LocalTime";
+import { WikiReportsPanel } from "./WikiReportsPanel";
+import { WikiReviewLogPanel } from "./WikiReviewLogPanel";
+import { MarkdownContent } from "@/components/wiki/MarkdownContent";
+import { diffLines, diffStats } from "@/lib/wiki/rules/lineDiff";
 
 interface PendingPage {
   _id: string;
@@ -18,9 +22,99 @@ interface PendingPage {
   originalContent?: string;
   originalTitle?: string;
   originalDescription?: string;
+  isEdit?: boolean;
 }
 
-export function WikiReviewTab() {
+/** Shows the proposed page as readers will see it, so images appear as images, with an optional line diff. */
+function ReviewBody({ page }: { page: PendingPage }) {
+  const [view, setView] = useState<"page" | "changes">(page.isEdit ? "changes" : "page");
+  const diff = useMemo(
+    () =>
+      page.isEdit && page.originalContent !== undefined
+        ? diffLines(page.originalContent, page.content)
+        : null,
+    [page]
+  );
+
+  return (
+    <div>
+      {diff && (
+        <div className="mb-3 flex items-center gap-2 text-body">
+          <button
+            onClick={() => setView("changes")}
+            className={view === "changes" ? "font-semibold text-primary" : "text-muted"}
+          >
+            Changes ({diffStats(diff).added} added, {diffStats(diff).removed} removed)
+          </button>
+          <span className="text-muted">/</span>
+          <button
+            onClick={() => setView("page")}
+            className={view === "page" ? "font-semibold text-primary" : "text-muted"}
+          >
+            Proposed page
+          </button>
+        </div>
+      )}
+      {diff && view === "changes" ? (
+        <div className="bg-background border border-card-border rounded p-3 max-h-[32rem] overflow-y-auto font-mono text-body-sm whitespace-pre-wrap">
+          {diff.map((line, i) =>
+            line.op === "same" ? (
+              <div key={i} className="text-muted">
+                {"  "}
+                {line.text}
+              </div>
+            ) : (
+              <div key={i}>
+                <div
+                  className={
+                    line.op === "add"
+                      ? "bg-green-500/15 text-green-300"
+                      : "bg-red-500/15 text-red-300"
+                  }
+                >
+                  {line.op === "add" ? "+ " : "- "}
+                  {line.text}
+                </div>
+                {/* An added or removed image line is shown as the picture itself. */}
+                <DiffImage text={line.text} removed={line.op === "remove"} />
+              </div>
+            )
+          )}
+        </div>
+      ) : (
+        <div className="bg-background border border-card-border rounded p-4 max-h-[32rem] overflow-y-auto">
+          <article className="prose prose-invert max-w-none">
+            <MarkdownContent content={page.content} />
+          </article>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const IMAGE_LINE = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
+
+function DiffImage({ text, removed }: { text: string; removed: boolean }) {
+  const images = Array.from(text.matchAll(IMAGE_LINE)).filter(
+    (m) => m[2]?.startsWith("/") || /^https?:\/\//.test(m[2] ?? "")
+  );
+  if (images.length === 0) return null;
+  return (
+    <div className="my-1 flex flex-wrap gap-2">
+      {images.map((m, i) => (
+        <img
+          key={i}
+          src={m[2]}
+          alt={m[1] ?? ""}
+          loading="lazy"
+          className={`max-h-40 rounded border ${removed ? "border-red-500/50 opacity-60" : "border-green-500/50"}`}
+        />
+      ))}
+    </div>
+  );
+}
+
+function PendingSubmissions() {
   const [pending, setPending] = useState<PendingPage[]>([]);
   const [selected, setSelected] = useState<PendingPage | null>(null);
   const [loading, setLoading] = useState(true);
@@ -47,6 +141,11 @@ export function WikiReviewTab() {
             (p.authorName as string | undefined) ??
             "Unknown",
           createdAt: String(p.createdAt ?? ""),
+          isEdit: p.isEdit === true,
+          originalContent: p.originalContent === undefined ? undefined : String(p.originalContent),
+          originalTitle: p.originalTitle === undefined ? undefined : String(p.originalTitle),
+          originalDescription:
+            p.originalDescription === undefined ? undefined : String(p.originalDescription),
         }));
         setPending(pages);
       }
@@ -76,7 +175,7 @@ export function WikiReviewTab() {
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
-        <h2 className="text-xl font-bold text-foreground">
+        <h2 className="text-heading font-bold text-foreground">
           Pending wiki submissions ({pending.length})
         </h2>
       </div>
@@ -86,7 +185,7 @@ export function WikiReviewTab() {
           <div className="flex items-center justify-between">
             <button
               onClick={() => setSelected(null)}
-              className="text-sm text-primary hover:text-primary/80"
+              className="text-body text-primary hover:text-primary/80"
             >
               ← Back to list
             </button>
@@ -104,42 +203,23 @@ export function WikiReviewTab() {
           </div>
 
           <div className="bg-card border border-card-border rounded-lg p-6">
-            <h3 className="text-lg font-bold text-foreground mb-2">{selected.title}</h3>
-            <p className="text-sm text-muted mb-4">
+            <h3 className="text-body-lg font-bold text-foreground mb-2">{selected.title}</h3>
+            <p className="text-body text-muted mb-4">
               By {selected.authorName} •{" "}
               <LocalTime value={selected.createdAt} options={{ dateStyle: "medium" }} />
             </p>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {selected.originalContent && (
-                <div>
-                  <h4 className="text-sm font-medium text-muted mb-2">Original</h4>
-                  <div className="bg-background border border-card-border rounded p-4 max-h-96 overflow-y-auto">
-                    <div className="prose prose-sm prose-invert max-w-none">
-                      {selected.originalContent}
-                    </div>
-                  </div>
-                </div>
-              )}
-              <div>
-                <h4 className="text-sm font-medium text-muted mb-2">
-                  {selected.originalContent ? "Proposed changes" : "New content"}
-                </h4>
-                <div className="bg-background border border-card-border rounded p-4 max-h-96 overflow-y-auto">
-                  <div className="prose prose-sm prose-invert max-w-none">{selected.content}</div>
-                </div>
-              </div>
-            </div>
+            <ReviewBody page={selected} />
 
             <div className="mt-4 space-y-2">
-              <p className="text-sm">
+              <p className="text-body">
                 <span className="font-medium">Description:</span> {selected.description}
               </p>
-              <p className="text-sm">
+              <p className="text-body">
                 <span className="font-medium">Tags:</span> {selected.tags.join(", ") || "None"}
               </p>
               {selected.difficulty && (
-                <p className="text-sm">
+                <p className="text-body">
                   <span className="font-medium">Difficulty:</span> {selected.difficulty}
                 </p>
               )}
@@ -157,20 +237,30 @@ export function WikiReviewTab() {
               <div className="flex items-start justify-between">
                 <div>
                   <h3 className="font-medium text-foreground">{page.title}</h3>
-                  <p className="text-sm text-muted mt-1">{page.description}</p>
-                  <p className="text-xs text-muted mt-2">
+                  <p className="text-body text-muted mt-1">{page.description}</p>
+                  <p className="text-body-sm text-muted mt-2">
                     By {page.authorName} •{" "}
                     <LocalTime value={page.createdAt} options={{ dateStyle: "medium" }} />
                   </p>
                 </div>
-                <span className="px-3 py-1 text-xs font-medium bg-warning/20 border border-warning/30 text-warning rounded-full">
-                  {page.status}
+                <span className="px-3 py-1 text-body-sm font-medium bg-warning/20 border border-warning/30 text-warning rounded-full">
+                  {page.isEdit ? "edit to live page" : "new page"}
                 </span>
               </div>
             </div>
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+export function WikiReviewTab() {
+  return (
+    <div className="space-y-10">
+      <PendingSubmissions />
+      <WikiReviewLogPanel />
+      <WikiReportsPanel />
     </div>
   );
 }

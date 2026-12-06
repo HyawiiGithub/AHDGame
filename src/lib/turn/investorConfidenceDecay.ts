@@ -8,15 +8,20 @@ import type { FederalBudget } from "@/lib/db/types";
 import { getDb } from "@/lib/mongodb";
 import { INVESTOR_CONFIDENCE_BASELINE } from "@/lib/nationalization/constants";
 import { computeConfidenceRecovery } from "@/lib/nationalization/consequences/compute";
+import { getFederalBudgetCollection } from "@/lib/db/collections/federalBudget";
 
 export async function processInvestorConfidenceDecay(
   turn: number
 ): Promise<{ countriesHealed: number }> {
   const db = await getDb();
-  const budgets = await db
-    .collection<FederalBudget>("federalBudget")
+  const budgets = await (
+    await getFederalBudgetCollection(db)
+  )
     .find(
-      { investorConfidence: { $lt: INVESTOR_CONFIDENCE_BASELINE } },
+      {
+        investorConfidence: { $lt: INVESTOR_CONFIDENCE_BASELINE },
+        investorConfidenceUpdatedAtTurn: { $ne: turn },
+      },
       { projection: { countryId: 1, investorConfidence: 1 } }
     )
     .toArray();
@@ -28,7 +33,11 @@ export async function processInvestorConfidenceDecay(
     const next = Math.min(INVESTOR_CONFIDENCE_BASELINE, computeConfidenceRecovery(current));
     ops.push({
       updateOne: {
-        filter: { countryId: b.countryId },
+        filter: {
+          countryId: b.countryId,
+          investorConfidence: current,
+          investorConfidenceUpdatedAtTurn: { $ne: turn },
+        },
         update: {
           $set: { investorConfidence: next, investorConfidenceUpdatedAtTurn: turn },
         },
@@ -36,7 +45,8 @@ export async function processInvestorConfidenceDecay(
     });
   }
   if (ops.length > 0) {
-    await db.collection<FederalBudget>("federalBudget").bulkWrite(ops);
+    const written = await (await getFederalBudgetCollection(db)).bulkWrite(ops);
+    return { countriesHealed: written.modifiedCount };
   }
-  return { countriesHealed: ops.length };
+  return { countriesHealed: 0 };
 }

@@ -1,4 +1,5 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
 import { useGameEvents } from "@/hooks/useGameEvents";
 
@@ -15,11 +16,11 @@ import Link from "next/link";
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
-import { toElectionDisplay, type ElectionsPageResponse } from "@/lib/elections/electionDisplay";
+import { toElectionDisplay } from "@/lib/elections/electionDisplay";
+import { fetchAllElections } from "@/lib/elections/fetchAllElections";
 import { useCountdownTimer } from "@/hooks/useCountdownTimer";
 import { useCountryManifestos } from "@/hooks/useCountryManifestos";
 import { useElectionActions } from "@/hooks/useElectionActions";
-import { useWorldFlags } from "@/hooks/useWorldFlags";
 import { type CountryId } from "@/lib/constants/countriesCore";
 import { getCountryDisplayName } from "@/lib/country/countryDisplayNames";
 import { getCountryRegionLabels } from "@/lib/country/countryRegionLabels";
@@ -28,6 +29,7 @@ import type { CharacterBasic, ElectionDisplay, GameStateDisplay } from "@/lib/db
 import type { CompositionResponse } from "@/lib/elections/electionResponseTypes";
 import { EmptyState } from "@/components/ui";
 import { isMapAvailable, selectElectionGroups } from "@/app/elections/components/electionsMapModel";
+import { useHasSession } from "@/contexts/AuthDataContext";
 import {
   electionNightTitle,
   pickElectionNightAnchor,
@@ -35,7 +37,7 @@ import {
 import { resolveChamberForOffice } from "@/lib/elections/officeResolution";
 import { CommonsCarveUpPanel } from "@/components/uk/elections/CommonsCarveUpPanel";
 import { ManifestoFlavorBar } from "@/components/uk/elections/ManifestoFlavorBar";
-import { buildCommonsCarveUpSlices } from "@/lib/uk/elections/commonsCarveUp";
+import { buildCommonsCarveUpSlices } from "@/lib/countries/uk/elections/commonsCarveUp";
 import { ELECTION_STATE_NAMES } from "@/app/elections/electionsHelpers";
 import { isCommonsGeneralElection } from "@/lib/utils/electionLabels";
 
@@ -50,8 +52,10 @@ import { buildOfficeSections, defaultOpenSections, summarize } from "./elections
 import { ElectionsHero } from "./components/ElectionsHero";
 import { ElectionsControls } from "./components/ElectionsControls";
 import { ElectionsSkeleton } from "./components/ElectionsSkeleton";
+import { EMBEDDED_RESULTS_PLACEHOLDER_CLASS } from "@/components/elections/liveResults/embeddedResultsPlaceholder";
 import { OfficeSection } from "./components/OfficeSection";
 import { apiErrorText } from "@/lib/errors/catalog";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 // The map pulls in react-simple-maps and only renders behind a toggle, so keep
 // it out of this page's initial bundle.
@@ -80,7 +84,7 @@ const ChamberComposition = dynamic(
 
 // Live results only render on an election night, and the embed's chain reaches
 // the turn engine's seat allocation tables. Its own loading state is the same
-// 10rem placeholder, so the lazy chunk lands in exactly the space it reserves.
+// placeholder, sized to the finished board, so neither step moves the list.
 const EmbeddedParliamentaryResults = dynamic(
   () =>
     import("@/components/elections/liveResults/EmbeddedParliamentaryResults").then(
@@ -88,46 +92,11 @@ const EmbeddedParliamentaryResults = dynamic(
     ),
   {
     ssr: false,
-    loading: () => (
-      <div className="mb-6 h-40 animate-pulse rounded-xl border border-card-border bg-card" />
-    ),
+    loading: () => <div className={EMBEDDED_RESULTS_PLACEHOLDER_CLASS} aria-hidden />,
   }
 );
 
 /** Must stay <= the GET /api/elections max limit so one request covers a country. */
-const ELECTIONS_PAGE_SIZE = 500;
-
-async function fetchAllElections(
-  countryId: string
-): Promise<{ elections: ElectionDisplay[]; error?: string }> {
-  const elections: ElectionDisplay[] = [];
-  let page = 1;
-
-  try {
-    for (;;) {
-      const res = await fetch(
-        `/api/elections?country=${countryId}&view=summary&limit=${ELECTIONS_PAGE_SIZE}&page=${page}`,
-        { signal: AbortSignal.timeout(15_000) }
-      );
-      if (!res.ok) {
-        console.error(`Failed to fetch elections: ${res.status}`);
-        return { elections: [], error: `Failed to fetch elections: ${res.status}` };
-      }
-
-      const data = (await res.json()) as ElectionsPageResponse;
-      const batch = Array.isArray(data.elections) ? data.elections : [];
-      elections.push(...batch.map(toElectionDisplay));
-
-      const total = typeof data.total === "number" ? data.total : elections.length;
-      if (batch.length <= 0 || page * ELECTIONS_PAGE_SIZE >= total) break;
-      page++;
-    }
-    return { elections };
-  } catch (err) {
-    console.error("Error fetching elections:", err);
-    return { elections: [], error: String(err) };
-  }
-}
 
 interface ElectionsClientProps {
   code: string;
@@ -159,7 +128,10 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
   // linkable and survives back/forward. `useOptimistic` applies a change at once
   // and reconciles when the navigation commits, otherwise the controls freeze
   // until the server payload lands and a second click merges from stale state.
-  const urlFilters = useMemo(() => parseElectionsParams(searchParams), [searchParams]);
+  const urlFilters = useMemo(
+    () => parseElectionsParams(searchParams, countryId),
+    [searchParams, countryId]
+  );
   const [filters, applyOptimisticFilters] = useOptimistic(urlFilters);
 
   const navigate = useCallback(
@@ -178,19 +150,23 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
 
   useCountdownTimer();
 
+  // A signed-out visitor has no character. Asking anyway answers 401, which is
+  // a console error on an otherwise public page.
+  const hasSession = useHasSession();
+
   const fetchSecondary = useCallback(async () => {
     try {
       const opts = { signal: AbortSignal.timeout(15_000) };
       const [charRes, compositionRes, gameStateRes] = await Promise.all([
-        fetch("/api/character/me", opts),
+        hasSession ? fetch("/api/character/me", opts) : Promise.resolve(null),
         fetch(`/api/elections/composition?country=${countryId}`, opts),
-        fetch("/api/game/turn/status", opts),
+        fetch(`/api/game/turn/status`, opts),
       ]);
-      if (charRes.ok) {
+      if (charRes?.ok) {
         const data = await charRes.json();
         setCharacter(data.character);
         setCharacterChecked(true);
-      } else if (charRes.status === 404) {
+      } else if (!charRes || charRes.status === 404) {
         setCharacterChecked(true);
       }
       if (compositionRes.ok) setComposition(await compositionRes.json());
@@ -207,7 +183,7 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
     } catch (err) {
       console.error("Error fetching election secondaries:", err);
     }
-  }, [countryId]);
+  }, [countryId, hasSession]);
 
   const fetchData = useCallback(
     async (background = false) => {
@@ -215,7 +191,7 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
       setFetchError(null);
       try {
         const result = await fetchAllElections(countryId);
-        setElections(result.elections);
+        setElections(result.elections.map(toElectionDisplay));
         if (result.error) setFetchError(apiErrorText(result, "Request failed. Try again."));
         await fetchSecondary();
       } catch (err) {
@@ -247,13 +223,10 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
     isInAnyRace,
     confirmDialog,
   } = useElectionActions({ character, elections, onSuccess: fetchData });
-  const { liveElectionResultsEnabled } = useWorldFlags();
 
   const allRegions = useMemo(() => [...new Set(elections.map((e) => e.state))].sort(), [elections]);
 
-  // One derivation for both views: `mapGroups` stays country-wide while the list
-  // honors the region filter. Deriving them separately is what previously let the
-  // map read region-filtered data and collapse to a single region.
+  // One derivation for both views: `mapGroups` stays country-wide while the list honors the region filter. Separate derivations let the map read region-filtered data and collapse to one region.
   const { listElections: filtered, mapGroups: groupsAll } = useMemo(
     () =>
       selectElectionGroups(elections, allRegions, {
@@ -281,7 +254,7 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
   // the viewer has filtered to, so keying off `filtered` would refetch the whole
   // batch on every filter click.
   const manifestoElectionIds = useMemo(() => {
-    if (countryId !== "UK") return [];
+    if (!countryHasFeature("ukUi", countryId)) return [];
     return elections
       .filter((e) => isCommonsGeneralElection(e.electionType) && e.candidates.length > 0)
       .map((e) => e.id);
@@ -322,7 +295,7 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
    */
   const sectionFooter = useCallback(
     (sectionKey: string) => {
-      if (countryId !== "UK" || sectionKey !== "commons") return null;
+      if (!countryHasFeature("ukUi", countryId) || sectionKey !== "commons") return null;
       const contested = filtered.filter(
         (e) => isCommonsGeneralElection(e.electionType) && e.candidates.length > 0
       );
@@ -335,7 +308,10 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
               <div key={election.id} className="space-y-3">
                 <ManifestoFlavorBar countryCode={code} electionId={election.id} data={manifestos} />
                 <CommonsCarveUpPanel
-                  regionName={ELECTION_STATE_NAMES[election.state] ?? election.state}
+                  regionName={
+                    ELECTION_STATE_NAMES[election.state] ??
+                    displayCanadianRegionCode(election.state)
+                  }
                   regionId={election.state}
                   slices={carveUp.slices}
                   topDemographics={carveUp.topDemographics}
@@ -419,24 +395,23 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
               />
             )}
 
-            {liveElectionResultsEnabled &&
-              (() => {
-                const anchor = pickElectionNightAnchor(filtered);
-                if (!anchor) return null;
-                return (
-                  <EmbeddedParliamentaryResults
-                    electionId={anchor.id}
-                    electionType={anchor.electionType}
-                    title={electionNightTitle(anchor.electionType)}
-                  />
-                );
-              })()}
+            {(() => {
+              const anchor = pickElectionNightAnchor(filtered);
+              if (!anchor) return null;
+              return (
+                <EmbeddedParliamentaryResults
+                  electionId={anchor.id}
+                  electionType={anchor.electionType}
+                  title={electionNightTitle(anchor.electionType)}
+                />
+              );
+            })()}
 
             {effectiveView === "map" && (
               <div className="rounded-xl border border-card-border bg-card p-5">
                 <div className="mb-4 flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-foreground">Election map</h2>
-                  <span className="text-xs text-muted">
+                  <h2 className="text-body font-semibold text-foreground">Election map</h2>
+                  <span className="text-body-sm text-muted">
                     Click a {regionLabel.toLowerCase()} to see its races
                   </span>
                 </div>
@@ -485,7 +460,7 @@ export default function ElectionsClient({ code, initialElections }: ElectionsCli
             <div className="pt-2">
               <Link
                 href={`/country/${code.toLowerCase()}`}
-                className="text-sm text-muted transition-colors hover:text-foreground"
+                className="text-body text-muted transition-colors hover:text-foreground"
               >
                 &larr; Back to {countryName}
               </Link>

@@ -1,3 +1,4 @@
+import { historySettlementUnavailable } from "./rules/historyFinancials";
 /**
  * Financial fog-of-war for public corporations.
  *
@@ -18,12 +19,10 @@ import type { CorporationHistory } from "@/lib/db/types/corporationHistory";
 export const FINANCIAL_FOG_QUARTER_TURNS = 12;
 
 /**
- * Widest deviation any fogged figure can carry (±10%).
+ * Widest deviation any fogged figure can carry (+/-10%).
  *
- * C3: this constant is what the UI is allowed to tell a non-insider. The
- * per-corp `fogFactor` itself used to be served on the payload, which handed
- * every outsider the exact multiplier and made every fogged number trivially
- * invertible — the fog was decoration. Only the envelope is public now.
+ * The per-corp fogFactor must never be exposed: sharing it would make every
+ * fogged number trivially invertible. Only this public envelope is safe.
  */
 export const FINANCIAL_FOG_MAX_DEVIATION = 0.1;
 
@@ -60,44 +59,15 @@ function fog(value: number, factor: number): number {
  * operating costs plus gross bond coupon expense (before natcorp subsidy).
  * History stores operating in `totalCosts`; bond interest is split out for net-income math.
  */
-export function totalCostsPerTurnFromParts(parts: {
-  totalCosts: number;
-  perTurnBondInterestExpense?: number;
-  perTurnBondDragOnNetIncome?: number;
-}): number {
-  const bondInterest = parts.perTurnBondInterestExpense ?? parts.perTurnBondDragOnNetIncome ?? 0;
-  return parts.totalCosts + bondInterest;
-}
-
-export function historyTotalCostsPerTurn(history: CorporationHistory): number {
-  return totalCostsPerTurnFromParts(history);
-}
-
-/**
- * Realized per-turn net income for display, reconstructed from a history
- * snapshot to match the live income-statement definition.
- *
- * The engine persists `history.income` as the OPERATING result only — bond
- * coupon income and bond interest settle in a separate bond phase and land
- * directly in `liquidCapital` (sectorCalculations.ts:1452), so they are
- * excluded from the stored field. For a corp whose earnings are dominated by
- * a bond portfolio (support #941 / #942) that stored value is deeply negative
- * even while the corp is plainly profitable and its cash rises every turn —
- * and it disagrees in sign with the coupon-inclusive Financials "Net income".
- *
- * Fold the persisted coupon income back in and net out the interest drag so
- * the realized figure equals the corp's true per-turn cash contribution
- * (operating result + coupon − interest), matching both the income statement
- * and the observed `liquidCapital` delta. Both components are persisted from
- * the same turn; older rows that predate them fall back to `history.income`.
- */
-export function realizedNetIncomePerTurn(history: CorporationHistory): number {
-  return (
-    history.income +
-    (history.perTurnBondCouponIncome ?? 0) -
-    (history.perTurnBondDragOnNetIncome ?? 0)
-  );
-}
+export {
+  totalCostsPerTurnFromParts,
+  historyTotalCostsPerTurn,
+  realizedNetIncomePerTurn,
+} from "./rules/historyFinancials";
+import {
+  historyTotalCostsPerTurn,
+  historyNetIncomeBeforeDividends,
+} from "./rules/historyFinancials";
 
 /**
  * Return a copy of `financials` with all monetary values scaled by `factor`.
@@ -109,6 +79,7 @@ export function applyFogToFinancials(financials: Financials, factor: number): Fi
     maintenanceCosts: fog(financials.maintenanceCosts, factor),
     laborCosts: fog(financials.laborCosts, factor),
     freightCosts: fog(financials.freightCosts ?? 0, factor),
+    storeGoodsCost: fog(financials.storeGoodsCost ?? 0, factor),
     freightIncome: fog(financials.freightIncome ?? 0, factor),
     growthCosts: fog(financials.growthCosts, factor),
     marketingCosts: fog(financials.marketingCosts, factor),
@@ -138,6 +109,7 @@ export function applyFogToFinancials(financials: Financials, factor: number): Fi
             maintenanceCosts: fog(c.maintenanceCosts, factor),
             laborCosts: fog(c.laborCosts, factor),
             freightCosts: fog(c.freightCosts, factor),
+            storeGoodsCost: fog(c.storeGoodsCost, factor),
             growthCosts: fog(c.growthCosts, factor),
             regulatoryBurden: fog(c.regulatoryBurden, factor),
             federalTax: fog(c.federalTax, factor),
@@ -147,21 +119,49 @@ export function applyFogToFinancials(financials: Financials, factor: number): Fi
         }
       : {}),
     bondInterestCost: fog(financials.bondInterestCost, factor),
+    bankLoanInterestCost: fog(financials.bankLoanInterestCost ?? 0, factor),
     bondCouponIncome: fog(financials.bondCouponIncome, factor),
     governmentBondSubsidy: fog(financials.governmentBondSubsidy, factor),
-    imfFacilityPaymentDaily: fog(financials.imfFacilityPaymentDaily, factor),
-    imfFacilityReceiptsDaily: fog(financials.imfFacilityReceiptsDaily, factor),
+    imfFacilityInterestPaidDaily: fog(financials.imfFacilityInterestPaidDaily, factor),
+    imfFacilityInterestReceivedDaily: fog(financials.imfFacilityInterestReceivedDaily, factor),
     supplyAgreementSettlementDaily: fog(financials.supplyAgreementSettlementDaily ?? 0, factor),
     supplyAgreementUnpaidAnchor: fog(financials.supplyAgreementUnpaidAnchor ?? 0, factor),
     totalCosts: fog(financials.totalCosts, factor),
     income: fog(financials.income, factor),
+    ...(financials.realizedIncome != null
+      ? { realizedIncome: fog(financials.realizedIncome, factor) }
+      : {}),
+    ...(financials.realizedDividendPaid != null
+      ? { realizedDividendPaid: fog(financials.realizedDividendPaid, factor) }
+      : {}),
+    ...(financials.realizedRevenueBase != null
+      ? { realizedRevenueBase: fog(financials.realizedRevenueBase, factor) }
+      : {}),
+    realizedIncomeTurn: financials.realizedIncomeTurn,
+    historicalIncomeUnavailable: financials.historicalIncomeUnavailable,
+    historicalBondFeesUnavailable: financials.historicalBondFeesUnavailable,
     dividendRate: financials.dividendRate,
     effectiveDividendRate: financials.effectiveDividendRate,
+    dividendPolicyRate: financials.dividendPolicyRate,
     dividendDistribution: fog(financials.dividendDistribution, factor),
     dividendIncomeReceived: fog(financials.dividendIncomeReceived, factor),
     regulatoryBurden: fog(financials.regulatoryBurden, factor),
     currentGrowthRate: financials.currentGrowthRate,
     subsidyBenefit: fog(financials.subsidyBenefit, factor),
+    ...(financials.subsidyReceived != null
+      ? { subsidyReceived: fog(financials.subsidyReceived, factor) }
+      : {}),
+    ...(financials.revenueEffects
+      ? {
+          revenueEffects: financials.revenueEffects.map((e) => ({
+            ...e,
+            amount: fog(e.amount, factor),
+          })),
+        }
+      : {}),
+    ...(financials.dominanceCost != null
+      ? { dominanceCost: fog(financials.dominanceCost, factor) }
+      : {}),
   };
 }
 
@@ -200,6 +200,13 @@ export function applyFogToBalanceSheet(balanceSheet: BalanceSheet, factor: numbe
     liabilities: {
       dailyCosts: fog(l.dailyCosts, factor),
       totalDebt: fog(l.totalDebt, factor),
+      ...(l.debtBreakdown
+        ? {
+            debtBreakdown: Object.fromEntries(
+              Object.entries(l.debtBreakdown).map(([key, value]) => [key, fog(value, factor)])
+            ),
+          }
+        : {}),
       dailyInterestCost: fog(l.dailyInterestCost, factor),
       bondCount: l.bondCount,
     },
@@ -239,8 +246,8 @@ export function buildQuarterlySnapshot(history: CorporationHistory | null): {
   }
   return {
     revenue: history.revenue,
-    income: realizedNetIncomePerTurn(history),
-    totalCosts: historyTotalCostsPerTurn(history),
+    income: historySettlementUnavailable(history) ? null : historyNetIncomeBeforeDividends(history),
+    totalCosts: historySettlementUnavailable(history) ? null : historyTotalCostsPerTurn(history),
     liquidCapital: history.liquidCapital,
     marketingStrength: history.marketingStrength,
     logisticsStrength: history.logisticsStrength ?? null,
@@ -262,15 +269,12 @@ export function buildQuarterlySnapshot(history: CorporationHistory | null): {
 /**
  * Coarse fill-rate disclosure band.
  *
- * Fill rate (sold ÷ produced) is ATTACK-TARGETING INTEL, not a financial
- * headline. A rival who can read "this plant is running at 31%" knows the
- * incumbent cannot defend the market and knows precisely how much unsold
- * capacity is sitting there — which is a far sharper weapon than the ±10%
- * money estimate, because it does not degrade with the size of the corp.
- *
- * So the raw ratio is owner/insider-only, and outsiders get one of three
- * bands. The bands are wide enough that watching them across quarters does
- * not reconstruct the number.
+ * Fill rate (sold ÷ produced) is attack-targeting intel: a rival reading
+ * "running at 31%" learns the incumbent cannot defend the market and
+ * exactly how much unsold capacity exists, without the ±10% degradation of
+ * a money estimate. So raw ratio is owner/insider only, and outsiders get
+ * one of three bands wide enough that cross-quarter watching cannot
+ * reconstruct the number.
  */
 export type FillRateBand = "high" | "medium" | "low";
 
@@ -357,16 +361,13 @@ export interface SectorPhysicalsFogFactors {
 /**
  * Draw the physical fog factors for a corp/quarter.
  *
- * `base` is the same factor the money lines use, deliberately: under plants,
- * revenue is capacity × mix price, so capacity and revenue must move together
- * or the two published figures contradict each other and the pair discloses the
- * true value anyway.
+ * `base` matches the money-line factor: under plants, revenue is capacity x mix
+ * price, so capacity and revenue must move together or the figures contradict
+ * each other and disclose the true value anyway.
  *
- * `produced` and `sold` are SALTED SEPARATELY. Under the previous single-factor
- * scheme the factor cancelled exactly in `sold / produced`, so the pair
- * published the true FILL RATE to the last digit — the one number the module
- * goes out of its way to withhold, handed over in full by the very transform
- * meant to hide it. Independent draws break the cancellation.
+ * `produced` and `sold` are SALTED SEPARATELY. With a single shared factor it
+ * cancels in `sold / produced`, publishing the true FILL RATE the module means
+ * to withhold. Independent draws break the cancellation.
  */
 export function getSectorPhysicalsFogFactors(
   corpId: string,

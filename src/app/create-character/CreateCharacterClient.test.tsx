@@ -6,6 +6,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CreateCharacterPage from "./CreateCharacterClient";
 
 const router = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }));
+vi.mock("next-intl", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("next-intl")>();
+  const { default: messages } = await import("../../../messages/en/parties.json");
+  return {
+    ...actual,
+    useTranslations: () =>
+      actual.createTranslator({ locale: "en", messages, namespace: "parties.characterCreation" }),
+  };
+});
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
 vi.mock("next/image", () => ({ default: () => null }));
 vi.mock("@/components/ui", () => ({
@@ -119,7 +128,9 @@ beforeEach(() => {
           startDate: "1991",
           flavorText: "",
         };
-      else if (/^\/api\/country\/(us|uk|jp)\/parties\?includeFrontier=1$/.test(url))
+      else if (
+        /^\/api\/country\/(us|uk|jp)\/parties\?includeFrontier=1&includeRegionalOrg=1$/.test(url)
+      )
         body = { parties: partyRows };
       else if (url === "/api/auth/character") {
         if (characterResponse)
@@ -178,7 +189,9 @@ describe("No Parties character creation", () => {
     render(<CreateCharacterPage />);
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(country.name) }));
     await waitFor(() =>
-      expect(fetch).toHaveBeenCalledWith(`/api/country/${country.id}/parties?includeFrontier=1`)
+      expect(fetch).toHaveBeenCalledWith(
+        `/api/country/${country.id}/parties?includeFrontier=1&includeRegionalOrg=1`
+      )
     );
     await waitFor(() => expect(screen.queryByRole("region", { name: "Party" })).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Try guided chat" }));
@@ -202,6 +215,7 @@ describe("No Parties character creation", () => {
       );
     fireEvent.click(await screen.findByRole("radio", { name: /California/ }));
     await waitFor(() => expect(screen.queryByRole("region", { name: "Party" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Spread evenly" }));
     const submit = screen.getByRole("button", { name: /File|Create|Enter/ });
     expect(submit.hasAttribute("disabled")).toBe(false);
     fireEvent.click(submit);
@@ -337,6 +351,7 @@ describe("Creation resilience", () => {
       );
     fireEvent.click(await screen.findByRole("radio", { name: /California/ }));
     await waitFor(() => expect(screen.queryByRole("region", { name: "Party" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Spread evenly" }));
     fireEvent.click(screen.getByRole("button", { name: /File|Create|Enter/ }));
     expect(await screen.findByText(/paused for maintenance/)).toBeTruthy();
     expect(intakeEvents()).toContainEqual(
@@ -345,6 +360,41 @@ describe("Creation resilience", () => {
         reason: "closed_maintenance",
       })
     );
+    expect(localStorage.getItem("ahd:create-character-draft:u1")).not.toBeNull();
+  });
+  it("blocks further submissions after the server detects an account switch", async () => {
+    characterResponse = {
+      ok: false,
+      status: 409,
+      body: { error: "Your signed-in account changed.", code: "ACCOUNT_CHANGED" },
+    };
+    render(<CreateCharacterPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /United States/ }));
+    fireEvent.change(screen.getByPlaceholderText("e.g. Eleanor Vance"), {
+      target: { value: "Switched Candidate" },
+    });
+    for (const label of ["Gender", "Race", "Education", "Wealth"])
+      fireEvent.click(
+        within(screen.getByRole("group", { name: new RegExp(`^${label}`) })).getAllByRole(
+          "button"
+        )[0]
+      );
+    fireEvent.click(await screen.findByRole("radio", { name: /California/ }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Party" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Spread evenly" }));
+    fireEvent.click(screen.getByRole("button", { name: /File|Create|Enter/ }));
+    await waitFor(() =>
+      expect(screen.getAllByText(/signed-in account changed/).length).toBeGreaterThan(0)
+    );
+    const requests = () =>
+      vi.mocked(fetch).mock.calls.filter(([url]) => url === "/api/auth/character");
+    expect(requests()).toHaveLength(1);
+    expect(
+      (screen.getByRole("button", { name: /File|Create|Enter/ }) as HTMLButtonElement).disabled
+    ).toBe(true);
+    expect(JSON.parse(String(requests()[0][1]?.body))).toMatchObject({ expectedUserId: "u1" });
+    fireEvent.click(screen.getByRole("button", { name: /File|Create|Enter/ }));
+    expect(requests()).toHaveLength(1);
     expect(localStorage.getItem("ahd:create-character-draft:u1")).not.toBeNull();
   });
 });

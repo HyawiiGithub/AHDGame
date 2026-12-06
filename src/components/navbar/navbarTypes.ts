@@ -4,6 +4,7 @@ export interface NavbarUser {
   username: string;
   isAdmin?: boolean;
   isModerator?: boolean;
+  isJuniorDev?: boolean;
   singleplayer?: boolean;
   canSeeCampaignManager?: boolean;
   patreonTier?: string | null;
@@ -16,6 +17,8 @@ export interface AdminCharacter {
   name: string;
   countryId: string;
   party: string | null;
+  /** Office, national influence and actions, to tell characters apart. */
+  detail?: string;
   isActive: boolean;
 }
 

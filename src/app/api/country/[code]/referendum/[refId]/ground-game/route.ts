@@ -1,3 +1,8 @@
+import {
+  hostsSovereigntyReferendums,
+  sovereigntyMemberRegionIds,
+} from "@/lib/referendum/rules/sovereigntyRegions";
+import { cohortMember } from "@/lib/referendum/rules/pooledElectorate";
 import { z } from "zod";
 import { requireHumanSessionWithCharacter } from "@/lib/api/requireAuth";
 import { handleRouteError, errorResponse, statusResponse } from "@/lib/api/errors";
@@ -9,13 +14,15 @@ import type { PoliticalParty, StatePartyOrg } from "@/lib/db/types";
 import { getReferendumCollection } from "@/lib/db/collections/referendum";
 import { canSpendOnStateParty } from "@/lib/parties/access";
 import { spendGroundGame } from "@/lib/referendum/groundGame";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
 
 // POST /api/country/[code]/referendum/[refId]/ground-game
 // Auth: requireHumanSessionWithCharacter; nation-gated (the acting character must
 //   belong to the referendum's country). Official mode requires the actor be a
 //   party Chair/Vice/Campaigner (canSpendOnStateParty) and debits Political
 //   Strength; volunteer mode debits the player's Actions + Campaign Funds.
-//   UK-only. Errors: 400, 401, 403, 404.
+//   Any country that hosts sovereignty referendums. Errors: 400, 401, 403, 404.
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ code: string; refId: string }> }
@@ -26,8 +33,8 @@ export async function POST(
     if (!COUNTRY_CONFIGS[countryId]) {
       return errorResponse(400, "Invalid country");
     }
-    if (countryId !== "UK") {
-      return errorResponse(400, "Referendums are UK-only.");
+    if (!hostsSovereigntyReferendums(countryId)) {
+      return errorResponse(400, "This country holds no sovereignty referendums.");
     }
 
     const auth = await requireHumanSessionWithCharacter(request);
@@ -59,22 +66,33 @@ export async function POST(
     const partyId = auth.user.character.party ?? null;
     // Wire display name: party abbreviation (official) or the player's name.
     let actorName = auth.user.character.name ?? "A volunteer";
+    let spendStateId: string | undefined;
     if (parsed.data.mode === "official") {
       if (!partyId) {
         return errorResponse(400, "You are not in a party.");
       }
-      const [partyDoc, stateParty] = await Promise.all([
-        db
-          .collection<PoliticalParty>("politicalParties")
-          .findOne({ countryId, sequentialId: Number(partyId) }),
-        db
-          .collection<StatePartyOrg>("statePartyOrg")
-          .findOne({ countryId, stateId: ref.regionId, partyId: String(partyId) }),
+      // A bloc's campaign is paid from whichever member state the officer runs,
+      // preferring the state a targeted group belongs to.
+      const members = sovereigntyMemberRegionIds(ref.regionId);
+      const targetMember =
+        parsed.data.target === "whole" ? null : cohortMember(parsed.data.target.groupId);
+      const [partyDoc, stateParties] = await Promise.all([
+        politicalPartiesCollection(db).findOne({ countryId, sequentialId: Number(partyId) }),
+        statePartyOrgCollection(db)
+          .find({ countryId, stateId: { $in: members }, partyId: String(partyId) })
+          .toArray(),
       ]);
-      if (!partyDoc || !canSpendOnStateParty(partyDoc, stateParty, auth.user)) {
+      const ordered = [...stateParties].sort(
+        (a, b) => Number(b.stateId === targetMember) - Number(a.stateId === targetMember)
+      );
+      const payer = partyDoc
+        ? ordered.find((org) => canSpendOnStateParty(partyDoc, org, auth.user))
+        : undefined;
+      if (!partyDoc || (!payer && !canSpendOnStateParty(partyDoc, null, auth.user))) {
         return errorResponse(403, "Only a party officer may run an official ground game.");
       }
       actorName = partyDoc.abbreviation;
+      spendStateId = payer?.stateId ?? ref.regionId;
     }
 
     const result = await spendGroundGame(db, {
@@ -86,6 +104,7 @@ export async function POST(
       characterId: auth.user.character._id,
       partyId: parsed.data.mode === "official" ? String(partyId) : undefined,
       countryId,
+      stateId: spendStateId,
       actorName,
     });
     return statusResponse(result.status, result.body);

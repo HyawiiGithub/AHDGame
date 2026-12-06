@@ -1,5 +1,8 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
 import { ObjectId, type Db } from "mongodb";
-import type { ElectedOfficial } from "@/lib/db/types";
+
+import { speakerElectionsCollection } from "@/lib/db/repositories/speakerElections";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
 
 type BallotCollectionName =
   "speakerLeadershipBallots" | "houseLeadershipBallots" | "senateLeadershipBallots";
@@ -17,6 +20,8 @@ interface LeadershipVoteBallot {
   updatedAt: Date;
 }
 
+import { SPEAKER_REJECTION_ID } from "@/lib/congress/speaker/ballotOptions";
+
 const ACTIVE_STATUSES = ["open", "voting"] as const;
 
 function officeTypeForBallotCollection(
@@ -30,16 +35,38 @@ async function seatWeightForCharacter(
   voterCharacterId: ObjectId,
   officeType: "house" | "senate"
 ): Promise<number> {
-  const official = await db
-    .collection<ElectedOfficial>("electedOfficials")
-    .findOne(
-      { characterId: voterCharacterId, officeType, countryId: "US" },
-      { projection: { seatsHeld: 1 } }
-    );
+  const official = await electedOfficialsCollection(db).findOne(
+    { characterId: voterCharacterId, officeType, countryId: "US" },
+    { projection: { seatsHeld: 1 } }
+  );
   return official?.seatsHeld ?? 1;
 }
 
+export class SpeakerElectionChangedError extends Error {
+  constructor() {
+    super("Speaker election has ended or changed");
+  }
+}
+
 export async function castLeadershipVoteBallot(
+  db: Db,
+  options: LeadershipBallotInput
+): Promise<{ previousNominationId: ObjectId | null }> {
+  return withSessionDb(db, (db) => settleLeadershipVoteBallot(db, options));
+}
+
+type LeadershipBallotInput = {
+  ballotCollectionName: BallotCollectionName;
+  nominationCollectionName: NominationCollectionName;
+  nominationId: ObjectId;
+  voterCharacterId: ObjectId;
+  role?: string;
+  now: Date;
+  ballotToken?: string;
+  speakerElectionStartedAt?: Date;
+};
+
+async function settleLeadershipVoteBallot(
   db: Db,
   {
     ballotCollectionName,
@@ -49,15 +76,8 @@ export async function castLeadershipVoteBallot(
     role,
     now,
     ballotToken: providedBallotToken,
-  }: {
-    ballotCollectionName: BallotCollectionName;
-    nominationCollectionName: NominationCollectionName;
-    nominationId: ObjectId;
-    voterCharacterId: ObjectId;
-    role?: string;
-    now: Date;
-    ballotToken?: string;
-  }
+    speakerElectionStartedAt,
+  }: LeadershipBallotInput
 ): Promise<{ previousNominationId: ObjectId | null }> {
   const ballotCollection = db.collection<LeadershipVoteBallot>(ballotCollectionName);
   const nominationCollection = db.collection(nominationCollectionName);
@@ -70,6 +90,16 @@ export async function castLeadershipVoteBallot(
     voterCharacterId,
     officeTypeForBallotCollection(ballotCollectionName)
   );
+
+  const isSpeaker = ballotCollectionName === "speakerLeadershipBallots";
+  if (isSpeaker) {
+    if (!speakerElectionStartedAt) throw new Error("Speaker election start is required");
+    const election = await speakerElectionsCollection(db).updateOne(
+      { _id: "current", status: "voting", startedAt: speakerElectionStartedAt },
+      { $set: { updatedAt: now } }
+    );
+    if (!election.matchedCount) throw new SpeakerElectionChangedError();
+  }
 
   const previousBallot = await ballotCollection.findOneAndUpdate(
     ballotFilter,
@@ -89,6 +119,13 @@ export async function castLeadershipVoteBallot(
   );
 
   const previousNominationId = previousBallot?.nominationId ?? null;
+  const isRejection = isSpeaker && nominationId.toHexString() === SPEAKER_REJECTION_ID;
+  if (isSpeaker && previousNominationId?.toHexString() === SPEAKER_REJECTION_ID && !isRejection) {
+    await speakerElectionsCollection(db).updateOne(
+      { _id: "current", status: "voting" },
+      { $unset: { [`rejectionVotes.${voterCharacterId.toString()}`]: "" } }
+    );
+  }
   if (previousNominationId && !previousNominationId.equals(nominationId)) {
     await nominationCollection.updateOne(
       {
@@ -113,6 +150,14 @@ export async function castLeadershipVoteBallot(
     currentBallot.ballotToken !== ballotToken ||
     !currentBallot.nominationId.equals(nominationId)
   ) {
+    return { previousNominationId };
+  }
+
+  if (isRejection) {
+    await speakerElectionsCollection(db).updateOne(
+      { _id: "current", status: "voting" },
+      { $set: { [`rejectionVotes.${voterCharacterId.toString()}`]: "for" } }
+    );
     return { previousNominationId };
   }
 

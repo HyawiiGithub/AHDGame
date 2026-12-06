@@ -1,11 +1,9 @@
-import type { FederalBudget } from "@/lib/db/types";
 // src/lib/turn/ministerialOrderProcessing.ts
 import { getDb } from "@/lib/mongodb";
 import { ObjectId, type AnyBulkWriteOperation } from "mongodb";
-import type { Character, StateMetrics, UnifiedCabinetMember, CabinetSetting } from "@/lib/db/types";
+import type { StateMetrics, CabinetSetting } from "@/lib/db/types";
 import { statMultiplier } from "@/lib/stats/statMultiplier";
 import { NEUTRAL_STAT } from "@/lib/stats/statsConstants";
-import { getCabinetMembersCollection } from "@/lib/db/collections/cabinetMembers";
 import { isPoliticalApprovalCountry } from "@/lib/politicalLegislation/politicalApprovalProvider";
 import { isMacroMetricPath } from "@/lib/macroMetrics/paths";
 import {
@@ -15,16 +13,16 @@ import {
   type CabinetSourceId,
 } from "@/lib/politicalMetrics/cabinetResidual";
 import {
-  setPoliticalCabinetContribution,
+  getPoliticalCabinetContributionCollection,
   type CabinetSourceContribution,
+  type PoliticalCabinetContributionDoc,
 } from "@/lib/db/collections/politicalCabinetContribution";
 import {
   getCabinetSettingsCollection,
   getMinisterialOrdersCollection,
 } from "@/lib/db/collections/cabinetSettings";
 import { getCabinetMechanics } from "@/lib/constants/cabinetMechanics";
-import { MINISTERIAL_ACTION_CAP } from "@/lib/constants/cabinetMechanicsTypes";
-import { accrueUkSharedPools, isMinisterialAccrualTurn } from "@/lib/cabinet/ministerialActionPool";
+import { resetMinisterialPools } from "@/lib/cabinet/ministerialActionPool";
 import { resolveMetricPath } from "@/lib/cabinet/resolveMetricPath";
 import { applyMilitaryForceEffects } from "./militaryForceEffects";
 import { resolveBattleDeclarations } from "./battleResolution";
@@ -32,11 +30,20 @@ import { resolveColdWarHolds } from "./coldWarHolds";
 import { resolveMatureWarPoles } from "./matureWarPoles";
 import { resolvePeaceWindows } from "./peaceWindows";
 import { emitWarWire } from "@/lib/military/emitWarWire";
+import { deferAfterTurn } from "./deferredTurnWork";
 import { processGeneralTenure } from "./generalTenure";
 import { applyReinforcement } from "./reinforcement";
 import { applyDefenseAppropriation } from "./defenseAppropriationTurn";
 import { settleDoctrineIncome } from "@/lib/db/collections/nationalDoctrine";
 import { applyDefenceDeliveries } from "./defenceDeliveryTurn";
+import {
+  boardReadinessFor,
+  defenceBoardEnabled,
+  loadBoardArsenals,
+  refreshDefenceBoards,
+  settleBoardLateFees,
+} from "./defenceBoardTurn";
+import { loadBoardLiquidity } from "@/lib/military/procurementBoard/liquidity";
 import { applyDefenceRefit } from "./defenceRefitTurn";
 import { applyNavalRepair } from "./navalRepairTurn";
 import { applyStateArmsProduction } from "./stateArmsTurn";
@@ -46,8 +53,8 @@ import { COVERT_CAPABLE } from "@/lib/military/covertNuclear";
 import { loadPoliticalMacroInputs } from "@/lib/politicalLegislation/politicalMacroInputs";
 import { maxTechTierForPreset } from "@/lib/admin/seed/seedMilitaryUnits";
 import { resolveGameYear } from "@/lib/era/era";
-import { getGameState } from "@/lib/gameState";
-import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
+import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
 import { DEFENSE_POSITION_BY_COUNTRY } from "@/lib/constants/military";
 import { applyEstateEffects } from "./estateEffects";
 import { ESTATE_PORTFOLIO_BY_COUNTRY } from "@/lib/constants/cabinetEstates";
@@ -60,34 +67,31 @@ import { INFRA_POSITION_BY_COUNTRY } from "@/lib/constants/cabinetInfra";
 import { applyTreasuryEffects } from "./treasuryEffects";
 import { THRESHOLDS } from "@/lib/utils/metricScoring";
 import { getBankId } from "@/lib/centralBank/helpers";
-import type { CentralBank } from "@/lib/db/types/centralBank";
 import type { MilitaryUnit } from "@/lib/db/types/militaryUnit";
 import type { CountryId } from "@/lib/constants/countries";
 import { expireMinisterialOrders } from "@/lib/cabinet/ministerialOrderLifecycle";
+import { getCharactersCollection } from "@/lib/db/collections/characters";
+import { getFederalBudgetCollection } from "@/lib/db/collections/federalBudget";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import { militaryUnitsCollection } from "@/lib/db/repositories/militaryUnits";
 
 /**
- * Maximum |modifier| any single metric can receive per turn from the
- * combined effect of all active cabinet orders + tier settings + regional
- * targets + advocacy. Without this cap a fully-staffed cabinet stacks
- * 10+ active orders that each $inc the same metric every turn, producing
- * 26%+ runaway gdpGrowth (bug #0571) before the slow policyEffects decay
- * can pull the metric back. The cap stays a HARD per-turn ceiling on combined
- * cabinet pressure (the #0571 guarantee); it was raised 0.05 → 0.08 in #0800 to
- * let the now-non-reabsorbed effects register a little more strongly, while still
- * bounding any single metric well below the uncapped runaway.
+ * Maximum |modifier| any single metric can receive per turn from the combined
+ * effect of all active cabinet orders, tier settings, regional targets, and
+ * advocacy. This is a HARD per-turn ceiling: without it, a fully-staffed
+ * cabinet stacking 10+ active orders each $inc-ing the same metric produces
+ * runaway gdpGrowth before policyEffects decay can pull the metric back.
  *
- * Exported so the rounding-plateau regression test
- * (cabinetEffectPlateau.test.ts) measures the SAME applied per-turn step the
- * turn phase uses, rather than a drifting copy.
+ * Exported so the plateau regression test measures the SAME applied per-turn
+ * step the turn phase uses, rather than a drifting copy.
  */
 export const MAX_PER_METRIC_MODIFIER_PER_TURN = 0.08;
 
 /**
- * Uniform strength multiplier applied to every cabinet metric effect (orders,
- * tier settings, regional targets, advocacy, emergencies) before the per-metric
- * cap. A single tuning knob (vs editing ~200 authored magnitudes into non-round
- * values) so the whole cabinet system can be balanced in one place. #0800 set it
- * to 1.25 (+25%) once the rounding-plateau fix made effects actually register.
+ * Uniform strength multiplier applied to every cabinet metric effect before the
+ * per-metric cap. One tuning knob instead of editing ~200 authored magnitudes.
  * Does NOT touch inflation-pressure effects (routed to the central bank before
  * this point) or non-metric values (cost/duration/thresholds).
  */
@@ -134,9 +138,12 @@ function isInflationPressureKey(metric: string): boolean {
  * - Apply tier setting effects
  * - Apply regional target effects
  * - Apply advocacy bonuses
- * - Accrue ministerial actions (+1 every MINISTERIAL_ACTION_ACCRUAL_TURNS, up to cap)
+ * - Refill ministerial action pools once per Eastern day
  */
-export async function processMinisterialOrders(currentTurn: number): Promise<{
+export async function processMinisterialOrders(
+  currentTurn: number,
+  now: Date = new Date()
+): Promise<{
   ordersExpired: number;
   ordersActive: number;
   settingsApplied: number;
@@ -144,14 +151,110 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
 }> {
   const db = await getDb();
   const ordersCol = getMinisterialOrdersCollection(db);
-  const membersCol = getCabinetMembersCollection(db);
   const settingsCol = getCabinetSettingsCollection(db);
 
+  const defenseCountryIds = Object.keys(DEFENSE_POSITION_BY_COUNTRY);
+  const estateCountryIds = Object.entries(ESTATE_PORTFOLIO_BY_COUNTRY)
+    .filter(([, seats]) => Boolean(seats))
+    .map(([cid]) => cid);
+  // Likewise one estates read for every seat instead of one per seat (76 seats).
+  // Each seat's estates keep the natural order the per-seat query returned, and
+  // a seat's condition-drift write touches only its own estates, so reading them
+  // all up front sees exactly what each per-seat read would have seen.
+  const [
+    allSettings,
+    stateRows,
+    defenceGameState,
+    defenseUnits,
+    defenseBudgets,
+    defenceBoardOn,
+    estateBudgets,
+    allEstates,
+    energyPoliticalInputs,
+  ] = await Promise.all([
+    settingsCol
+      .find({})
+      .project<
+        Pick<
+          CabinetSetting,
+          | "_id"
+          | "countryId"
+          | "positionId"
+          | "tierSetting"
+          | "tierSettings"
+          | "targetRegionId"
+          | "advocacyActive"
+        >
+      >({
+        _id: 1,
+        countryId: 1,
+        positionId: 1,
+        tierSetting: 1,
+        tierSettings: 1,
+        targetRegionId: 1,
+        advocacyActive: 1,
+      })
+      .toArray(),
+    statesCollection<{ _id: string; countryId: string }>(db)
+      .find({}, { projection: { _id: 1, countryId: 1 } })
+      .toArray(),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      {
+        projection: {
+          preset: 1,
+          currentYear: 1,
+          currentTurn: 1,
+          startingYear: 1,
+          defenceProcurementPaused: 1,
+        },
+      }
+    ),
+    militaryUnitsCollection(db).find({}).toArray(),
+    getFederalBudgetCollection(db).then((budgets) =>
+      budgets
+        .find(
+          { countryId: { $in: defenseCountryIds } },
+          {
+            projection: {
+              countryId: 1,
+              spending: 1,
+              baselineSpendingByCategory: 1,
+              gdp: 1,
+              militaryPriceBaselineGdp: 1,
+            },
+          }
+        )
+        .toArray()
+    ),
+    defenceBoardEnabled(db),
+    getFederalBudgetCollection(db).then((budgets) =>
+      budgets
+        .find(
+          { countryId: { $in: estateCountryIds } },
+          {
+            projection: {
+              countryId: 1,
+              spending: 1,
+              baselineSpendingByCategory: 1,
+              gdp: 1,
+            },
+          }
+        )
+        .toArray()
+    ),
+    getCabinetEstatesCollection(db)
+      .find({ countryId: { $in: estateCountryIds as CountryId[] } })
+      .toArray(),
+    loadPoliticalMacroInputs(db, currentTurn),
+  ]);
   // 1. Expire completed orders (all countries)
   const { expired: ordersExpired } = await expireMinisterialOrders(db, currentTurn);
 
   // 2. Fetch active orders for metric application (all countries)
-  const activeOrders = await ordersCol.find({ active: true }).toArray();
+  const activeOrders = await ordersCol
+    .find({ active: true }, { projection: { countryId: 1, characterId: 1, effects: 1 } })
+    .toArray();
 
   // Statecraft: scale each order's effect magnitude by the issuing minister's
   // stat (gentle ±20%). Batch-load the issuers' stats once. Unmigrated ministers
@@ -162,8 +265,9 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
   ].map((s) => new ObjectId(s));
   const statecraftMultByChar = new Map<string, number>();
   if (orderCharIds.length > 0) {
-    const issuers = await db
-      .collection<Character>("characters")
+    const issuers = await (
+      await getCharactersCollection(db)
+    )
       .find({ _id: { $in: orderCharIds } }, { projection: { _id: 1, stats: 1 } })
       .toArray();
     for (const c of issuers) {
@@ -185,9 +289,8 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
     politicalDirect?: Record<string, number>;
   }
 
-  // Ticket #1129: effects are kept SPLIT BY CHANNEL rather than summed into one
-  // bucket per country. The macro half re-merges them immediately below (its
-  // behaviour is unchanged), but the political half is capped per channel, so a
+  // Effects are kept SPLIT BY CHANNEL rather than summed per country. The macro
+  // half re-merges them below, but the political half is capped per channel, so a
   // saturated order book no longer makes a newly built estate worth zero.
   const effectsByCountry: Record<
     string,
@@ -249,35 +352,6 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
   }
 
   // 4. Fetch and apply cabinet settings effects (all countries)
-  const [allSettings, stateRows] = await Promise.all([
-    settingsCol
-      .find({})
-      .project<
-        Pick<
-          CabinetSetting,
-          | "_id"
-          | "countryId"
-          | "positionId"
-          | "tierSetting"
-          | "tierSettings"
-          | "targetRegionId"
-          | "advocacyActive"
-        >
-      >({
-        _id: 1,
-        countryId: 1,
-        positionId: 1,
-        tierSetting: 1,
-        tierSettings: 1,
-        targetRegionId: 1,
-        advocacyActive: 1,
-      })
-      .toArray(),
-    db
-      .collection<{ _id: string; countryId: string }>("states")
-      .find({}, { projection: { _id: 1, countryId: 1 } })
-      .toArray(),
-  ]);
   const stateIdsByCountry = new Map<string, string[]>();
   for (const state of stateRows) {
     const ids = stateIdsByCountry.get(state.countryId) ?? [];
@@ -380,39 +454,67 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
   // Covers EVERY country with units, the same reach as reinforcement at 4b-iii and
   // deliberately not 4b's seat-only reach: a nation whose army is fed manpower but never
   // charged for it would be a standing asymmetry between the two sweeps.
-  const appropriationPreset = await getGameStatePresetOrDefault(db);
+  const appropriationPreset = defenceGameState?.preset ?? DEFAULT_SEED_PRESET;
   const defenseUnitsByCountry = new Map<string, MilitaryUnit[]>();
-  for (const unit of await db.collection<MilitaryUnit>("militaryUnits").find({}).toArray()) {
+  for (const unit of defenseUnits) {
     const units = defenseUnitsByCountry.get(unit.countryId) ?? [];
     units.push(unit);
     defenseUnitsByCountry.set(unit.countryId, units);
   }
-  const defenseCountryIds = Object.keys(DEFENSE_POSITION_BY_COUNTRY);
   const defenseBudgetByCountry = new Map(
-    (
-      await db
-        .collection<FederalBudget>("federalBudget")
-        .find(
-          { countryId: { $in: defenseCountryIds } },
-          {
-            projection: {
-              countryId: 1,
-              spending: 1,
-              baselineSpendingByCategory: 1,
-              gdp: 1,
-            },
-          }
-        )
-        .toArray()
-    ).map((budget) => [budget.countryId, budget])
+    defenseBudgets.map((budget) => [budget.countryId, budget])
   );
-  for (const cid of defenseCountryIds) {
-    await applyDefenseAppropriation(
-      db,
-      cid,
-      currentTurn,
-      appropriationPreset,
-      defenseUnitsByCountry.get(cid) ?? []
+
+  // The same arsenal read supports readiness and the requirements board.
+  const defenceEraMaxGrade = maxTechTierForPreset(appropriationPreset);
+  // One money read for the whole sweep: both the readiness debuff and the postings price
+  // lots at the same figure, and per-country reads would be an N+1 on the turn path.
+  const [defenceArsenals, defenceLiquidity] = await Promise.all([
+    defenceBoardOn ? loadBoardArsenals(db, defenseCountryIds) : Promise.resolve(new Map()),
+    defenceBoardOn
+      ? loadBoardLiquidity(db, { countryIds: defenseCountryIds, preset: appropriationPreset })
+      : Promise.resolve(new Map()),
+  ]);
+  const defenceBoardReadiness = defenceBoardOn
+    ? boardReadinessFor({
+        countryIds: defenseCountryIds,
+        budgetByCountry: defenseBudgetByCountry,
+        arsenalByCountry: defenceArsenals,
+        eraMaxGrade: defenceEraMaxGrade,
+        liquidityByCountry: defenceLiquidity,
+      })
+    : new Map<string, { suppression: number }>();
+  await Promise.all(
+    defenseCountryIds.map((cid) =>
+      applyDefenseAppropriation(
+        db,
+        cid,
+        currentTurn,
+        appropriationPreset,
+        defenseUnitsByCountry.get(cid) ?? [],
+        defenceBoardReadiness.get(cid)?.suppression ?? 0
+      )
+    )
+  );
+  // Persist the suppression the drift above used, so every reader that projects readiness
+  // outside the turn loop quotes the same target. One write for the whole sweep; the
+  // conflict record is the reason this cannot be recomputed at read time.
+  if (defenceBoardOn && defenseCountryIds.length > 0) {
+    await (
+      await getFederalBudgetCollection(db)
+    ).bulkWrite(
+      defenseCountryIds.map((cid) => ({
+        updateOne: {
+          filter: { countryId: cid },
+          update: {
+            $set: {
+              "defenseAppropriation.arsenalSuppression":
+                defenceBoardReadiness.get(cid)?.suppression ?? 0,
+            },
+          },
+        },
+      })),
+      { ordered: false }
     );
   }
 
@@ -426,205 +528,208 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
   // before it can be issued.
   //
   // Same reach as the sweep above and as reinforcement: every country with units.
-  const defenceGameState = await getGameState(db);
   const defenceYear = defenceGameState
     ? (resolveGameYear(defenceGameState) ?? undefined)
     : undefined;
-  const defenceEraMaxGrade = maxTechTierForPreset(appropriationPreset);
-  for (const cid of Object.keys(DEFENSE_POSITION_BY_COUNTRY)) {
-    if (defenceYear != null) {
-      await applyDefenceDeliveries(db, cid, defenceYear, defenceEraMaxGrade, currentTurn);
-    }
-    // Planned-defence economies have no contract pipeline for `applyDefenceDeliveries` to
-    // run, so their store is fed here instead. Before the refit for the same reason
-    // delivery is: materiel has to arrive before it can be issued. A no-op for every
-    // country not on the state-arms roster.
-    const knownUnits = defenseUnitsByCountry.get(cid) ?? [];
-    await applyStateArmsProduction(db, cid, knownUnits);
-    // Before refit, and deliberately so: a wreck restored to service is worth far more per
-    // lot than topping up a working hull's racks, which `computeEffectivePower` caps at a
-    // few percent. When the store is short, the lots go where they buy the most fighting
-    // strength. Free repair has already run this turn in the naval and air pass, so this
-    // is buying only what the ceiling there would not give away.
-    await applyNavalRepair(db, cid, knownUnits);
-    await applyDefenceRefit(db, cid, knownUnits);
-    // Nuclear stockpile accrual, right after refit so it competes for the same
-    // appropriation AFTER conventional deliveries have settled: a nation short
-    // of rifles equips the army before it grows the arsenal of last resort.
-    // Gates itself on coldWarEnabled and the procurement kill switch via the
-    // preloaded flags; countries with no programme return without a write.
-    if (defenceYear != null) {
-      await applyNuclearProduction(db, cid as CountryId, defenceYear, currentTurn, {
-        coldWarEnabled: defenceGameState?.coldWarEnabled,
-        defenceProcurementPaused: defenceGameState?.defenceProcurementPaused,
-      });
-    }
-    // The covert grind, for the few countries that can run one. Skips without
-    // a write when the programme was never opened. Deliberately not behind the
-    // procurement pause: covert funding is off the books by design.
-    if (COVERT_CAPABLE.includes(cid as CountryId)) {
-      await applyCovertNuclearTurn(db, cid as CountryId, currentTurn, {
-        coldWarEnabled: defenceGameState?.coldWarEnabled,
-      });
-    }
+  await Promise.all(
+    Object.keys(DEFENSE_POSITION_BY_COUNTRY).map(async (cid) => {
+      if (defenceYear != null) {
+        await applyDefenceDeliveries(db, cid, defenceYear, defenceEraMaxGrade, currentTurn);
+      }
+      const knownUnits = defenseUnitsByCountry.get(cid) ?? [];
+      await applyStateArmsProduction(db, cid, knownUnits, currentTurn);
+      await applyNavalRepair(db, cid, knownUnits, currentTurn);
+      await applyDefenceRefit(db, cid, knownUnits, currentTurn);
+      if (defenceYear != null) {
+        await applyNuclearProduction(db, cid as CountryId, defenceYear, currentTurn, {
+          defenceProcurementPaused: defenceGameState?.defenceProcurementPaused,
+        });
+      }
+      if (COVERT_CAPABLE.includes(cid as CountryId)) {
+        await applyCovertNuclearTurn(db, cid as CountryId, currentTurn);
+      }
+    })
+  );
+
+  // 4a-v. The defence requirements board. Runs after deliveries so it prices the arsenal
+  // the sweep just changed, and after the appropriation accrued, so a country that cannot
+  // afford an order does not post one. The budgets are already read above; passing them in
+  // avoids one identical query per country per turn.
+  if (defenceYear != null) {
+    await refreshDefenceBoards(db, {
+      countryIds: Object.keys(DEFENSE_POSITION_BY_COUNTRY),
+      turn: currentTurn,
+      year: defenceYear,
+      eraMaxGrade: defenceEraMaxGrade,
+      budgetByCountry: defenseBudgetByCountry,
+      enabled: defenceBoardOn,
+      arsenalByCountry: defenceArsenals,
+      liquidityByCountry: defenceLiquidity,
+    });
+    await settleBoardLateFees(db, currentTurn);
   }
 
   // Yearly doctrine-point income. Same reach as the appropriation sweep: every
   // country in the defense map, seat or not — points sit unused until a seat
   // exists, and a later-enabled seat must not start from a frozen 12.
   const doctrineStartYear = defenceGameState?.startingYear;
-  if (defenceYear != null && doctrineStartYear != null) {
-    for (const cid of Object.keys(DEFENSE_POSITION_BY_COUNTRY)) {
-      await settleDoctrineIncome(db, cid, doctrineStartYear, defenceYear);
-    }
-  }
+  await Promise.all([
+    defenceYear != null && doctrineStartYear != null
+      ? Promise.all(
+          Object.keys(DEFENSE_POSITION_BY_COUNTRY).map((cid) =>
+            settleDoctrineIncome(db, cid, doctrineStartYear, defenceYear)
+          )
+        )
+      : Promise.resolve(),
+    Promise.all(
+      Object.keys(DEFENSE_POSITION_BY_COUNTRY).map((cid) => {
+        if (!DEFENSE_POSITION_BY_COUNTRY[cid as keyof typeof DEFENSE_POSITION_BY_COUNTRY]) {
+          return Promise.resolve();
+        }
+        ensureCountry(cid);
+        return applyMilitaryForceEffects(
+          db,
+          cid,
+          sourceBucket(cid, "military"),
+          appropriationPreset,
+          defenseUnitsByCountry.get(cid) ?? [],
+          defenseBudgetByCountry.get(cid) ?? null
+        );
+      })
+    ),
+  ]);
 
-  // 4b. Defense military force effects — aggregate each country's force into the
-  // same per-country bucket (upkeep burden → budget balance; power/readiness
-  // → public-safety confidence; posture tilt → trust/cohesion) and drift readiness.
-  for (const cid of Object.keys(DEFENSE_POSITION_BY_COUNTRY)) {
-    if (!DEFENSE_POSITION_BY_COUNTRY[cid as keyof typeof DEFENSE_POSITION_BY_COUNTRY]) continue;
-    ensureCountry(cid);
-    await applyMilitaryForceEffects(
-      db,
-      cid,
-      sourceBucket(cid, "military"),
-      appropriationPreset,
-      defenseUnitsByCountry.get(cid) ?? [],
-      defenseBudgetByCountry.get(cid) ?? null
+  const domesticEffects = (async () => {
+    // 4c. Cabinet estates: index preloaded estate budgets and seats once.
+    const estateBudgetByCountry = new Map(
+      estateBudgets.map((budget) => [budget.countryId, budget])
     );
-  }
+    const estatesBySeat = new Map<string, CabinetEstate[]>();
+    for (const estate of allEstates) {
+      const key = `${estate.countryId}:${estate.positionId}`;
+      const list = estatesBySeat.get(key);
+      if (list) list.push(estate);
+      else estatesBySeat.set(key, [estate]);
+    }
+    return Promise.all([
+      Promise.all(
+        Object.entries(ESTATE_PORTFOLIO_BY_COUNTRY).map(async ([cid, seats]) => {
+          if (!seats) return;
+          ensureCountry(cid);
+          const bucket = sourceBucket(cid, "estates");
+          const budget = estateBudgetByCountry.get(cid) ?? null;
+          for (const positionId of Object.keys(seats)) {
+            await applyEstateEffects(
+              db,
+              cid,
+              positionId,
+              bucket,
+              budget,
+              estatesBySeat.get(`${cid}:${positionId}`) ?? []
+            );
+          }
+        })
+      ),
+      Promise.all(
+        Object.entries(ENERGY_POSITION_BY_COUNTRY).map(([cid, positionId]) => {
+          if (!positionId) return Promise.resolve();
+          ensureCountry(cid);
+          return applyEnergyEffects(
+            db,
+            cid,
+            positionId,
+            sourceBucket(cid, "energy"),
+            energyPoliticalInputs
+          );
+        })
+      ),
+      Promise.all(
+        Object.entries(INFRA_POSITION_BY_COUNTRY).map(([cid, positionId]) => {
+          if (!positionId) return Promise.resolve();
+          ensureCountry(cid);
+          return applyInfraEffects(
+            db,
+            cid,
+            positionId,
+            sourceBucket(cid, "infrastructure"),
+            currentTurn
+          );
+        })
+      ),
+      applyTreasuryEffects(db, currentTurn),
+    ]);
+  })().then(
+    () => ({ error: null }),
+    (error: unknown) => ({ error })
+  );
 
   // 4b-ii. Resolve declared theater offensives (Conflicts). Declarations made on an
   // earlier turn resolve now against the target's real units, persisting outcomes to
-  // both nations' live units + reports. Gated upstream by conflictsEnabled at declare time.
+  // both nations' live units + reports.
   await resolveBattleDeclarations(db, currentTurn);
 
-  // 4b-ii-a. Resolve proxy wars pinned at a pole for three turns. AFTER the battles,
-  // so a front pushed off the pole this turn has already cleared its stamp and does
-  // not resolve for a side that no longer holds it.
-  //
-  // A turn step and not a check inside `applyOccupation`, because that only runs when
-  // a battle MOVES the front: once a side is pinned at 100 the front cannot move
-  // further, nothing would re-enter it, and the timer would never fire. The hold has
-  // to be measured on turns where nobody fought at all. It reads `conflictsEnabled`
-  // itself — it is the only conflict step with no declaration upstream to gate it.
-  await resolveColdWarHolds(db, currentTurn);
-
-  // 4b-ii-a-i. Finish non-proxy wars that reached a pole before their 24-turn
-  // minimum and still hold it now. This runs after battles for the same reason as
-  // the proxy hold sweep: a counterattack this turn must clear the pole first.
-  await resolveMatureWarPoles(db, currentTurn, defenceGameState?.conflictsEnabled === true);
-
-  // 4b-ii-a-ii. White-peace any won war whose dictate window has lapsed. A real
-  // sweep rather than lazy expiry: nothing forces a victor to open the conflict
-  // document, so a window nobody answered would leave the war frozen for ever with
-  // both rosters already stood down.
-  await resolvePeaceWindows(db, currentTurn);
+  const generalTenureResult = Promise.allSettled([processGeneralTenure(db, currentTurn)]).then(
+    ([result]) => result
+  );
+  try {
+    await (async () => {
+      // 4b-ii-a. Resolve proxy wars pinned at a pole for three turns. Runs AFTER battles
+      // so a front pushed off the pole this turn has cleared its stamp.
+      //
+      // Must be a turn step, not a check inside `applyOccupation`: once pinned at 100
+      // the front cannot move, so nothing would re-enter it and the timer would never
+      // fire.
+      await resolveColdWarHolds(db, currentTurn);
+      // 4b-ii-a-i. Finish non-proxy wars that reached a pole before their 24-turn
+      // minimum and still hold it now. This runs after battles for the same reason as
+      // the proxy hold sweep: a counterattack this turn must clear the pole first.
+      await resolveMatureWarPoles(db, currentTurn);
+      // 4b-ii-a-ii. White-peace any won war whose dictate window has lapsed. A real
+      // sweep rather than lazy expiry: nothing forces a victor to open the conflict
+      // document, so a window nobody answered would leave the war frozen for ever with
+      // both rosters already stood down.
+      await resolvePeaceWindows(db, currentTurn);
+    })();
+  } catch (error) {
+    await generalTenureResult;
+    throw error;
+  }
 
   // 4b-ii-a-iii. Report every war that has settled since the last tick. Reached from
   // a STAMP rather than from the command that settled the war: both roads to a
   // settlement are request paths, and a news post made from a request would put a
   // network call on a player's request and fire again on a retry.
-  await emitWarWire(db, currentTurn);
+  deferAfterTurn("ministerialOrders:warWire", async () => {
+    await emitWarWire(db, currentTurn);
+  });
 
   // 4b-ii-b. Tenure skill points for commissioned generals. Placed AFTER battle
   // resolution so a general promoted by this turn's fighting is already at their new
   // level when tenure pays out, and the two grants never race for the same profile
   // write. Country-agnostic — every corps accrues, whether or not it fought.
-  await processGeneralTenure(db, currentTurn);
 
   // 4b-iii. Replacement flow: regenerate each nation's manpower pool and top up
   // under-strength units. Runs AFTER battle resolution so the turn reads fight →
   // losses → rebuild — a formation mauled above starts rebuilding here, in place,
   // still under its own general. Deliberately covers EVERY country, not just those
   // with a defense seat — simulated nations must sustain their forces too.
-  const reinforcementUnitsByCountry = new Map<string, MilitaryUnit[]>();
-  for (const unit of await db.collection<MilitaryUnit>("militaryUnits").find({}).toArray()) {
-    const units = reinforcementUnitsByCountry.get(unit.countryId) ?? [];
-    units.push(unit);
-    reinforcementUnitsByCountry.set(unit.countryId, units);
-  }
-  for (const cid of Object.keys(DEFENSE_POSITION_BY_COUNTRY)) {
-    await applyReinforcement(db, cid, reinforcementUnitsByCountry.get(cid) ?? []);
-  }
-
-  // 4c. Cabinet estates — per in-scope (country, seat): domestic estates tilt their
-  // sited region's metrics, foreign estates tilt national soft-power, upkeep-vs-envelope
-  // tilts national budget balance, and condition drifts toward the funding baseline.
-  // One budget read for every estate country instead of one per seat.
-  const estateCountryIds = Object.entries(ESTATE_PORTFOLIO_BY_COUNTRY)
-    .filter(([, seats]) => Boolean(seats))
-    .map(([cid]) => cid);
-  // Likewise one estates read for every seat instead of one per seat (76 seats).
-  // Each seat's estates keep the natural order the per-seat query returned, and
-  // a seat's condition-drift write touches only its own estates, so reading them
-  // all up front sees exactly what each per-seat read would have seen.
-  const [estateBudgets, allEstates] = await Promise.all([
-    db
-      .collection<FederalBudget>("federalBudget")
-      .find({ countryId: { $in: estateCountryIds } })
-      .toArray(),
-    getCabinetEstatesCollection(db)
-      .find({ countryId: { $in: estateCountryIds as CountryId[] } })
-      .toArray(),
+  const [tenureResult] = await Promise.all([
+    generalTenureResult,
+    Promise.all(
+      Object.keys(DEFENSE_POSITION_BY_COUNTRY).map((cid) =>
+        applyReinforcement(db, cid, undefined, currentTurn)
+      )
+    ),
   ]);
-  const estateBudgetByCountry = new Map(estateBudgets.map((budget) => [budget.countryId, budget]));
-  const estatesBySeat = new Map<string, CabinetEstate[]>();
-  for (const estate of allEstates) {
-    const key = `${estate.countryId}:${estate.positionId}`;
-    const list = estatesBySeat.get(key);
-    if (list) list.push(estate);
-    else estatesBySeat.set(key, [estate]);
-  }
-  for (const [cid, seats] of Object.entries(ESTATE_PORTFOLIO_BY_COUNTRY)) {
-    if (!seats) continue;
-    ensureCountry(cid);
-    for (const positionId of Object.keys(seats)) {
-      await applyEstateEffects(
-        db,
-        cid,
-        positionId,
-        sourceBucket(cid, "estates"),
-        estateBudgetByCountry.get(cid) ?? null,
-        estatesBySeat.get(`${cid}:${positionId}`) ?? []
-      );
-    }
-  }
+  if (tenureResult?.status === "rejected") throw tenureResult.reason;
 
-  // 4d. Cabinet energy — per energy seat, regional plant mixes nudge that region's
-  // renewable/carbon/reliability metrics toward mix targets; fleet upkeep vs the
-  // energy envelope tilts national budget balance.
-  const energyPoliticalInputs = await loadPoliticalMacroInputs(db, currentTurn);
-  for (const [cid, positionId] of Object.entries(ENERGY_POSITION_BY_COUNTRY)) {
-    if (!positionId) continue;
-    ensureCountry(cid);
-    await applyEnergyEffects(
-      db,
-      cid,
-      positionId,
-      sourceBucket(cid, "energy"),
-      energyPoliticalInputs
-    );
-  }
-
-  // 4e. Cabinet infrastructure — advance each transportation seat's project pipeline
-  // (construction → operational), operational projects tilt their region's infra
-  // metrics, and committed spend vs the transportation envelope tilts budget balance.
-  for (const [cid, positionId] of Object.entries(INFRA_POSITION_BY_COUNTRY)) {
-    if (!positionId) continue;
-    ensureCountry(cid);
-    await applyInfraEffects(db, cid, positionId, sourceBucket(cid, "infrastructure"), currentTurn);
-  }
-
-  // 4f. Cabinet monetary — accelerate investor-confidence recovery for any country
-  // with an active Debt Management Operation (writes federalBudget.investorConfidence
-  // directly, clamped at baseline; closes expired ops). No active ops ⇒ no-op.
-  await applyTreasuryEffects(db, currentTurn);
+  const domesticResult = await domesticEffects;
+  if (domesticResult.error !== null) throw domesticResult.error;
 
   // 5. Apply all accumulated effects to region metrics, per country
   const macroMetricsBulkOps: AnyBulkWriteOperation<StateMetrics>[] = [];
 
+  const politicalContributionOps: AnyBulkWriteOperation<PoliticalCabinetContributionDoc>[] = [];
   for (const [countryId, sourceBuckets] of Object.entries(effectsByCountry)) {
     const bucket = mergedBucket(sourceBuckets);
     const stateIds = stateIdsByCountry.get(countryId) ?? [];
@@ -639,19 +744,6 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
 
       if (Object.keys(combinedEffects).length === 0) continue;
 
-      // Build $inc update: metricPath "economic.gdpGrowth" → "economic.gdpGrowth.value"
-      // Apply the uniform strength multiplier, THEN cap the per-turn modifier per
-      // metric so cabinet stacking can't produce runaway compounding against the
-      // slow policyEffects decay loop.
-      // Macro paths only. The political half of a cabinet order used to $inc a
-      // legacy doc; no country has one, so it wrote nowhere.
-      //
-      // National political deltas are snapshotted ONCE below
-      // (`mapCabinetDeltasToPolitical(bucket.national)`). Folding them here
-      // would double-drive the same effect and multiply it by the region count.
-      // Regional political deltas (estates, regional orders/targets) are
-      // snapshotted separately as `regional[stateId]` so a Field Office in CA
-      // tilts only CA.
       const macroInc: Record<string, number> = {};
       for (const [metricPath, modifier] of Object.entries(combinedEffects)) {
         if (!isMacroMetricPath(metricPath)) continue;
@@ -673,19 +765,7 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
       }
     }
 
-    // Political-pipeline countries: the loop above only $incs macro paths, so the
-    // political half of cabinet deltas goes nowhere there. Snapshot national
-    // standing effects plus per-region extras; the dynamics step folds
-    // national+regional[id] into that region's cabinetResiduals. Persist even
-    // when empty so a cleared cabinet (or a demolished estate) lets the residual
-    // decay away.
     if (isPoliticalApprovalCountry(countryId)) {
-      // Cabinet StateMetrics deltas (mapped via the key→family table) + direct
-      // political contributions (the military force effect's defense-family drive).
-      //
-      // Split by channel (ticket #1129) so the dynamics step can cap each one
-      // on its own. The flat `contribution`/`regional` fields stay the SUM of
-      // the channels, so every other reader sees exactly what it always did.
       const sources: Record<string, CabinetSourceContribution> = {};
       let politicalContribution: Record<string, number> = {};
       const regionalPolitical: Record<string, Record<string, number>> = {};
@@ -703,74 +783,56 @@ export async function processMinisterialOrders(currentTurn: number): Promise<{
           regionalPolitical[regionId] = addContributions(regionalPolitical[regionId] ?? {}, deltas);
         }
       }
-      await setPoliticalCabinetContribution(
-        db,
-        countryId,
-        politicalContribution,
-        currentTurn,
-        regionalPolitical,
-        sources
-      );
+      politicalContributionOps.push({
+        updateOne: {
+          filter: { _id: countryId },
+          update: {
+            $set: {
+              countryId,
+              contribution: politicalContribution,
+              regional: regionalPolitical,
+              sources,
+              turn: currentTurn,
+            },
+          },
+          upsert: true,
+        },
+      });
     }
   }
 
-  if (macroMetricsBulkOps.length > 0) {
-    await db.collection<StateMetrics>("macroMetrics").bulkWrite(macroMetricsBulkOps);
-  }
-
-  // Persist discretionary monetary-policy inflation pressure per bank (steady-state pp).
-  // Aggregated by bankId so intorg-shared banks sum member-country stances. Written for
-  // EVERY bank (0 default) so a reverted stance or expired order clears the pressure.
   const pressureByBank: Record<string, number> = {};
   for (const [cid, pressure] of Object.entries(policyInflationByCountry)) {
     const bankId = getBankId(cid as CountryId);
     pressureByBank[bankId] = (pressureByBank[bankId] ?? 0) + pressure;
   }
-  const allBanks = await db
-    .collection<CentralBank>("centralBanks")
-    .find({}, { projection: { _id: 1 } })
-    .toArray();
-  if (allBanks.length > 0) {
-    await db.collection<CentralBank>("centralBanks").bulkWrite(
-      allBanks.map((b) => ({
-        updateOne: {
-          filter: { _id: b._id },
-          update: { $set: { policyInflationPressure: pressureByBank[b._id] ?? 0 } },
-        },
-      }))
-    );
-  }
-
-  // 6. Accrue ministerial actions: +1 every MINISTERIAL_ACTION_ACCRUAL_TURNS
-  // turns, banked up to the cap, all countries. UK player-held rows draw from
-  // the shared per-player pool (issue #2049) and are accrued through it below,
-  // so the per-row pass skips them. Rows below cap that already accrued this
-  // turn do not match, so a re-run of the phase is a no-op.
-  let actionsRegenerated = 0;
-  if (isMinisterialAccrualTurn(currentTurn)) {
-    const rowResult = await membersCol.updateMany(
-      {
-        ministerialActions: { $lt: MINISTERIAL_ACTION_CAP },
-        lastMinisterialActionAccrualTurn: { $ne: currentTurn },
-        $nor: [{ countryId: "UK" as never, characterId: { $ne: null } }],
-      },
-      {
-        $inc: { ministerialActions: 1 },
-        $set: { lastMinisterialActionAccrualTurn: currentTurn },
+  const [actionsRegenerated] = await Promise.all([
+    resetMinisterialPools(db, now),
+    politicalContributionOps.length > 0
+      ? getPoliticalCabinetContributionCollection(db).bulkWrite(politicalContributionOps, {
+          ordered: false,
+        })
+      : Promise.resolve(),
+    macroMetricsBulkOps.length > 0
+      ? macroMetricsCollection(db).bulkWrite(macroMetricsBulkOps, { ordered: false })
+      : Promise.resolve(),
+    (async () => {
+      const allBanks = await centralBanksCollection(db)
+        .find({}, { projection: { _id: 1 } })
+        .toArray();
+      if (allBanks.length > 0) {
+        await centralBanksCollection(db).bulkWrite(
+          allBanks.map((b) => ({
+            updateOne: {
+              filter: { _id: b._id },
+              update: { $set: { policyInflationPressure: pressureByBank[b._id] ?? 0 } },
+            },
+          })),
+          { ordered: false }
+        );
       }
-    );
-    actionsRegenerated += rowResult.modifiedCount;
-
-    // 6b. Shared UK pools: +1 per holder, mirrored to both offices' rows.
-    const ukHolderRows = await membersCol
-      .find({ countryId: "UK" as never, characterId: { $ne: null } })
-      .project<Pick<UnifiedCabinetMember, "characterId" | "countryId">>({
-        characterId: 1,
-        countryId: 1,
-      })
-      .toArray();
-    actionsRegenerated += await accrueUkSharedPools(db, ukHolderRows, currentTurn);
-  }
+    })(),
+  ]);
 
   return {
     ordersExpired,

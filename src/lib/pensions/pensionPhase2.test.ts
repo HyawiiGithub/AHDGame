@@ -8,9 +8,22 @@ import { runPensionBenefitsTurn } from "./pensionBenefits";
 import { pensionFundingRatio, pensionSchemeAssetsAnchor } from "./rules";
 import type { IndexFund } from "@/lib/db/types/indexFund";
 
-vi.mock("@/lib/financialTxLog/emit", () => ({ emitTx: vi.fn().mockResolvedValue(undefined) }));
-vi.mock("@/lib/indexFunds/featureFlag", () => ({
-  isIndexFundsEnabled: vi.fn().mockResolvedValue(true),
+// Formula fixtures isolate transaction plumbing; pensionTurn.rerun uses the rollback fixture.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: async (db: Db, work: (db: Db) => Promise<unknown>) => work(db),
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", () => ({
+  withTurnValueSettlement: async (
+    db: Db,
+    _phase: string,
+    _turn: number,
+    work: (db: Db) => Promise<unknown>
+  ) => work(db),
+}));
+vi.mock("@/lib/financialTxLog/emit", () => ({
+  emitTx: vi.fn().mockResolvedValue(undefined),
+  loadTxThresholds: vi.fn(async () => ({})),
 }));
 
 const SCHEME_ID = new ObjectId();
@@ -61,6 +74,16 @@ let db: MockDb;
 beforeEach(() => {
   db = createMockDb();
   vi.clearAllMocks();
+  db.collection("exchangeRates").find.mockReturnValue({
+    toArray: async () => [{ currencyCode: "USD", rate: 1 }],
+  });
+  for (const name of ["pensionSchemes", "indexFunds"]) {
+    const collection = db.collection(name);
+    collection.findOne.mockImplementation(async (filter: { _id: ObjectId }) => {
+      const rows = (await collection.find({}).toArray()) as { _id: ObjectId }[];
+      return rows.find((row) => row._id.equals(filter._id)) ?? null;
+    });
+  }
 });
 
 describe("loadSchemeInvestedValues", () => {
@@ -271,16 +294,6 @@ describe("runPensionSchemeInvestments", () => {
     const result = await runPensionSchemeInvestments(db as unknown as Db, 12);
     expect(result.schemesInvesting).toBe(0);
     expect(db.collection("pensionSchemes").updateOne).not.toHaveBeenCalled();
-  });
-
-  it("fails closed with index funds switched off", async () => {
-    const { isIndexFundsEnabled } = await import("@/lib/indexFunds/featureFlag");
-    vi.mocked(isIndexFundsEnabled).mockResolvedValueOnce(false);
-    seed({ assetsAnchor: 100_000 });
-
-    const result = await runPensionSchemeInvestments(db as unknown as Db, 12);
-    expect(result).toEqual({ schemesInvesting: 0, investedAnchor: 0, errors: [] });
-    expect(db.collection("pensionSchemes").find).not.toHaveBeenCalled();
   });
 
   it("will not buy units off a fund quoting nothing", async () => {

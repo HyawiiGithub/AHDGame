@@ -169,6 +169,23 @@ describe("product advertising clearing pool", () => {
     }
     expect(await cash(db, usdBuyer._id)).toBeCloseTo(1_000_000 - a.buyerAmountLocal, 9);
     expect(await cash(db, eurBuyer._id)).toBeCloseTo(1_000_000 - c.buyerAmountLocal, 9);
+    const entries = db.collection("ledgerEntries").docs;
+    const primary = (id: ObjectId) =>
+      entries
+        .flatMap(
+          (entry) =>
+            entry.legs as { account: string; amount: number; role: string; anchorAmount: number }[]
+        )
+        .filter((leg) => leg.role === "primary" && leg.account.startsWith(`corporation:${id}:`))
+        .reduce((sum, leg) => sum + leg.amount, 0);
+    for (const seller of sellers)
+      expect(primary(seller._id)).toBeCloseTo(await cash(db, seller._id), 9);
+    expect(primary(usdBuyer._id)).toBeCloseTo(-a.buyerAmountLocal, 9);
+    expect(primary(eurBuyer._id)).toBeCloseTo(-c.buyerAmountLocal, 9);
+    for (const entry of entries)
+      expect(
+        (entry.legs as { anchorAmount: number }[]).reduce((sum, leg) => sum + leg.anchorAmount, 0)
+      ).toBeCloseTo(0, 9);
     expect(await poolTotal(db)).toBeLessThan(1e-9);
 
     const [clearing] = await journalRecords(db, CLEARING);
@@ -411,6 +428,52 @@ describe("product advertising clearing pool", () => {
     ).toMatchObject({ projectId: "legacy" });
   });
 
+  it("acknowledges each bounded pool credit before the next chunk", async () => {
+    const seller = corp("USD", 1);
+    const buyers = Array.from({ length: 151 }, () => corp("USD", 1));
+    const orders = buyers.map((buyer, index) => order(buyer, [seller], 10, 198, `chunk-${index}`));
+    const db = createInMemoryDb();
+    seedWorld(
+      db,
+      buyers.map((buyer, index) => ({ buyer, obligations: [orders[index]] })),
+      [seller]
+    );
+    const events: string[] = [];
+    const pool = db.collection(PRODUCT_ADVERTISING_CLEARING_COLLECTION);
+    const updatePool = pool.updateOne.bind(pool);
+    pool.updateOne = async (filter, update, options) => {
+      const pushed = (update as { $push?: { settledKeys?: { $each?: string[] } } }).$push
+        ?.settledKeys?.$each;
+      if (pushed) events.push(`credit:${pushed.length}`);
+      return updatePool(filter, update, options);
+    };
+    const journal = db.collection("bankMoneyMoves");
+    const writeJournal = journal.bulkWrite.bind(journal);
+    journal.bulkWrite = async (ops) => {
+      if (
+        ops.some(
+          (op) =>
+            (op as { updateOne?: { update?: { $set?: { "legs.1.applied"?: boolean } } } }).updateOne
+              ?.update?.$set?.["legs.1.applied"]
+        )
+      )
+        events.push(`ack:${ops.length}`);
+      return writeJournal(ops);
+    };
+
+    await settleProductAdvertisingObligations(
+      db as unknown as Db,
+      buyers.map((buyer) => buyer._id),
+      198,
+      "media",
+      { skipClearing: true }
+    );
+
+    expect(events).toEqual(["credit:150", "ack:150", "credit:1", "ack:1"]);
+    expect(await journal.countDocuments({ kind: ORDER, status: "applied" })).toBe(151);
+    expect(await poolTotal(db)).toBe(1510);
+  });
+
   it("writes legs proportional to orders plus sellers, not orders times sellers", async () => {
     const ORDERS = 141;
     const SELLERS = 486;
@@ -483,7 +546,8 @@ describe("product advertising clearing pool", () => {
     for (const record of orderRecords) {
       const frozen = JSON.stringify(record);
       expect(frozen).not.toContain("sellerAllocations");
-      expect(frozen.length).toBeLessThan(16_000);
+      // The durable cash witness adds a fixed-size buyer receipt, not a seller table.
+      expect(frozen.length).toBeLessThan(17_000);
       expect(record.status).toBe("applied");
     }
     expect(await db.collection(PRODUCT_ADVERTISING_PAYABLES_COLLECTION).countDocuments({})).toBe(0);

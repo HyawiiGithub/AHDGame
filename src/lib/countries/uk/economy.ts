@@ -4,25 +4,10 @@ import type { OperatingSectorType } from "@/lib/constants/corporations";
 import type { LegalStructureId } from "@/lib/constants/legalStructures";
 
 /**
- * UK's money.
- *
- * ⚠ GENERATED FROM `__snapshots__/uk.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
- *
- *     npx tsx scripts/countries/gen-country-economy.ts UK --force
- *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
- *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
- *
- * ⚠ NO MONETARY BASELINE FOR 1953: UK has no entry in
- * those era tables and takes the base baseline. The key is ABSENT rather than
- * defaulted, because inventing one would turn a fallback into an authored value.
+ * GENERATED FILE: from __snapshots__/uk.pre-move.json. Regenerate with scripts/countries/gen-country-economy.ts UK.
+ * Exchange rate lives with the era rate table, not here: a rate is a (pair, year) fact.
+ * All figures are in local currency; do not reconcile toward other countries.
+ * No monetary baseline for 1953: key absent, not defaulted, so fallback stays a fallback.
  */
 
 const currencyCode = "GBP" as CurrencyCode;
@@ -39,18 +24,16 @@ const baselineMonetary = {
 const sectorWeightsBase = {
   real_estate: 14,
   financial: 13,
-  manufacturing: 9,
+  manufacturing: 12,
   technology: 8,
   healthcare: 8,
   retail: 7,
   construction: 6,
-  media: 5,
+  media: 9,
   chemical_industries: 5,
-  media_entertainment: 4,
   telecommunications: 4,
   logistics: 4,
   energy: 3,
-  manufacturing_vehicles: 3,
   defense: 3,
   extraction: 3,
   agriculture: 1,
@@ -114,7 +97,7 @@ export const UK_ECONOMY: CountryEconomy = {
     base: sectorWeightsBase,
     byEra: {
       "1953": {
-        manufacturing: 28,
+        manufacturing: 31,
         energy: 10,
         construction: 8,
         agriculture: 6,
@@ -124,16 +107,14 @@ export const UK_ECONOMY: CountryEconomy = {
         financial: 5,
         defense: 4,
         real_estate: 4,
-        manufacturing_vehicles: 3,
         telecommunications: 2,
-        media: 2,
+        media: 4,
         healthcare: 2,
         extraction: 2,
-        media_entertainment: 2,
         technology: 0,
       },
       "1979": {
-        manufacturing: 22,
+        manufacturing: 26,
         energy: 9,
         retail: 9,
         real_estate: 8,
@@ -144,15 +125,13 @@ export const UK_ECONOMY: CountryEconomy = {
         defense: 5,
         healthcare: 4,
         financial: 4,
-        manufacturing_vehicles: 4,
         logistics: 4,
         telecommunications: 3,
         technology: 1,
-        media: 2,
-        media_entertainment: 1,
+        media: 3,
       },
       "1991": {
-        manufacturing: 16,
+        manufacturing: 20,
         financial: 11,
         retail: 9,
         construction: 8,
@@ -161,12 +140,10 @@ export const UK_ECONOMY: CountryEconomy = {
         chemical_industries: 6,
         energy: 5,
         defense: 5,
-        manufacturing_vehicles: 4,
         extraction: 4,
         logistics: 3,
         telecommunications: 3,
-        media: 4,
-        media_entertainment: 2,
+        media: 6,
         technology: 2,
         agriculture: 2,
       },

@@ -15,8 +15,11 @@ import {
 import type { ElectedOfficial, State, SenateClass } from "@/lib/db/types";
 import { SENATE_CLASSES } from "@/lib/constants";
 import { subNationalChamberSeats } from "@/lib/constants/states";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 import { getGameStatePreset } from "@/lib/db/collections/gameState";
 import { errorResponse } from "@/lib/api/errors";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
 
 /** A region seat group as rendered/validated by the admin seat appointer. */
 interface SeatGroup {
@@ -64,16 +67,13 @@ export const GET = withAdminRoute(
     const db = await getDb();
 
     // Verify state exists
-    const state = await db.collection<State>("states").findOne({ _id: stateId, countryId });
+    const state = await statesCollection(db).findOne({ _id: stateId, countryId });
     if (!state) {
       return errorResponse(404, "State not found");
     }
 
     // Get all elected officials for this state
-    const officials = await db
-      .collection<ElectedOfficial>("electedOfficials")
-      .find({ state: stateId })
-      .toArray();
+    const officials = await electedOfficialsCollection(db).find({ state: stateId }).toArray();
     const isFilled = (o: ElectedOfficial) => Boolean(o.characterId || o.nppId);
 
     // Build the country's region-appointable seat groups from config — no
@@ -82,6 +82,11 @@ export const GET = withAdminRoute(
     // Era-sized chambers (CN: 1,226 deputies in 1953 vs 2,980 modern) need the
     // active preset, resolved once outside the per-spec map.
     const preset = await getGameStatePreset(db);
+    const republicTotal = countryHasFeature("ruAdmin", countryId)
+      ? await (
+          await import("@/lib/countries/ru/resolveNationalitiesSeatTotal")
+        ).resolveNationalitiesSeatTotal(db, stateId, preset)
+      : null;
     const seatGroups: SeatGroup[] = specs.map((spec) => {
       const groupOfficials = officials.filter((o) => o.officeType === spec.officeType);
       const base = {
@@ -114,7 +119,9 @@ export const GET = withAdminRoute(
       }
 
       // Multi-seat chamber (federal lower or sub-national).
-      const total = totalForSpec(spec, state, countryId, preset);
+      const total =
+        (spec.officeType === "nationalitiesDeputy" ? republicTotal : null) ??
+        totalForSpec(spec, state, countryId, preset);
       const filled = groupOfficials
         .filter(isFilled)
         .reduce((sum, o) => sum + (o.seatsHeld ?? 1), 0);

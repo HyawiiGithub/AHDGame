@@ -1,9 +1,11 @@
+import { withTurnValueSettlement } from "./withTurnValueSettlement";
+import { getCurrentTurn } from "./currentTurn";
 import type { AnyBulkWriteOperation, Db } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
 import type { MilitaryUnit } from "@/lib/db/types/militaryUnit";
 import { getMilitaryUnitsCollection } from "@/lib/db/collections/militaryUnits";
 import { getUnitArchetype } from "@/lib/constants/military";
-import { getNationalArsenal, drawLots, returnLots } from "@/lib/db/collections/nationalArsenal";
+import { getNationalArsenal, drawLots } from "@/lib/db/collections/nationalArsenal";
 import { lotsRequired, lotsToRepair, repairOrder } from "@/lib/military/arsenal";
 import { FREE_REPAIR_CEILING } from "@/lib/navair/repair";
 
@@ -15,45 +17,38 @@ export interface NavalRepairResult {
 /**
  * Per-turn: buy back hull and airframe condition with materiel from the national arsenal.
  *
- * The paid tier of repair. Free repair, in the naval and air pass, is capped by where a
- * formation is: a home port restores it completely, an allied port most of the way, and
- * holding station well short of full. This is how the rest is bought.
+ * The paid tier of repair. Free repair (naval and air pass) is capped by basing: a home
+ * port fully restores, an allied port most of the way, holding station well short of full.
  *
- * Not gated on basing, and once it starts it has no ceiling: a forward hull bought out of
- * the hole is carried all the way back to full without ever going home. That is the whole
- * point of the tier, and what stops it being a mere speed-up on something a fleet would
- * get free anyway by rotating out.
+ * Not gated on basing, and once started it has no ceiling: a forward hull bought out of
+ * the hole is carried to full without going home. That is the point of the tier.
  *
- * It DOES have an entry threshold: nothing ABOVE the station ceiling is touched, because
- * a lot buys a single point of condition up there against a hundred at the bottom, and
- * without the threshold this sweep would drain the store on scratches and starve
- * `applyDefenceRefit`, which runs immediately after it. A formation sitting exactly ON the
- * ceiling IS eligible, which matters because free repair parks every forward-deployed hull
- * on exactly that number.
+ * Entry threshold: nothing ABOVE the station ceiling is touched, because a lot buys one
+ * point up there versus a hundred at the bottom, and without it this sweep would drain
+ * the store on scratches and starve `applyDefenceRefit`, which runs right after. A
+ * formation exactly ON the ceiling IS eligible, since free repair parks forward hulls
+ * there. Consequence: a formation between the ceiling and full that is not resting
+ * somewhere better stays there; it fights fine and a home port fixes it for free.
  *
- * The consequence, stated plainly: a formation between the station ceiling and full that
- * is not resting somewhere better will stay there. It is above the worn-hull knee and
- * fighting perfectly well, and a home port fixes it for nothing.
+ * Runs BEFORE `applyDefenceRefit` deliberately: a wreck restored to service is worth
+ * more per lot than topping up racks, which `computeEffectivePower` caps at a few
+ * percent. When the store is short, lots go where they buy the most fighting strength.
  *
- * Runs BEFORE `applyDefenceRefit`, which is a change to the established order and a
- * deliberate one: a wreck restored to service is worth far more per lot than topping up a
- * working hull's racks, which `computeEffectivePower` caps at a few percent. When the
- * store is short, the lots should go where they buy the most fighting strength.
- *
- * Naval and air only. No other domain carries `integrity`, so no other domain can be
- * charged for repairing it.
+ * Naval and air only; no other domain carries `integrity`.
  */
-export async function applyNavalRepair(
+async function applyNavalRepairInTransaction(
   db: Db,
-  countryId: string,
-  knownUnits?: MilitaryUnit[]
+  countryId: string
 ): Promise<NavalRepairResult> {
   const unitsCol = getMilitaryUnitsCollection(db);
-  const units = knownUnits
-    ? knownUnits.filter((unit) => unit.domain === "naval" || unit.domain === "air")
-    : await unitsCol
-        .find({ countryId: countryId as CountryId, domain: { $in: ["naval", "air"] } })
-        .toArray();
+  const units = await unitsCol
+    .find(
+      { countryId: countryId as CountryId, domain: { $in: ["naval", "air"] } },
+      {
+        projection: { _id: 1, countryId: 1, domain: 1, type: 1, equipment: 1, integrity: 1 },
+      }
+    )
+    .toArray();
   if (units.length === 0) return { unitsRepaired: 0, lotsUsed: 0 };
 
   const arsenal = await getNationalArsenal(db, countryId);
@@ -64,7 +59,7 @@ export async function applyNavalRepair(
 
   const ops: AnyBulkWriteOperation<MilitaryUnit>[] = [];
   let lotsUsed = 0;
-  /** Lots taken per domain this turn, so a failed write can put them back. */
+  // Allocate against the transaction snapshot, then draw each domain once.
   const drawnByDomain = new Map<string, number>();
 
   // Grouped by domain because each draws from its own store: a full aircraft store does
@@ -102,7 +97,10 @@ export async function applyNavalRepair(
       const needed = lotsToRepair(unit, lotsRequired(archetype));
       if (needed <= 0) continue;
 
-      const drawn = await drawLots(db, countryId, unit.domain, needed);
+      const drawn = Math.min(
+        needed,
+        Math.max(0, arsenal.stock[unit.domain] - (drawnByDomain.get(unit.domain) ?? 0))
+      );
       if (drawn <= 0) break; // this domain's store is exhausted
 
       // Proportional to what was actually drawn, never the full restore. Awarding full
@@ -121,19 +119,31 @@ export async function applyNavalRepair(
     }
   }
 
+  for (const [domain, lots] of drawnByDomain) {
+    const drawn = await drawLots(db, countryId, domain as MilitaryUnit["domain"], lots);
+    if (drawn !== lots) throw new Error("Arsenal changed during equipment allocation");
+  }
   if (ops.length > 0) {
-    try {
-      await unitsCol.bulkWrite(ops);
-    } catch (error) {
-      // Lots are drawn per unit but written in one batch, so a failed write would
-      // otherwise destroy every lot taken this turn with nothing issued for them. Put them
-      // back before rethrowing — materiel a nation paid for must not evaporate because a
-      // write failed.
-      for (const [domain, lots] of drawnByDomain) {
-        await returnLots(db, countryId, domain as MilitaryUnit["domain"], lots);
-      }
-      throw error;
-    }
+    const result = await unitsCol.bulkWrite(ops);
+    if (result.matchedCount !== ops.length)
+      throw new Error("Military formations changed during equipment delivery");
   }
   return { unitsRepaired: ops.length, lotsUsed };
+}
+
+/** A country receipt binds consumed lots to their delivered equipment for this turn. */
+export async function applyNavalRepair(
+  db: Db,
+  countryId: string,
+  _knownUnits?: MilitaryUnit[],
+  turn?: number
+): Promise<NavalRepairResult> {
+  const settledTurn = turn ?? (await getCurrentTurn(db));
+  return withTurnValueSettlement(
+    db,
+    "naval-repair",
+    settledTurn,
+    (db) => applyNavalRepairInTransaction(db, countryId),
+    { sourceKey: `${countryId}:${settledTurn}` }
+  );
 }

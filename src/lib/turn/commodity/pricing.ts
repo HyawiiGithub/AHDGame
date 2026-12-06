@@ -1,3 +1,4 @@
+import { commodityPricingOpening, freezeCommodityPricingOpening } from "./rules/pricingOpening";
 import type { CommodityPrice } from "@/lib/db/types";
 import type { State } from "@/lib/db/types/state";
 import type { CommodityPriceHistory } from "@/lib/db/types/commodityPriceHistory";
@@ -13,13 +14,22 @@ import {
 } from "@/lib/constants/commodities";
 import { costPassThroughMultiplier } from "@/lib/market/costPassThrough";
 import { computeGlobalCommodityPrice } from "@/lib/market/globalCommodityPrice";
-import { clampFundedPrice } from "@/lib/market/fundedPriceClamp";
+import { clampFundedPrice, type FundedPricePace } from "@/lib/market/fundedPriceClamp";
+import {
+  driftFundedPrice,
+  FUNDED_NATIONAL_CALM_DRIFT_RATE,
+  FUNDED_NATIONAL_SHOCK_DRIFT_RATE,
+  fundedDriftRate,
+} from "@/lib/market/rules/fundedPriceDrift";
 import { getPriceSoftKnee } from "@/lib/constants/commodities";
 import {
+  FUNDED_SCARCITY_MAX,
+  FUNDED_SCARCITY_MIN,
   updateScarcityMultiplier,
   updateScarcityMultiplierFunded,
   updateScarcityMultiplierMomentum,
 } from "@/lib/market/scarcityDrift";
+import { laneKeyOf } from "@/lib/market/producerMarket/laneKey";
 import { COMMODITY_FIX_STAGE, commodityFixStageActive } from "@/lib/market/commodityFixStages";
 import { dampedMemoryMultiplier } from "@/lib/market/marketRecoveryStages";
 import { administeredNationalPrice, dualTrackPrice } from "@/lib/economy/administeredPricing";
@@ -87,14 +97,17 @@ export interface CommodityPricingContext {
    * formula-era level or momentum ratchet.
    */
   fundedPricing?: boolean;
+  /** Real traded clearing prices per `commodity:book` lane on funded turns. */
+  laneClearingPrices?: Readonly<Record<string, number>>;
   /** Funded price pace (gameConfig.producerPriceMaxMove / producerPriceMaxMultiplier). */
-  fundedPricePace?: { maxMove?: number; maxMultiplier?: number };
+  fundedPricePace?: FundedPricePace;
   /** Market recovery stage; stages 3 and 4 damp price memory. */
   marketRecoveryStage?: number;
   commandEconomyEnabled: boolean;
   priceCurrentYear: number | null;
-  freightSettlementActive: boolean;
   freightRampFraction: number;
+  /** Corporation ids behind each own-route identity, to persist owner-level delivery figures. */
+  ownRouteCorporationIds?: ReadonlyMap<string, readonly string[]>;
   freightSettlement: FreightSettlement | null;
   existingPriceMap: Map<string, CommodityPrice>;
   nudgeMap: Map<string, number>;
@@ -106,6 +119,10 @@ export interface CommodityPricingContext {
   allStates: Pick<State, "_id">[];
   stateToCountry: Map<string, string>;
   demandTruncated: Map<CommodityType, number>;
+  capGaps?: ReadonlyMap<
+    CommodityType,
+    import("@/lib/market/rules/buildDemandCap").BuildDemandCapGap
+  >;
   /** Mutated: per-commodity world scarcity multiplier, for history rows. */
   scarcityMultByCommodity: Map<CommodityType, number>;
   /** Mutated: actual applied prices, for history rows and trade valuation. */
@@ -149,15 +166,15 @@ export function priceCommodity(
     scarcityDriftEnabled,
     commodityFixStage,
     fundedPricing,
+    laneClearingPrices,
     fundedPricePace,
     marketRecoveryStage,
     commandEconomyEnabled,
     priceCurrentYear,
-    freightSettlementActive,
     freightRampFraction,
+    ownRouteCorporationIds,
     freightSettlement,
     existingPriceMap,
-    nudgeMap,
     laggedRatios,
     reachableBooks,
     global,
@@ -175,7 +192,10 @@ export function priceCommodity(
   } = ctx;
   const basePrice = ledgerBasePrices[commodity];
   const globalBal = global.get(commodity)!;
-  const existing = existingPriceMap.get(commodity);
+  const existing = commodityPricingOpening(existingPriceMap.get(commodity), turn);
+  const nudge =
+    ctx.nudgeMap.get(commodity) ??
+    (existing?.nudgeTurn === turn ? (existing.nudgePrice ?? undefined) : undefined);
 
   // Scarcity drift: advance this commodity's multiplier on the CURRENT
   // aggregate balance, then scale the base price so the global, national
@@ -290,18 +310,49 @@ export function priceCommodity(
     priceKnee,
     previousPrice: existing?.globalPrice,
     hardPeg: existing?.hardPeg ?? undefined,
-    nudge: nudgeMap.get(commodity) ?? undefined,
+    nudge,
+    resolveDriftRate: fundedPricing ? (prev, target) => fundedDriftRate(prev, target) : undefined,
   });
   // Funded turns: the configured pace bounds the published price, not only
   // the scarcity multiplier. Admin pegs and nudges are never clamped.
   const paced = (next: number, previous: number | undefined) =>
     fundedPricing ? clampFundedPrice(next, previous, nominalBasePrice, fundedPricePace) : next;
-  const globalPegged = existing?.hardPeg != null || nudgeMap.has(commodity);
+  const globalPegged = existing?.hardPeg != null || nudge !== undefined;
+  const tradedLanePrice = (book: string): number | undefined => {
+    if (!fundedPricing || !laneClearingPrices) return undefined;
+    const p = laneClearingPrices[laneKeyOf(commodity, book)];
+    return typeof p === "number" && Number.isFinite(p) && p > 0 ? p : undefined;
+  };
+  const tradedWorldPrice = tradedLanePrice("world");
+  const scarcityCeiling =
+    typeof fundedPricePace?.maxMultiplier === "number" && fundedPricePace.maxMultiplier >= 1
+      ? fundedPricePace.maxMultiplier
+      : FUNDED_SCARCITY_MAX;
+
   const globalMktPrice = globalPegged
     ? globalResult.appliedPrice
-    : paced(globalResult.appliedPrice, existing?.globalPrice);
+    : tradedWorldPrice != null
+      ? paced(driftFundedPrice(existing?.globalPrice, tradedWorldPrice), existing?.globalPrice)
+      : paced(globalResult.appliedPrice, existing?.globalPrice);
+  if (!globalPegged && tradedWorldPrice != null && nominalBasePrice > 0 && costMult > 0) {
+    // Keep persisted scarcity multiplier aligned with actual traded clearing
+    // instead of letting legacy scarcity drift freeze balanced goods at the cap.
+    const implied = globalMktPrice / (nominalBasePrice * costMult);
+    scarcityMult = Math.max(FUNDED_SCARCITY_MIN, Math.min(scarcityCeiling, implied));
+  }
   const effBasePrice = globalResult.effectiveBasePrice;
-  const priceAttribution = globalResult.attribution;
+  // When funded pacing/ceiling clamps the global price, reconcile attribution so
+  // appliedPrice equals the published globalPrice while appliedPrice - adjustmentLag
+  // still recovers marketTargetPrice exactly for cappedGoodTarget.
+  const priceAttribution =
+    !globalPegged && globalMktPrice !== globalResult.appliedPrice
+      ? {
+          ...globalResult.attribution,
+          appliedPrice: globalMktPrice,
+          adjustmentLag:
+            globalResult.attribution.adjustmentLag + (globalMktPrice - globalResult.appliedPrice),
+        }
+      : globalResult.attribution;
   appliedGlobalPrices.set(commodity, globalMktPrice);
 
   // ── National prices per country ───────────────────────────────────────
@@ -315,12 +366,16 @@ export function priceCommodity(
     const bal = countryBals.get(commodity)!;
     // NATIONAL_COMMODITY_STABILIZER floors both sides so countries with minimal
     // sector activity don't produce degenerate ratios (same role as STATE_COMMODITY_SUPPLY_DEMAND).
-    const marketNationalPrice = computeMarketPrice(
-      effBaseFor(countryId),
-      bal.supply + NATIONAL_COMMODITY_STABILIZER,
-      bal.demand + NATIONAL_COMMODITY_STABILIZER,
-      priceKnee
-    );
+    const tradedCountryPrice = tradedLanePrice(`country:${countryId}`);
+    const marketNationalPrice =
+      tradedCountryPrice != null
+        ? tradedCountryPrice
+        : computeMarketPrice(
+            effBaseFor(countryId),
+            bal.supply + NATIONAL_COMMODITY_STABILIZER,
+            bal.demand + NATIONAL_COMMODITY_STABILIZER,
+            priceKnee
+          );
     // Planned economies: the national price is ADMINISTERED (held at the era
     // base + turnover-tax wedge, no S/D response). Dual-track economies blend
     // administered and market by the dial's plannedShare. Fully country-scoped
@@ -337,14 +392,31 @@ export function priceCommodity(
       nationalPrices[countryId] = marketNationalPrice;
     }
     // Partial adjustment from last turn's price damps the exporter cobweb (#4605).
+    // Funded turns use shock-responsive drift so ordinary noise stays calm even
+    // under a wider published-price pace while genuine shocks reprice quickly.
+    const previousNational = existing?.nationalPrices?.[countryId];
     nationalPrices[countryId] = paced(
-      adjustNationalPrice(existing?.nationalPrices?.[countryId], nationalPrices[countryId]),
-      existing?.nationalPrices?.[countryId]
+      fundedPricing
+        ? driftFundedPrice(
+            previousNational,
+            nationalPrices[countryId],
+            FUNDED_NATIONAL_CALM_DRIFT_RATE,
+            FUNDED_NATIONAL_SHOCK_DRIFT_RATE
+          )
+        : adjustNationalPrice(previousNational, nationalPrices[countryId]),
+      previousNational
     );
+    if (tradedCountryPrice != null && nominalBasePrice > 0 && costMult > 0) {
+      const implied = nationalPrices[countryId] / (nominalBasePrice * costMult);
+      scarcityMultByCountry[countryId] = Math.max(
+        FUNDED_SCARCITY_MIN,
+        Math.min(scarcityCeiling, implied)
+      );
+    }
     nationalSupply[countryId] = Math.round(bal.supply * 100) / 100;
     nationalDemand[countryId] = Math.round(bal.demand * 100) / 100;
   }
-  if (freightSettlementActive && freightSettlement?.sourcing.foreignQuotes) {
+  if (freightSettlement?.sourcing.foreignQuotes) {
     nationalPrices = applyExportPriceFeedback({
       commodity,
       prices: nationalPrices,
@@ -368,17 +440,27 @@ export function priceCommodity(
   // value, matching the precedence the state/global legs apply.
   const reachablePrices: Record<string, number> = {};
   {
-    const pegged = existing?.hardPeg ?? nudgeMap.get(commodity);
+    const pegged = existing?.hardPeg ?? nudge;
     for (const countryId of reachableBooks.keys()) {
       const book = reachableBooks.get(countryId)?.get(commodity);
       if (!book || (book.supply <= 0 && book.demand <= 0)) continue;
+      // Plants take their reference price from this book, so it moves at the
+      // same pace as the published global and national prices. On funded turns,
+      // apply the same shock-responsive drift so ordinary S/D noise does not
+      // whipsaw plant reference prices while genuine gluts/shortages still
+      // close rapidly.
+      const reachTarget = computeMarketPrice(
+        effBaseFor(countryId),
+        book.supply + NATIONAL_COMMODITY_STABILIZER,
+        book.demand + NATIONAL_COMMODITY_STABILIZER,
+        priceKnee
+      );
+      const previousReachable = existing?.reachablePrices?.[countryId];
       reachablePrices[countryId] =
         pegged ??
-        computeMarketPrice(
-          effBaseFor(countryId),
-          book.supply + NATIONAL_COMMODITY_STABILIZER,
-          book.demand + NATIONAL_COMMODITY_STABILIZER,
-          priceKnee
+        paced(
+          fundedPricing ? driftFundedPrice(previousReachable, reachTarget) : reachTarget,
+          previousReachable
         );
     }
   }
@@ -391,6 +473,7 @@ export function priceCommodity(
 
   // Write a state price for every state. Even states with no local activity
   // get a composite price so the regional map can always render a full view.
+  const deliveredByState = freightSettlement?.deliveredSupplyByCommodity.get(commodity);
   for (const state of allStates) {
     if (NATIONAL_SCOPE_IDS.has(state._id)) continue;
     const stateId = state._id;
@@ -408,21 +491,14 @@ export function priceCommodity(
       statePrice = existing.stateNudges[stateId];
     } else if (existing?.hardPeg != null) {
       statePrice = existing.hardPeg;
-    } else if (nudgeMap.has(commodity)) {
-      statePrice = nudgeMap.get(commodity)!;
+    } else if (nudge !== undefined) {
+      statePrice = nudge;
     } else {
       // Three-leg blend: 50% reachable-market + 25% national + 25% regional.
       // For macro-driven commodities the regional leg redirects to national.
-      //
-      // The wide leg is the price of the market this country can actually
-      // REACH — the same reachable book the clearing engine fills sellers
-      // from (#1077) — not the planet-wide aggregate. The planet-wide leg
-      // priced every open economy against supply that could never arrive:
-      // observed on prod, the Eastern bloc's command farms carried a 13.45M
-      // food surplus against 2.94M of bloc demand and the single global
-      // ledger crushed food to 0.58x base across a West that was itself
-      // 2.7M short. Partitioned clearing with unpartitioned pricing meant
-      // the iron curtain stopped the goods but not the glut. Countries
+      // The wide leg is the reachable book the clearing engine fills sellers
+      // from, not the planet-wide aggregate. Partitioned clearing with
+      // unpartitioned pricing let unreachable supply crush prices; countries
       // without a reachable book keep the world aggregate.
       const countryId = stateToCountry.get(stateId);
       const nationalLeg =
@@ -430,27 +506,22 @@ export function priceCommodity(
       // Ramp the cap in: blend from full supply (R=0) toward the
       // freight-limited delivered supply (R=1). At R=1 this is the plain
       // capped value; a partial ramp softens the sales cap proportionally.
-      const cappedDelivered =
-        freightSettlement?.deliveredSupplyByCommodity.get(commodity)?.get(stateId) ??
-        stateBal.supply;
-      const deliveredSupply = freightSettlementActive
-        ? stateBal.supply + freightRampFraction * (cappedDelivered - stateBal.supply)
-        : stateBal.supply;
+      const cappedDelivered = deliveredByState?.get(stateId) ?? stateBal.supply;
+      const deliveredSupply =
+        stateBal.supply + freightRampFraction * (cappedDelivered - stateBal.supply);
       const regionalLeg = isMacroPriceBlend
         ? nationalLeg
         : computeMarketPrice(effBaseFor(countryId), deliveredSupply, stateBal.demand, priceKnee);
       const wideLeg =
         (countryId != null ? reachablePrices[countryId] : undefined) ?? globalMktPrice;
-      let targetPrice = blendPrice(wideLeg, nationalLeg, regionalLeg);
-      // Autarky (P3, owner decision 2026-08-16): in a planned economy the
-      // PLAN sets prices, not the market — for the whole state price, not
-      // just the national leg. With the iron curtain closed the bloc's
-      // internal surpluses would otherwise crater its market legs and
-      // starve every state farm of revenue the plan is supposed to
-      // guarantee; administered pricing is what makes the bloc function in
-      // autarky (the state eats the imbalance, historically exactly right,
-      // and the overhang machinery accounts it). Dual-track economies blend
-      // by plannedShare; market economies are untouched.
+      const tradedStatePrice = tradedLanePrice(`state:${stateId}`);
+      let targetPrice =
+        tradedStatePrice != null ? tradedStatePrice : blendPrice(wideLeg, nationalLeg, regionalLeg);
+      // Planned economy: the PLAN sets prices for the whole state price, not
+      // just the national leg. With the iron curtain closed, bloc internal
+      // surpluses would otherwise crater market legs and starve state farms of
+      // planned revenue; the state absorbs the imbalance and overhang machinery
+      // accounts it. Dual-track economies blend by plannedShare.
       if (
         countryId &&
         commandEconomyEnabled &&
@@ -462,12 +533,15 @@ export function priceCommodity(
           plannedShare(countryId, priceCurrentYear, commandEconomyEnabled)
         );
       }
-      const previousPrice = existing?.statePrices?.[stateId] ?? targetPrice;
+      const previousState = existing?.statePrices?.[stateId];
+      const previousPrice = previousState ?? targetPrice;
       statePrice = paced(
-        Math.round(
-          (previousPrice + COMMODITY_PRICE_DRIFT_RATE * (targetPrice - previousPrice)) * 100
-        ) / 100,
-        existing?.statePrices?.[stateId]
+        fundedPricing
+          ? driftFundedPrice(previousState, targetPrice)
+          : Math.round(
+              (previousPrice + COMMODITY_PRICE_DRIFT_RATE * (targetPrice - previousPrice)) * 100
+            ) / 100,
+        previousState
       );
     }
 
@@ -476,35 +550,50 @@ export function priceCommodity(
     stateDemand[stateId] = Math.round(stateBal.demand * 100) / 100;
   }
 
-  const deliveredSupply = freightSettlementActive
-    ? Object.fromEntries(
-        freightSettlement?.deliveredSupplyByCommodity.get(commodity)?.entries() ?? []
-      )
-    : undefined;
-  const inputAvailability = freightSettlementActive
-    ? Object.fromEntries(
-        freightSettlement?.inputAvailabilityByCommodity.get(commodity)?.entries() ?? []
-      )
-    : undefined;
+  const deliveredSupply = Object.fromEntries(deliveredByState?.entries() ?? []);
+  const inputAvailability = Object.fromEntries(
+    freightSettlement?.inputAvailabilityByCommodity.get(commodity)?.entries() ?? []
+  );
   // Sell side of the same settlement: how much of each state's OWN output
   // found a buyer. Persisted next to the buy-side pair above so next turn's
   // corporation phase can offer only what a network could actually move.
   // Without it, clearing (country-scoped) and freight (state-scoped) keep
   // contradicting each other, which at t225 left 60.4% of world production
   // stranded in a state that did not need it.
-  const placedSupply = freightSettlementActive
-    ? Object.fromEntries(freightSettlement?.placedSupplyByCommodity.get(commodity)?.entries() ?? [])
-    : undefined;
+  const placedSupply = Object.fromEntries(
+    freightSettlement?.placedSupplyByCommodity.get(commodity)?.entries() ?? []
+  );
   // Why this is persisted separately and not derived as supply minus placed:
   // the difference lumps a glut in with a delivery failure, and the player
   // copy built on it says opposite things in the two cases.
-  const deliveryLimitedSupply = freightSettlementActive
-    ? Object.fromEntries(
-        freightSettlement?.deliveryLimitedSupplyByCommodity.get(commodity)?.entries() ?? []
-      )
-    : undefined;
+  const deliveryLimitedSupply = Object.fromEntries(
+    freightSettlement?.deliveryLimitedSupplyByCommodity.get(commodity)?.entries() ?? []
+  );
+
+  // The state figure above covers every seller. Each route owner's own slice of
+  // it is persisted per corporation so a sector shows its owner's goods, not
+  // the whole state's. Only owners the sourcing pass measured appear.
+  const ownerDeliveryLimited = (() => {
+    if (!ownRouteCorporationIds) return undefined;
+    const byState = freightSettlement?.sourcing.ownerDeliveryLimitedFractionByState?.get(commodity);
+    if (!byState) return undefined;
+    const out: Record<string, Record<string, number>> = {};
+    for (const [stateId, byRoute] of byState) {
+      for (const [routeId, fraction] of byRoute) {
+        for (const corpId of ownRouteCorporationIds.get(routeId) ?? [routeId]) {
+          (out[stateId] ??= {})[corpId] = Math.round(fraction * 1000) / 1000;
+        }
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  })();
 
   const latentShortage = latentShortagePersistence(globalBal, demandTruncated.get(commodity));
+  const buildDemandCapGap = ctx.capGaps?.get(commodity);
+  const unset: Record<string, ""> = {
+    ...latentShortage.unset,
+    ...(!buildDemandCapGap && existing?.buildDemandCapGap ? { buildDemandCapGap: "" } : {}),
+  };
 
   return {
     commodity,
@@ -513,11 +602,20 @@ export function priceCommodity(
         filter: { commodity },
         update: {
           $set: {
+            pricingOpening: freezeCommodityPricingOpening(
+              existing
+                ? {
+                    ...existing,
+                    ...(nudge !== undefined ? { nudgePrice: nudge, nudgeTurn: turn } : {}),
+                  }
+                : undefined
+            ),
             basePrice,
             globalPrice: globalMktPrice,
             globalSupply: Math.round(globalBal.supply * 100) / 100,
             globalDemand: Math.round(globalBal.demand * 100) / 100,
             ...latentShortage.set,
+            ...(buildDemandCapGap ? { buildDemandCapGap } : {}),
             statePrices,
             stateSupply,
             stateDemand,
@@ -525,6 +623,7 @@ export function priceCommodity(
             ...(inputAvailability ? { stateInputAvailability: inputAvailability } : {}),
             ...(placedSupply ? { statePlacedSupply: placedSupply } : {}),
             ...(deliveryLimitedSupply ? { stateDeliveryLimitedSupply: deliveryLimitedSupply } : {}),
+            ...(ownerDeliveryLimited ? { stateOwnerDeliveryLimited: ownerDeliveryLimited } : {}),
             nationalPrices,
             nationalSupply,
             nationalDemand,
@@ -545,7 +644,7 @@ export function priceCommodity(
             priceAttribution,
             updatedAt: now,
           },
-          ...(Object.keys(latentShortage.unset).length > 0 ? { $unset: latentShortage.unset } : {}),
+          ...(Object.keys(unset).length > 0 ? { $unset: unset } : {}),
         },
         upsert: true,
       },

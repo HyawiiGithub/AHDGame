@@ -8,11 +8,26 @@ import { RU_CABINET_POSITIONS } from "@/lib/constants/ruCabinet";
 import { DD_CABINET_POSITIONS } from "@/lib/constants/ddCabinet";
 import { SCO_CABINET_POSITIONS } from "@/lib/constants/scoCabinet";
 import { WAL_CABINET_POSITIONS } from "@/lib/constants/walCabinet";
+import { getCabinetPositions } from "@/lib/constants/cabinetPositions";
 import { getCountryFlagUrl } from "@/lib/constants";
 
 /** Countries that use the parliamentary direct-appointment cabinet pattern. */
 export type ParliamentaryCabinetCountryId =
-  "UK" | "DE" | "JP" | "IE" | "CN" | "RU" | "DD" | "SCO" | "WAL";
+  | "UK"
+  | "DE"
+  | "JP"
+  | "IE"
+  | "CN"
+  | "RU"
+  | "DD"
+  | "SCO"
+  | "WAL"
+  | "CA"
+  | "QC"
+  | "AB"
+  | "RTX"
+  | "RCA"
+  | "NEN";
 
 export interface ParliamentaryCabinetHero {
   src: string;
@@ -180,6 +195,96 @@ export const PARLIAMENTARY_CABINET_CONFIGS: Record<
       alt: "Senedd, Cardiff",
       tagline: "Senedd · Cabinet Secretaries appointed by the First Minister",
       titleFor: () => "Welsh Government",
+    },
+  },
+  CA: {
+    countryId: "CA",
+    positions: getCabinetPositions("CA"),
+    governmentLinkPath: "/country/ca/executive",
+    chamberMemberLabel: "Member of Parliament",
+    chamberName: "House of Commons",
+    description:
+      "The Prime Minister appoints ministers to the federal Cabinet without a confirmation vote. Ministers lead departments covering finance, foreign affairs, national defence, justice, public safety, industry, trade, natural resources, health, housing and intergovernmental affairs, and govern only while the Prime Minister holds the confidence of the House of Commons. They serve at the Prime Minister's pleasure and can be dismissed at any time.",
+    hero: {
+      src: "/api/images/hero/parliament-hill",
+      alt: "Parliament Hill, Ottawa",
+      tagline: "Parliament Hill · Ministers appointed by the Prime Minister",
+      titleFor: () => "Cabinet of Canada",
+    },
+  },
+  QC: {
+    countryId: "QC",
+    positions: getCabinetPositions("QC"),
+    governmentLinkPath: "/country/qc/executive",
+    chamberMemberLabel: "Member of the National Assembly",
+    chamberName: "National Assembly",
+    description:
+      "The Premier appoints ministers to the Executive Council of an independent Quebec without a confirmation vote. Ministers lead departments covering finance, international relations, justice and public security, defence, health, education, the economy, municipal affairs, transport, the environment and employment, governing through a National Assembly majority. They serve at the Premier's pleasure and can be dismissed at any time.",
+    hero: {
+      src: "/api/images/hero/quebec-parliament",
+      alt: "The Parliament Building, Quebec City",
+      tagline: "Parliament Building · Ministers appointed by the Premier",
+      titleFor: () => "Executive Council of Quebec",
+    },
+  },
+  AB: {
+    countryId: "AB",
+    positions: getCabinetPositions("AB"),
+    governmentLinkPath: "/country/ab/executive",
+    chamberMemberLabel: "Member of the Legislative Assembly",
+    chamberName: "Legislative Assembly",
+    description:
+      "The Premier appoints ministers to the Executive Council of an independent Alberta without a confirmation vote. Ministers lead departments covering finance, intergovernmental relations, justice and public safety, defence, health, education, jobs and the economy, municipal affairs, transportation, energy and the environment, and community and social services, governing through a Legislative Assembly majority. They serve at the Premier's pleasure and can be dismissed at any time.",
+    hero: {
+      src: "/api/images/hero/alberta-legislature",
+      alt: "The Legislature Building, Edmonton",
+      tagline: "Legislature Building · Ministers appointed by the Premier",
+      titleFor: () => "Executive Council of Alberta",
+    },
+  },
+  RTX: {
+    countryId: "RTX",
+    positions: getCabinetPositions("RTX"),
+    governmentLinkPath: "/country/rtx/executive",
+    chamberMemberLabel: "Representative",
+    chamberName: "House of Representatives",
+    description:
+      "The Chief Minister appoints ministers to the Executive Council of an independent Texas without a confirmation vote. Ministers lead departments covering finance, foreign affairs, justice and public safety, defence, health, education, commerce and trade, local government, transportation, energy and water, and human services, governing through a House of Representatives majority. They serve at the Premier's pleasure and can be dismissed at any time.",
+    hero: {
+      src: "/api/images/hero/texas-capitol",
+      alt: "The State Capitol, Austin",
+      tagline: "State House · Ministers appointed by the Chief Minister",
+      titleFor: () => "Executive Council of Texas",
+    },
+  },
+  NEN: {
+    countryId: "NEN",
+    positions: getCabinetPositions("NEN"),
+    governmentLinkPath: "/country/nen/executive",
+    chamberMemberLabel: "Representative",
+    chamberName: "Assembly",
+    description:
+      "The Premier appoints ministers to the Executive Council of an independent New England without a confirmation vote. Ministers lead departments covering finance, foreign affairs, justice and public safety, defence, health, education, commerce and trade, local government, transportation, energy and water, and human services, governing through an Assembly majority. They serve at the Premier's pleasure and can be dismissed at any time.",
+    hero: {
+      src: "/api/images/hero/new-england-statehouse",
+      alt: "The State House, Boston",
+      tagline: "State House · Ministers appointed by the Premier",
+      titleFor: () => "Executive Council of New England",
+    },
+  },
+  RCA: {
+    countryId: "RCA",
+    positions: getCabinetPositions("RCA"),
+    governmentLinkPath: "/country/rca/executive",
+    chamberMemberLabel: "Representative",
+    chamberName: "Assembly",
+    description:
+      "The Premier appoints ministers to the Executive Council of an independent California without a confirmation vote. Ministers lead departments covering finance, foreign affairs, justice and public safety, defence, health, education, commerce and trade, local government, transportation, energy and water, and human services, governing through an Assembly majority. They serve at the Premier's pleasure and can be dismissed at any time.",
+    hero: {
+      src: "/api/images/hero/california-capitol",
+      alt: "The State Capitol, Sacramento",
+      tagline: "State House · Ministers appointed by the Premier",
+      titleFor: () => "Executive Council of California",
     },
   },
 };

@@ -5,6 +5,7 @@ import { seedCapitalStock, impliedOutputUnits } from "@/lib/market/capital";
 import { COMMODITY_BASE_PRICES } from "@/lib/constants/commodities";
 import { CAPITAL_SEED_HEADROOM, CAPITAL_DEPRECIATION_PER_TURN } from "@/lib/market/capital";
 import { getEffectiveStrategyRates, getStrategy } from "@/lib/constants/sectorStrategies";
+import { plantSizeForSector } from "@/lib/constants/facilityQuantum";
 import { revenuePerCapacityUnitForStrategy } from "@/lib/constants/capacityEconomy";
 
 const CURRENT_TURN = 1000;
@@ -47,6 +48,25 @@ function input(over: Partial<PlantsCapacityInput> = {}): PlantsCapacityInput {
 }
 
 describe("computePlantsCapacity — plants capacity advance + P5 basis (#588)", () => {
+  it.each([0, 24.8])("keeps whole plant operating capacity when wear starts at %s", (wear) => {
+    const args = input({
+      isFlipTurn: false,
+      wholePlants: true,
+      sector: {
+        ...input().sector,
+        capitalStock: 1000,
+        plantCount: 40,
+        plantUnitRemainder: 0,
+        plantWearUnits: wear,
+        plantsStartTurn: 900,
+      } as PlantsCapacityInput["sector"],
+    });
+    const legacy = computePlantsCapacity(args);
+    const fast = computePlantsCapacity({ ...args, skipSettlementOwnedCapacity: true });
+    expect(fast.plantsOwnedCapacity).toBe(legacy.plantsOwnedCapacity);
+    expect(fast.plantsCapacity).toBe(legacy.plantsCapacity);
+    expect(fast.plantsNameplateRevenue).toBe(legacy.plantsNameplateRevenue);
+  });
   it("is inert when plants are off", () => {
     const r = computePlantsCapacity(input({ plantsEnabled: false, isFlipTurn: false }));
     expect(r.mothballed).toBe(false);
@@ -289,5 +309,43 @@ describe("computePlantsCapacity: country recession factor", () => {
     expect(running(1.5).plantsOwnedCapacity).toBeCloseTo(base.plantsOwnedCapacity, 6);
     expect(running(0).plantsOwnedCapacity).toBeCloseTo(base.plantsOwnedCapacity, 6);
     expect(running(Number.NaN).plantsOwnedCapacity).toBeCloseTo(base.plantsOwnedCapacity, 6);
+  });
+});
+
+describe("computePlantsCapacity: whole plants include the delivered part-plant", () => {
+  const size = plantSizeForSector({ sectorType: "manufacturing", strategyId: "standard" });
+  const part = size / 5;
+  const sectorWith = (remainder: number) =>
+    ({
+      ...input().sector,
+      capitalStock: 2 * size,
+      plantUnitRemainder: remainder,
+      plantWearUnits: 0,
+    }) as PlantsCapacityInput["sector"];
+  const whole = (remainder: number, landed: number) =>
+    computePlantsCapacity(
+      input({
+        isFlipTurn: false,
+        wholePlants: true,
+        sector: sectorWith(remainder),
+        landedBuildUnits: landed,
+      })
+    );
+
+  it("a delivered fraction of a plant adds to operating capacity, not to the plant count", () => {
+    const none = whole(0, 0);
+    const partial = whole(0, part);
+    expect(partial.plantLedger?.plantCount).toBe(none.plantLedger?.plantCount);
+    expect(partial.plantLedger?.plantUnitRemainder).toBeCloseTo(part, 9);
+    expect(partial.plantsCapacity - none.plantsCapacity).toBeCloseTo(part, 6);
+    expect(partial.plantsNameplateRevenue).toBeGreaterThan(none.plantsNameplateRevenue);
+  });
+
+  it("completing the plant moves credit into the stock without changing total capacity", () => {
+    const before = whole(size - part, 0);
+    const after = whole(size - part, part);
+    expect(after.plantLedger?.plantCount).toBe(3);
+    expect(after.plantLedger?.plantUnitRemainder).toBeCloseTo(0, 9);
+    expect(after.plantsCapacity - before.plantsCapacity).toBeCloseTo(part, 6);
   });
 });

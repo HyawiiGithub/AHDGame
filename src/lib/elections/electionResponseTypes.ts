@@ -24,14 +24,24 @@ import type {
   PartyGroup,
   PrimaryCalendarWave,
 } from "@/lib/elections/candidateEnrichment";
-import type { FactorLedgerSnapshot } from "@/lib/electionEngine/factorLedger";
-import type { DemocraticHealthElectionSnapshot } from "@/lib/electionEngine/democraticHealth";
+import type { FactorLedgerSnapshot } from "@/lib/elections/engine/factorLedger";
+import type { DemocraticHealthElectionSnapshot } from "@/lib/elections/engine/democraticHealth";
 import type { ParticipationSummary } from "@/lib/demographics/v2/rules";
 
 export interface PollingData {
   leaderId: string | null;
   leaderName: string | null;
   leaderParty: string | null;
+  /** Each party primary's front-runner. Set during primaries only. */
+  primaryLeaders?: {
+    partyId: string;
+    partyName: string;
+    partyColor: string;
+    candidateId: string;
+    name: string;
+    sharePct: number;
+    fieldSize: number;
+  }[];
   sharesPct: Record<string, number>;
   candidateNames: Record<string, string>;
   candidateParties: Record<string, string>;
@@ -43,6 +53,14 @@ export interface PollingData {
 export interface SnapshotEntry {
   recordedAt: Date;
   byParty: PrimarySnapshot["byParty"];
+}
+
+/** One candidate's result in a finished party primary. */
+export interface FinishedPrimaryEntry {
+  candidateId: string;
+  characterName: string;
+  sharePct: number;
+  won: boolean;
 }
 
 export interface GeneralVotesData {
@@ -106,8 +124,6 @@ export interface GameStateData {
   lastTurnProcessed: Date | null;
   currentTurn: number;
   effectiveNow: string;
-  /** When true, US House primaries advance top-3 (districted nominee split). */
-  redistrictingEnabled?: boolean;
 }
 
 export interface ElectionResponse {
@@ -124,6 +140,8 @@ export interface ElectionResponse {
     newNominationDistrictIds?: string[];
   };
   hungarianModernAssembly?: { ruleVersion: "mixed-2011-v1" };
+  /** Hungarian single-constituency by-election: the district it fills. */
+  hungarianModernByElection?: { districtId: string };
   japanShugiinRules?: {
     ruleVersion: "sntv-1991-v1" | "mixed-1994-v1";
     districtSeats: number;
@@ -144,6 +162,8 @@ export interface ElectionResponse {
    * `electionToLarpYear(...)` with the active gameState ctx.
    */
   electionYear: number | null;
+  /** `electionYear`, else derived from the cycle under the active preset: always set. */
+  resolvedYear: number;
   status: string;
   /** The requesting character withdrew from this election and may not re-enter. */
   viewerWithdrew?: boolean;
@@ -175,10 +195,9 @@ export interface ElectionResponse {
    * one-party states=7, US House=3 when redistricting is on; single-winner
    * executive races always 1).
    *
-   * Display surfaces MUST read this rather than recomputing the cap — a client
-   * component has no access to gameState, so its own call would fall back to
-   * the legacy cap and disagree with what the turn resolver enforced
-   * (ticket-1041).
+   * Display surfaces MUST read this rather than recomputing: a client has no
+   * gameState, so its own call would fall back to the legacy cap and disagree
+   * with the turn resolver.
    */
   primaryAdvanceCount: number;
 
@@ -192,6 +211,12 @@ export interface ElectionResponse {
   candidates: EnrichedCandidate[];
   byParty: PartyGroup[];
   polling: PollingData | null;
+  /**
+   * Each party's finished primary from the tally (`primaryResults.byParty`),
+   * once the race is past its primary (general running or race over), so a
+   * race's primaries stay viewable as history.
+   */
+  primaryResults?: Record<string, FinishedPrimaryEntry[]> | null;
   /** Seat estimates for multi-seat races (house/stateSenate/commons/regionalCouncil). Always computed. */
   seatsEstimate: Record<string, number> | null;
   /**
@@ -201,7 +226,15 @@ export interface ElectionResponse {
    */
   seatsDecidedByDistrict?: boolean;
   /** Current officeholder for single-seat races (senate, governor, president, primeMinister). Null for multi-seat races. */
-  incumbent: { name: string; party: string; partyColor: string | null } | null;
+  incumbent: {
+    name: string;
+    party: string;
+    partyColor: string | null;
+    /** False when the holder is not on the ballot for their own seat. */
+    running?: boolean;
+    /** Why the holder is not running, when known. */
+    notRunningReason?: string | null;
+  } | null;
 
   // Full view only (null in summary)
   prevElectionId: string | null;
@@ -213,6 +246,8 @@ export interface ElectionResponse {
   myEndorsedCandidateId: string | null;
   /** The reader's party, set for presidential primaries only. */
   myPartyId?: string | null;
+  /** The reader's own campaign in a presidential race: candidate, manager or running mate. */
+  myCampaignId?: string | null;
   isAdmin: boolean;
   gameState: GameStateData | null;
 
@@ -349,7 +384,7 @@ export interface ElectionResponse {
   /**
    * Party display info (abbreviation + color) keyed by `partyId`
    * (the party's `sequentialId` as a string), used to render the
-   * `regByState` breakdown. Populated alongside `regByState`.
+   * `regByState` breakdown.
    */
   partyDisplayById?: Record<string, { abbr: string; color: string }>;
 
@@ -418,7 +453,7 @@ export interface ElectionDeps {
   // Latest primary snapshot per election (for polling in summary mode)
   latestPrimarySnapshot: PrimarySnapshot | null;
   /** Current officeholder for single-seat races. Null for multi-seat or no holder. */
-  incumbent: { name: string; partyId: string } | null;
+  incumbent: { name: string; partyId: string; id?: string; termLimited?: boolean } | null;
   /** Shared list-view data; undefined preserves the single-election loader. */
   apportionment?: Apportionment;
   preloadedDistricts?: import("@/lib/db/types/congressionalDistrict").CongressionalDistrict[];

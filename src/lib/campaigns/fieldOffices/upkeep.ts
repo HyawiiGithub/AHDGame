@@ -1,13 +1,18 @@
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
+import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import type { AnyBulkWriteOperation, Db, ObjectId } from "mongodb";
 import {
   campaignAnchorToLocal,
   loadCampaignCurrencyRates,
   loadCampaignPriceLevel,
 } from "@/lib/campaigns/campaignCurrency";
+import { isCampaignEligibleElection } from "@/lib/campaigns/isCampaignEligible";
 import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
-import type { Campaign, CampaignFieldOffice, Election } from "@/lib/db/types";
-import { FIELD_OFFICES_COLLECTION } from "./commands";
+import type { Campaign, CampaignFieldOffice } from "@/lib/db/types";
 import { getFieldOfficeCostAnchor, getFieldOfficeRules } from "./rules";
+import { electionsCollection } from "@/lib/db/repositories/elections";
+import { campaignsCollection } from "@/lib/db/repositories/campaigns";
+import { campaignFieldOfficesCollection } from "@/lib/db/repositories/campaignFieldOffices";
 
 export interface FieldOfficeUpkeepResult {
   campaignsCharged: number;
@@ -16,25 +21,30 @@ export interface FieldOfficeUpkeepResult {
 }
 
 /**
- * Per-turn field-office upkeep. Runs right after the campaign turn so this
- * turn's income is already in the treasury.
- *
- * - Offices whose campaign is gone, archived, or whose race is no longer
- *   active are swept. Campaign deletion happens in half a dozen resolution
- *   paths; sweeping here keeps every one of them correct without touching
- *   them.
- * - A campaign that cannot pay closes its newest offices first (the ones that
- *   have done the least work) until the rest are affordable.
- * - `fieldOfficeCount` is rewritten from the surviving rows, so any drift from
- *   a crashed open/close heals within a turn.
+ * Per-turn field-office upkeep, run after the campaign turn so income is in.
+ * Sweeps offices whose campaign is gone or race inactive; closes newest
+ * offices first when a campaign cannot pay; rewrites fieldOfficeCount from
+ * surviving rows to heal any drift.
  */
-export async function processFieldOfficeUpkeep(db: Db): Promise<FieldOfficeUpkeepResult> {
+export async function processFieldOfficeUpkeep(
+  db: Db,
+  turn?: number
+): Promise<FieldOfficeUpkeepResult> {
+  return withTurnValueSettlement(
+    db,
+    "campaign-field-office-upkeep",
+    turn ?? (await getCurrentTurn(db)),
+    processFieldOfficeUpkeepWork
+  );
+}
+
+async function processFieldOfficeUpkeepWork(db: Db): Promise<FieldOfficeUpkeepResult> {
   const result: FieldOfficeUpkeepResult = {
     campaignsCharged: 0,
     officesClosedInsolvent: 0,
     officesSwept: 0,
   };
-  const officesCol = db.collection<CampaignFieldOffice>(FIELD_OFFICES_COLLECTION);
+  const officesCol = campaignFieldOfficesCollection<CampaignFieldOffice>(db);
   const offices = await officesCol
     .find({}, { projection: { campaignId: 1, electionId: 1, openedTurn: 1, createdAt: 1 } })
     .toArray();
@@ -47,15 +57,13 @@ export async function processFieldOfficeUpkeep(db: Db): Promise<FieldOfficeUpkee
     ...new Map(offices.map((o) => [o.electionId.toString(), o.electionId])).values(),
   ];
   const [campaigns, elections, rates, priceLevel, preset] = await Promise.all([
-    db
-      .collection<Campaign>("campaigns")
+    campaignsCollection(db)
       .find({ _id: { $in: campaignIds } }, { projection: { funds: 1, status: 1 } })
       .toArray(),
-    db
-      .collection<Election>("elections")
+    electionsCollection(db)
       .find(
         { _id: { $in: electionIds } },
-        { projection: { status: 1, countryId: 1, electionType: 1 } }
+        { projection: { status: 1, countryId: 1, electionType: 1, russianPresidentialRound: 1 } }
       )
       .toArray(),
     loadCampaignCurrencyRates(db),
@@ -70,7 +78,14 @@ export async function processFieldOfficeUpkeep(db: Db): Promise<FieldOfficeUpkee
   for (const office of offices) {
     const campaign = campaignById.get(office.campaignId.toString());
     const election = electionById.get(office.electionId.toString());
-    if (!campaign || campaign.status === "archived" || election?.status !== "active") {
+    // Offices left in a race Campaign Manager no longer covers (down-ballot
+    // races opened before it became presidential-only) are swept, not charged.
+    if (
+      !campaign ||
+      campaign.status === "archived" ||
+      election?.status !== "active" ||
+      !isCampaignEligibleElection(election)
+    ) {
       sweep.push(office._id);
       continue;
     }
@@ -97,7 +112,7 @@ export async function processFieldOfficeUpkeep(db: Db): Promise<FieldOfficeUpkee
       continue;
     }
     const perOffice = campaignAnchorToLocal(
-      getFieldOfficeCostAnchor(rules, election.electionType).upkeep * priceLevel,
+      getFieldOfficeCostAnchor(rules).upkeep * priceLevel,
       election.countryId,
       rates,
       preset
@@ -125,7 +140,7 @@ export async function processFieldOfficeUpkeep(db: Db): Promise<FieldOfficeUpkee
 
   if (close.length > 0) await officesCol.deleteMany({ _id: { $in: close } });
   if (campaignOps.length > 0) {
-    await db.collection<Campaign>("campaigns").bulkWrite(campaignOps, { ordered: false });
+    await campaignsCollection(db).bulkWrite(campaignOps, { ordered: false });
   }
   return result;
 }

@@ -1,4 +1,5 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
 import { useState } from "react";
 import { trackAction } from "@/lib/observability/actionBreadcrumb";
@@ -32,6 +33,11 @@ interface PrimaryCampaignControlsProps {
    * from before the action.
    */
   onChanged?: () => void;
+  /**
+   * A state the reader is looking at (the map's state panel). Adds a one-click
+   * camp there and keeps the home-state surge to the home state's own panel.
+   */
+  focusState?: { id: string; name: string };
 }
 
 export function PrimaryCampaignControls({
@@ -48,6 +54,7 @@ export function PrimaryCampaignControls({
   surgeBoost,
   states,
   onChanged,
+  focusState,
 }: PrimaryCampaignControlsProps) {
   const router = useRouter();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -83,7 +90,7 @@ export function PrimaryCampaignControls({
   const triggerSurge = async () => {
     if (
       !confirm(
-        `Surge your home state (${homeState})? Cost: $${surgeCostFunds.toLocaleString("en-US")} + ${surgeCostActions} actions. Adds +${surgeBoost}% to your own vote there for the rest of this primary. One-time per cycle.`
+        `Surge your home state (${displayCanadianRegionCode(homeState)})? Cost: $${surgeCostFunds.toLocaleString("en-US")} in your campaign funds + ${surgeCostActions} personal actions. Adds +${surgeBoost}% to your own vote there for the rest of this primary. One-time per cycle.`
       )
     )
       return;
@@ -108,14 +115,17 @@ export function PrimaryCampaignControls({
   };
 
   const tickBar = Array.from({ length: tickCap }, (_, i) => i < currentTicks);
+  const focusCost = focusState ? states.find((s) => s.id === focusState.id)?.actionCost : undefined;
+  const campedHere = focusState != null && focusState.id === currentCampaignState;
+  const showSurge = Boolean(homeState) && (!focusState || focusState.id === homeState);
   const canSurge = !surgeUsed && playerFunds >= surgeCostFunds && playerActions >= surgeCostActions;
 
   return (
     <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 sm:p-5 space-y-3">
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
-          <h3 className="text-sm font-semibold text-foreground">Your primary campaign</h3>
-          <p className="text-xs text-muted mt-0.5">
+          <h3 className="text-body-lg font-semibold text-foreground">Your primary campaign</h3>
+          <p className="text-body-sm text-muted mt-0.5">
             Camp in a state to boost your projection there. Ticks accrue each turn while camped (cap
             +{tickCap}). Ticks reset on state change.
           </p>
@@ -128,7 +138,7 @@ export function PrimaryCampaignControls({
           <div className="text-body-sm font-medium text-muted">Campaigning in</div>
           {currentCampaignState ? (
             <div className="flex items-center gap-2 mt-1">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-sm font-semibold text-amber-400">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-body font-semibold text-amber-400">
                 📍 {currentCampaignState}
               </span>
               <div
@@ -142,36 +152,53 @@ export function PrimaryCampaignControls({
                   />
                 ))}
               </div>
-              <span className="text-xs text-muted">
+              <span className="text-body-sm text-muted">
                 {currentTicks}/{tickCap} ticks
               </span>
             </div>
           ) : (
-            <div className="text-sm text-muted mt-1">No state selected</div>
+            <div className="text-body text-muted mt-1">No state selected</div>
           )}
         </div>
+        {focusState && focusCost !== undefined && !campedHere ? (
+          <button
+            type="button"
+            disabled={busy !== null || playerActions < focusCost}
+            onClick={() => void selectState(focusState.id)}
+            title={playerActions < focusCost ? `Needs ${focusCost} personal actions` : undefined}
+            className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-body-sm font-medium text-amber-300 hover:bg-amber-500/25 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Camp in {focusState.name} ({focusCost} personal {focusCost === 1 ? "action" : "actions"}
+            )
+          </button>
+        ) : null}
         <button
           type="button"
           onClick={() => setPickerOpen(true)}
-          className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 transition-colors"
+          className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-body-sm font-medium text-amber-300 hover:bg-amber-500/25 transition-colors"
         >
-          {currentCampaignState ? "Change state" : "Pick state"}
+          {focusState && !campedHere
+            ? "Another state"
+            : currentCampaignState
+              ? "Change state"
+              : "Pick state"}
         </button>
       </div>
 
       {/* Surge action */}
-      {homeState && (
+      {showSurge && (
         <div className="flex items-center flex-wrap gap-3 border-t border-card-border pt-3">
           <div className="flex-1 min-w-[200px]">
             <div className="text-body-sm font-medium text-muted">Home-state surge</div>
-            <div className="text-sm text-foreground mt-1">
+            <div className="text-body text-foreground mt-1">
               {surgeUsed ? (
                 <span className="text-muted">Used this cycle ✓</span>
               ) : (
                 <>
                   Add +{surgeBoost}% to your vote in{" "}
-                  <span className="font-semibold">{homeState}</span> for $
-                  {surgeCostFunds.toLocaleString("en-US")} + {surgeCostActions} actions
+                  <span className="font-semibold">{displayCanadianRegionCode(homeState)}</span> for
+                  ${surgeCostFunds.toLocaleString("en-US")} in your campaign funds +{" "}
+                  {surgeCostActions} personal actions
                 </>
               )}
             </div>
@@ -180,13 +207,13 @@ export function PrimaryCampaignControls({
             type="button"
             disabled={!canSurge || busy !== null}
             onClick={triggerSurge}
-            className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-400 hover:bg-emerald-500/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-body-sm font-medium text-emerald-400 hover:bg-emerald-500/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
             title={
               surgeUsed
                 ? "Already used this primary cycle"
                 : !canSurge
-                  ? "Not enough funds or actions"
-                  : `Surge ${homeState}`
+                  ? "Not enough of your campaign funds or personal actions"
+                  : `Surge ${displayCanadianRegionCode(homeState)}`
             }
           >
             {busy === "surge" ? "…" : "Surge home state"}
@@ -196,7 +223,7 @@ export function PrimaryCampaignControls({
 
       {message && (
         <div
-          className={`rounded-md px-2.5 py-1.5 text-xs ${
+          className={`rounded-md px-2.5 py-1.5 text-body-sm ${
             message.startsWith("✓") ? "bg-success/10 text-success" : "bg-error/10 text-error"
           }`}
         >

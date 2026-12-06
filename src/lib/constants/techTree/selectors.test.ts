@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { getResearchableDecades, getDecadeForYear, TECH_DECADES } from "./decades";
+import { TECH_INPUT_EFFICIENCY_CAP } from "./effects";
 import { TECH_TREE, corpNodeId, sectorNodeId } from "./nodes";
 import {
   techNodeCashCost,
@@ -26,10 +27,12 @@ import {
 } from "./selectors";
 
 const FUNDS = { rdScore: 999, cashAvailable: 1e12, cashCost: 0 };
+// Every node counts in full: the world starts in the earliest decade.
+const ALL_COUNT = { startingYear: 1940, mode: "baseline" as const };
 
 describe("decades", () => {
   it("returns current decade onward as researchable", () => {
-    expect(getResearchableDecades(2020).map((d) => d.id)).toEqual(["2019", "2029"]);
+    expect(getResearchableDecades(2020).map((d) => d.id)).toEqual(["2019", "2029", "2039", "2049"]);
     expect(getDecadeForYear(1995).id).toBe("1989");
   });
 });
@@ -171,7 +174,7 @@ describe("committed lane + effects", () => {
   it("aggregates plant effects from unlocked nodes", () => {
     const corp: TechCorpView = { type: "energy", unlockedTechNodeIds: [corpNodeId("2019", 1)] };
     expect(getActiveTechEffects(corp).length).toBeGreaterThan(0);
-    expect(getAggregatedTechEffects(corp).plantOutputBonus).toBeCloseTo(0.02); // RPA = +2% output
+    expect(getAggregatedTechEffects(corp, ALL_COUNT).plantOutputBonus).toBeCloseTo(0.02); // RPA = +2% output
   });
   it("surfaces unlocked production methods", () => {
     const corp: TechCorpView = {
@@ -188,11 +191,11 @@ describe("committed lane + effects", () => {
       unlockedTechNodeIds: [sectorNodeId("energy", "2019", 1), corpNodeId("2019", 1)],
     };
     // Primary (energy) sector: corp output halved to 1%, sector inputs at full strength.
-    expect(getSectorTechEffects(corp, "energy").plantOutputBonus).toBeCloseTo(0.01);
-    expect(getSectorTechEffects(corp, "energy").inputEfficiencyBonus).toBeCloseTo(0.105);
+    expect(getSectorTechEffects(corp, "energy", ALL_COUNT).plantOutputBonus).toBeCloseTo(0.01);
+    expect(getSectorTechEffects(corp, "energy", ALL_COUNT).inputEfficiencyBonus).toBeCloseTo(0.105);
     // A non-primary sector: only the corp lane, halved; no sector bonus.
-    expect(getSectorTechEffects(corp, "retail").plantOutputBonus).toBeCloseTo(0.01);
-    expect(getSectorTechEffects(corp, "retail").inputEfficiencyBonus).toBe(0);
+    expect(getSectorTechEffects(corp, "retail", ALL_COUNT).plantOutputBonus).toBeCloseTo(0.01);
+    expect(getSectorTechEffects(corp, "retail", ALL_COUNT).inputEfficiencyBonus).toBe(0);
   });
 });
 
@@ -277,6 +280,47 @@ describe("cash cost", () => {
       all: { revenue: 2_000_000, inputs: 600_000, labour: 400_000 },
     };
     expect(techNodeValuePerTurn(node, basis)).toBeCloseTo(20_000);
+  });
+
+  describe("input reduction under the cap", () => {
+    const node = {
+      ...TECH_TREE.energy.find((n) => n.id === corpNodeId("2019", 1))!,
+      lane: "sector" as const,
+      effects: [{ kind: "inputEfficiency" as const, pct: 0.1 }],
+    };
+    const basis = {
+      primary: { revenue: 1_000_000, inputs: 500_000, labour: 0 },
+      all: { revenue: 1_000_000, inputs: 500_000, labour: 0 },
+    };
+
+    it("values the full node when it fits under the cap", () => {
+      expect(techNodeValuePerTurn(node, basis, 0)).toBeCloseTo(50_000);
+      expect(techNodeValuePerTurn(node, basis)).toBeCloseTo(50_000);
+    });
+
+    it("values only the part that fits under the cap", () => {
+      const researched = TECH_INPUT_EFFICIENCY_CAP - 0.06;
+      expect(techNodeValuePerTurn(node, basis, researched)).toBeCloseTo(0.06 * 500_000);
+      expect(techNodeCashCost(node, 0, 0, basis, researched)).toBe(
+        Math.round(0.06 * 500_000 * TECH_NODE_PAYBACK_TURNS)
+      );
+    });
+
+    it("values nothing once the cap is reached", () => {
+      expect(techNodeValuePerTurn(node, basis, TECH_INPUT_EFFICIENCY_CAP)).toBe(0);
+    });
+
+    it("leaves other effect kinds at full value", () => {
+      const mixed = {
+        ...node,
+        effects: [
+          { kind: "inputEfficiency" as const, pct: 0.1 },
+          { kind: "laborCostReduction" as const, pct: 0.1 },
+        ],
+      };
+      const b = { ...basis, primary: { ...basis.primary, labour: 200_000 } };
+      expect(techNodeValuePerTurn(mixed, b, TECH_INPUT_EFFICIENCY_CAP)).toBeCloseTo(20_000);
+    });
   });
 
   it("scales the floor with the world era", () => {

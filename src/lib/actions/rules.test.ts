@@ -55,7 +55,6 @@ import {
   DEBATE_PREP_ACTION_COST,
   DEBATE_PREP_SUCCESS_CHANCE,
   DEBATE_PREP_DEBATE_GAIN,
-  DEBATE_PREP_DISABLED_ERROR,
   DEBATE_PREP_UNALLOCATED_ERROR,
   quoteDebatePrepAction,
   describeDebatePrepAction,
@@ -152,7 +151,7 @@ describe("donor-level-zero eligibility", () => {
   });
   it("the execute gate still blocks level 0 with the existing reason", () => {
     const result = makeCharacter({ actions: 10, donorBaseLevel: 0 });
-    expect(canPerformAction(result, "fundraise")).toEqual({
+    expect(canPerformAction(result, "fundraise")).toMatchObject({
       canPerform: false,
       reason:
         "You have no donor base. Use 'Build Donor Network' first to establish one before fundraising.",
@@ -359,11 +358,13 @@ describe("campaign failure agreement", () => {
       { gdpMillions: 69_618, population: 1_000_000, countryId: "US" }
     );
     expect(quote).toEqual({ ok: false, error: reason });
-    expect(canPerformAction(campaignCharacter(100), "campaign", campaignState())).toEqual({
+    expect(canPerformAction(campaignCharacter(100), "campaign", campaignState())).toMatchObject({
       canPerform: false,
       reason,
     });
-    expect(simulateActionBatch(campaignCharacter(100), campaignState(), "campaign", 5)).toEqual({
+    expect(
+      simulateActionBatch(campaignCharacter(100), campaignState(), "campaign", 5)
+    ).toMatchObject({
       ok: false,
       reason,
     });
@@ -383,7 +384,7 @@ describe("campaign failure agreement", () => {
     expect(quote.ok).toBe(false);
     if (quote.ok) return;
     expect(quote.error).toMatch(/charisma/);
-    expect(canPerformAction(noStats, "campaign", campaignState())).toEqual({
+    expect(canPerformAction(noStats, "campaign", campaignState())).toMatchObject({
       canPerform: false,
       reason: quote.error,
     });
@@ -395,7 +396,7 @@ describe("campaign failure agreement", () => {
     );
     expect(quote.ok).toBe(false);
     if (quote.ok) return;
-    expect(canPerformAction(campaignCharacter(20), "campaign", undefined)).toEqual({
+    expect(canPerformAction(campaignCharacter(20), "campaign", undefined)).toMatchObject({
       canPerform: false,
       reason: quote.error,
     });
@@ -502,7 +503,7 @@ describe("Advertise quote/debit/result agreement", () => {
   });
   it("the execute gate surfaces the quote reason for missing stats", () => {
     const char = makeCharacter({ actions: 10, favorability: 10, funds: 1_000_000 });
-    expect(canPerformAction(char, "advertise", AVG_STATE)).toEqual({
+    expect(canPerformAction(char, "advertise", AVG_STATE)).toMatchObject({
       canPerform: false,
       reason:
         "Advertise requires an allocated charisma stat. Allocate your stats before advertising.",
@@ -510,7 +511,7 @@ describe("Advertise quote/debit/result agreement", () => {
   });
   it("the execute gate surfaces the quote reason for a missing state", () => {
     const char = advertiseCharacter(10);
-    expect(canPerformAction(char, "advertise")).toEqual({
+    expect(canPerformAction(char, "advertise")).toMatchObject({
       canPerform: false,
       reason: "Advertise requires home-state economic data (GDP and population).",
     });
@@ -852,7 +853,7 @@ describe("GDP-baseline preset parity between UI quote and execution", () => {
     const state = cn1953State();
     const poor = campaignCharacter(0, 5.5, 5.5, { countryId: "CN", funds: 17_000 });
     expect(canPerformAction(poor, "campaign", state)).toEqual({ canPerform: true });
-    expect(canPerformAction(poor, "campaign", state, { preset: "1953-default" })).toEqual({
+    expect(canPerformAction(poor, "campaign", state, { preset: "1953-default" })).toMatchObject({
       canPerform: false,
       reason: expect.stringContaining("Not enough funds"),
     });
@@ -1000,11 +1001,11 @@ describe("donor failure agreement", () => {
       countryId: "US",
       stats: undefined,
     });
-    expect(canPerformAction(noStats, "buildDonorBase", donorState())).toEqual({
+    expect(canPerformAction(noStats, "buildDonorBase", donorState())).toMatchObject({
       canPerform: false,
       reason: quote.error,
     });
-    expect(simulateActionBatch(noStats, donorState(), "buildDonorBase", 5)).toEqual({
+    expect(simulateActionBatch(noStats, donorState(), "buildDonorBase", 5)).toMatchObject({
       ok: false,
       reason: quote.error,
     });
@@ -1013,7 +1014,7 @@ describe("donor failure agreement", () => {
     const quote = quoteBuildDonorBaseAction({ donorBaseLevel: 10, fundraising: 5.5 }, undefined);
     expect(quote.ok).toBe(false);
     if (quote.ok) return;
-    expect(canPerformAction(donorCharacter(10), "buildDonorBase", undefined)).toEqual({
+    expect(canPerformAction(donorCharacter(10), "buildDonorBase", undefined)).toMatchObject({
       canPerform: false,
       reason: quote.error,
     });
@@ -1184,13 +1185,13 @@ describe("poll failure agreement", () => {
       expect(quotePollAction({ intellect: NaN }, tier)).toEqual({ ok: false, error: reason });
     }
     const noStats = pollCharacter(null);
-    expect(canPerformAction(noStats, "poll")).toEqual({ canPerform: false, reason });
-    expect(canPerformAction(noStats, "pollLarge")).toEqual({ canPerform: false, reason });
-    expect(simulateActionBatch(noStats, undefined, "poll", 5)).toEqual({
+    expect(canPerformAction(noStats, "poll")).toMatchObject({ canPerform: false, reason });
+    expect(canPerformAction(noStats, "pollLarge")).toMatchObject({ canPerform: false, reason });
+    expect(simulateActionBatch(noStats, undefined, "poll", 5)).toMatchObject({
       ok: false,
       reason,
     });
-    expect(simulateActionBatch(noStats, undefined, "pollLarge", 5)).toEqual({
+    expect(simulateActionBatch(noStats, undefined, "pollLarge", 5)).toMatchObject({
       ok: false,
       reason,
     });
@@ -1355,8 +1356,8 @@ describe("fundraise failure agreement", () => {
     const reason = FUNDRAISE_NO_DONOR_ERROR;
     expect(quoteFundraiseAction({ donorBaseLevel: 0 })).toEqual({ ok: false, error: reason });
     const noDonors = fundraiseCharacter(0);
-    expect(canPerformAction(noDonors, "fundraise")).toEqual({ canPerform: false, reason });
-    expect(simulateActionBatch(noDonors, undefined, "fundraise", 5)).toEqual({
+    expect(canPerformAction(noDonors, "fundraise")).toMatchObject({ canPerform: false, reason });
+    expect(simulateActionBatch(noDonors, undefined, "fundraise", 5)).toMatchObject({
       ok: false,
       reason,
     });
@@ -1410,12 +1411,6 @@ describe("quoteDebatePrepAction happy path", () => {
       });
     }
   });
-  it("an explicit enabled flag and an omitted flag both skip the flag leg", () => {
-    for (const options of [undefined, {}, { rpgStatsEnabled: true }]) {
-      const quote = quoteDebatePrepAction({ debate: 5, hasStats: true }, options);
-      expect(quote.ok).toBe(true);
-    }
-  });
   it("the quoted chance is the constant the roll resolves against", () => {
     expect(DEBATE_PREP_SUCCESS_CHANCE).toBe(0.15);
     expect(DEBATE_PREP_SUCCESS_CHANCE).toBe(RESOLVED_DEBATE_CHANCE);
@@ -1424,18 +1419,8 @@ describe("quoteDebatePrepAction happy path", () => {
 });
 
 describe("quoteDebatePrepAction strictness", () => {
-  it("pins the execute-gate rejection strings as independent literals", () => {
-    expect(DEBATE_PREP_DISABLED_ERROR).toBe("The stat system is not currently enabled.");
+  it("pins the execute-gate rejection string as an independent literal", () => {
     expect(DEBATE_PREP_UNALLOCATED_ERROR).toBe("Allocate your stats before using Debate Prep.");
-  });
-  it("a disabled flag rejects before the stat check, mirroring gate order", () => {
-    expect(
-      quoteDebatePrepAction({ debate: 5, hasStats: true }, { rpgStatsEnabled: false })
-    ).toEqual({ ok: false, error: DEBATE_PREP_DISABLED_ERROR });
-    expect(quoteDebatePrepAction({}, { rpgStatsEnabled: false })).toEqual({
-      ok: false,
-      error: DEBATE_PREP_DISABLED_ERROR,
-    });
   });
   it("a missing stat block or debate rejects with the allocate reason", () => {
     for (const actor of [
@@ -1517,16 +1502,11 @@ describe("debate prep failure agreement", () => {
     const reason = DEBATE_PREP_UNALLOCATED_ERROR;
     expect(quoteDebatePrepAction({})).toEqual({ ok: false, error: reason });
     const noStats = debateCharacter(null);
-    expect(canPerformAction(noStats, "debatePrep")).toEqual({ canPerform: false, reason });
-    expect(simulateActionBatch(noStats, undefined, "debatePrep", 5)).toEqual({
+    expect(canPerformAction(noStats, "debatePrep")).toMatchObject({ canPerform: false, reason });
+    expect(simulateActionBatch(noStats, undefined, "debatePrep", 5)).toMatchObject({
       ok: false,
       reason,
     });
-  });
-  it("a resolved-disabled flag rejects validation with the gate reason", () => {
-    expect(
-      canPerformAction(debateCharacter(5), "debatePrep", undefined, { rpgStatsEnabled: false })
-    ).toEqual({ canPerform: false, reason: DEBATE_PREP_DISABLED_ERROR });
   });
   it("validation passes and batch simulates for allocated stats", () => {
     const char = debateCharacter(5);

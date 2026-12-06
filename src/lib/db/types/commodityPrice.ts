@@ -17,14 +17,13 @@ export interface CommodityPrice {
   /** Global demand in units/day, AFTER the 1.5x demand caps. */
   globalDemand: number;
   /**
-   * Demand units the PLANTS_LEDGER_DEMAND_SUPPLY_CAP and
-   * PLANTS_HOUSEHOLD_SUPPLY_CAP passes removed this turn (#1460). Absent when
-   * nothing was truncated. Recorded only; not an input to any price — but it
-   * IS an input to the read-only build signals (NPP shortage scores and the
-   * expansion advisor gap, see `market/latentShortageSignal.ts`), so builders
-   * can see the shortage the caps hide.
+   * Demand units removed by the supply caps this turn. Absent when nothing was
+   * truncated. Not a price input, but feeds read-only build signals (NPP
+   * shortage scores, expansion advisor gap) so builders see the hidden shortage.
    */
   demandTruncatedUnits?: number;
+  /** Estimated daily unmet demand omitted by the cap, for build advice only. */
+  buildDemandCapGap?: import("@/lib/market/rules/buildDemandCap").BuildDemandCapGap;
   /**
    * (globalDemand + demandTruncatedUnits) / globalSupply: the shortage the
    * world would report without the caps. Absent when nothing was truncated.
@@ -69,6 +68,13 @@ export interface CommodityPrice {
    * player surface.
    */
   stateDeliveryLimitedSupply?: Record<string, number>;
+  /**
+   * Owner-level slice of the figure above: stateId -> corporationId -> share of
+   * that corporation's own output in the state that was wanted and could not be
+   * delivered. Only corporations with their own freight capacity there appear;
+   * everyone else reads the state figure.
+   */
+  stateOwnerDeliveryLimited?: Record<string, Record<string, number>>;
   /** Per-country aggregate prices: countryId -> price (computed with NATIONAL_COMMODITY_STABILIZER) */
   nationalPrices?: Record<string, number>;
   /** Per-country aggregate supply: countryId -> units/day (raw, before stabilizer) */
@@ -123,5 +129,7 @@ export interface CommodityPrice {
    * `globalPrice - realBasePrice`. See `market/priceAttribution.ts`.
    */
   priceAttribution?: CommodityPriceAttribution;
+  /** Opening price inputs retained for same-turn recovery. */
+  pricingOpening?: Omit<CommodityPrice, "pricingOpening"> | null;
   updatedAt: Date;
 }

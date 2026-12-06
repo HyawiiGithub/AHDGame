@@ -10,6 +10,14 @@ import type { Db } from "mongodb";
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
 
+vi.mock("@/lib/turn/withTurnValueSettlement", () => ({
+  withTurnValueSettlement: async (
+    db: Db,
+    _phase: string,
+    _turn: number,
+    work: (db: Db) => Promise<unknown>
+  ) => work(db),
+}));
 vi.mock("./revenue", () => ({
   calculateFederalRevenue: vi.fn(),
   calculateStateRevenue: vi.fn(),
@@ -20,6 +28,16 @@ vi.mock("./revenue", () => ({
 }));
 
 vi.mock("./spending", () => ({
+  normalizeFederalSpending: vi.fn((spending) => ({
+    ...spending,
+    total:
+      Object.values(spending.byCategory ?? {}).reduce(
+        (sum: number, amount) => sum + Number(amount),
+        0
+      ) +
+      (spending.stateGrants ?? 0) +
+      (spending.debtInterest ?? 0),
+  })),
   calculateFederalSpending: vi.fn(),
   calculateStateSpending: vi.fn(),
   calculateStateSpendingDetail: vi.fn(),
@@ -52,6 +70,12 @@ vi.mock("@/lib/sovereignDefault/crisisDetection", () => ({
   evaluateSovereignAuctionForCountry: vi.fn().mockResolvedValue(null),
 }));
 
+vi.mock("@/lib/sovereignDefault/interestSpiralRestructure", () => ({
+  restructureForInterestSpiral: vi.fn().mockResolvedValue({ ok: true }),
+}));
+
+vi.mock("@/lib/news", () => ({ createSystemNewsPost: vi.fn().mockResolvedValue(undefined) }));
+
 import {
   calculateFederalRevenue,
   calculateStateRevenue,
@@ -65,6 +89,8 @@ import {
 import { processAnnualDebt, resolveDebtCeilingCrisis, getDebtThreshold } from "./debt";
 import { processFormulaGrants, updateStateGrantRevenue } from "./grants";
 import { calculateCountryInflation } from "./inflation";
+import { restructureForInterestSpiral } from "@/lib/sovereignDefault/interestSpiralRestructure";
+import { createSystemNewsPost } from "@/lib/news";
 
 // ── isFiscalYearEnd ───────────────────────────────────────────────────────────
 
@@ -269,7 +295,10 @@ function makeDb(options: {
   stateMetrics?: Record<string, unknown>[];
   stateBudgets?: Record<string, unknown>[];
   resetPrograms?: Record<string, unknown>[];
+  openingBoards?: Record<string, unknown>[];
   gameState?: Record<string, unknown> | null;
+  countryGameStates?: Record<string, unknown>[];
+  gameConfig?: Record<string, unknown> | null;
 }) {
   const {
     federalBudget = makeFederalBudget(),
@@ -278,11 +307,15 @@ function makeDb(options: {
     stateMetrics = [],
     stateBudgets = [],
     resetPrograms = [],
+    openingBoards = [],
     gameState = null,
+    countryGameStates = [],
+    gameConfig = null,
   } = options;
   const resolvedFederalBudgets = federalBudgets ?? (federalBudget === null ? [] : [federalBudget]);
 
   const federalBudgetUpdateOne = vi.fn().mockResolvedValue({ modifiedCount: 1 });
+  const federalBudgetBulkWrite = vi.fn().mockResolvedValue({ modifiedCount: 1 });
   const stateBudgetUpdateOne = vi.fn().mockResolvedValue({ modifiedCount: 1 });
   const federalBudgetSnapshotReplaceOne = vi.fn().mockResolvedValue({
     modifiedCount: 1,
@@ -305,6 +338,18 @@ function makeDb(options: {
               return Promise.resolve(found ?? null);
             }),
             updateOne: federalBudgetUpdateOne,
+            bulkWrite: federalBudgetBulkWrite,
+          };
+        case "countryGameStates":
+          return {
+            find: vi
+              .fn()
+              .mockReturnValue({ toArray: vi.fn().mockResolvedValue(countryGameStates) }),
+            findOne: vi
+              .fn()
+              .mockImplementation((query: { _id?: string }) =>
+                Promise.resolve(countryGameStates.find((d) => d._id === query?._id) ?? null)
+              ),
           };
         case "states":
           return {
@@ -340,9 +385,17 @@ function makeDb(options: {
           return {
             find: vi.fn().mockReturnValue({ toArray: vi.fn().mockResolvedValue(resetPrograms) }),
           };
+        case "resetRegionalOpeningBoards":
+          return {
+            find: vi.fn().mockReturnValue({ toArray: vi.fn().mockResolvedValue(openingBoards) }),
+          };
         case "gameState":
           return {
             findOne: vi.fn().mockResolvedValue(gameState),
+          };
+        case "gameConfig":
+          return {
+            findOne: vi.fn().mockResolvedValue(gameConfig),
           };
         case "federalBudgetSnapshots":
           return {
@@ -360,6 +413,7 @@ function makeDb(options: {
       }
     }),
     _federalBudgetUpdateOne: federalBudgetUpdateOne,
+    _federalBudgetBulkWrite: federalBudgetBulkWrite,
     _stateBudgetUpdateOne: stateBudgetUpdateOne,
     _federalBudgetSnapshotReplaceOne: federalBudgetSnapshotReplaceOne,
     _ukBudgetInsertOne: ukBudgetInsertOne,
@@ -417,6 +471,128 @@ describe("processFiscalYear", () => {
     vi.mocked(applyGrowthToFederalBases).mockImplementation((bases) => bases as never);
   });
 
+  describe("fiscal stabilizer (#5703)", () => {
+    // Italy-like books: revenue 652, programme spending 925, interest 1,551
+    // on GDP 2,455 (billions). Primary deficit 11% of GDP.
+    function italyWorld(
+      over: {
+        countryId?: string;
+        enabledForPlayers?: boolean;
+        gameConfig?: Record<string, unknown> | null;
+      } = {}
+    ) {
+      const countryId = over.countryId ?? "IT";
+      vi.mocked(calculateFederalRevenue).mockResolvedValue({
+        incomeTax: 300e9,
+        salesTax: 200e9,
+        payrollTax: 100e9,
+        domesticCorporateTax: 30e9,
+        foreignCorporateTax: 22e9,
+        tariffs: 0,
+        total: 652e9,
+      } as never);
+      vi.mocked(calculateFederalSpending).mockResolvedValue({
+        byCategory: { healthcare: 300e9, social: 425e9, education: 100e9, defense: 100e9 },
+        stateGrants: 0,
+        debtInterest: 1_551e9,
+        total: 2_476e9,
+      } as never);
+      vi.mocked(processAnnualDebt).mockResolvedValue({
+        interestPayment: 1_551e9,
+        newPrincipal: 11_081e9,
+        interestRate: 0.14,
+        debtToGdpRatio: 4.5,
+        creditRating: "CCC",
+        ceilingExceeded: false,
+      } as never);
+      vi.mocked(getDebtThreshold).mockReturnValue({
+        maxRatio: Infinity,
+        rating: "CCC",
+        interestRate: 0.14,
+        gdpPenalty: 0.7,
+        trustPenalty: 0,
+      } as never);
+      return makeDb({
+        federalBudget: makeFederalBudget({
+          _id: countryId,
+          countryId,
+          gdp: 2_455e9,
+          debtToGdpRatio: 4.4,
+          fiscalConsolidation: { interestSpiralYears: 1 },
+          taxRates: {
+            incomeTax: 25,
+            incomeTaxLow: 20,
+            incomeTaxMiddle: 25,
+            incomeTaxHigh: 35,
+            domesticCorporateTax: 30,
+            foreignCorporateTax: 30,
+            payrollTax: 10,
+            tariffs: 0,
+            salesTax: 19,
+          },
+        }),
+        gameState: { _id: "current", nppAutonomyLevel: "v6" },
+        gameConfig: over.gameConfig === undefined ? {} : over.gameConfig,
+        countryGameStates: [
+          {
+            _id: countryId,
+            status: over.enabledForPlayers ? "active" : "coming-soon",
+            enabledForPlayers: over.enabledForPlayers ?? false,
+          },
+        ],
+      });
+    }
+
+    it("enacts a package for an AI-run country and restructures after two spiral years", async () => {
+      const db = italyWorld();
+      await processFiscalYear(db as unknown as Db, 2006, 760);
+
+      // The ordinary fiscal-close write carries the reduced spending.
+      const closeWrite = db._federalBudgetUpdateOne.mock.calls.find(
+        (c: unknown[]) => "fiscalYear" in ((c[1] as { $set: object }).$set ?? {})
+      );
+      const spending = (closeWrite![1] as { $set: { spending: { total: number } } }).$set.spending;
+      expect(spending.total).toBeLessThan(2_476e9);
+
+      // Stabilizer state lands in one batched write.
+      expect(db._federalBudgetBulkWrite).toHaveBeenCalledTimes(1);
+      const [ops] = db._federalBudgetBulkWrite.mock.calls[0] as [
+        Array<{ updateOne: { update: { $set: Record<string, unknown> } } }>,
+      ];
+      const set = ops[0].updateOne.update.$set;
+      expect(set["fiscalConsolidation.interestSpiralYears"]).toBe(2);
+      expect(set["fiscalConsolidation.lastPackage"]).toMatchObject({ fiscalYear: 2006 });
+      expect(set["taxRatePhaseIn.salesTax"]).toBeGreaterThan(19);
+
+      expect(createSystemNewsPost).toHaveBeenCalledWith(
+        expect.stringContaining("consolidation package"),
+        "sovereign",
+        expect.anything()
+      );
+      expect(restructureForInterestSpiral).toHaveBeenCalledWith(db, "IT", 760, expect.any(Number), {
+        spiralYears: undefined,
+      });
+    });
+
+    it("leaves a player-run country's budget exactly as its laws price it", async () => {
+      const db = italyWorld({ enabledForPlayers: true });
+      await processFiscalYear(db as unknown as Db, 2006, 760);
+
+      const closeWrite = db._federalBudgetUpdateOne.mock.calls.find(
+        (c: unknown[]) => "fiscalYear" in ((c[1] as { $set: object }).$set ?? {})
+      );
+      const spending = (closeWrite![1] as { $set: { spending: { total: number } } }).$set.spending;
+      expect(spending.total).toBe(2_476e9);
+      // Leftover stabilizer state from AI rule is cleared, nothing else written.
+      const [ops] = db._federalBudgetBulkWrite.mock.calls[0] as [
+        Array<{ updateOne: { update: Record<string, unknown> } }>,
+      ];
+      expect(ops[0].updateOne.update).toEqual({ $unset: { fiscalConsolidation: "" } });
+      expect(createSystemNewsPost).not.toHaveBeenCalled();
+      expect(restructureForInterestSpiral).not.toHaveBeenCalled();
+    });
+  });
+
   it("returns early when no federal budget exists", async () => {
     const db = makeDb({ federalBudget: null });
     await processFiscalYear(db as unknown as Db, 2026, 600);
@@ -472,33 +648,36 @@ describe("processFiscalYear", () => {
     expect(surplus).toBeCloseTo(-1_700_000_000_000, -6);
   });
 
-  it("adds state grant total to federal spending before computing surplus", async () => {
-    // Grants distributed: TX gets 50B, CA gets 100B → total 150B added to spending
-    vi.mocked(processFormulaGrants).mockResolvedValue({
-      "US-TX": 50_000_000_000,
-      "US-CA": 100_000_000_000,
-    } as never);
-    // spending mock returns 6.2T (no stateGrants included yet)
-    vi.mocked(calculateFederalSpending).mockResolvedValue({
-      total: 6_200_000_000_000,
-      byCategory: {},
-      stateGrants: 0,
-    } as never);
+  it.each([0, 150_000_000_000])(
+    "books grants once with %i already included in spending",
+    async (alreadyBooked) => {
+      // Grants distributed: TX gets 50B, CA gets 100B → total 150B added to spending
+      vi.mocked(processFormulaGrants).mockResolvedValue({
+        "US-TX": 50_000_000_000,
+        "US-CA": 100_000_000_000,
+      } as never);
+      // spending mock returns 6.2T (no stateGrants included yet)
+      vi.mocked(calculateFederalSpending).mockResolvedValue({
+        total: 6_200_000_000_000 + alreadyBooked,
+        byCategory: {},
+        stateGrants: alreadyBooked,
+      } as never);
 
-    const db = makeDb({});
-    await processFiscalYear(db as unknown as Db, 2026, 600);
+      const db = makeDb({});
+      await processFiscalYear(db as unknown as Db, 2026, 600);
 
-    const call = db._federalBudgetUpdateOne.mock.calls.find(
-      (c: unknown[]) =>
-        typeof c[1] === "object" &&
-        c[1] !== null &&
-        "$set" in (c[1] as object) &&
-        "surplus" in ((c[1] as { $set: object }).$set as object)
-    );
-    const surplus = (call![1] as { $set: { surplus: number } }).$set.surplus;
-    // revenue 4.5T - (spending 6.2T + grants 150B) = -1.85T
-    expect(surplus).toBeCloseTo(-1_850_000_000_000, -6);
-  });
+      const call = db._federalBudgetUpdateOne.mock.calls.find(
+        (c: unknown[]) =>
+          typeof c[1] === "object" &&
+          c[1] !== null &&
+          "$set" in (c[1] as object) &&
+          "surplus" in ((c[1] as { $set: object }).$set as object)
+      );
+      const surplus = (call![1] as { $set: { surplus: number } }).$set.surplus;
+      // revenue 4.5T - (spending 6.2T + grants 150B) = -1.85T
+      expect(surplus).toBeCloseTo(-1_850_000_000_000, -6);
+    }
+  );
 
   it("raises the US ceiling and clears the crisis flag when the stock breaches it", async () => {
     vi.mocked(processAnnualDebt).mockResolvedValue({
@@ -793,7 +972,7 @@ describe("processFiscalYear", () => {
     expect(setOps.creditRating).toBe("AA");
   });
 
-  it("applies trust penalties when debt threshold has trustPenalty > 0", async () => {
+  it("does not leak national debt into regional trust", async () => {
     vi.mocked(processAnnualDebt).mockResolvedValue({
       interestPayment: 880_000_000_000,
       newPrincipal: 40_000_000_000_000,
@@ -825,11 +1004,7 @@ describe("processFiscalYear", () => {
 
     await processFiscalYear(db as unknown as Db, 2026, 600);
 
-    // SP4: the US is a playable-pipeline country — governance.publicTrust is
-    // retired, so the legacy debt→trust `$inc` writes nowhere. The channel is
-    // not lost: it now moves `governance.integrity` on the political board via
-    // applyLegacyTrustDelta, which is asserted in the sovereign-default trust
-    // tests. This case pins only that the LEGACY collection stays untouched.
+    expect(db.collection.mock.calls.some(([name]) => name === "politicalMetrics")).toBe(false);
     expect(updateMany).not.toHaveBeenCalled();
   });
 
@@ -858,18 +1033,23 @@ describe("processFiscalYear", () => {
     expect(updateMany).not.toHaveBeenCalled();
   });
 
-  it("accumulates surplus into state balance correctly", async () => {
+  it("leaves accumulated cash unchanged during annual repricing", async () => {
     const stateBudget = makeStateBudget("US-CA");
-    // existing balance: 50B, revenue: 110B, spending: 100B → new surplus: 10B
-    // new balance: 50B + 10B = 60B
+    // Annual repricing sets demand; per-turn financing settles the cash flow.
     vi.mocked(calculateStateRevenue).mockResolvedValue({
       total: 110_000_000_000,
       byCategory: {},
     } as never);
     vi.mocked(calculateStateSpendingDetail).mockResolvedValue({
-      spending: { total: 100_000_000_000, byCategory: {} },
-      lawCosts: [],
-    });
+      spending: { total: 100_000_000_000, byCategory: { education: 100_000_000_000 } },
+      lawCosts: [
+        {
+          law: { legislationTypeId: "state_education", policyOptionIndex: 0 } as never,
+          annualCost: 100_000_000_000,
+          category: "education",
+        },
+      ],
+    } as never);
 
     const db = makeDb({
       states: [{ _id: "US-CA", countryId: "US" }],
@@ -881,8 +1061,111 @@ describe("processFiscalYear", () => {
     const call = db._stateBudgetUpdateOne.mock.calls[1];
     const setOps = (call[1] as { $set: Record<string, unknown> }).$set;
     expect(setOps.surplus).toBe(10_000_000_000);
-    expect(setOps.balance).toBe(60_000_000_000); // 50B + 10B
+    expect(setOps).not.toHaveProperty("balance");
   });
+
+  it("retains Canadian standing services and records their deficit demand", async () => {
+    const stateBudget = { ...makeStateBudget("CA_ON"), countryId: "CA", balance: 0 };
+    vi.mocked(calculateStateRevenue).mockResolvedValue({ total: 100_000_000_000 } as never);
+    vi.mocked(calculateStateSpendingDetail).mockResolvedValue({
+      spending: { byCategory: {}, total: 0 },
+      lawCosts: [],
+    } as never);
+    const db = makeDb({
+      federalBudgets: [makeFederalBudget({ _id: "CA", countryId: "CA" })],
+      states: [{ _id: "CA_ON", countryId: "CA", gdp: 1_321_350, population: 16_300_000 }],
+      stateBudgets: [stateBudget],
+      gameState: {
+        preset: "2027-default",
+        metricsSystemVersion: "v1",
+        legislationSystemVersion: "v1",
+      },
+      countryGameStates: [{ _id: "CA", status: "active", enabledForPlayers: true }],
+    });
+    await processFiscalYear(db as unknown as Db, 2028, 40);
+    const write = db._stateBudgetUpdateOne.mock.calls
+      .map((c) => c[1].$set)
+      .find((s) => s.fiscalYear === 2028);
+    expect(write.spending.total).toBe(128_567_355_000);
+    expect(write.authorizedSpending.total).toBe(128_567_355_000);
+    expect(write).not.toHaveProperty("balance");
+    expect(write.surplus).toBe(-28_567_355_000);
+    expect(Object.keys(write.regionalProgramSettlements)).toHaveLength(5);
+  });
+
+  it.each([0, 20_000_000])(
+    "retains opening services with %i of additional regional programs",
+    async (additional) => {
+      const stateBudget = makeStateBudget("US-CA");
+      stateBudget.balance = 0;
+      vi.mocked(calculateStateRevenue).mockResolvedValue({
+        total: 100_000_000 + additional,
+      } as never);
+      vi.mocked(calculateStateSpendingDetail).mockResolvedValue({
+        spending: { total: 0, byCategory: {} },
+        lawCosts: [],
+      });
+      const receipt = (revision: number) => ({
+        worldId: "world",
+        revision,
+        sourceTurn: 1,
+        completedAt: "2026-11-12T00:00:00.000Z",
+        verificationHash: "verified",
+        countries: ["US"],
+      });
+      const db = makeDb({
+        states: [{ _id: "US-CA", countryId: "US" }],
+        stateBudgets: [stateBudget],
+        gameState: {
+          _id: "current",
+          preset: "2027-default",
+          resetWorldId: "world",
+          metricsSystemVersion: "v2",
+          legislationSystemVersion: "v2",
+          resetVersionSeeds: { metrics: receipt(3), legislation: receipt(6) },
+        },
+        openingBoards: [
+          {
+            _id: "US:US-CA",
+            worldId: "world",
+            countryId: "US",
+            regionId: "US-CA",
+            sourceTurn: 1,
+            annualSpending: 100_000_000,
+            familyOwned: 0,
+            otherExistingServices: 100_000_000,
+            allocatedClaims: [],
+            estimateKind: "proportional-source-pool",
+            existingServicesByCategory: { education: 60_000_000, healthcare: 40_000_000 },
+          },
+        ],
+        resetPrograms: additional
+          ? [
+              {
+                _id: "new-program",
+                country: "US",
+                regionId: "US-CA",
+                familyId: "L10",
+                choice: "center_left",
+                annualAgencyAllocation: additional,
+              },
+            ]
+          : [],
+      });
+      await processFiscalYear(db as unknown as Db, 2028, 40);
+      const set = db._stateBudgetUpdateOne.mock.calls.find(
+        (c: unknown[]) => (c[1] as { $set?: { fiscalYear?: number } }).$set?.fiscalYear === 2028
+      )![1].$set;
+      expect(set.spending.byCategory).toMatchObject({
+        education: 60_000_000,
+        healthcare: 40_000_000,
+        resetLegislation: additional,
+      });
+      expect(set.spending.total).toBe(100_000_000 + additional);
+      expect(set.authorizedSpending.total).toBe(100_000_000 + additional);
+      expect(set).not.toHaveProperty("balance");
+    }
+  );
 
   it("settles US v2 state-law allocations through the state budget", async () => {
     const stateBudget = makeStateBudget("US-CA");
@@ -901,6 +1184,7 @@ describe("processFiscalYear", () => {
       resetPrograms: [
         {
           _id: "world:US:US-CA:L10",
+          country: "US",
           regionId: "US-CA",
           familyId: "L10",
           choice: "center_left",
@@ -940,8 +1224,8 @@ describe("processFiscalYear", () => {
       regionalProgramSettlements: Record<string, { implementationFactor: number }>;
     };
     expect(setOps.authorizedSpending.total).toBe(250_000_000);
-    expect(setOps.spending.total).toBe(100_000_000);
-    expect(setOps.regionalProgramSettlements["world:US:US-CA:L10"].implementationFactor).toBe(0.4);
+    expect(setOps.spending.total).toBe(250_000_000);
+    expect(setOps.regionalProgramSettlements["world:US:US-CA:L10"].implementationFactor).toBe(1);
   });
 
   it("processes non-US federal budgets with country-scoped helpers", async () => {
@@ -1168,7 +1452,7 @@ describe("processFiscalYear — sovereign auction evaluation hook", () => {
     expect(typeof vi.mocked(evaluateSovereignAuctionForCountry).mock.calls[0][3]).toBe("number");
   });
 
-  it("does not abort the loop if one country's evaluation throws", async () => {
+  it("preserves an auction failure for resumable fiscal recovery", async () => {
     const { evaluateSovereignAuctionForCountry } =
       await import("@/lib/sovereignDefault/crisisDetection");
     vi.mocked(evaluateSovereignAuctionForCountry).mockReset();
@@ -1183,8 +1467,9 @@ describe("processFiscalYear — sovereign auction evaluation hook", () => {
       ],
     });
 
-    // Should not throw despite first call rejecting
-    await expect(processFiscalYear(db as unknown as Db, 2026, 600)).resolves.toBeUndefined();
-    expect(evaluateSovereignAuctionForCountry).toHaveBeenCalledTimes(2);
+    await expect(processFiscalYear(db as unknown as Db, 2026, 600)).rejects.toThrow(
+      "fiscalYear must succeed"
+    );
+    expect(evaluateSovereignAuctionForCountry).toHaveBeenCalledTimes(1);
   });
 });

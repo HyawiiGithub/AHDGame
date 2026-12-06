@@ -1,3 +1,10 @@
+vi.mock("@/lib/db/sessionDb", () => ({
+  withSessionDb: (_db: unknown, work: (db: unknown) => Promise<unknown>) => work(_db),
+  afterCommit: (_db: unknown, effect: () => Promise<unknown>) => effect(),
+  unboundDb: (db: unknown) => db,
+  boundSession: () => undefined,
+}));
+
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import type { Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -268,6 +275,27 @@ describe("unformGovernmentAndVacatePM", () => {
     expect(db.collectionMocks["npps"].updateMany).toHaveBeenCalledWith(
       { "currentOffice.type": "primeMinister", countryId: "UK" },
       { $set: { currentOffice: null, updatedAt: now } }
+    );
+  });
+
+  it("cancels an active no-confidence motion when the PM leaves office", async () => {
+    setupGovMocks({
+      existing: { _id: "UK", status: "formed", pmCharacterId: new ObjectId() },
+      currentTurn: 100,
+    });
+    db.collectionMocks["noConfidenceVotes"] = {
+      ...db.collection("noConfidenceVotes"),
+      updateMany: vi.fn().mockResolvedValue({ modifiedCount: 1 }),
+    } as MockDb["collectionMocks"][string];
+    const now = new Date("2026-04-21T12:00:00Z");
+
+    await unformGovernmentAndVacatePM(db as unknown as Db, "UK", now, {
+      reason: "confidence-motion-failed",
+    });
+
+    expect(db.collectionMocks["noConfidenceVotes"].updateMany).toHaveBeenCalledWith(
+      { countryId: "UK", status: "active" },
+      { $set: { status: "cancelled", closedAt: now, updatedAt: now } }
     );
   });
 
@@ -882,6 +910,44 @@ describe("resolveParliamentaryAppointmentVote — confidence motion failure", ()
     } as MockDb["collectionMocks"][string];
   }
 
+  it.each([
+    { reason: "lost their lower-house seat", seat: null },
+    { reason: "changed parties", seat: { party: "2" } },
+  ])("rejects a member-filed nomination when its nominee $reason", async ({ seat }) => {
+    setupMotionFailureMocks({ alternativePassed: false });
+    const vote = {
+      _id: voteId,
+      countryId: "JP",
+      status: "active",
+      votes: {},
+      nomineeCharacterId: pmId,
+      nomineeName: "Nominee",
+      nomineePartyId: "1",
+      nominationMode: "member",
+      formationType: "minority",
+      coalitionId: null,
+      coalitionPartyIds: null,
+    };
+    db.collectionMocks["pmAppointmentVotes"].findOne.mockResolvedValue(vote);
+    db.collectionMocks["electedOfficials"].findOneAndUpdate.mockResolvedValue(seat);
+    const { computeParliamentaryGovernmentTally } =
+      await import("@/lib/congress/governmentVoteBreakdown");
+    vi.mocked(computeParliamentaryGovernmentTally).mockResolvedValueOnce({
+      votesFor: 10,
+      votesAgainst: 0,
+      voteByParty: [],
+    });
+    await resolveParliamentaryAppointmentVote(db as unknown as Db, "JP", voteId, new Date(), {
+      lowerOfficeType: "shugiin",
+      jointSittingOfficeTypes: ["shugiin"],
+      config: {},
+    } as never);
+    expect(db.collectionMocks["pmAppointmentVotes"].findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: voteId, status: "active" }),
+      expect.objectContaining({ $set: expect.objectContaining({ status: "failed" }) })
+    );
+  });
+
   it("empty confidence motion (0-0) does not vacate the incumbent", async () => {
     const { computeParliamentaryGovernmentTally } =
       await import("@/lib/congress/governmentVoteBreakdown");
@@ -988,6 +1054,9 @@ describe("resolveParliamentaryNoConfidenceVote — VONC-fail cancels parallel ap
 
     db.collectionMocks["governmentFormations"] = {
       ...db.collection("governmentFormations"),
+      findOne: vi
+        .fn()
+        .mockResolvedValue({ _id: "UK", status: "formed", pmCharacterId: targetPmId }),
       updateOne: vi.fn().mockResolvedValue({ modifiedCount: 1 }),
     } as MockDb["collectionMocks"][string];
     const nomineeUserId = new ObjectId();
@@ -1022,6 +1091,64 @@ describe("resolveParliamentaryNoConfidenceVote — VONC-fail cancels parallel ap
     const batched = vi.mocked(createNotifications).mock.calls.flatMap((call) => call[0]);
     const cancelNotif = batched.find((n) => String(n.title).includes("Cancelled"));
     expect(cancelNotif).toBeDefined();
+  });
+});
+
+describe("resolveParliamentaryNoConfidenceVote — premiership vacated before the motion closed", () => {
+  it("cancels the motion and leaves replacement appointments alone", async () => {
+    const voteId = new ObjectId();
+    const targetPmId = new ObjectId();
+    const nomineeId = new ObjectId();
+
+    db.collectionMocks["noConfidenceVotes"] = {
+      ...db.collection("noConfidenceVotes"),
+      findOne: vi.fn().mockResolvedValue({
+        _id: voteId,
+        countryId: "UK",
+        status: "active",
+        votesFor: 150,
+        votesAgainst: 38,
+        votes: {},
+        targetPmCharacterId: targetPmId,
+      }),
+      updateOne: vi.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+      findOneAndUpdate: vi.fn(),
+    } as MockDb["collectionMocks"][string];
+    db.collectionMocks["governmentFormations"] = {
+      ...db.collection("governmentFormations"),
+      findOne: vi.fn().mockResolvedValue({
+        _id: "UK",
+        status: "pending",
+        pmCharacterId: null,
+        majorityThreshold: 326,
+        totalSeats: 650,
+      }),
+      updateOne: vi.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+    } as MockDb["collectionMocks"][string];
+    db.collectionMocks["pmAppointmentVotes"] = {
+      ...db.collection("pmAppointmentVotes"),
+      find: vi.fn().mockReturnValue({
+        toArray: vi.fn().mockResolvedValue([
+          {
+            _id: new ObjectId(),
+            countryId: "UK",
+            status: "active",
+            nomineeCharacterId: nomineeId,
+          },
+        ]),
+      }),
+      updateMany: vi.fn().mockResolvedValue({ modifiedCount: 1 }),
+    } as MockDb["collectionMocks"][string];
+
+    const now = new Date("2026-11-02T20:00:00Z");
+    await resolveParliamentaryNoConfidenceVote(db as unknown as Db, "UK", voteId, now);
+
+    expect(db.collectionMocks["noConfidenceVotes"].updateOne).toHaveBeenCalledWith(
+      { _id: voteId, status: "active" },
+      { $set: { status: "cancelled", closedAt: now, updatedAt: now } }
+    );
+    expect(db.collectionMocks["pmAppointmentVotes"].updateMany).not.toHaveBeenCalled();
+    expect(db.collectionMocks["governmentFormations"].updateOne).not.toHaveBeenCalled();
   });
 });
 
@@ -1404,6 +1531,40 @@ describe("appointPrimeMinister — same-holder announce guard", () => {
     vi.mocked(sendCountryGameEvent).mockClear();
     await appointPrimeMinister(db as unknown as Db, "UK", pmId, null, "Same PM", new Date());
     expect(sendCountryGameEvent).not.toHaveBeenCalled();
+  });
+
+  it("renews a sitting NPP leader without reinstalling confidence", async () => {
+    const pmId = new ObjectId();
+    setupAppointMocks(null);
+    db.collectionMocks.governmentFormations.findOne.mockResolvedValue({
+      _id: "UK",
+      pmCharacterId: null,
+      pmNppId: pmId,
+    });
+    db.collection("countryState").findOne.mockResolvedValue({
+      ...seedCountryStateFromConfig("UK", new Date(), "1991-default"),
+      hasLeaderConfidenceModel: true,
+    });
+    db.collectionMocks.npps.findOne.mockResolvedValue({ _id: pmId, party: "LAB" });
+    const confidence = await import("@/lib/turn/rulingPartyConfidence");
+    const renew = vi.spyOn(confidence, "renewLeaderMandate").mockResolvedValue({} as never);
+    const install = vi.spyOn(confidence, "installNewLeader").mockResolvedValue({} as never);
+    try {
+      const { appointPrimeMinister } = await import("./parliamentaryGovernment");
+      await appointPrimeMinister(db as unknown as Db, "UK", null, pmId, "Same NPP PM", new Date());
+      expect(renew).toHaveBeenCalledWith(
+        expect.anything(),
+        "UK",
+        { kind: "npp", id: pmId },
+        expect.anything(),
+        "LAB",
+        100
+      );
+      expect(install).not.toHaveBeenCalled();
+    } finally {
+      renew.mockRestore();
+      install.mockRestore();
+    }
   });
 
   it("contains optional telemetry reads when a preset was already supplied", async () => {

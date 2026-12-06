@@ -1,10 +1,12 @@
-// POST /api/corporations/[id]/defence-contracts/[contractId] — accept or decline an offer
+import { loadDefencePaymentCurrency } from "@/lib/military/defencePaymentCurrency";
+// POST /api/corporations/[id]/defence-contracts/[contractId] â€” accept or decline an offer
 //
 // Auth: the corporation's CEO (or admin). A government may award a contract, but the
-// corporation decides whether to build it — this is the supplier's only lever over an order,
+// corporation decides whether to build it â€” this is the supplier's only lever over an order,
 // and the counterpart to the minister's cancel.
 //
 // Errors: 400, 401, 403, 404, 409
+import { isCeoActor } from "@/lib/corporations/ceoActor";
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
@@ -13,13 +15,15 @@ import { requireAuth } from "@/lib/api/requireAuth";
 import { parseJsonBody } from "@/lib/api/validate";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { resolveCorporation } from "@/lib/api/corporations/resolveQuery";
-import type { DefenceContract } from "@/lib/db/types/defenceContract";
+
 import { respondToContract } from "@/lib/db/collections/defenceContracts";
-import type { CorporateSector } from "@/lib/db/types/corporation";
+
 import { resolveFillEligibility, FILL_REASON_TEXT } from "@/lib/military/defenceFillEligibility";
 import { getGameState } from "@/lib/gameState";
 import { STARTING_YEAR, TURNS_PER_YEAR } from "@/lib/constants/turnTime";
 import { isProcurementBlocked } from "@/lib/military/procurementGate";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { defenceContractsCollection } from "@/lib/db/repositories/defenceContracts";
 
 const bodySchema = z.object({ action: z.enum(["accept", "decline"]) });
 
@@ -38,7 +42,7 @@ export async function POST(request: Request, { params }: RouteParams) {
       return errorResponse(parsed.status, parsed.error);
     }
 
-    // Contract ids are Mongo ObjectIds. The corporation param is not — corp pages
+    // Contract ids are Mongo ObjectIds. The corporation param is not â€” corp pages
     // address /api/corporations/[id] by sequentialId (e.g. Lockheed is 453), and
     // `new ObjectId("453")` is the "Invalid id" the Accept button was hitting.
     if (!ObjectId.isValid(contractId) || contractId.length !== 24) {
@@ -51,16 +55,17 @@ export async function POST(request: Request, { params }: RouteParams) {
     if (!resolved.ok) return resolved.response;
     const corp = resolved.corporation;
 
-    const isCeo = corp.userId && corp.userId.toString() === auth.user.userId.toString();
+    const isCeo = isCeoActor(corp, auth.user);
     if (!isCeo && !auth.user.isAdmin) {
       return errorResponse(403, "Only this corporation's CEO may answer a procurement offer.");
     }
 
     // Scoped to THIS corporation, not just the contract id: without it, any CEO could accept
     // or decline another corporation's offer by pasting its id.
-    const contract = await db
-      .collection<DefenceContract>("defenceContracts")
-      .findOne({ _id: contractObjectId, corporationId: corp._id });
+    const contract = await defenceContractsCollection(db).findOne({
+      _id: contractObjectId,
+      corporationId: corp._id,
+    });
     if (!contract) {
       return errorResponse(404, "No such contract");
     }
@@ -74,9 +79,7 @@ export async function POST(request: Request, { params }: RouteParams) {
     // the sweep will refuse forever: accepting it would hold the country's appropriation
     // encumbered against materiel that can never arrive.
     if (accept) {
-      const sector = await db
-        .collection<CorporateSector>("corporateSectors")
-        .findOne({ _id: contract.sectorId });
+      const sector = await corporateSectorsCollection(db).findOne({ _id: contract.sectorId });
       if (!sector) {
         return errorResponse(409, "This contract's plant no longer exists.");
       }
@@ -86,6 +89,7 @@ export async function POST(request: Request, { params }: RouteParams) {
         corp,
         sector,
         countryId: contract.countryId,
+        paymentCurrency: await loadDefencePaymentCurrency(db, contract.countryId),
         currentYear: STARTING_YEAR + Math.floor((currentTurn - 1) / TURNS_PER_YEAR),
         component: contract.component,
         assignedFactories: contract.assignedFactories,
@@ -99,9 +103,8 @@ export async function POST(request: Request, { params }: RouteParams) {
     // clear their board while procurement is paused.
     if (accept) {
       // Barred by the world kill switch, or by a peace settlement that named the
-      // BUYING country. The buyer is the contract's country, not the corporation's
-      // owner: a settlement bars a government from ordering, not a firm from
-      // trading.
+      // BUYING country: a settlement bars a government from ordering, not a firm
+      // from trading.
       const gateState = await getGameState();
       const gate = await isProcurementBlocked(db, contract.countryId, gateState?.currentTurn ?? 0);
       if (gate.blocked) {

@@ -1,10 +1,12 @@
 import { ObjectId, type Db } from "mongodb";
+import { isBackgroundInPreset } from "@/lib/world/eraRoster";
 import type { Corporation, State } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import { ALL_COUNTRY_IDS } from "@/lib/constants/countries";
 import {
   COUNTRY_CURRENCY_MAP,
   getCountryIdForCurrency,
+  getSeedCurrencyCode,
   type CurrencyCode,
 } from "@/lib/constants/currencies";
 import { NPP_CAPITAL_STATES, spawnNppCorporation } from "@/lib/admin/spawnNppCorporation";
@@ -12,7 +14,10 @@ import { getCharterCapitalRequirement, issueCharter } from "@/lib/banking/charte
 import { isPrivateBankingEnabled } from "@/lib/banking/featureFlag";
 import { getRateCorridors } from "@/lib/banking/regulationQ";
 import { setBankRates } from "@/lib/banking/rates";
-import { getLegalCharterTypes } from "@/lib/banking/separationLaw";
+import {
+  getLegalCharterTypes,
+  loadLegalCharterTypesForCountries,
+} from "@/lib/banking/separationLaw";
 import { loadWorldEraUnitScale, loadWorldPreset } from "@/lib/currency/gdpAnchorRate";
 import { loadPrivateEnterpriseBlockedCountries } from "@/lib/economy/queries/privateEnterpriseGate";
 import { JP_IDENTITY } from "@/lib/countries/jp/identity";
@@ -30,6 +35,9 @@ import { TR_IDENTITY } from "@/lib/countries/tr/identity";
 import { GR_IDENTITY } from "@/lib/countries/gr/identity";
 import { AT_IDENTITY } from "@/lib/countries/at/identity";
 import { FI_IDENTITY } from "@/lib/countries/fi/identity";
+import { CA_IDENTITY } from "@/lib/countries/ca/identity";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { statesCollection } from "@/lib/db/repositories/states";
 
 /** Provisional: how many NPP retail banks each eligible country seeds. */
 export const NPC_BANKS_PER_COUNTRY = 2;
@@ -87,7 +95,8 @@ export function npcBankSeedKey(countryId: CountryId, index: number): string {
 }
 
 /**
- * Era-appropriate generic bank names. No real institutions or people.
+ * Era-appropriate generic bank names. Modern worlds replace these with real
+ * banks at creation (see corporations/names/realNames).
  * Country flavor is generic phrasing only (First / Commercial / Provincial).
  */
 export function generateNpcBankName(
@@ -105,7 +114,7 @@ const DEFAULT_HISTORICAL_NAMES = ["Meridian Commercial Bank", "Harbourline Savin
 const DEFAULT_MODERN_NAMES = ["Meridian Banking Group", "Harbourline Financial"] as const;
 
 /**
- * Per-country display flavor. Patterns only; never real bank brands.
+ * Per-country display flavor for the generic names.
  * Absent countries fall back to the defaults above.
  */
 export const COUNTRY_HISTORICAL_NAMES: Partial<Record<CountryId, readonly string[]>> = {
@@ -117,6 +126,7 @@ export const COUNTRY_HISTORICAL_NAMES: Partial<Record<CountryId, readonly string
   IT: IT_IDENTITY.historicalNames,
   ES: ES_IDENTITY.historicalNames,
   IE: IE_IDENTITY.historicalNames,
+  CA: CA_IDENTITY.historicalNames,
   BR: BR_IDENTITY.historicalNames,
   NG: NG_IDENTITY.historicalNames,
   SE: SE_IDENTITY.historicalNames,
@@ -135,6 +145,7 @@ export const COUNTRY_MODERN_NAMES: Partial<Record<CountryId, readonly string[]>>
   IT: IT_IDENTITY.modernNames,
   ES: ES_IDENTITY.modernNames,
   IE: IE_IDENTITY.modernNames,
+  CA: CA_IDENTITY.modernNames,
   BR: BR_IDENTITY.modernNames,
   NG: NG_IDENTITY.modernNames,
   SE: SE_IDENTITY.modernNames,
@@ -184,7 +195,8 @@ function offsetsMatch(a: number, b: number): boolean {
  */
 export async function seedNpcBanks(
   db: Db,
-  log: (msg: string) => void = () => {}
+  log: (msg: string) => void = () => {},
+  options: { batchReads?: boolean } = {}
 ): Promise<SeedNpcBanksResult> {
   const result: SeedNpcBanksResult = {
     created: 0,
@@ -208,15 +220,43 @@ export async function seedNpcBanks(
   // the whole sweep against the same marketization-dial gate the spawn path
   // enforces.
   const blocked = await loadPrivateEnterpriseBlockedCountries(db);
+  const capitals = Object.values(NPP_CAPITAL_STATES).filter((id): id is string => !!id);
+  const batch = options.batchReads
+    ? await Promise.all([
+        statesCollection(db)
+          .find({ _id: { $in: capitals } }, { projection: { countryId: 1 } })
+          .toArray(),
+        corporationsCollection<NpcBankCorporation>(db)
+          .find(
+            { npcBankSeedKey: { $exists: true } },
+            {
+              projection: { npcBankSeedKey: 1 },
+            }
+          )
+          .toArray(),
+        loadLegalCharterTypesForCountries(db, ALL_COUNTRY_IDS),
+      ])
+    : undefined;
+  const states = new Map(batch?.[0].map((state) => [state._id, state]));
+  const existingKeys = new Set(batch?.[1].map((corp) => corp.npcBankSeedKey));
+  const requirements = new Map<CurrencyCode, number>();
 
   for (const countryId of ALL_COUNTRY_IDS) {
+    // Background countries (#5702) run no corporations, banks included.
+    if (isBackgroundInPreset(preset, countryId)) {
+      result.skippedIneligible += NPC_BANKS_PER_COUNTRY;
+      continue;
+    }
     const hqState = NPP_CAPITAL_STATES[countryId];
     if (!hqState) {
       result.skippedIneligible += NPC_BANKS_PER_COUNTRY;
       continue;
     }
 
-    const currency = COUNTRY_CURRENCY_MAP[countryId] as CurrencyCode | undefined;
+    // Same preset-aware code spawnNppCorporation gives the bank's treasury: the
+    // charter is refused when the two differ (2019 Poland banks in PLN, not PLZ).
+    const currency = (getSeedCurrencyCode(countryId, preset) ?? COUNTRY_CURRENCY_MAP[countryId]) as
+      CurrencyCode | undefined;
     if (!currency) {
       result.skippedIneligible += NPC_BANKS_PER_COUNTRY;
       continue;
@@ -226,9 +266,9 @@ export async function seedNpcBanks(
     // in this preset's seeded states and belong to this country. A missing HQ
     // is a deliberate exclusion (recorded with reason), never an attempted
     // spawn that fails with `State "…" not found`.
-    const hqDoc = await db
-      .collection<State>("states")
-      .findOne({ _id: hqState }, { projection: { countryId: 1 } });
+    const hqDoc = batch
+      ? states.get(hqState)
+      : await statesCollection(db).findOne({ _id: hqState }, { projection: { countryId: 1 } });
     if (!hqDoc || hqDoc.countryId !== countryId) {
       const reason: NpcBankHqExclusionReason = !hqDoc
         ? "no-state-in-preset"
@@ -250,38 +290,46 @@ export async function seedNpcBanks(
       continue;
     }
 
-    const legalTypes = await getLegalCharterTypes(db, countryId);
+    const legalTypes = batch
+      ? (batch[2].get(countryId) ?? [])
+      : await getLegalCharterTypes(db, countryId);
     if (legalTypes.length === 0 || !legalTypes.includes("retail")) {
       result.skippedIneligible += NPC_BANKS_PER_COUNTRY;
       continue;
     }
 
-    const requirement = await getCharterCapitalRequirement(db, currency);
-    const startingCapital = requirement * NPC_BANK_CAPITAL_BUFFER_MULTIPLIER;
-
     for (let index = 0; index < NPC_BANKS_PER_COUNTRY; index++) {
       const key = npcBankSeedKey(countryId, index);
-      const existing = await db
-        .collection<NpcBankCorporation>("corporations")
-        .findOne({ npcBankSeedKey: key }, { projection: { _id: 1 } });
+      const existing = batch
+        ? existingKeys.has(key)
+        : await corporationsCollection<NpcBankCorporation>(db).findOne(
+            { npcBankSeedKey: key },
+            { projection: { _id: 1 } }
+          );
       if (existing) {
         result.skippedExisting += 1;
         continue;
       }
 
+      let requirement = requirements.get(currency);
+      if (requirement == null) {
+        requirement = await getCharterCapitalRequirement(db, currency);
+        requirements.set(currency, requirement);
+      }
+      const startingCapital = requirement * NPC_BANK_CAPITAL_BUFFER_MULTIPLIER;
+
       const name = generateNpcBankName(countryId, index, historicalEra);
 
       // Name+country fallback if a prior run wrote the corp without the key.
-      const byName = await db
-        .collection<Corporation>("corporations")
-        .findOne(
-          { name, countryId, ceoType: "npp", type: "financial" },
-          { projection: { _id: 1, bankCharter: 1 } }
-        );
+      const byName = await corporationsCollection(db).findOne(
+        { name, countryId, ceoType: "npp", type: "financial" },
+        { projection: { _id: 1, bankCharter: 1 } }
+      );
       if (byName) {
-        await db
-          .collection("corporations")
-          .updateOne({ _id: byName._id }, { $set: { npcBankSeedKey: key, updatedAt: new Date() } });
+        await corporationsCollection(db).updateOne(
+          { _id: byName._id },
+          { $set: { npcBankSeedKey: key, updatedAt: new Date() } }
+        );
         if (byName.bankCharter?.status !== "active") {
           const issued = await issueCharterWithFlag(db, byName._id, currency);
           if (!issued) result.charterFailures += 1;
@@ -293,15 +341,17 @@ export async function seedNpcBanks(
       try {
         const spawned = await spawnNppCorporation(db, {
           name,
+          realName: "bank",
           type: "financial",
           countryId,
           headquartersState: hqState,
           startingCapital,
         });
         const corpId = new ObjectId(spawned.corporationId);
-        await db
-          .collection("corporations")
-          .updateOne({ _id: corpId }, { $set: { npcBankSeedKey: key, updatedAt: new Date() } });
+        await corporationsCollection(db).updateOne(
+          { _id: corpId },
+          { $set: { npcBankSeedKey: key, updatedAt: new Date() } }
+        );
 
         const issued = await issueCharterWithFlag(db, corpId, currency);
         if (!issued) {
@@ -309,7 +359,7 @@ export async function seedNpcBanks(
           log(`[seedNpcBanks] ${countryId} slot ${index}: corp created but charter failed`);
         } else {
           result.created += 1;
-          log(`[seedNpcBanks] ${countryId}: created "${name}" (${key})`);
+          log(`[seedNpcBanks] ${countryId}: created "${spawned.name}" (${key})`);
         }
       } catch (err) {
         result.charterFailures += 1;
@@ -359,23 +409,30 @@ async function issueCharterWithFlag(
  * Hold-reserve / lend-the-book behavior comes from bankingTurn's NPC flows.
  */
 export async function runNpcBankPolicy(db: Db, _turn: number): Promise<NpcBankPolicySummary> {
-  const corps = await db
-    .collection<Corporation>("corporations")
-    .find({
-      ceoType: "npp",
-      "bankCharter.status": "active",
-      "bankCharter.type": { $in: ["retail", "universal"] },
-    })
+  const corps = await corporationsCollection(db)
+    .find(
+      {
+        ceoType: "npp",
+        "bankCharter.status": "active",
+        "bankCharter.type": { $in: ["retail", "universal"] },
+      },
+      { projection: { bankCharter: 1 } }
+    )
     .toArray();
 
   let banksUpdated = 0;
+  const corridorsByCountry = new Map<CountryId, Awaited<ReturnType<typeof getRateCorridors>>>();
   for (const corp of corps) {
     const charter = corp.bankCharter;
     if (!charter || charter.status !== "active") continue;
     if (charter.type !== "retail" && charter.type !== "universal") continue;
 
     const countryId = getCountryIdForCurrency(charter.currency);
-    const corridors = await getRateCorridors(db, countryId);
+    let corridors = corridorsByCountry.get(countryId);
+    if (!corridors) {
+      corridors = await getRateCorridors(db, countryId);
+      corridorsByCountry.set(countryId, corridors);
+    }
     const targetDeposit = corridorDepositTarget(
       corridors.deposit.minOffset,
       corridors.deposit.maxOffset
@@ -397,14 +454,28 @@ export async function runNpcBankPolicy(db: Db, _turn: number): Promise<NpcBankPo
 }
 
 /**
- * Turn-phase entry: no-op when private banking is off. Does not seed.
+ * Turn-phase entry: no-op when private banking is off.
+ *
+ * Seeds first. A country that was a planned economy when the world was created
+ * got no NPP banks (the seed skips countries closed to private enterprise), and
+ * nothing seeded them once the marketization dial opened. A 1991 world reached
+ * 2005 with Poland, Romania, Czechoslovakia, Hungary, Bulgaria, Yugoslavia and
+ * the USSR bankless, so their companies could never borrow to build. The seed is
+ * idempotent (one key per slot), so on every other turn it finds the banks and
+ * creates nothing. A seeding failure is logged and never stops the turn.
  */
 export async function processNpcBankPolicyTurn(
   db: Db,
   turn: number
-): Promise<NpcBankPolicySummary> {
+): Promise<NpcBankPolicySummary & { banksSeeded?: number }> {
   if (!(await isPrivateBankingEnabled())) {
     return { ...ZERO_POLICY };
   }
-  return runNpcBankPolicy(db, turn);
+  let banksSeeded = 0;
+  try {
+    banksSeeded = (await seedNpcBanks(db, undefined, { batchReads: true })).created;
+  } catch (err) {
+    console.error("[npcBanks] seeding market-economy banks failed", err);
+  }
+  return { ...(await runNpcBankPolicy(db, turn)), ...(banksSeeded > 0 ? { banksSeeded } : {}) };
 }

@@ -1,9 +1,11 @@
 import { CONCURRENT_VOTE_STAGE } from "@/lib/turn/billLifecycle/configs/concurrentVoteStage";
 import type { Db } from "mongodb";
 import { createNotifications } from "@/lib/notifications";
-import type { Bill, Character } from "@/lib/db/types";
+import type { Bill } from "@/lib/db/types";
 import type { BillLifecycleConfig } from "@/lib/turn/billLifecycle/types";
 import { applyBudgetOutcome } from "@/lib/db/collections/ukBudgets";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { resolveConfidenceBillDefeat } from "@/lib/countries/uk/confidence/billConfidence";
 
 const VOTING_HOURS = 24;
 
@@ -11,11 +13,11 @@ const VOTING_HOURS = 24;
  * Notify a UK bill's sponsor of the outcome. Royal Assent on enact; failed to
  * pass Parliament on reject; Lords revision when held in enrolled.
  */
-async function notifyUKSponsor(db: Db, bill: Bill, status: Bill["status"]): Promise<void> {
-  // Budget vote-vehicle bills (epic #856): apply the outcome to the UKBudget on
-  // final resolution (signed = passed, failed = defeated → budgetDefeat
-  // confidence hit). Runs before the sponsor guard since a budget bill may have
-  // no seated sponsor. applyBudgetOutcome is idempotent (guards on "tabled").
+async function applyUKBudgetResolution(db: Db, bill: Bill, status: Bill["status"]): Promise<void> {
+  // Budget vote-vehicle bills apply the outcome to the UKBudget on final
+  // resolution (signed = passed, failed = defeated). Runs before the sponsor
+  // guard since a budget bill may have no seated sponsor. applyBudgetOutcome
+  // is idempotent (guards on "tabled").
   if (bill.budgetFiscalYear != null && (status === "signed" || status === "failed")) {
     await applyBudgetOutcome(db, {
       fiscalYear: bill.budgetFiscalYear,
@@ -25,13 +27,16 @@ async function notifyUKSponsor(db: Db, bill: Bill, status: Bill["status"]): Prom
       now: new Date(),
     });
   }
+}
 
+async function notifyUKSponsor(db: Db, bill: Bill, status: Bill["status"]): Promise<void> {
   if (status !== "signed" && status !== "failed" && status !== "enrolled") return;
   if (!bill.sponsorId) return;
   try {
-    const sponsor = await db
-      .collection<Character>("characters")
-      .findOne({ _id: bill.sponsorId }, { projection: { userId: 1 } });
+    const sponsor = await charactersCollection(db).findOne(
+      { _id: bill.sponsorId },
+      { projection: { userId: 1 } }
+    );
     if (!sponsor) return;
 
     const message =
@@ -80,6 +85,8 @@ export const UK_NATIONAL_CONFIG: BillLifecycleConfig = {
   originChambers: ["commons", "lords"],
   skipWhenGovPending: true,
   notifySponsor: notifyUKSponsor,
+  onResolution: applyUKBudgetResolution,
+  onChamberDefeat: resolveConfidenceBillDefeat,
   lordsRevisionFlavor: {
     chance: 0.28,
     delayTurnsMin: 1,

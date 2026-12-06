@@ -6,8 +6,8 @@ import type {
   ContingentProjectionDisplay,
   PresidentialResolutionMode,
 } from "@/lib/elections/presidentialResolutionDisplay";
-import type { FactorLedgerSnapshot } from "@/lib/electionEngine/factorLedger";
-import type { DemocraticHealthElectionSnapshot } from "@/lib/electionEngine/democraticHealth";
+import type { FactorLedgerSnapshot } from "@/lib/elections/engine/factorLedger";
+import type { DemocraticHealthElectionSnapshot } from "@/lib/elections/engine/democraticHealth";
 
 export interface Endorsement {
   nppId?: string;
@@ -35,7 +35,9 @@ export interface CandidateDetail {
   politicalInfluence: number;
   nationalInfluence: number;
   primaryScore: number;
+  primaryScoreBreakdown?: import("@/lib/primaryScore").RegionalPrimaryScoreBreakdown;
   sharePct: number;
+  primaryVotesCounted?: number;
   enteredAt: string;
   endorsements: Endorsement[];
   isYou: boolean;
@@ -45,6 +47,10 @@ export interface CandidateDetail {
   runningMateCharacterId?: string | null;
   /** President: running mate name */
   runningMateName?: string | null;
+  /** President: character invited as running mate who has not accepted yet */
+  pendingRunningMateCharacterId?: string | null;
+  /** President: name of the invited running mate */
+  pendingRunningMateName?: string | null;
   /** Campaign ID if a campaign exists for this candidate */
   campaignId?: string | null;
   /** Campaign cash on hand (funds) */
@@ -80,6 +86,7 @@ export interface PartyGroup {
   partySocial: number;
   hasCompetitivePrimary: boolean;
   candidates: CandidateDetail[];
+  primaryShareBasis?: "counted" | "estimate";
 
   /**
    * Presidential primaries only: projected delegates per candidate id, awarded
@@ -184,6 +191,7 @@ export type ElectionType =
   | "stateSenate"
   | "governor"
   | "president"
+  | "special_president"
   | "commons"
   | "primeMinister"
   | "regionalCouncil"
@@ -202,6 +210,13 @@ export type ElectionType =
   | "nationalAssembly";
 
 export interface ElectionDetail {
+  /** Sitting officeholder of a single-seat race, and whether they are on the ballot. */
+  incumbent?: {
+    name: string;
+    party: string;
+    running?: boolean;
+    notRunningReason?: string | null;
+  } | null;
   /** Seats decided district by district (see ElectionResponse). */
   seatsDecidedByDistrict?: boolean;
   id: string;
@@ -252,8 +267,8 @@ export interface ElectionDetail {
   inGeneral: boolean;
   /**
    * Candidates advancing per party from this race's primary, resolved
-   * server-side against the live redistricting flag. Optional so payloads
-   * cached before ticket-1041 still typecheck; consumers fall back to 1.
+   * server-side against the live redistricting flag. Optional; consumers
+   * fall back to 1.
    */
   primaryAdvanceCount?: number;
   /**
@@ -269,14 +284,14 @@ export interface ElectionDetail {
   myEndorsedCandidateId: string | null;
   /** The reader's party, set for presidential primaries only. */
   myPartyId?: string | null;
+  /** The reader's own campaign in this race: candidate, manager or running mate. */
+  myCampaignId?: string | null;
   isAdmin?: boolean;
   gameState: {
     isActive: boolean;
     pausedAt: string | null;
     lastTurnProcessed?: string | null;
     currentTurn?: number | null;
-    /** When true, US House primaries advance top-3 (districted nominee split). */
-    redistrictingEnabled?: boolean;
   } | null;
 
   /**

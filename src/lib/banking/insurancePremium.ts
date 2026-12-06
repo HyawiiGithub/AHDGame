@@ -11,8 +11,11 @@ import {
   computeEvidenceBasedPremiumAnnualRate,
   computeInsurancePremium,
 } from "@/lib/banking/rules/insurance";
-import { MONEY_MOVE_COLLECTION, turnMoveKey } from "@/lib/banking/moneyMove";
+import { turnMoveKey } from "@/lib/banking/moneyMove";
 import { resumeSettlement, settleTransition } from "@/lib/banking/settlementJournal";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { depositInsuranceFundsCollection } from "@/lib/db/repositories/depositInsuranceFunds";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 /**
  * Banking-turn inputs and compare filters for the insurance premium stage.
@@ -73,8 +76,7 @@ export async function loadInsurancePremiumReceiptsForTurn(
   const keys = banks.map(({ bankId, charteredTurn }) =>
     insurancePremiumReceiptKey(bankId, charteredTurn, turn)
   );
-  const receipts = await db
-    .collection<FrozenInsurancePremiumReceipt>(MONEY_MOVE_COLLECTION)
+  const receipts = await bankMoneyMovesCollection<FrozenInsurancePremiumReceipt>(db)
     .find({ _id: { $in: keys } })
     .toArray();
   return new Map(receipts.map((receipt) => [receipt._id, receipt]));
@@ -168,6 +170,8 @@ export async function insurancePremiumBasisForTurn(
     playerDeposits: number;
     playerInterestSettled: number;
     cashReserves: number;
+    reserveRatioRequired?: number;
+    insuredCap?: number;
   }
 ): Promise<{
   insuredDeposits: number;
@@ -178,7 +182,10 @@ export async function insurancePremiumBasisForTurn(
   const postInterestBalances = input.depositorSavings.map(
     ({ id, balance }) => balance + (input.interestPaidByDepositor.get(id) ?? 0)
   );
-  const insuredCap = await getInsuredCap(db, input.currency);
+  const [insuredCap, reserveRatioRequired] = await Promise.all([
+    input.insuredCap ?? getInsuredCap(db, input.currency),
+    input.reserveRatioRequired ?? getReserveRequirement(db, input.currency),
+  ]);
   const insuredDeposits =
     sumInsuredPlayerDeposits(postInterestBalances, insuredCap) + input.npcDeposits;
   // In pointer mode the bank does not hold player savings, so reserves cover
@@ -191,7 +198,7 @@ export async function insurancePremiumBasisForTurn(
     insuredDeposits,
     playerCashDeposits,
     reserveRatioActual: computeReserveRatioActual(input.cashReserves, depositBaseForRatio),
-    reserveRatioRequired: await getReserveRequirement(db, input.currency),
+    reserveRatioRequired,
   };
 }
 
@@ -273,7 +280,7 @@ async function readOriginalCharterCash(
   ) {
     throw new Error("Insurance premium receipt's source-charter guard is malformed");
   }
-  const bank = await db.collection("corporations").findOne(
+  const bank = await corporationsCollection(db).findOne(
     frozenFilter ?? {
       _id: input.bankId,
       ...countryFilter,
@@ -298,14 +305,16 @@ async function readOriginalCharterCash(
 export async function settleInsurancePremiumForTurn(
   db: Db,
   input: SettleInsurancePremiumInput,
-  priorReceipt?: FrozenInsurancePremiumReceipt | null
+  priorReceipt?: FrozenInsurancePremiumReceipt | null,
+  initializedFunds?: Set<CurrencyCode>,
+  fundByCurrency?: Map<CurrencyCode, Awaited<ReturnType<typeof ensureFund>>>
 ): Promise<SettleInsurancePremiumResult> {
   const key = insurancePremiumReceiptKey(input.bankId, input.charteredTurn, input.turn);
   let existing = priorReceipt;
   if (existing === undefined) {
-    existing = await db
-      .collection<FrozenInsurancePremiumReceipt>(MONEY_MOVE_COLLECTION)
-      .findOne({ _id: key });
+    existing = await bankMoneyMovesCollection<FrozenInsurancePremiumReceipt>(db).findOne({
+      _id: key,
+    });
   }
 
   if (existing) {
@@ -317,6 +326,10 @@ export async function settleInsurancePremiumForTurn(
       throw new Error(existing.error ?? "Insurance premium receipt was rejected");
     }
     const receipt = await resumeSettlement(db, key);
+    if (fundByCurrency) {
+      const refreshed = await depositInsuranceFundsCollection(db).findOne({ _id: input.currency });
+      if (refreshed) fundByCurrency.set(input.currency, refreshed);
+    }
     if (receipt.status !== "applied") {
       throw new Error(receipt.error ?? "Insurance premium settlement is awaiting recovery");
     }
@@ -340,7 +353,28 @@ export async function settleInsurancePremiumForTurn(
       applied: true,
     };
 
-  const fund = await ensureFund(db, input.currency);
+  // The currency stage lock lets this pass advance the cached balance and
+  // exposure after each settlement; standalone calls read the fund.
+  const fund =
+    fundByCurrency?.get(input.currency) ??
+    (initializedFunds?.has(input.currency)
+      ? await depositInsuranceFundsCollection(db).findOne(
+          { _id: input.currency },
+          {
+            projection: {
+              balance: 1,
+              pricingEvidenceStartTurn: 1,
+              insuredDepositExposureTurnsLifetime: 1,
+              measuredPaidClaimsSincePricingStart: 1,
+              measuredGrossClaimsSincePricingStart: 1,
+              measuredRecoveriesSincePricingStart: 1,
+            },
+          }
+        )
+      : null) ??
+    (await ensureFund(db, input.currency));
+  initializedFunds?.add(input.currency);
+  fundByCurrency?.set(input.currency, fund);
   const premiumBaseRate = computeEvidenceBasedPremiumAnnualRate({
     currentTurn: input.turn,
     firstMeasuredTurn: fund.pricingEvidenceStartTurn ?? input.turn,
@@ -439,9 +473,9 @@ export async function settleInsurancePremiumForTurn(
   });
 
   if (receipt.status === "replayed") {
-    const winner = await db
-      .collection<FrozenInsurancePremiumReceipt>(MONEY_MOVE_COLLECTION)
-      .findOne({ _id: key });
+    const winner = await bankMoneyMovesCollection<FrozenInsurancePremiumReceipt>(db).findOne({
+      _id: key,
+    });
     const quote = winner ? quoteFromReceipt(winner) : null;
     if (!winner || !quote) {
       throw new Error("Concurrent insurance premium receipt has no valid frozen quote");
@@ -450,6 +484,10 @@ export async function settleInsurancePremiumForTurn(
       throw new Error(winner.error ?? "Concurrent insurance premium receipt was rejected");
     }
     const resumed = await resumeSettlement(db, key);
+    if (fundByCurrency) {
+      const refreshed = await depositInsuranceFundsCollection(db).findOne({ _id: input.currency });
+      if (refreshed) fundByCurrency.set(input.currency, refreshed);
+    }
     if (resumed.status !== "applied") {
       throw new Error(
         resumed.error ?? "Concurrent insurance premium settlement is awaiting recovery"
@@ -475,6 +513,10 @@ export async function settleInsurancePremiumForTurn(
   ) {
     throw new Error("Insurance premium receipt did not finish every frozen leg and projection");
   }
+  fund.balance += premiumPaid;
+  fund.insuredDepositExposureTurnsLifetime =
+    (fund.insuredDepositExposureTurnsLifetime ?? 0) + input.insuredDeposits;
+  fund.pricingEvidenceStartTurn = Math.min(fund.pricingEvidenceStartTurn ?? input.turn, input.turn);
   return {
     insuredDeposits: input.insuredDeposits,
     premiumPaid,

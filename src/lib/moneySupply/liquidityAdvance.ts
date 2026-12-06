@@ -3,7 +3,8 @@
  * resumeLiquidityAdvances completes admitted commands after interrupted delivery.
  */
 import { type Db, type Document } from "mongodb";
-import type { CentralBank, Corporation, GameConfig, MonetaryOperationRecord } from "@/lib/db/types";
+import type { CentralBank, MonetaryOperationRecord } from "@/lib/db/types";
+import type { BankCharter } from "@/lib/db/types/bank";
 import type { CountryId } from "@/lib/constants/countries";
 import { COUNTRY_CURRENCY_MAP, type CurrencyCode } from "@/lib/constants/currencies";
 import { getBankId } from "@/lib/centralBank/helpers";
@@ -20,8 +21,17 @@ import {
 } from "@/lib/financialTxLog/emit";
 import { loadTurnLengthMinutes } from "@/lib/financialTxLog/expiresAt";
 import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
-import { allocateLiquidityAdvance } from "./rules/liquidityAdvance";
+import {
+  allocateLiquidityAdvance,
+  LIQUIDITY_ADVANCE_MAX_DEPOSIT_FRACTION,
+} from "./rules/liquidityAdvance";
 import { releaseMonetaryCommandReservation } from "./commandReservation";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { monetaryOperationCommandsCollection } from "@/lib/db/repositories/monetaryOperationCommands";
+import { bankLiquidityOperationsCollection } from "@/lib/db/repositories/bankLiquidityOperations";
 
 const COLLECTION = "bankLiquidityOperations";
 export class LiquidityAdvanceRejected extends Error {}
@@ -41,7 +51,13 @@ interface Receipt extends Document {
   bankId: string;
   createdAt: Date;
   status: "planning" | "admitted" | "applied" | "rejected";
-  recipients: { bankId: string; amount: number; transaction: FinancialTxLogEntry }[];
+  recipients: {
+    bankId: string;
+    amount: number;
+    charteredTurn?: number;
+    charterType?: BankCharter["type"];
+    transaction: FinancialTxLogEntry;
+  }[];
   fallback: boolean;
   result?: MonetaryOperationRecord;
   error?: string;
@@ -63,7 +79,9 @@ export async function existingLiquidityAdvance(
   db: Db,
   input: Pick<LiquidityAdvanceCommand, "operationId" | "countryId" | "amount" | "reason">
 ): Promise<boolean> {
-  const receipt = await db.collection<Receipt>(COLLECTION).findOne({ _id: input.operationId });
+  const receipt = await bankLiquidityOperationsCollection<Receipt>(db).findOne({
+    _id: input.operationId,
+  });
   if (!receipt) return false;
   matches(receipt, input);
   return receipt.status !== "rejected";
@@ -80,34 +98,54 @@ export async function executeLiquidityAdvance(
   )
     throw new LiquidityAdvanceRejected("Valid operation ID and positive whole amount required");
   if (
-    await db
-      .collection<{ _id: string }>("monetaryOperationCommands")
-      .findOne({ _id: input.operationId }, { projection: { _id: 1 } })
+    await monetaryOperationCommandsCollection<{ _id: string }>(db).findOne(
+      { _id: input.operationId },
+      { projection: { _id: 1 } }
+    )
   )
     throw new LiquidityAdvanceRejected("Operation ID already belongs to another monetary command");
-  const receipts = db.collection<Receipt>(COLLECTION);
+  const receipts = bankLiquidityOperationsCollection<Receipt>(db);
   let receipt = await receipts.findOne({ _id: input.operationId });
   if (!receipt) {
-    const config = await db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { privateBankingEnabled: 1 } });
-    const currencyQuote = await db
-      .collection<{ _id: string; currencyCode?: CurrencyCode }>("exchangeRates")
-      .findOne({ _id: input.countryId }, { projection: { currencyCode: 1 } });
+    const config = await gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { privateBankingEnabled: 1 } }
+    );
+    const currencyQuote = await exchangeRatesCollection<{
+      _id: string;
+      currencyCode?: CurrencyCode;
+    }>(db).findOne({ _id: input.countryId }, { projection: { currencyCode: 1 } });
     const currency = currencyQuote?.currencyCode ?? COUNTRY_CURRENCY_MAP[input.countryId];
     const banks = (await isPrivateBankingEnabled(config))
-      ? await db
-          .collection<Corporation>("corporations")
+      ? await corporationsCollection(db)
           .find(
             { "bankCharter.status": "active", "bankCharter.currency": currency },
-            { projection: { _id: 1, name: 1, "bankCharter.totalDeposits": 1 } }
+            {
+              projection: {
+                _id: 1,
+                name: 1,
+                "bankCharter.totalDeposits": 1,
+                "bankCharter.charteredTurn": 1,
+                "bankCharter.type": 1,
+                "bankCharter.cbLiquidityAdvanceDebt": 1,
+              },
+            }
           )
           .toArray()
       : [];
     const shares = allocateLiquidityAdvance(
       input.amount,
-      banks.map((bank) => bank.bankCharter?.totalDeposits ?? 0)
+      banks.map((bank) => ({
+        deposits: bank.bankCharter?.totalDeposits ?? 0,
+        outstandingAdvance: bank.bankCharter?.cbLiquidityAdvanceDebt ?? 0,
+      }))
     );
+    // Chartered banks exist but none has room under its deposit cap: refuse
+    // rather than push the whole amount into one bank or the reserve.
+    if (banks.length > 0 && shares.every((share) => share <= 0))
+      throw new LiquidityAdvanceRejected(
+        "Every chartered bank already carries the largest advance its deposits support"
+      );
     const createdAt = new Date();
     const recipients = banks.flatMap((bank, index) =>
       shares[index] > 0 ? [{ bank, amount: shares[index] }] : []
@@ -153,9 +191,11 @@ export async function executeLiquidityAdvance(
       recipients: recipients.map(({ bank, amount }, index) => ({
         bankId: bank._id.toString(),
         amount,
+        charteredTurn: bank.bankCharter?.charteredTurn,
+        charterType: bank.bankCharter?.type,
         transaction: transactions[index],
       })),
-      fallback: banks.length === 0 || shares.every((share) => share <= 0),
+      fallback: banks.length === 0,
     };
     try {
       await receipts.insertOne(receipt);
@@ -175,7 +215,7 @@ async function finishLiquidityAdvance(
   receipt: Receipt,
   cooldownTurns: number
 ): Promise<MonetaryOperationRecord> {
-  const receipts = db.collection<Receipt>(COLLECTION);
+  const receipts = bankLiquidityOperationsCollection<Receipt>(db);
   if (receipt.status === "applied" && receipt.result) {
     await releaseMonetaryCommandReservation(db, receipt.bankId, receipt._id);
     return receipt.result;
@@ -185,12 +225,12 @@ async function finishLiquidityAdvance(
     throw new LiquidityAdvanceRejected(receipt.error ?? "Liquidity command was rejected");
   }
   const { command, bankId, currency } = receipt;
-  const banks = db.collection<
+  const banks = centralBanksCollection<
     Omit<CentralBank, "lastMonetaryOperationTurn"> & {
       lastMonetaryOperationTurn?: number | null;
       pendingLiquidityOperationId?: string;
     }
-  >("centralBanks");
+  >(db);
   if (receipt.status === "planning") {
     const already = await banks.findOne(
       { _id: bankId, pendingLiquidityOperationId: receipt._id },
@@ -249,6 +289,8 @@ async function finishLiquidityAdvance(
   let distributed = 0,
     banksCredited = 0;
   for (const recipient of receipt.recipients) {
+    if (!Number.isSafeInteger(recipient.charteredTurn) || !recipient.charterType)
+      throw new Error("Legacy liquidity recipient requires charter identity reconciliation");
     const identity = { _id: oid(recipient.bankId) };
     const transition: BankingTransition = {
       key: `liquidity:${receipt._id}:bank:${recipient.bankId}`,
@@ -294,7 +336,23 @@ async function finishLiquidityAdvance(
     };
     const settled = await settleAtomicDocumentTransition(db, transition, {
       identity,
-      guard: { "bankCharter.status": "active", "bankCharter.currency": currency },
+      guard: {
+        "bankCharter.status": "active",
+        "bankCharter.currency": currency,
+        "bankCharter.charteredTurn": recipient.charteredTurn,
+        "bankCharter.type": recipient.charterType,
+        $expr: {
+          $lte: [
+            { $add: [{ $ifNull: ["$bankCharter.cbLiquidityAdvanceDebt", 0] }, recipient.amount] },
+            {
+              $multiply: [
+                { $ifNull: ["$bankCharter.totalDeposits", 0] },
+                LIQUIDITY_ADVANCE_MAX_DEPOSIT_FRACTION,
+              ],
+            },
+          ],
+        },
+      },
     });
     if (settled.status === "partial") throw new Error("Liquidity delivery remains unfinished");
     if (settled.status === "rejected") continue;
@@ -404,8 +462,7 @@ async function finishLiquidityAdvance(
 
 /** Recover durable pending commands before new banking flows inspect their cash. */
 export async function resumeLiquidityAdvances(db: Db, cooldownTurns: number): Promise<void> {
-  const pending = await db
-    .collection<Receipt>(COLLECTION)
+  const pending = await bankLiquidityOperationsCollection<Receipt>(db)
     .find({ status: { $in: ["planning", "admitted"] } })
     .limit(100)
     .toArray();
@@ -413,9 +470,10 @@ export async function resumeLiquidityAdvances(db: Db, cooldownTurns: number): Pr
     try {
       await finishLiquidityAdvance(db, receipt, cooldownTurns);
     } catch (error) {
-      const current = await db
-        .collection<Receipt>(COLLECTION)
-        .findOne({ _id: receipt._id }, { projection: { status: 1 } });
+      const current = await bankLiquidityOperationsCollection<Receipt>(db).findOne(
+        { _id: receipt._id },
+        { projection: { status: 1 } }
+      );
       if (current?.status !== "rejected") throw error;
     }
   }

@@ -11,14 +11,14 @@ import { getBankId } from "@/lib/centralBank/helpers";
 import type { CountryId } from "@/lib/constants/countries";
 import { COUNTRY_CURRENCY_MAP, CURRENCY_ANCHOR_COUNTRY } from "@/lib/constants/currencyCodes";
 import type { CurrencyCode } from "@/lib/constants/currencies";
-import type { CentralBank } from "@/lib/db/types/centralBank";
 import type { IndexFund } from "@/lib/db/types/indexFund";
 import { loadFxRatesRecord } from "@/lib/currency/corporationCapital";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
 import { writeGovBudgetLocal } from "@/lib/currency/govBudgetFields";
 import { emitTx } from "@/lib/financialTxLog/emit";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
 
-export type UnclaimedFundReason = "sponsor_missing" | "corporate_holder_missing";
+export type UnclaimedFundReason = "sponsor_missing" | "corporate_holder_missing" | "holder_missing";
 
 export interface UnclaimedFundDestination {
   countryId: CountryId;
@@ -49,21 +49,21 @@ export async function escheatUnclaimedFundCash(
 
   const forex = await isForexEnabled();
   const rates = forex ? await loadFxRatesRecord(db) : {};
-  // Matches the dissolution route: a missing rate falls back to passthrough
-  // rather than freezing the wind-up.
-  const fxRate = forex ? (rates[currencyCode] ?? 1) : 1;
+  const fxRate = forex ? rates[currencyCode] : 1;
+  if (!fxRate || !Number.isFinite(fxRate) || fxRate <= 0)
+    throw new Error("Reserve exchange rate unavailable; wind-up remains pending");
   const amountLocal = writeGovBudgetLocal(amountAnchor, currencyCode, fxRate);
   if (!(amountLocal > 0)) return null;
 
   const bankId = getBankId(countryId);
-  await db
-    .collection<CentralBank>("centralBanks")
-    .updateOne(
-      { _id: bankId },
-      { $inc: { reserveBalance: amountLocal }, $set: { updatedAt: now } }
-    );
+  const credited = await centralBanksCollection(db).updateOne(
+    { _id: bankId },
+    { $inc: { reserveBalance: amountLocal }, $set: { updatedAt: now } }
+  );
 
-  await emitTx(db, {
+  if (credited.matchedCount !== 1) throw new Error("Fund wind-up reserve is unavailable");
+
+  const witness = await emitTx(db, {
     type: "corp_dissolution_distribution",
     turn,
     createdAt: now,
@@ -87,5 +87,6 @@ export async function escheatUnclaimedFundCash(
     },
   });
 
+  if (witness === "failed") throw new Error("Fund residual witness failed");
   return { countryId, currencyCode, amountLocal };
 }

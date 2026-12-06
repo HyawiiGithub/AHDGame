@@ -25,15 +25,6 @@ const midBuild = (over: Partial<SectorPlantFields> = {}): SectorPlantFields => (
 });
 
 describe("mergeSectorPlantFields", () => {
-  it("refuses to merge generic manufacturing capacity with vehicles capacity", () => {
-    expect(() =>
-      mergeSectorPlantFields(
-        { sectorType: "manufacturing", industryModel: null, capitalStock: 25 },
-        { sectorType: "manufacturing", industryModel: "vehicles", capitalStock: 1 }
-      )
-    ).toThrow("different industry models");
-  });
-
   it("seeds canonical count from merged stock instead of adding sub-quantum counts", () => {
     const merged = mergeSectorPlantFields(
       { sectorType: "energy", capitalStock: 100, plantCount: 1, plantUnitRemainder: 0 },
@@ -363,4 +354,33 @@ describe("stockpiled inventory across transfers", () => {
       1_000
     );
   });
+});
+
+it("conserves funded input and output stock when a zero-capacity site is carved", () => {
+  const site: SectorPlantFields = {
+    sectorType: "energy",
+    capitalStock: 0,
+    plantCount: 0,
+    producerInventory: {
+      worldEpoch: "world",
+      turn: 1,
+      inputStock: [{ commodity: "steel", units: 10, value: 25 }],
+      outputStock: [{ commodity: "energy", units: 6, book: "world", quoteUnitCost: 2 }],
+    },
+  };
+  const moved = carveSectorPlantFields(site, 0.3, 0).producerInventory!;
+  const kept = carveSectorPlantFields(site, 0.7, 0).producerInventory!;
+  expect(moved.inputStock[0].units + kept.inputStock[0].units).toBe(10);
+  expect(moved.outputStock[0].units + kept.outputStock[0].units).toBeCloseTo(6, 12);
+  expect(moved.inputStock[0].value + kept.inputStock[0].value).toBe(25);
+});
+
+it("preserves accumulated wear across identity, carve and merge", () => {
+  const original = { capitalStock: 400, plantCount: 4, plantUnitRemainder: 0, plantWearUnits: 40 };
+  const moved = carveSectorPlantFields(original, 0.75),
+    kept = carveSectorPlantFields(original, 0.25);
+  expect(moved.plantWearUnits).toBe(30);
+  expect(kept.plantWearUnits).toBe(10);
+  expect(identitySectorPlantFields(original).plantWearUnits).toBe(40);
+  expect(mergeSectorPlantFields(moved, kept).plantWearUnits).toBe(40);
 });

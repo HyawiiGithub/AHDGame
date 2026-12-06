@@ -360,7 +360,7 @@ describe("aggregate commodity caps (Phase 1)", () => {
     expect(inputMod).toBeGreaterThanOrEqual(-COMMODITY_AGGREGATE_INPUT_CAP);
   });
 
-  it("automobiles sector: stacked 5× shortage on all inputs does not exceed aggregate input cap", () => {
+  it("manufacturing sector: stacked 5× shortage on all inputs does not exceed aggregate input cap", () => {
     const scarce = makeBalances({
       steel: { supply: 100, demand: 500 },
       iron: { supply: 100, demand: 500 },
@@ -368,12 +368,7 @@ describe("aggregate commodity caps (Phase 1)", () => {
       rare_earth: { supply: 100, demand: 500 },
       plastics: { supply: 100, demand: 500 },
     });
-    const { inputMod } = computeBlendedMarginModifiers(
-      "manufacturing_vehicles",
-      scarce,
-      scarce,
-      scarce
-    );
+    const { inputMod } = computeBlendedMarginModifiers("manufacturing", scarce, scarce, scarce);
     expect(inputMod).toBeGreaterThanOrEqual(-COMMODITY_AGGREGATE_INPUT_CAP);
   });
 
@@ -410,7 +405,7 @@ describe("aggregate commodity caps (Phase 1)", () => {
       electronics: { supply: 100, demand: 150 },
     });
     const { inputMod } = computeBlendedMarginModifiers(
-      "manufacturing_vehicles",
+      "manufacturing",
       moderate,
       moderate,
       moderate
@@ -422,7 +417,7 @@ describe("aggregate commodity caps (Phase 1)", () => {
 });
 
 describe("computeRawSupplyDemand — state-owned (NatCorp) sectors", () => {
-  // Bug #0775: nationalizing a commodity producer collapsed national supply because
+  // Nationalizing a commodity producer collapsed national supply because
   // NatCorp sectors were scaled to 0.25% of their commodity flow. A nationalized
   // energy company must supply (and consume) like any private producer.
   it("a NatCorp producer contributes the same commodity supply as an identical private one", () => {
@@ -482,7 +477,6 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
   it("is a pure no-op when the map is omitted (existing callers unaffected)", () => {
     const sector = {
       sectorType: "media",
-      mediaDiscriminator: "entertainment" as const,
       revenue: 1_000_000,
       stateId: "S1",
       countryId: "UK",
@@ -507,7 +501,6 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
   it("scales a matching sector's demand contribution by the modifier pct (royal-event tourism bump)", () => {
     const sector = {
       sectorType: "media",
-      mediaDiscriminator: "entertainment" as const,
       revenue: 1_000_000,
       stateId: "S1",
       countryId: "UK",
@@ -521,7 +514,7 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
       undefined,
       undefined,
       false,
-      new Map([["UK:media_entertainment", 5]])
+      new Map([["UK:media", 5]])
     );
 
     const baseDemand = baseline.byState.get("S1")?.get("software")?.demand ?? 0;
@@ -534,7 +527,6 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
   it("only affects the matching country — a modifier for UK does not touch a US sector of the same type", () => {
     const sector = {
       sectorType: "media",
-      mediaDiscriminator: "entertainment" as const,
       revenue: 1_000_000,
       stateId: "S1",
       countryId: "US",
@@ -548,7 +540,7 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
       undefined,
       undefined,
       false,
-      new Map([["UK:media_entertainment", 5]])
+      new Map([["UK:media", 5]])
     );
 
     const baseDemand = baseline.byState.get("S1")?.get("software")?.demand ?? 0;
@@ -556,7 +548,7 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
     expect(unaffectedDemand).toBeCloseTo(baseDemand, 6);
   });
 
-  it("only affects the matching sectorType — a modifier for entertainment does not touch energy", () => {
+  it("only affects the matching sectorType: a modifier for media does not touch energy", () => {
     const sector = { sectorType: "energy", revenue: 1_000_000, stateId: "S1", countryId: "UK" };
     const baseline = computeRawSupplyDemand([sector]);
     const withEntertainmentModifier = computeRawSupplyDemand(
@@ -567,7 +559,7 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
       undefined,
       undefined,
       false,
-      new Map([["UK:media_entertainment", 50]])
+      new Map([["UK:media", 50]])
     );
     const sumDemand = (res: ReturnType<typeof computeRawSupplyDemand>): number => {
       let total = 0;
@@ -581,7 +573,6 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
   it("has no effect when the sector has no countryId (older callers that don't thread it)", () => {
     const sector = {
       sectorType: "media",
-      mediaDiscriminator: "entertainment" as const,
       revenue: 1_000_000,
       stateId: "S1",
     };
@@ -594,7 +585,7 @@ describe("computeRawSupplyDemand — sectorDemandModifierPct (World Events v1 Ph
       undefined,
       undefined,
       false,
-      new Map([["UK:media_entertainment", 50]])
+      new Map([["UK:media", 50]])
     );
     const baseDemand = baseline.byState.get("S1")?.get("software")?.demand ?? 0;
     const withMapDemand = withMap.byState.get("S1")?.get("software")?.demand ?? 0;
@@ -708,73 +699,13 @@ describe("computeRawSupplyDemand — suppressRetailConsumerDemand (Household Led
       on
     );
 
-  it("removes retail's duplicate input demand and can remove its output self-loop", () => {
-    const on = withSuppress(false);
-    const off = computeRawSupplyDemand(
-      [retail],
-      gdp,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      true,
-      false,
-      1,
-      undefined,
-      0
+  it("removes retail's duplicate input demand when the household ledger owns final demand", () => {
+    const withProxy = withSuppress(false);
+    const suppressed = withSuppress(true);
+    // Retail's consumer-input demand (e.g. freight) is present without suppression, gone with it.
+    expect(withProxy.global.get("freight")!.demand).toBeGreaterThan(
+      suppressed.global.get("freight")!.demand
     );
-    // A1: retail's consumer-input demand (e.g. food) is present without suppression, gone with it
-    expect(on.global.get("food")!.demand).toBeGreaterThan(off.global.get("food")!.demand);
-    // A2: once the transition reaches zero, Retail supply cannot create Retail
-    // demand. Only independent demand sources added by the caller remain.
-    expect(off.global.get("retail")!.demand).toBeLessThan(on.global.get("retail")!.demand);
-    // Supply side is untouched
-    expect(off.global.get("retail")!.supply).toBe(on.global.get("retail")!.supply);
-    expect(off.global.get("retail")!.supply).toBeGreaterThan(0);
-  });
-
-  it("does not let additional Retail supply manufacture demand after the unwind", () => {
-    const plantsRetail = {
-      sectorType: "retail" as const,
-      revenue: 50_000,
-      stateId: "S1",
-      producedUnits: 8_300_000,
-      capacityUnits: 8_300_000,
-    };
-    const low = computeRawSupplyDemand(
-      [{ ...plantsRetail, producedUnits: 1_000_000, capacityUnits: 1_000_000 }],
-      gdp,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      true,
-      true,
-      1,
-      undefined,
-      0
-    );
-    const high = computeRawSupplyDemand(
-      [plantsRetail],
-      gdp,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      true,
-      true,
-      1,
-      undefined,
-      0
-    );
-    expect(high.global.get("retail")!.supply).toBeGreaterThan(low.global.get("retail")!.supply);
-    expect(high.global.get("retail")!.demand).toBeCloseTo(low.global.get("retail")!.demand, 8);
   });
 
   it("is a no-op for non-retail sectors", () => {
@@ -845,22 +776,41 @@ describe("computeRawSupplyDemand - sector output demand modifiers", () => {
     );
   });
 
-  it("lowers retail output demand and its seller-margin bonus", () => {
-    const sector = {
+  it("lowers agriculture output demand and its seller-margin bonus", () => {
+    // A store's inputs give the state's food a buyer, so the shock has demand to cut.
+    const store = {
       sectorType: "retail",
       revenue: 1_000_000,
       stateId: "S1",
       countryId: "US",
     };
-    const gdp: GdpGrowthData = { nationalAverage: 0, byState: new Map([["S1", 0]]) };
-    const baseline = run(sector, undefined, gdp);
-    const rationed = run(sector, new Map([["US:retail", -10]]), gdp);
+    const farm = {
+      sectorType: "agriculture",
+      revenue: 1_000_000,
+      stateId: "S1",
+      countryId: "US",
+    };
+    const runBoth = (modifier?: Map<string, number>) =>
+      computeRawSupplyDemand(
+        [store, farm],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        false,
+        false,
+        1,
+        modifier
+      );
+    const baseline = runBoth();
+    const rationed = runBoth(new Map([["US:agriculture", -10]]));
 
-    expect(rationed.global.get("retail")!.demand).toBeLessThan(
-      baseline.global.get("retail")!.demand
-    );
-    expect(computeCommoditySurplusBonus("retail", rationed.global)).toBeLessThan(
-      computeCommoditySurplusBonus("retail", baseline.global)
+    expect(rationed.global.get("food")!.demand).toBeLessThan(baseline.global.get("food")!.demand);
+    expect(computeCommoditySurplusBonus("agriculture", rationed.global)).toBeLessThan(
+      computeCommoditySurplusBonus("agriculture", baseline.global)
     );
   });
 });
@@ -1273,31 +1223,6 @@ describe("computeRawSupplyDemand — defence output sold to the state", () => {
     expect(supplyOf(computeRawSupplyDemand([plant(4)]))).toBeCloseTo(0, 6);
     const none = supplyOf(computeRawSupplyDemand([plant()]));
     expect(supplyOf(computeRawSupplyDemand([plant(-3)]))).toBeCloseTo(none, 6);
-  });
-});
-
-describe("manufacturing vehicle ledger", () => {
-  it("runs vehicle rows on the vehicles lane recipes", () => {
-    const legacy = {
-      sectorType: "manufacturing_vehicles",
-      revenue: 125_000,
-      stateId: "MI",
-      strategyId: "ev",
-      transitionFromStrategyId: "standard",
-      transitionStartTurn: 100,
-    };
-    const converted = {
-      ...legacy,
-      sectorType: "manufacturing",
-      industryModel: "vehicles",
-    };
-
-    const oldLedger = computeRawSupplyDemand([legacy], undefined, undefined, 106);
-    const modeledLedger = computeRawSupplyDemand([converted], undefined, undefined, 106);
-    expect([...modeledLedger.byState.get("MI")!.entries()]).toEqual([
-      ...oldLedger.byState.get("MI")!.entries(),
-    ]);
-    expect([...modeledLedger.global.entries()]).toEqual([...oldLedger.global.entries()]);
   });
 });
 

@@ -38,6 +38,7 @@ export const ALL_TX_TYPES: readonly FinancialTxType[] = [
   "settlement_mobilisation_levy",
   "peace_indemnity",
   "fund_credit", // legacy mixed source — still emitted by older paths
+  "sponsored_post_payment",
   "fund_debit",
   "office_income",
   "fundraise_credit",
@@ -122,7 +123,9 @@ export const ALL_TX_TYPES: readonly FinancialTxType[] = [
 
   // ── Admin / system ─────────────────────────────────────────────────────
   "admin_transfer",
+  "referral_reward",
   "onboarding_reward",
+  "starting_capital",
   "contest_prize",
   "casino_wager",
   "casino_payout",
@@ -146,6 +149,8 @@ export const ALL_TX_TYPES: readonly FinancialTxType[] = [
   "gov_grant_paid",
   "gov_budget_transfer",
   "gov_defense_overdraft",
+  "sovereign_bailout_disbursement",
+  "sovereign_monetization",
   "monetary_treasury_advance",
   "monetary_qe",
   "monetary_qt",
@@ -161,6 +166,7 @@ export const ALL_TX_TYPES: readonly FinancialTxType[] = [
   // ── Resource prospecting + extraction contracts ───────────────────────
   "corp_prospecting_cost",
   "corp_tech_unlock",
+  "corp_sector_retool",
   "corp_sector_split_cost",
   "corp_union_busting_cost",
   "govt_prospecting_cost",
@@ -199,8 +205,9 @@ export const TX_TYPE_LABELS: Record<FinancialTxType, string> = {
   settlement_mobilisation_levy: "Mobilisation Levy",
   peace_indemnity: "Peace Indemnity",
   fund_credit: "Fund Credit (legacy)",
+  sponsored_post_payment: "Sponsored Post Payment",
   fund_debit: "Fund Debit (legacy)",
-  office_income: "Office Income",
+  office_income: "Campaign Fund Income",
   fundraise_credit: "Fundraise",
   wire_transfer_in: "Wire In",
   wire_transfer_out: "Wire Out",
@@ -279,7 +286,9 @@ export const TX_TYPE_LABELS: Record<FinancialTxType, string> = {
   loc_garnishment: "LOC Garnishment",
 
   admin_transfer: "Admin Transfer",
+  referral_reward: "Referral Reward",
   onboarding_reward: "Onboarding Reward",
+  starting_capital: "Starting Capital",
   contest_prize: "Contest Prize",
   casino_wager: "Casino Stake",
   casino_payout: "Casino Payout",
@@ -299,6 +308,8 @@ export const TX_TYPE_LABELS: Record<FinancialTxType, string> = {
   gov_grant_paid: "Govt Grant Paid",
   gov_budget_transfer: "Govt Budget Transfer",
   gov_defense_overdraft: "Govt Defence Appropriation Overdraft",
+  sovereign_bailout_disbursement: "IMF Sovereign Bailout Disbursement",
+  sovereign_monetization: "Sovereign Monetization Proceeds",
   monetary_treasury_advance: "Central Bank Treasury Advance",
   monetary_qe: "Central Bank Bond Purchase (QE)",
   monetary_qt: "Central Bank Bond Sale (QT)",
@@ -310,6 +321,7 @@ export const TX_TYPE_LABELS: Record<FinancialTxType, string> = {
 
   corp_prospecting_cost: "Prospecting Cost",
   corp_tech_unlock: "Technology Unlock",
+  corp_sector_retool: "Sector Retooling",
   corp_sector_split_cost: "Sector Split Campaign",
   corp_union_busting_cost: "Union-Busting Attempt",
   govt_prospecting_cost: "Govt Prospecting Cost",

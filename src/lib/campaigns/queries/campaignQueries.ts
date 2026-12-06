@@ -5,16 +5,17 @@ import {
 } from "@/lib/campaigns/campaignCurrency";
 import type { AuthUserWithCharacter } from "@/lib/auth";
 import { campaignActionBankCap, campaignActionsPerTurn } from "@/lib/campaigns/actions";
+import { latestMediaSpendingReceipt } from "./mediaSpendingReceipt";
 import { buildCampaignBudgetPreview } from "@/lib/campaigns/rules/budgetPreview";
 import { isCampaignEligibleElection } from "@/lib/campaigns/isCampaignEligible";
-import { getEffectiveUpgradeCost, getCampaignFamilyScalar } from "@/lib/campaigns/upgradeCosts";
+import { getEffectiveUpgradeCost } from "@/lib/campaigns/upgradeCosts";
 import { computeElectionPhase, isCampaignUpgradeGeneralPhase } from "@/lib/elections/phases";
 import { getGameTime } from "@/lib/time/gameTime";
 import {
   SUPPORT_RALLY_FULL_VALUE,
   SUPPORT_RALLY_ACTION_COST,
   SUPPORT_RALLY_TOUR_TICK_ACTION_COST,
-} from "@/lib/electionEngine/electionFormulaFactors";
+} from "@/lib/elections/engine/electionFormulaFactors";
 import {
   isCampaignManagerUser,
   isCampaignNomineeUser,
@@ -24,7 +25,6 @@ import {
 import { presidentialRulesetFor } from "@/lib/elections/presidentialRuleset";
 import { CAMPAIGN_STRENGTH_MAX_BONUS } from "@/lib/campaigns/campaignStrength";
 import { buildCampaignStatePresence } from "@/lib/elections/campaignStatePresence";
-import { getCampaignCopyForElection } from "@/lib/campaigns/raceFamilyCopy";
 import { CURRENCY_SYMBOLS, getSeedCurrencyCode } from "@/lib/constants/currencies";
 import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
 import {
@@ -61,6 +61,22 @@ import type {
 } from "@/lib/db/types";
 import { ObjectId, type Db } from "mongodb";
 import { loadOppositionTargets } from "@/lib/campaigns/oppositionTargets";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import type { Document } from "mongodb";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { electionsCollection } from "@/lib/db/repositories/elections";
+import { electionCandidatesCollection } from "@/lib/db/repositories/electionCandidates";
+import { electionVoteTalliesCollection } from "@/lib/db/repositories/electionVoteTallies";
+import { campaignsCollection } from "@/lib/db/repositories/campaigns";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { playerEndorsementsCollection } from "@/lib/db/repositories/playerEndorsements";
+import { nppEndorsementsCollection } from "@/lib/db/repositories/nppEndorsements";
+import { governorEndorsementsCollection } from "@/lib/db/repositories/governorEndorsements";
+import { executiveEndorsementsCollection } from "@/lib/db/repositories/executiveEndorsements";
+import { campaignFieldOfficesCollection } from "@/lib/db/repositories/campaignFieldOffices";
 
 export interface CampaignListItem {
   id: string;
@@ -84,7 +100,7 @@ export async function getCampaignDetail(
   campaignId: ObjectId,
   user: AuthUserWithCharacter | null
 ): Promise<CampaignData> {
-  const campaign = await db.collection<Campaign>("campaigns").findOne({ _id: campaignId });
+  const campaign = await campaignsCollection(db).findOne({ _id: campaignId });
   if (!campaign) {
     throw notFound("Campaign not found");
   }
@@ -94,12 +110,12 @@ export async function getCampaignDetail(
   // serial round-trips.
   const [candidate, manager, election] = await Promise.all([
     campaign.candidateIsNPP
-      ? db.collection<NPP>("npps").findOne({ _id: campaign.candidateId })
-      : db.collection<Character>("characters").findOne({ _id: campaign.candidateId }),
+      ? nppsCollection(db).findOne({ _id: campaign.candidateId })
+      : charactersCollection(db).findOne({ _id: campaign.candidateId }),
     campaign.managerCharacterId
-      ? db.collection<Character>("characters").findOne({ _id: campaign.managerCharacterId })
+      ? charactersCollection(db).findOne({ _id: campaign.managerCharacterId })
       : Promise.resolve(null),
-    db.collection<Election>("elections").findOne({ _id: campaign.electionId }),
+    electionsCollection(db).findOne({ _id: campaign.electionId }),
   ]);
   if (!candidate) {
     throw notFound("Campaign candidate not found");
@@ -113,8 +129,7 @@ export async function getCampaignDetail(
     (m) => m.characterId
   );
   const managerChars = managerCharIds.length
-    ? await db
-        .collection<Character>("characters")
+    ? await charactersCollection(db)
         .find({ _id: { $in: managerCharIds } }, { projection: { _id: 1, name: 1 } })
         .toArray()
     : [];
@@ -160,9 +175,8 @@ export async function getCampaignDetail(
       : Promise.resolve(false),
     getPartyTreasuryAccess(db, campaign, election, user, detailPreset),
   ]);
-  // A running mate gets an owner-level VIEW of the ticket campaign (canSeeExact),
-  // but a narrower action set, enforced client-side and by the server route
-  // gates, not here.
+  // Running mate gets owner-level view (canSeeExact) but a narrower action
+  // set, enforced by client and server route gates, not here.
   const canSeeExact = isManager || isNominee || isAdmin || isRunningMate;
   const isSameParty =
     user?.character?.party === campaign.party &&
@@ -193,17 +207,24 @@ export async function getCampaignDetail(
   // tickets only, so down-ballot races skip both lookups entirely.
   let runningMateName: string | null = null;
   let runningMateCharacterId: string | null = null;
+  let pendingRunningMateName: string | null = null;
   if (election?.electionType === "president") {
-    const ticketRow = await db
-      .collection<ElectionCandidate>("electionCandidates")
-      .findOne(
-        { electionId: campaign.electionId, characterId: campaign.candidateId },
-        { projection: { runningMateId: 1 } }
+    const ticketRow = await electionCandidatesCollection(db).findOne(
+      { electionId: campaign.electionId, characterId: campaign.candidateId },
+      { projection: { runningMateId: 1, pendingRunningMateId: 1 } }
+    );
+    if (ticketRow?.pendingRunningMateId) {
+      const invited = await charactersCollection<{ name?: string }>(db).findOne(
+        { _id: ticketRow.pendingRunningMateId },
+        { projection: { name: 1 } }
       );
+      pendingRunningMateName = invited?.name ?? null;
+    }
     if (ticketRow?.runningMateId) {
-      const mate = await db
-        .collection<{ name?: string }>("characters")
-        .findOne({ _id: ticketRow.runningMateId }, { projection: { name: 1 } });
+      const mate = await charactersCollection<{ name?: string }>(db).findOne(
+        { _id: ticketRow.runningMateId },
+        { projection: { name: 1 } }
+      );
       if (mate?.name) {
         runningMateName = mate.name;
         runningMateCharacterId = ticketRow.runningMateId.toString();
@@ -270,6 +291,7 @@ export async function getCampaignDetail(
     runningMateName,
     statePresence,
     runningMateCharacterId,
+    pendingRunningMateName,
     oppositionTargetId: canSeeExact ? campaign.oppositionTargetId?.toString() || null : null,
     oppositionTargetName: canSeeExact ? campaign.oppositionTargetName : null,
     ...(canSeeExact && election
@@ -303,10 +325,6 @@ export async function getCampaignDetail(
     return base;
   }
 
-  // Per-race-family budget scalar applies to income, maintenance, and
-  // upgrade costs. `election?.electionType` may be undefined for legacy
-  // rows without an election link — the helpers fall back to neutral 1.0×.
-  const electionType = election?.electionType;
   // General-phase upgrade surcharge (×1.5 on funds + actions) must be reflected
   // in the cost preview so the "Upgrade" button only enables when the gate will
   // accept it. SSOT shared with the gate — see isCampaignUpgradeGeneralPhase.
@@ -327,15 +345,13 @@ export async function getCampaignDetail(
     );
     base.electionInfo.phase = phase.inPrimary ? "primary" : phase.inGeneral ? "general" : "unknown";
   }
-  // playerEndorsements.candidateId is keyed by the electionCandidates row
-  // _id (not campaign.candidateId, which is the character/NPP identity id —
-  // see ticket #868), so resolve the row once and join on it. A character
-  // can have more than one row per election (e.g. withdrew and re-entered
-  // under a different party). `candidateRow` prefers the active one and falls
-  // back to any row, which is what the ownSupport/suspension panel below
-  // expects. Endorsements do NOT take that fallback: see `activeCandidateRow`.
-  const candidateRowCandidates = await db
-    .collection<ElectionCandidate>("electionCandidates")
+  // playerEndorsements.candidateId keys on the electionCandidates row _id,
+  // not campaign.candidateId (the character/NPP identity id). A character can
+  // have multiple rows per election (e.g. re-entered under a different party).
+  // `candidateRow` prefers the active one and falls back to any row, which the
+  // ownSupport/suspension panel expects. Endorsements do NOT fall back: see
+  // `activeCandidateRow`.
+  const candidateRowCandidates = await electionCandidatesCollection(db)
     .find({
       electionId: campaign.electionId,
       characterId: campaign.candidateId,
@@ -358,8 +374,7 @@ export async function getCampaignDetail(
   // endorsements tab lists the same rows the action panel counts, so one read
   // serves both and the list cannot disagree with the number beside it.
   const [nppEndorsementRows, playerEndorsementRows] = await Promise.all([
-    db
-      .collection<NPPEndorsement>("nppEndorsements")
+    nppEndorsementsCollection(db)
       .find(
         buildActiveVisibleNppEndorsementFilter({
           electionId: campaign.electionId,
@@ -369,8 +384,7 @@ export async function getCampaignDetail(
       )
       .toArray(),
     activeCandidateRow
-      ? db
-          .collection<PlayerEndorsement>("playerEndorsements")
+      ? playerEndorsementsCollection(db)
           .find(
             {
               electionId: campaign.electionId,
@@ -403,22 +417,28 @@ export async function getCampaignDetail(
   // same four endorsement sources and hands them to the same function rather
   // than re-deriving the rule. Re-deriving it is what let this panel advertise
   // 15 actions a turn against an engine crediting 8.
-  const [gameConfigForActions, governorEndorsementCount, executiveEndorsementCount] =
-    await Promise.all([
-      db
-        .collection<{ _id: string; baseActionsPerTurn?: number }>("gameConfig")
-        .findOne({ _id: "default" }, { projection: { baseActionsPerTurn: 1 } }),
-      db.collection("governorEndorsements").countDocuments({
-        electionId: campaign.electionId,
-        candidateId: campaign.candidateId,
-        isActive: true,
-      }),
-      db.collection("executiveEndorsements").countDocuments({
-        electionId: campaign.electionId,
-        candidateId: campaign.candidateId,
-        isActive: true,
-      }),
-    ]);
+  const [
+    gameConfigForActions,
+    governorEndorsementCount,
+    executiveEndorsementCount,
+    mediaSpendingReceipt,
+  ] = await Promise.all([
+    gameConfigCollection<{ _id: string; baseActionsPerTurn?: number }>(db).findOne(
+      { _id: "default" },
+      { projection: { baseActionsPerTurn: 1 } }
+    ),
+    governorEndorsementsCollection<Document>(db).countDocuments({
+      electionId: campaign.electionId,
+      candidateId: campaign.candidateId,
+      isActive: true,
+    }),
+    executiveEndorsementsCollection<Document>(db).countDocuments({
+      electionId: campaign.electionId,
+      candidateId: campaign.candidateId,
+      isActive: true,
+    }),
+    latestMediaSpendingReceipt(db, campaign._id),
+  ]);
   const grossActionsPerTurn = campaignActionsPerTurn({
     nppEndorsements: nppEndorsementCount,
     playerEndorsements: playerEndorsementCount,
@@ -428,9 +448,8 @@ export async function getCampaignDetail(
     candidateIsNPP: campaign.candidateIsNPP === true,
     baseActionsPerTurn: gameConfigForActions?.baseActionsPerTurn ?? 4,
   });
-  // Rally-tour tick drains actions every turn (campaignTurn.ts subtracts it from the
-  // same $inc). Populated in the owner block below once we know the tour state; the
-  // headline perTurn is reported NET of it so the panel matches the balance movement.
+  // Rally-tour tick drains actions every turn; perTurn is reported
+  // NET of it so the panel matches balance movement. Populated below.
   let rallyTourActionDrain = 0;
 
   // Phase B — own-candidate Support snapshot for the rally panel. Only
@@ -445,7 +464,6 @@ export async function getCampaignDetail(
   if (!campaign.candidateIsNPP) {
     if (candidateRow && candidateRow.status === "active") {
       const currentTurn = await getCurrentTurn(db);
-      const scalar = getCampaignFamilyScalar(electionType);
       const pendingDripTotal = Array.isArray(candidateRow.supportAccrual)
         ? candidateRow.supportAccrual.reduce(
             (sum, entry) => sum + entry.amountPerTurn * entry.turnsRemaining,
@@ -459,9 +477,9 @@ export async function getCampaignDetail(
         rallyFiredThisTurn:
           typeof candidateRow.lastRallyTurn === "number" &&
           candidateRow.lastRallyTurn >= currentTurn,
-        rallyFullValue: SUPPORT_RALLY_FULL_VALUE * scalar,
-        rallyOneShotActionCost: Math.ceil(SUPPORT_RALLY_ACTION_COST * scalar),
-        rallyTourTickActionCost: Math.ceil(SUPPORT_RALLY_TOUR_TICK_ACTION_COST * scalar),
+        rallyFullValue: SUPPORT_RALLY_FULL_VALUE,
+        rallyOneShotActionCost: SUPPORT_RALLY_ACTION_COST,
+        rallyTourTickActionCost: SUPPORT_RALLY_TOUR_TICK_ACTION_COST,
       };
 
       // An active rally tour ticks every turn IF the campaign can afford it (same
@@ -475,12 +493,10 @@ export async function getCampaignDetail(
       suspendedAt = candidateRow.suspendedAt?.toISOString() ?? null;
       endorsementTargetWithdrawn = candidateRow.endorsementTargetWithdrawnAt != null;
       if (candidateRow.endorsedElectionCandidateId) {
-        const endorsedRow = await db
-          .collection<ElectionCandidate>("electionCandidates")
-          .findOne(
-            { _id: candidateRow.endorsedElectionCandidateId },
-            { projection: { _id: 1, characterName: 1 } }
-          );
+        const endorsedRow = await electionCandidatesCollection(db).findOne(
+          { _id: candidateRow.endorsedElectionCandidateId },
+          { projection: { _id: 1, characterName: 1 } }
+        );
         if (endorsedRow) {
           endorsedCandidate = {
             id: endorsedRow._id.toString(),
@@ -502,8 +518,7 @@ export async function getCampaignDetail(
           user?.character?._id ?? null
         );
         if (isNominee || isAdmin) {
-          const targets = await db
-            .collection<ElectionCandidate>("electionCandidates")
+          const targets = await electionCandidatesCollection(db)
             .find(
               {
                 electionId: campaign.electionId,
@@ -528,63 +543,39 @@ export async function getCampaignDetail(
 
   const opsTrees = buildOpsTrees(
     campaign,
-    electionType,
     isGeneralPhase,
     toLocal,
     CURRENCY_SYMBOLS[campaignCurrencyCode]
   );
   const nextUpgradeCosts: CampaignData["nextUpgradeCosts"] = {
     fundraising: localizeUpgradeCostFunds(
-      getEffectiveUpgradeCost(
-        "fundraising",
-        campaign.fundraisingLevel + 1,
-        electionType,
-        isGeneralPhase
-      ),
+      getEffectiveUpgradeCost("fundraising", campaign.fundraisingLevel + 1, isGeneralPhase),
       toLocal
     ),
     oppositionResearch: localizeUpgradeCostFunds(
       getEffectiveUpgradeCost(
         "oppositionResearch",
         campaign.oppositionResearchLevel + 1,
-        electionType,
         isGeneralPhase
       ),
       toLocal
     ),
     groundGame: localizeUpgradeCostFunds(
-      localizeGroundGameEffect(
-        getEffectiveUpgradeCost(
-          "groundGame",
-          campaign.groundGameLevel + 1,
-          electionType,
-          isGeneralPhase
-        ),
-        election
-      ),
+      getEffectiveUpgradeCost("groundGame", campaign.groundGameLevel + 1, isGeneralPhase),
       toLocal
     ),
     mediaSpending: localizeUpgradeCostFunds(
-      getEffectiveUpgradeCost(
-        "mediaSpending",
-        campaign.mediaSpendingLevel + 1,
-        electionType,
-        isGeneralPhase
-      ),
+      getEffectiveUpgradeCost("mediaSpending", campaign.mediaSpendingLevel + 1, isGeneralPhase),
       toLocal
     ),
   };
 
-  // Campaign-room briefing (owner-only, read-only). Composes data the engine /
-  // tally already produced — never recomputes vote math. Skipped for archived
-  // campaigns (no live plan to brief). Delegate/tipping paths and coalition
-  // weakness are presidential concepts read off the tally; the cash runway
-  // applies to any race.
-  // Regular campaign flows stop while archived or suspended. Geographic
-  // office upkeep runs separately and can still charge a suspended campaign.
+  // Owner-only read-only briefing; composes engine/tally data, never recomputes
+  // vote math. Skipped for archived campaigns. Delegate and coalition weakness
+  // are presidential concepts; cash runway applies to any race. Regular flows
+  // stop while archived or suspended; office upkeep can still charge suspended.
   const accruesNothing = campaign.status === "archived" || campaignSuspended;
-  const offices = await db
-    .collection<CampaignFieldOffice>("campaignFieldOffices")
+  const offices = await campaignFieldOfficesCollection(db)
     .find({ campaignId, electionId: campaign.electionId }, { projection: { _id: 1 } })
     .toArray();
   const preview = buildCampaignBudgetPreview(
@@ -660,6 +651,7 @@ export async function getCampaignDetail(
     },
     nextUpgradeCosts,
     opsTrees,
+    ...(mediaSpendingReceipt ? { mediaSpendingReceipt } : {}),
   };
 }
 
@@ -687,9 +679,9 @@ async function buildBriefing(args: {
   let participationPlan: CampaignBriefing["participationPlan"];
 
   if (election?.electionType === "president") {
-    const tally = await db
-      .collection<ElectionVoteTally>("electionVoteTallies")
-      .findOne({ electionId: campaign.electionId });
+    const tally = await electionVoteTalliesCollection(db).findOne({
+      electionId: campaign.electionId,
+    });
     if (tally) {
       // The tally / ledger / delegate map are keyed by the electionCandidate row
       // id, not the character identity id — resolve the owner's row id.
@@ -706,17 +698,21 @@ async function buildBriefing(args: {
         coalitionWeakness
       );
 
-      const gameState = await db
-        .collection<{ _id: string; preset?: string; currentYear?: number }>("gameState")
-        .findOne({ _id: "current" }, { projection: { preset: 1, currentYear: 1 } });
+      const gameState = await gameStateCollection<{
+        _id: string;
+        preset?: string;
+        currentYear?: number;
+      }>(db).findOne({ _id: "current" }, { projection: { preset: 1, currentYear: 1 } });
       const preset = gameState?.preset;
 
       if (isGeneralPhase) {
         const { electoralVoteUnits } = await loadApportionment(db, preset, gameState?.currentYear);
-        const stateDocs = (await db
-          .collection("states")
-          .find({ countryId: election.countryId ?? "US" }, { projection: { _id: 1, name: 1 } })
-          .toArray()) as unknown as Array<{ _id: string; name: string }>;
+        const stateDocs = await statesCollection<Document>(db)
+          .find<{ _id: string; name: string }>(
+            { countryId: election.countryId ?? "US" },
+            { projection: { _id: 1, name: 1 } }
+          )
+          .toArray();
         const stateNameById: Record<string, string> = {};
         for (const s of stateDocs) stateNameById[s._id] = s.name;
         path = buildTippingPath({
@@ -727,12 +723,10 @@ async function buildBriefing(args: {
           stateNameById,
         });
       } else {
-        const party = await db
-          .collection<PoliticalParty>("politicalParties")
-          .findOne(
-            { sequentialId: Number(campaign.party), countryId: election.countryId },
-            { projection: { primaryCalendar: 1, economicPosition: 1 } }
-          );
+        const party = await politicalPartiesCollection(db).findOne(
+          { sequentialId: Number(campaign.party), countryId: election.countryId },
+          { projection: { primaryCalendar: 1, economicPosition: 1 } }
+        );
         const family = resolvePartyFamily(campaign.party, {
           primaryCalendar: party?.primaryCalendar ?? null,
           economicPosition: party?.economicPosition,
@@ -779,37 +773,6 @@ function localizeUpgradeCostFunds(
   };
 }
 
-/**
- * Phase 5.5 — replace the hardcoded "+X% in swing states" effect string
- * with race-family-aware wording ("swing counties" for senate / governor,
- * "swing precincts" for house / state senate). Mechanic unchanged; copy
- * localizes per the D5 adapter pattern.
- *
- * Returns null untouched so the upstream `|| null` ladder still flows
- * cleanly when the campaign is at max ground-game level. The return type
- * widens `effect` to plain `string` (vs the literal-typed `UPGRADE_COSTS`
- * entries) so the localized copy fits — DTO consumers only need
- * `{ funds, actions, effect, ... }`, not the literal types.
- */
-function localizeGroundGameEffect(
-  cost: {
-    level: number;
-    funds: number;
-    actions: number;
-    effect: string;
-    maintenance?: number;
-  } | null,
-  election: Election | null
-): { level: number; funds: number; actions: number; effect: string; maintenance?: number } | null {
-  if (!cost || !election) return cost;
-  const copy = getCampaignCopyForElection(election);
-  if (copy.family === "president") return cost;
-  const match = /^\+(\d+)%/.exec(cost.effect);
-  if (!match) return cost;
-  const percent = Number(match[1]);
-  return { ...cost, effect: copy.groundGameEffect(percent) };
-}
-
 export async function getViewerCampaigns(
   db: Db,
   user: AuthUserWithCharacter | null
@@ -821,13 +784,11 @@ export async function getViewerCampaigns(
   const userOid = new ObjectId(user.userId);
   const party = user.character.party;
   const characterCountryId = user.character.countryId;
-  const ownedCharacterIds = await db
-    .collection<Character>("characters")
+  const ownedCharacterIds = await charactersCollection(db)
     .find({ userId: userOid }, { projection: { _id: 1 } })
     .toArray();
   const candidateIds = ownedCharacterIds.map((character) => character._id);
-  const countryElections = await db
-    .collection<Election>("elections")
+  const countryElections = await electionsCollection(db)
     .find(
       { countryId: characterCountryId },
       { projection: { _id: 1, countryId: 1, electionType: 1 } }
@@ -841,7 +802,7 @@ export async function getViewerCampaigns(
   // for the activity array. A campaign now keeps 200 entries rather than 10.
   const campaignListProjection = { projection: { activityHistory: 0 } };
 
-  const myCampaignDoc = await db.collection<Campaign>("campaigns").findOne(
+  const myCampaignDoc = await campaignsCollection(db).findOne(
     {
       status: { $ne: "archived" },
       $or: [
@@ -854,7 +815,7 @@ export async function getViewerCampaigns(
 
   let partyCampaignDoc: Campaign | null = null;
   if (party && party !== "independent" && eligibleCountryElectionIds.length > 0) {
-    partyCampaignDoc = await db.collection<Campaign>("campaigns").findOne(
+    partyCampaignDoc = await campaignsCollection(db).findOne(
       {
         party,
         status: { $ne: "archived" },
@@ -871,8 +832,7 @@ export async function getViewerCampaigns(
   const eligibleElectionCountryMap = new Map<string, string>();
   const eligibleElectionTypeMap = new Map<string, string>();
   if (electionIds.length > 0) {
-    const elections = await db
-      .collection<Election>("elections")
+    const elections = await electionsCollection(db)
       .find(
         { _id: { $in: electionIds } },
         { projection: { _id: 1, countryId: 1, electionType: 1 } }
@@ -934,8 +894,7 @@ async function getPartyTreasuryAccess(
     return undefined;
   }
 
-  const ownedCharIds = await db
-    .collection<Character>("characters")
+  const ownedCharIds = await charactersCollection(db)
     .find({ userId: new ObjectId(user.userId) }, { projection: { _id: 1 } })
     .toArray();
   const ownedIds = ownedCharIds.map((character) => character._id);
@@ -943,7 +902,7 @@ async function getPartyTreasuryAccess(
     return undefined;
   }
 
-  const candidateParty = await db.collection<PoliticalParty>("politicalParties").findOne(
+  const candidateParty = await politicalPartiesCollection(db).findOne(
     {
       sequentialId: Number(campaign.party),
       countryId: election.countryId,

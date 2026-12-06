@@ -2,14 +2,9 @@
 import * as Sentry from "@sentry/nextjs";
 import { type ObjectId, type AnyBulkWriteOperation, type Document, type Db } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
-import {
-  appendNppReinvestCapexRows,
-  buildNppFoundedSectorInserts,
-  depleteUnownedPoolsForDraws,
-  type NppUnownedDrawList,
-} from "./capacityWriteback";
+import { appendNppReinvestCapexRows, buildNppFoundedSectorInserts } from "./capacityWriteback";
 import type { BuildCapexTxInput } from "@/lib/corporations/capexTxLog";
-import type { UnownedSector } from "@/lib/db/types/unownedSector";
+import type { PlacementSignals } from "./marketSignals";
 import type { Corporation } from "@/lib/db/types";
 import { buildNppCorpUpdateOp } from "./nppCashWrite";
 import { mergeCorporationCashOps } from "@/lib/turn/corporation/mergeCorporationCashOps";
@@ -17,12 +12,15 @@ import type { NppCorpDecision } from "./corpDecisionTypes";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { accountId, mintSinkAccount } from "@/lib/ledger/accounts";
 import { isAnchorBalanced } from "@/lib/ledger/epsilon";
-import type { LedgerEntry, LedgerEntryInput } from "@/lib/ledger/types";
+import type { LedgerEntryInput } from "@/lib/ledger/types";
 
 import {
   flushNppReinvestmentCashWitnesses,
   type NppReinvestmentCashWitness,
 } from "./reinvestmentCashLedger";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { ledgerEntriesCollection } from "@/lib/db/repositories/ledgerEntries";
+import { foundingCreditCashLegs } from "./rules/foundingCreditLedger";
 
 export interface NppFoundingCashWitness {
   corporationId: ObjectId;
@@ -35,6 +33,7 @@ export function buildNppFoundingCashWitness(input: {
   corporationId: ObjectId;
   key: ObjectId;
   amountLocal: number;
+  creditLocal?: number;
   currencyCode: CurrencyCode;
   rate: number;
   turn: number;
@@ -52,6 +51,12 @@ export function buildNppFoundingCashWitness(input: {
       txType: "corp_sector_founding",
       emitSite: "nppCorporationBehavior/sector_founding",
       legs: [
+        ...foundingCreditCashLegs(
+          input.corporationId.toHexString(),
+          input.currencyCode,
+          input.creditLocal ?? 0,
+          rate
+        ),
         {
           account: accountId("corporation", input.corporationId.toString(), input.currencyCode),
           amount: -input.amountLocal,
@@ -76,9 +81,7 @@ export function buildNppDecisionCashWrites(args: {
   decision: NppCorpDecision;
   corporation: Pick<Corporation, "_id" | "name" | "sequentialId">;
   capexRows: BuildCapexTxInput[];
-  unownedDraws: NppUnownedDrawList;
-  unownedIndex: Map<string, UnownedSector>;
-  eraUnitScale: number;
+  claimDemandUnits?: PlacementSignals["claimDemandUnits"];
   currencyCode: CurrencyCode | null | undefined;
   rate: number;
   shadowEnabled: boolean;
@@ -95,9 +98,10 @@ export function buildNppDecisionCashWrites(args: {
       now: args.now,
     });
   }
-  if (args.decision.unownedDraws) {
-    args.unownedDraws.push(...args.decision.unownedDraws);
-    depleteUnownedPoolsForDraws(args.unownedIndex, args.decision.unownedDraws, args.eraUnitScale);
+  // Claimed only for the decision that is applied, so a credit retry that
+  // discards its first pass does not count the same capacity twice.
+  for (const claim of args.decision.demandClaims ?? []) {
+    args.claimDemandUnits?.(claim, claim.units);
   }
   // Cash-only decisions are gated inside the builder, even when no field is set.
   // The founded sector's existing business id doubles as the atomic audit key.
@@ -121,6 +125,7 @@ export function buildNppDecisionCashWrites(args: {
           corporationId: args.corporation._id,
           key: founded[0]._id,
           amountLocal: args.decision.foundingCashLocal,
+          creditLocal: args.decision.foundingCreditLocal,
           currencyCode: args.currencyCode,
           rate: args.rate,
           turn: args.turn,
@@ -143,8 +148,10 @@ export async function flushNppFoundingCashWitnesses(
 ): Promise<void> {
   if (pending.length === 0) return;
   try {
-    const committed = await db
-      .collection<{ _id: ObjectId; nppFoundingCashWitnessKey?: string }>("corporations")
+    const committed = await corporationsCollection<{
+      _id: ObjectId;
+      nppFoundingCashWitnessKey?: string;
+    }>(db)
       .find(
         {
           _id: { $in: pending.map((row) => row.corporationId) },
@@ -160,7 +167,7 @@ export async function flushNppFoundingCashWitnesses(
       (row) => keys.get(row.corporationId.toHexString()) === row.key.toHexString()
     );
     if (landed.length === 0) return;
-    await db.collection<LedgerEntry>("ledgerEntries").bulkWrite(
+    await ledgerEntriesCollection(db).bulkWrite(
       landed.map((row) => ({
         updateOne: {
           filter: { _id: row.key },
@@ -188,15 +195,21 @@ export async function applyCorporationCashWrites(
   db: Db,
   operations: AnyBulkWriteOperation<Document>[],
   pending: readonly NppFoundingCashWitness[],
-  reinvestments: readonly NppReinvestmentCashWitness[] = []
+  reinvestments: readonly NppReinvestmentCashWitness[] = [],
+  applyPlan?: (plan: AnyBulkWriteOperation<Document>[]) => Promise<unknown>
 ) {
   try {
-    // Every op rewrites a 20 KB corporation document, so collapse the unguarded
-    // writes per document into one update before the bulk call.
-    return await db.collection("corporations").bulkWrite(mergeCorporationCashOps(operations));
+    const plan = mergeCorporationCashOps(operations);
+    if (applyPlan) {
+      await applyPlan(plan);
+      return;
+    }
+    return await corporationsCollection<Document>(db).bulkWrite(plan);
   } finally {
-    // Ordered failures may have landed earlier debits. Atomic stamps prove them.
-    await flushNppFoundingCashWitnesses(db, pending);
-    await flushNppReinvestmentCashWitnesses(db, reinvestments);
+    // A partial write may have landed debits. Atomic stamps prove them.
+    await Promise.all([
+      flushNppFoundingCashWitnesses(db, pending),
+      flushNppReinvestmentCashWitnesses(db, reinvestments),
+    ]);
   }
 }

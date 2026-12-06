@@ -1,3 +1,4 @@
+import { plantSizeForSector } from "@/lib/constants/facilityQuantum";
 /**
  * Market entry: can a corporation found its first plant in a (state, lane)
  * market right now, and what does it cost?
@@ -17,7 +18,7 @@ import {
   computeBuildCost,
   techBuildTurns,
 } from "@/lib/constants/capacityEconomy";
-import type { OperatingSectorIdentity } from "@/lib/constants/corporationsClient";
+import type { OperatingSectorType } from "@/lib/constants/corporationsClient";
 import { foundingStarterUnits, sectorEntryFeeAnchor } from "@/lib/corporations/foundingPlant";
 
 /** Why a market cannot be entered right now, in the order the command checks. */
@@ -72,15 +73,15 @@ export function marketEntryMessage(
     case "actions_paused":
       return facts.actionsPausedMessage ?? "Corporation actions are currently paused.";
     case "player_control_required":
-      return "Resume player control before building plants for this corporation";
+      return "Resume player control of this corporation in its settings, then try again.";
     case "command_economy":
-      return "This market is state-controlled under a command economy and is closed to private sector expansion.";
+      return "This market is state-controlled under a command economy and is closed to private companies. Pick a state with a market economy.";
     case "already_operating":
-      return "You already have operations in this state";
+      return "You already operate in this state. Open that sector and order more capacity there.";
     case "retail_paused":
       return `New Retail sectors are paused while consumer demand is rebalanced (${facts.retailPauseTurnsRemaining ?? 0} turns remaining).`;
     case "insufficient_capital":
-      return "You do not have enough capital for the entry fee and first plant.";
+      return "You do not have enough cash for the entry fee and first plant. Add capital or pick a cheaper sector.";
   }
 }
 
@@ -112,7 +113,9 @@ export function evaluateMarketEntry(facts: MarketEntryFacts): MarketEntryVerdict
 
 /** Inputs to {@link quoteFoundingEntry}. Tech effects are lane-scoped by the caller. */
 export interface FoundingQuoteInputs {
-  identity: OperatingSectorIdentity;
+  sectorType: OperatingSectorType;
+  /** The first plant uses this strategy; null or omitted selects the sector default. */
+  strategyId?: string | null;
   preset: string | undefined;
   currentYear: number;
   eraUnitScale: number;
@@ -147,20 +150,19 @@ export interface FoundingQuote {
 
 /**
  * What founding costs: an era-scaled entry fee plus one discounted facility.
- * The command charges exactly this and the picker quotes exactly this.
+ * The selected strategy sets both facility size and build price; an omitted
+ * strategy uses the sector default. The command and picker use the same quote.
  */
 export function quoteFoundingEntry(inputs: FoundingQuoteInputs): FoundingQuote {
-  const { sectorType, industryModel, mediaDiscriminator } = inputs.identity;
+  const { sectorType } = inputs;
   const entryFeeAnchor = sectorEntryFeeAnchor(inputs.preset, inputs.techExpansionDiscount);
-  const starterUnits = foundingStarterUnits(sectorType, industryModel, mediaDiscriminator);
+  const starterUnits = inputs.strategyId
+    ? plantSizeForSector({ sectorType, strategyId: inputs.strategyId })
+    : foundingStarterUnits(sectorType);
   const starterBuildAnchor = computeBuildCost({
     sectorType,
-    industryModel,
-    mediaDiscriminator,
     units: starterUnits,
-    // A founded sector has no chosen production method yet, so it runs and is
-    // priced at the sector-type default.
-    strategyId: null,
+    strategyId: inputs.strategyId ?? null,
     year: inputs.currentYear,
     preset: inputs.preset,
     eraUnitScale: inputs.eraUnitScale,

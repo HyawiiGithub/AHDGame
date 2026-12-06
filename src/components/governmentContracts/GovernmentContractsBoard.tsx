@@ -1,5 +1,20 @@
 "use client";
+import { regionUrl } from "@/lib/urls";
+
 import { useEffect, useState } from "react";
+import {
+  PieChart,
+  Pie,
+  Cell,
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+  Legend,
+} from "recharts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -17,6 +32,8 @@ import {
   validContractQuote,
 } from "@/lib/governmentContracts/rules/presentation";
 import { apiErrorText } from "@/lib/errors/catalog";
+import type { DefenceBoardPostingView } from "@/lib/cabinet/defenceBoardView";
+import { RequirementsBoardPanel } from "./RequirementsBoardPanel";
 interface Listing {
   total: number;
   page: number;
@@ -24,6 +41,8 @@ interface Listing {
   totalPages: number;
   currentTurn: number;
   tenders: Omit<TenderView, "bids" | "canManage" | "bidCount">[];
+  /** Open requirements the ministry is posting for this country. Absent on extraction-only views. */
+  requirements?: DefenceBoardPostingView[];
 }
 async function readJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, { signal, cache: "no-store" });
@@ -59,6 +78,7 @@ export function GovernmentContractsBoard({
     [refresh, setRefresh] = useState(0),
     [publishing, setPublishing] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
+  const [showCharts, setShowCharts] = useState(false);
   const base = `/country/${countryId.toLowerCase()}/government-contracts`;
   const api = `/api/country/${countryId}/government-contracts`;
   useEffect(() => {
@@ -105,13 +125,17 @@ export function GovernmentContractsBoard({
     <section className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-muted">{countryName}</p>
-          <h1 className={embedded ? "text-xl font-bold" : "text-3xl font-bold"}>{t("heading")}</h1>
-          <p className="mt-2 max-w-2xl text-sm text-muted">{t("intro")}</p>
+          <p className="text-body-sm font-semibold uppercase tracking-wider text-muted">
+            {countryName}
+          </p>
+          <h1 className={embedded ? "text-heading font-bold" : "text-display font-bold"}>
+            {t("heading")}
+          </h1>
+          <p className="mt-2 max-w-2xl text-body text-muted">{t("intro")}</p>
         </div>
         <div className="flex flex-wrap gap-3">
           {embedded && (
-            <Link className="text-sm text-primary" href={href(tab, type, 1)}>
+            <Link className="text-body text-primary" href={href(tab, type, 1)}>
               {t("openBoard")}
             </Link>
           )}
@@ -125,7 +149,7 @@ export function GovernmentContractsBoard({
         </div>
       </header>
       {access?.enabled === false && (
-        <p role="status" className="rounded-xl border border-warning bg-warning/10 p-4 text-sm">
+        <p role="status" className="rounded-xl border border-warning bg-warning/10 p-4 text-body">
           {t("featureDisabled")}
         </p>
       )}
@@ -140,8 +164,8 @@ export function GovernmentContractsBoard({
       )}
       {accessError && !error && (
         <div role="alert" className="rounded-xl border border-card-border bg-card p-4">
-          <p className="text-sm text-muted">{t("actionsLoadFailed")}</p>
-          <button type="button" className="mt-2 text-sm text-primary" onClick={reload}>
+          <p className="text-body text-muted">{t("actionsLoadFailed")}</p>
+          <button type="button" className="mt-2 text-body text-primary" onClick={reload}>
             {t("retry")}
           </button>
         </div>
@@ -158,6 +182,190 @@ export function GovernmentContractsBoard({
           }}
         />
       )}
+      {listing?.requirements !== undefined && (
+        <RequirementsBoardPanel countryName={countryName} postings={listing.requirements} />
+      )}
+      {tab === "awarded" &&
+        listing &&
+        listing.tenders.length > 0 &&
+        (() => {
+          // Self-dealing awards: contracts the minister personally made to their own company.
+          const selfDealing = listing.tenders.filter((t) => t.selfDealing);
+          // Largest contractors: group awarded tenders by winning corporation, sum value, top 10.
+          const byCorp = new Map<string, { name: string; value: number; orders: number }>();
+          for (const t of listing.tenders) {
+            if (!t.winningCorporationId) continue;
+            const name = t.winningCorporationName ?? t.winningCorporationId;
+            const value = t.reservedAmount ?? 0;
+            const row = byCorp.get(t.winningCorporationId) ?? { name, value: 0, orders: 0 };
+            row.value += value;
+            row.orders += 1;
+            byCorp.set(t.winningCorporationId, row);
+          }
+          const contractors = [...byCorp.entries()]
+            .map(([id, row]) => ({ id, ...row }))
+            .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name))
+            .slice(0, 10);
+          return (
+            <div className="space-y-4">
+              {selfDealing.length > 0 && (
+                <div className="rounded-xl border border-card-border bg-card">
+                  <div className="border-b border-card-border px-4 py-2.5">
+                    <h3 className="text-body-lg font-semibold text-foreground">
+                      Contracts made by the minister
+                    </h3>
+                    <p className="mt-0.5 text-body-sm text-muted">
+                      Tenders the defence minister awarded to a corporation they own or hold a stake
+                      in. Each carries a public disclosure and a favorability cost.
+                    </p>
+                  </div>
+                  <div className="divide-y divide-card-border">
+                    {selfDealing.map((t) => (
+                      <div
+                        key={t._id}
+                        className="flex items-center justify-between gap-3 px-4 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-body-sm font-medium text-foreground">
+                            {t.title}
+                          </div>
+                          <div className="text-body-sm text-muted">
+                            {t.winningCorporationName ?? t.winningCorporationId} ·{" "}
+                            {t.terms.type === "defence"
+                              ? `${t.terms.lots} lots, grade ${t.terms.grade}`
+                              : `${(t.terms.share * 100).toFixed(1)}% share`}
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <div className="text-body-sm text-muted">
+                            {t.selfDealing?.ministerName ?? "the minister"}
+                          </div>
+                          <div className="text-body-sm text-muted">
+                            {t.selfDealing?.favorabilityPenalty != null
+                              ? `${t.selfDealing.favorabilityPenalty.toFixed(1)} favorability`
+                              : ""}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {contractors.length > 0 && (
+                <div className="rounded-xl border border-card-border bg-card">
+                  <div className="border-b border-card-border px-4 py-2.5">
+                    <h3 className="text-body-lg font-semibold text-foreground">
+                      Largest contractors
+                    </h3>
+                    <p className="mt-0.5 text-body-sm text-muted">
+                      Awarded contracts grouped by corporation, by reserved value. Top 10 shown.
+                    </p>
+                  </div>
+                  <div className="divide-y divide-card-border">
+                    {contractors.map((c, i) => (
+                      <div
+                        key={c.id}
+                        className="flex items-center justify-between gap-3 px-4 py-2.5"
+                      >
+                        <div className="flex min-w-0 items-baseline gap-3">
+                          <span className="tabular w-4 shrink-0 text-body-sm text-muted">
+                            {i + 1}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate text-body-sm font-medium text-foreground">
+                              {c.name}
+                            </div>
+                            <div className="text-body-sm text-muted">
+                              {c.orders} {c.orders === 1 ? "order" : "orders"}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <div className="tabular text-body-sm text-foreground">
+                            {c.value.toLocaleString()}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center gap-2 pt-2">
+                <button
+                  type="button"
+                  className={buttonClass}
+                  onClick={() => setShowCharts((v) => !v)}
+                >
+                  {showCharts ? "Hide charts" : "Show charts"}
+                </button>
+              </div>
+              {showCharts && contractors.length > 0 && (
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="rounded-xl border border-card-border bg-card p-4">
+                    <h4 className="mb-2 text-body font-semibold text-foreground">
+                      Contractor share (pie)
+                    </h4>
+                    <ResponsiveContainer width="100%" height={260}>
+                      <PieChart>
+                        <Pie
+                          data={contractors}
+                          dataKey="value"
+                          nameKey="name"
+                          cx="50%"
+                          cy="50%"
+                          outerRadius={90}
+                          label
+                        >
+                          {contractors.map((_, i) => (
+                            <Cell
+                              key={i}
+                              fill={
+                                [
+                                  "#3b82f6",
+                                  "#10b981",
+                                  "#f59e0b",
+                                  "#ef4444",
+                                  "#8b5cf6",
+                                  "#ec4899",
+                                  "#14b8a6",
+                                  "#f97316",
+                                  "#6366f1",
+                                  "#84cc16",
+                                ][i % 10]
+                              }
+                            />
+                          ))}
+                        </Pie>
+                        <Tooltip />
+                        <Legend />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="rounded-xl border border-card-border bg-card p-4">
+                    <h4 className="mb-2 text-body font-semibold text-foreground">
+                      Contract values over time (line)
+                    </h4>
+                    <ResponsiveContainer width="100%" height={260}>
+                      <LineChart
+                        data={listing.tenders.map((t) => ({
+                          turn: t.publishedTurn,
+                          value: t.reservedAmount ?? 0,
+                          name: t.winningCorporationName ?? t.winningCorporationId ?? "",
+                        }))}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" />
+                        <XAxis dataKey="turn" />
+                        <YAxis />
+                        <Tooltip />
+                        <Line type="monotone" dataKey="value" stroke="#3b82f6" />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       <nav
         aria-label={t("tabsLabel")}
         className="grid grid-cols-2 gap-1 rounded-xl border border-card-border bg-card p-1 sm:flex sm:overflow-x-auto"
@@ -167,17 +375,17 @@ export function GovernmentContractsBoard({
             key={key}
             href={href(key, type, 1)}
             aria-current={tab === key ? "page" : undefined}
-            className={`whitespace-nowrap rounded-lg px-4 py-2 text-sm font-semibold ${tab === key ? "bg-primary text-white" : "text-muted hover:text-foreground"}`}
+            className={`whitespace-nowrap rounded-lg px-4 py-2 text-body font-semibold ${tab === key ? "bg-primary text-white" : "text-muted hover:text-foreground"}`}
           >
             {t(`tabs.${key}`)}
           </Link>
         ))}
       </nav>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <label className="flex items-center gap-3 text-sm">
+        <label className="flex items-center gap-3 text-body">
           <span className="whitespace-nowrap">{t("type")}</span>
           <select
-            className="min-w-0 rounded-lg border border-card-border bg-background px-3 py-2 text-sm"
+            className="min-w-0 rounded-lg border border-card-border bg-background px-3 py-2 text-body"
             value={type}
             onChange={(e) => router.push(href(tab, e.target.value, 1))}
           >
@@ -189,7 +397,7 @@ export function GovernmentContractsBoard({
             ))}
           </select>
         </label>
-        <label className="flex min-w-0 max-w-full flex-wrap items-center gap-3 text-sm">
+        <label className="flex min-w-0 max-w-full flex-wrap items-center gap-3 text-body">
           <span>{t("viewerFilter")}</span>
           <select
             className={`${inputClass} min-w-0 max-w-full sm:w-auto`}
@@ -207,9 +415,11 @@ export function GovernmentContractsBoard({
             ))}
           </select>
         </label>
-        {listing && <p className="text-sm text-muted">{t("results", { count: listing.total })}</p>}
+        {listing && (
+          <p className="text-body text-muted">{t("results", { count: listing.total })}</p>
+        )}
       </div>
-      {supplier !== "all" && <p className="text-sm text-muted">{t("viewerFilterHint")}</p>}
+      {supplier !== "all" && <p className="text-body text-muted">{t("viewerFilterHint")}</p>}
       {error ? (
         <div role="alert" className="rounded-xl border border-error/30 bg-card p-5">
           <p>{error}</p>
@@ -218,13 +428,13 @@ export function GovernmentContractsBoard({
           </button>
         </div>
       ) : !listing ? (
-        <p role="status" className="p-6 text-sm text-muted">
+        <p role="status" className="p-6 text-body text-muted">
           {t("loading")}
         </p>
       ) : !listing.tenders.length ? (
         <div className="rounded-xl border border-card-border bg-card p-8 text-center">
           <h2 className="font-semibold">{t(`empty.${tab}`)}</h2>
-          <p className="mt-2 text-sm text-muted">
+          <p className="mt-2 text-body text-muted">
             {page > listing.totalPages ? t("pageOutOfRange") : t("emptyHint")}
           </p>
         </div>
@@ -236,17 +446,17 @@ export function GovernmentContractsBoard({
               <article key={row._id} className="rounded-xl border border-card-border bg-card p-5">
                 <div className="flex flex-wrap justify-between gap-3">
                   <div>
-                    <span className="text-xs font-semibold uppercase tracking-wide text-muted">
+                    <span className="text-body-sm font-semibold uppercase tracking-wide text-muted">
                       {t(`types.${row.terms.type}`)}
                     </span>
-                    <h2 className="mt-1 text-lg font-semibold">{row.title}</h2>
+                    <h2 className="mt-1 text-heading font-semibold">{row.title}</h2>
                   </div>
-                  <span className="self-start rounded-full border border-card-border px-3 py-1 text-xs">
+                  <span className="self-start rounded-full border border-card-border px-3 py-1 text-body-sm">
                     {t(`tabs.${row.tab}`)}
                   </span>
                 </div>
-                <p className="mt-2 whitespace-pre-wrap text-sm text-muted">{row.description}</p>
-                <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-3">
+                <p className="mt-2 whitespace-pre-wrap text-body text-muted">{row.description}</p>
+                <dl className="mt-4 grid gap-3 text-body sm:grid-cols-3">
                   <div>
                     <dt className="text-muted">{t("closesTurn")}</dt>
                     <dd>{row.closesTurn}</dd>
@@ -274,15 +484,15 @@ export function GovernmentContractsBoard({
                 </dl>
                 {row.terms.type === "extraction" && <ExtractionScope row={row} />}
                 {row.awardReason && (
-                  <p className="mt-3 text-sm">
+                  <p className="mt-3 text-body">
                     {t("awardReason")}: {row.awardReason}
                   </p>
                 )}
                 {row.cancellationReason && (
-                  <p className="mt-3 text-sm text-muted">{row.cancellationReason}</p>
+                  <p className="mt-3 text-body text-muted">{row.cancellationReason}</p>
                 )}
                 <button
-                  className="mt-4 text-sm font-semibold text-primary"
+                  className="mt-4 text-body font-semibold text-primary"
                   aria-expanded={selected === row._id}
                   onClick={() => setSelected(selected === row._id ? null : row._id)}
                 >
@@ -306,21 +516,21 @@ export function GovernmentContractsBoard({
           className="flex items-center justify-between gap-3 border-t border-card-border pt-4"
         >
           {page > 1 ? (
-            <Link className="text-sm text-primary" href={href(tab, type, page - 1)}>
+            <Link className="text-body text-primary" href={href(tab, type, page - 1)}>
               {t("previous")}
             </Link>
           ) : (
-            <span className="text-sm text-muted">{t("previous")}</span>
+            <span className="text-body text-muted">{t("previous")}</span>
           )}
-          <span className="text-sm text-muted">
+          <span className="text-body text-muted">
             {t("page", { page, total: listing.totalPages })}
           </span>
           {page < listing.totalPages ? (
-            <Link className="text-sm text-primary" href={href(tab, type, page + 1)}>
+            <Link className="text-body text-primary" href={href(tab, type, page + 1)}>
               {t("next")}
             </Link>
           ) : (
-            <span className="text-sm text-muted">{t("next")}</span>
+            <span className="text-body text-muted">{t("next")}</span>
           )}
         </nav>
       )}
@@ -340,7 +550,7 @@ function ExtractionScope({
   const t = useTranslations("corporations.governmentContracts");
   if (row.terms.type !== "extraction") return null;
   return (
-    <div className="mt-3 space-y-2 text-sm text-muted">
+    <div className="mt-3 space-y-2 text-body text-muted">
       <p>
         {row.capacityQuote
           ? t("capacityQuantity", {
@@ -353,7 +563,7 @@ function ExtractionScope({
       <p>{t("capacityBasis")}</p>
       <Link
         className="inline-block text-primary"
-        href={`/country/${row.countryId.toLowerCase()}/region/${row.terms.stateId}?tab=resources`}
+        href={`${regionUrl(row.countryId.toLowerCase(), row.terms.stateId)}?tab=resources`}
       >
         {t("regionResources")}
       </Link>
@@ -430,16 +640,16 @@ function TenderDetails({
   return (
     <div className="mt-4 space-y-4 border-t border-card-border pt-4">
       {showTitle && (
-        <h2 className="text-lg font-semibold">
-          {row.title} <span className="text-sm text-muted">({t(`tabs.${row.tab}`)})</span>
+        <h2 className="text-heading font-semibold">
+          {row.title} <span className="text-body text-muted">({t(`tabs.${row.tab}`)})</span>
         </h2>
       )}
       {terms.type === "defence" ? (
-        <p className="text-sm">
+        <p className="text-body">
           {t("defenceTerms", { amount: terms.maximumPricePerLot, country: countryId })}
         </p>
       ) : (
-        <div className="space-y-2 text-sm">
+        <div className="space-y-2 text-body">
           <p className="font-semibold">{t("extractionPayment")}</p>
           {showTitle && (
             <>
@@ -465,10 +675,10 @@ function TenderDetails({
           <p className="text-muted">{t("exchangeNote")}</p>
         </div>
       )}
-      {row.tab === "active" && <p className="text-sm text-muted">{t("sealed")}</p>}
+      {row.tab === "active" && <p className="text-body text-muted">{t("sealed")}</p>}
       <h3 className="font-semibold">{row.tab === "active" ? t("yourBid") : t("submittedBids")}</h3>
       {row.bids.length === 0 ? (
-        <p className="text-sm text-muted">{t("noBids")}</p>
+        <p className="text-body text-muted">{t("noBids")}</p>
       ) : (
         <ul className="divide-y divide-card-border">
           {row.bids.map((b) => (
@@ -478,15 +688,17 @@ function TenderDetails({
             >
               <span>
                 {b.corporationName}
-                {b.withdrawn && <span className="ml-2 text-xs text-muted">{t("withdrawn")}</span>}
+                {b.withdrawn && (
+                  <span className="ml-2 text-body-sm text-muted">{t("withdrawn")}</span>
+                )}
               </span>
-              <span className="text-sm">
+              <span className="text-body">
                 {terms.type === "defence"
                   ? `${b.amount.toLocaleString()} ${t("localPerLot", { country: countryId })}`
                   : (extractionMoney(b.amount, row) ?? t("currencyUnavailable"))}
               </span>
               {row.canManage && row.tab === "closed" && !b.withdrawn && (
-                <label className="flex gap-2 text-sm">
+                <label className="flex gap-2 text-body">
                   <input
                     type="radio"
                     name={`winner-${row._id}`}
@@ -507,8 +719,8 @@ function TenderDetails({
       )}
       {!!row.bidHistory?.length && (
         <details className="rounded-lg border border-card-border p-4">
-          <summary className="cursor-pointer text-sm font-semibold">{t("bidHistory")}</summary>
-          <ul className="mt-3 space-y-2 text-sm text-muted">
+          <summary className="cursor-pointer text-body font-semibold">{t("bidHistory")}</summary>
+          <ul className="mt-3 space-y-2 text-body text-muted">
             {row.bidHistory.map((b) => (
               <li key={b.corporationId + ":" + b.revision}>
                 {t("historyEntry", {
@@ -531,7 +743,7 @@ function TenderDetails({
       )}
       {row.canManage && (row.tab === "active" || row.tab === "closed") && (
         <div className="space-y-3 rounded-lg border border-card-border p-4">
-          <label className="block text-sm">
+          <label className="block text-body">
             {t("publicReason")}
             <textarea
               className={inputClass}
@@ -543,7 +755,7 @@ function TenderDetails({
             />
           </label>
           {warning && row.status !== "awarding" && (
-            <div role="alert" className="space-y-2 rounded-lg border border-warning p-3 text-sm">
+            <div role="alert" className="space-y-2 rounded-lg border border-warning p-3 text-body">
               <p>
                 {t(warning.basis === "owner" ? "ownerWarning" : "stakeWarning", {
                   stake: warning.stakeShare * 100,
@@ -585,7 +797,7 @@ function TenderDetails({
             {row.status !== "awarding" && (
               <button
                 disabled={busy || reason.trim().length < 10}
-                className="text-sm text-error disabled:opacity-50"
+                className="text-body text-error disabled:opacity-50"
                 onClick={() => void action("cancel", { reason })}
               >
                 {t("cancelTender")}
@@ -595,10 +807,10 @@ function TenderDetails({
         </div>
       )}
       {row.tab === "awarded" && (
-        <p className="text-sm">{t("contractReference", { id: row.contractId })}</p>
+        <p className="text-body">{t("contractReference", { id: row.contractId })}</p>
       )}
       {row.tab === "awarded" && row.selfDealing && (
-        <p className="text-sm text-warning">
+        <p className="text-body text-warning">
           {t("selfDealing", {
             name: row.selfDealing.ministerName ?? "",
             penalty: row.selfDealing.favorabilityPenalty,
@@ -606,7 +818,7 @@ function TenderDetails({
         </p>
       )}
       {error && (
-        <p role="alert" className="text-sm text-error">
+        <p role="alert" className="text-body text-error">
           {error}
           <button type="button" className="ml-3 text-primary" onClick={reload}>
             {t("retry")}

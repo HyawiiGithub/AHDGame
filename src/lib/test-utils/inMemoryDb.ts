@@ -1,20 +1,13 @@
 /**
  * A small in-memory stand-in for the driver, for tests that need STATE.
  *
- * `mockDb` returns stubs and lets a test assert on the calls that were made.
- * That is the right tool for "did this code write the field it said it would",
- * and the wrong one for "does money still add up after five operations", which
- * is the question the banking conservation test has to answer. Asserting on
- * calls cannot catch a leak: every individual write looks correct, and the hole
- * is in the arithmetic between them.
- *
- * So this stores documents and applies updates for real. It implements the
- * subset of the query language the banking flows actually use, and throws on
- * anything it does not understand rather than silently matching nothing, which
- * is the failure mode that would make a conservation test pass while lying.
+ * `mockDb` returns stubs and asserts on calls, which cannot catch a leak:
+ * every individual write looks correct and the hole is in the arithmetic
+ * between them. This stores documents and applies updates for real, and
+ * throws on unsupported query syntax rather than silently matching nothing.
  */
 
-import { MongoServerError, ObjectId } from "mongodb";
+import { BSON, MongoServerError, ObjectId } from "mongodb";
 
 type Doc = Record<string, unknown>;
 type Update = Doc | Doc[];
@@ -114,6 +107,14 @@ function sameValue(a: unknown, b: unknown): boolean {
   if (a instanceof ObjectId && typeof b === "string") return a.toString() === b;
   if (b instanceof ObjectId && typeof a === "string") return b.toString() === a;
   if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+  if (
+    (typeof a === "object" && a !== null && "_bsontype" in a) ||
+    (typeof b === "object" && b !== null && "_bsontype" in b)
+  ) {
+    return Buffer.from(BSON.serialize({ value: a })).equals(
+      Buffer.from(BSON.serialize({ value: b }))
+    );
+  }
   if (a === b) return true;
   // Mongo matches an embedded document or array by VALUE, which is what a
   // compare-and-swap filter (`{ lineOfCredit: <the doc we read> }`) relies on.
@@ -147,6 +148,21 @@ function equalsAny(value: unknown, operand: unknown): boolean {
   return sameValue(value, operand);
 }
 
+/** Range operators compare like with like: numbers, strings, dates or ObjectIds. */
+function orderedCompare(
+  value: unknown,
+  operand: unknown,
+  test: (a: number | string, b: number | string) => boolean
+): boolean {
+  if (typeof value === "number" && typeof operand === "number") return test(value, operand);
+  if (typeof value === "string" && typeof operand === "string") return test(value, operand);
+  if (value instanceof Date && operand instanceof Date)
+    return test(value.getTime(), operand.getTime());
+  if (value instanceof ObjectId && operand instanceof ObjectId)
+    return test(value.toHexString(), operand.toHexString());
+  return false;
+}
+
 function matchesCondition(value: unknown, condition: unknown): boolean {
   if (isPlainObject(condition)) {
     const keys = Object.keys(condition);
@@ -159,29 +175,13 @@ function matchesCondition(value: unknown, condition: unknown): boolean {
           case "$ne":
             return !equalsAny(value, operand);
           case "$gte":
-            return (
-              ((typeof value === "number" && typeof operand === "number") ||
-                (typeof value === "string" && typeof operand === "string")) &&
-              value >= operand
-            );
+            return orderedCompare(value, operand, (a, b) => a >= b);
           case "$gt":
-            return (
-              ((typeof value === "number" && typeof operand === "number") ||
-                (typeof value === "string" && typeof operand === "string")) &&
-              value > operand
-            );
+            return orderedCompare(value, operand, (a, b) => a > b);
           case "$lte":
-            return (
-              ((typeof value === "number" && typeof operand === "number") ||
-                (typeof value === "string" && typeof operand === "string")) &&
-              value <= operand
-            );
+            return orderedCompare(value, operand, (a, b) => a <= b);
           case "$lt":
-            return (
-              ((typeof value === "number" && typeof operand === "number") ||
-                (typeof value === "string" && typeof operand === "string")) &&
-              value < operand
-            );
+            return orderedCompare(value, operand, (a, b) => a < b);
           case "$in":
             return (operand as unknown[]).some((o) => equalsAny(value, o));
           case "$elemMatch":
@@ -197,7 +197,12 @@ function matchesCondition(value: unknown, condition: unknown): boolean {
             return Array.isArray(value) && value.length === operand;
           case "$regex": {
             if (typeof value !== "string") return false;
-            const flags = typeof condition["$options"] === "string" ? condition["$options"] : "";
+            const flags =
+              typeof condition["$options"] === "string"
+                ? condition["$options"]
+                : operand instanceof RegExp
+                  ? operand.flags
+                  : "";
             const source = operand instanceof RegExp ? operand.source : String(operand);
             return new RegExp(source, flags).test(value);
           }
@@ -251,7 +256,8 @@ function matchesCondition(value: unknown, condition: unknown): boolean {
 
 /** Tiny aggregation-expression evaluator, enough for the `$expr` guards. */
 function evalExpr(expr: unknown, doc: Doc, variables: Doc = {}): unknown {
-  if (expr === "$REMOVE") return REMOVE_FIELD;
+  if (expr === "$$ROOT") return doc;
+  if (expr === "$REMOVE" || expr === "$$REMOVE") return REMOVE_FIELD;
   if (typeof expr === "string" && expr.startsWith("$$")) return getPath(variables, expr.slice(2));
   if (typeof expr === "string" && expr.startsWith("$")) return getPath(doc, expr.slice(1));
   if (Array.isArray(expr)) return expr.map((item) => evalExpr(item, doc, variables));
@@ -268,6 +274,16 @@ function evalExpr(expr: unknown, doc: Doc, variables: Doc = {}): unknown {
     if (!Array.isArray(rows)) throw new Error("inMemoryDb: expected array for $map");
     const variable = typeof rawArgs.as === "string" ? rawArgs.as : "this";
     return rows.map((row) => evalExpr(rawArgs.in, doc, { ...variables, [variable]: row }));
+  }
+  if (op === "$reduce" && isPlainObject(rawArgs)) {
+    const rows = evalExpr(rawArgs.input, doc, variables);
+    if (rows == null) return null;
+    if (!Array.isArray(rows)) throw new Error("inMemoryDb: expected array for $reduce");
+    let value = evalExpr(rawArgs.initialValue, doc, variables);
+    for (const row of rows) {
+      value = evalExpr(rawArgs.in, doc, { ...variables, value, this: row });
+    }
+    return value;
   }
   if (op === "$filter" && isPlainObject(rawArgs)) {
     const rows = evalExpr(rawArgs.input, doc, variables);
@@ -312,12 +328,26 @@ function evalExpr(expr: unknown, doc: Doc, variables: Doc = {}): unknown {
   switch (op) {
     case "$objectToArray":
       return isPlainObject(args[0]) ? Object.entries(args[0]).map(([k, v]) => ({ k, v })) : [];
+    case "$sum":
+      return (Array.isArray(rawArgs) ? args : [args[0]].flat())
+        .filter((value): value is number => typeof value === "number")
+        .reduce((sum, value) => sum + value, 0);
     case "$size":
       if (!Array.isArray(args[0])) throw new Error("inMemoryDb: expected array for $size");
       return args[0].length;
     case "$concatArrays":
       if (args.some((arg) => !Array.isArray(arg))) throw new Error("inMemoryDb: expected arrays");
       return args.flat();
+    case "$setUnion": {
+      if (args.some((arg) => !Array.isArray(arg)))
+        throw new Error("inMemoryDb: expected arrays for $setUnion");
+      const union: unknown[] = [];
+      for (const array of args as unknown[][]) {
+        for (const value of array)
+          if (!union.some((existing) => sameValue(existing, value))) union.push(value);
+      }
+      return union;
+    }
     case "$slice": {
       if (!Array.isArray(args[0])) throw new Error("inMemoryDb: expected an array to slice");
       if (args.length === 2) {
@@ -344,6 +374,8 @@ function evalExpr(expr: unknown, doc: Doc, variables: Doc = {}): unknown {
       return (args[0] as number) < (args[1] as number);
     case "$eq":
       return sameValue(args[0], args[1]);
+    case "$ne":
+      return !sameValue(args[0], args[1]);
     case "$in":
       return Array.isArray(args[1]) && args[1].some((value) => sameValue(value, args[0]));
     case "$add":
@@ -365,6 +397,28 @@ function evalExpr(expr: unknown, doc: Doc, variables: Doc = {}): unknown {
       return args[0] === undefined || args[0] === null ? args[1] : args[0];
     case "$abs":
       return typeof args[0] === "number" ? Math.abs(args[0]) : null;
+    case "$objectToArray": {
+      const value = args[0];
+      if (value == null) return null;
+      if (!isPlainObject(value)) throw new Error("inMemoryDb: $objectToArray requires an object");
+      return Object.entries(value).map(([k, v]) => ({ k, v }));
+    }
+    case "$arrayToObject": {
+      const value = args[0];
+      if (value == null) return null;
+      if (!Array.isArray(value)) throw new Error("inMemoryDb: $arrayToObject requires an array");
+      return Object.fromEntries(
+        value.map((entry) => {
+          if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string")
+            return entry;
+          if (isPlainObject(entry) && typeof entry.k === "string" && "v" in entry)
+            return [entry.k, entry.v];
+          throw new Error("inMemoryDb: invalid $arrayToObject entry");
+        })
+      );
+    }
+    case "$isNumber":
+      return typeof args[0] === "number";
     case "$type": {
       const value = args[0];
       if (value === undefined) return "missing";
@@ -503,7 +557,7 @@ function applyUpdate(doc: Doc, update: Update): void {
       // All expressions in one stage read the same input document. Only the
       // following stage sees these writes, matching Mongo's pipeline semantics.
       const values = Object.entries(entries[0][1] as Doc).map(
-        ([path, expression]) => [path, evalExpr(expression, doc)] as const
+        ([path, expression]) => [path, clone(evalExpr(expression, doc))] as const
       );
       for (const [path, value] of values) {
         if (value === REMOVE_FIELD) unsetPath(doc, path);
@@ -568,12 +622,22 @@ function applyUpdate(doc: Doc, update: Update): void {
           throw new Error(`inMemoryDb: $pull target "${path}" is not an array`);
         }
         if (!isPlainObject(selector)) {
-          throw new Error(`inMemoryDb: $pull selector for "${path}" is not supported`);
+          setPath(
+            doc,
+            path,
+            current.filter((item) => !sameValue(item, selector))
+          );
+          continue;
         }
         setPath(
           doc,
           path,
-          current.filter((item) => !(isPlainObject(item) && matchesFilter(item as Doc, selector)))
+          current.filter(
+            (item) =>
+              !(Object.keys(selector).some((key) => key.startsWith("$"))
+                ? matchesCondition(item, selector)
+                : isPlainObject(item) && matchesFilter(item as Doc, selector))
+          )
         );
       }
     } else if (op === "$max") {
@@ -857,11 +921,15 @@ class InMemoryCollection {
   }
 
   async bulkWrite(ops: Doc[]): Promise<{
+    insertedCount: number;
     matchedCount: number;
     modifiedCount: number;
     upsertedCount: number;
+    deletedCount: number;
     upsertedIds: Record<number, unknown>;
   }> {
+    let inserted = 0;
+    let deleted = 0;
     let matched = 0;
     let modified = 0;
     let upserted = 0;
@@ -880,6 +948,7 @@ class InMemoryCollection {
         if (res.upsertedCount) upsertedIds[index] = res.upsertedId;
       } else if (op.insertOne) {
         await this.insertOne((op.insertOne as { document: Doc }).document);
+        inserted++;
       } else if (op.replaceOne) {
         const { filter, replacement, upsert } = op.replaceOne as {
           filter: Doc;
@@ -898,18 +967,24 @@ class InMemoryCollection {
         modified += res.modifiedCount;
       } else if (op.deleteMany) {
         const { filter } = op.deleteMany as { filter: Doc };
-        await this.deleteMany(filter);
+        deleted += (await this.deleteMany(filter)).deletedCount;
       } else if (op.deleteOne) {
         const { filter } = op.deleteOne as { filter: Doc };
-        const [target] = this.docs.filter((d) => matchesFilter(d, filter));
-        if (target) this.docs = this.docs.filter((d) => d !== target);
+        deleted += (await this.deleteOne(filter)).deletedCount;
       } else {
         // Still throws on anything it does not understand. Returning silently
         // would make a seeder that writes nothing look like one that worked.
         throw new Error(`inMemoryDb: unsupported bulk op ${Object.keys(op).join(",")}`);
       }
     }
-    return { matchedCount: matched, modifiedCount: modified, upsertedCount: upserted, upsertedIds };
+    return {
+      insertedCount: inserted,
+      deletedCount: deleted,
+      matchedCount: matched,
+      modifiedCount: modified,
+      upsertedCount: upserted,
+      upsertedIds,
+    };
   }
 
   /**

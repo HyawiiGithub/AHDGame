@@ -1,3 +1,34 @@
+import type {
+  PoliticalMediaOrderSource,
+  PoliticalMediaPayer,
+  PoliticalMediaOrderIdentity,
+  PoliticalMediaSettlementPlan,
+  PoliticalMediaOrderRecord,
+  PoliticalMediaOrderForClearing,
+} from "@/lib/politicalMedia/settlementMoves";
+import {
+  POLITICAL_MEDIA_ORDER_KIND,
+  POLITICAL_MEDIA_ESCROW_CURRENCY,
+  POLITICAL_MEDIA_ESCROW_RATE,
+  persistedId,
+  politicalMediaOrderKey,
+  creditTargetKey,
+  hasSellerCashDust,
+  politicalMediaSettlementKey,
+  settlementMove,
+} from "@/lib/politicalMedia/settlementMoves";
+export {
+  POLITICAL_MEDIA_ORDER_KIND,
+  politicalMediaOrderKey,
+} from "@/lib/politicalMedia/settlementMoves";
+export type {
+  PoliticalMediaOrderSource,
+  PoliticalMediaPayer,
+  PoliticalMediaOrderIdentity,
+  PoliticalMediaSellerReceiptPlan,
+  PoliticalMediaSettlementPlan,
+  PoliticalMediaOrderForClearing,
+} from "@/lib/politicalMedia/settlementMoves";
 /**
  * Political advertising orders. Funding claims preserve the target, source,
  * payer currency and escrow before the debit starts; each seller receipt and
@@ -10,17 +41,11 @@ import {
   MONEY_MOVE_COLLECTION,
   resumeMoneyMove,
   type MoneyMove,
-  type MoneyMoveLeg,
   type MoneyMoveResult,
 } from "@/lib/banking/moneyMove";
 import { AD_BONUS_CAP, adExposure, type TargetedAd } from "@/lib/campaignTargeting/rules";
 import { politicalMediaFillRatio } from "./rules";
-
-export const POLITICAL_MEDIA_ORDER_KIND = "political-media-order";
-const POLITICAL_MEDIA_ESCROW_CURRENCY = "AHD";
-const POLITICAL_MEDIA_ESCROW_RATE = 1;
-
-export type PoliticalMediaOrderSource = "advertise" | "targeted_ad" | "campaign_maintenance";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 export type PoliticalMediaOrderEffect =
   | { kind: "none" }
@@ -44,40 +69,6 @@ export type PoliticalMediaOrderEffect =
         lastPurchaseTurn: number;
       };
     };
-
-export interface PoliticalMediaPayer {
-  collection: "characters" | "campaigns";
-  documentId: ObjectId | string;
-  path: string;
-  currencyCode: string;
-  localPerAnchor: number;
-  amountLocal: number;
-  /** Present for player actions whose existing action-point cost is retained. */
-  currentActions?: number;
-  actionCost?: number;
-}
-
-export interface PoliticalMediaOrderIdentity {
-  orderId: string;
-  source: PoliticalMediaOrderSource;
-  createdTurn: number;
-  countryId: string;
-  targetStateId: string;
-  requestedAnchor: number;
-  payer: {
-    collection: PoliticalMediaPayer["collection"];
-    documentId: string;
-    documentIdIsObjectId: boolean;
-    path: string;
-    currencyCode: string;
-    localPerAnchor: number;
-    amountLocal: number;
-    actionCost: number;
-    currentActions: number | null;
-  };
-
-  details: Record<string, unknown>;
-}
 
 interface PoliticalMediaTargetDocument extends Document {
   _id: ObjectId | string;
@@ -146,45 +137,6 @@ function parsePoliticalMediaOrderEffect(raw: unknown): PoliticalMediaOrderEffect
   };
 }
 
-export interface PoliticalMediaSellerReceiptPlan {
-  allocationId: string;
-  sectorId: string;
-  corporationId: string;
-  units: number;
-  amountAnchor: number;
-  sellerLocalAmount: number;
-  sellerCurrencyCode: string;
-  sellerLocalPerAnchor: number;
-}
-
-export interface PoliticalMediaSettlementPlan {
-  plannedTurn: number;
-  deliveredAnchor: number;
-  unfilledAnchor: number;
-  deliveredUnits: number;
-  sellers: PoliticalMediaSellerReceiptPlan[];
-  /** Funded weak-effect spend credited to the target country's treasury when no outlet exists. */
-  fallbackSpend?: {
-    amountAnchor: number;
-    countryId: string;
-    budgetId: string;
-    currencyCode: string;
-    currencyCodePresent: boolean;
-    rawCurrencyCode?: string | null;
-    localPerAnchor: number;
-    amountLocal: number;
-    balancePath: "treasuryCashLocal" | "treasuryBalance";
-  };
-}
-
-interface PoliticalMediaOrderRecord {
-  status: "funding" | "open" | "settling" | "settled" | "rejected";
-  escrowBalanceAnchor: number;
-  identity: PoliticalMediaOrderIdentity;
-  settlementPlan?: PoliticalMediaSettlementPlan;
-  effectApplied?: boolean;
-}
-
 /** Which order one settlement record settles, for a return of undelivered cash. */
 interface PoliticalMediaSettlementRecord {
   orderId: string;
@@ -196,22 +148,11 @@ interface PoliticalMediaMoveRecord {
   kind: string;
   status: string;
   error?: string;
+  moneyMoveBindingError?: string;
   legs?: { applied?: boolean; refusal?: string }[];
   politicalMediaOrder?: PoliticalMediaOrderRecord;
   politicalMediaOrderIdentity?: unknown;
   politicalMediaSettlement?: PoliticalMediaSettlementRecord;
-}
-
-export interface PoliticalMediaOrderForClearing {
-  orderId: string;
-  identity: PoliticalMediaOrderIdentity;
-  settlementPlan?: PoliticalMediaSettlementPlan;
-  status: PoliticalMediaOrderRecord["status"];
-  effectApplied?: boolean;
-}
-
-function persistedId(value: string, isObjectId: boolean): ObjectId | string {
-  return isObjectId ? new ObjectId(value) : value;
 }
 
 function validateSettlementPlan(
@@ -312,12 +253,10 @@ async function settleMove(db: Db, move: MoneyMove): Promise<AppliedMove> {
   if (result.status !== "replayed") {
     return { status: result.status, applied: new Set(result.applied), error: result.error };
   }
-  const record = await db
-    .collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION)
-    .findOne(
-      { _id: move.key },
-      { projection: { status: 1, error: 1, "legs.applied": 1, "legs.refusal": 1 } }
-    );
+  const record = await bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db).findOne(
+    { _id: move.key },
+    { projection: { status: 1, error: 1, "legs.applied": 1, "legs.refusal": 1 } }
+  );
   if (!record)
     return { status: "rejected", applied: new Set(), error: `no money move ${move.key}` };
   if (record.status === "partial") {
@@ -335,10 +274,6 @@ async function settleMove(db: Db, move: MoneyMove): Promise<AppliedMove> {
     status: "applied",
     applied: new Set(legs.flatMap((leg, index) => (leg.applied ? [index] : []))),
   };
-}
-
-export function politicalMediaOrderKey(orderId: string): string {
-  return `political-media-order:${orderId}`;
 }
 
 function validatedIdentity(args: {
@@ -424,6 +359,7 @@ export async function fundPoliticalMediaOrder(
     status: "funding",
     escrowBalanceAnchor: 0,
     identity,
+    ...(identity.source === "campaign_maintenance" ? { deliveryStatus: "pending" } : {}),
   };
   const move: MoneyMove = {
     key,
@@ -465,12 +401,10 @@ export async function fundPoliticalMediaOrder(
   };
   const result = await applyMoneyMove(db, move);
   if (result.status === "rejected" && result.applied.length === 0) {
-    await db
-      .collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION)
-      .updateOne(
-        { _id: key, kind: POLITICAL_MEDIA_ORDER_KIND, status: "rejected" },
-        { $set: { "politicalMediaOrder.status": "rejected" } }
-      );
+    await bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db).updateOne(
+      { _id: key, kind: POLITICAL_MEDIA_ORDER_KIND, status: "rejected" },
+      { $set: { "politicalMediaOrder.status": "rejected" } }
+    );
   }
   return result;
 }
@@ -485,8 +419,7 @@ export async function loadPoliticalMediaOrdersForClearing(
   db: Db,
   currentTurn: number
 ): Promise<PoliticalMediaOrderForClearing[]> {
-  const rows = await db
-    .collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION)
+  const rows = await bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db)
     .find(
       {
         kind: POLITICAL_MEDIA_ORDER_KIND,
@@ -510,6 +443,7 @@ export async function loadPoliticalMediaOrdersForClearing(
         identity: order.identity,
         ...(order.settlementPlan ? { settlementPlan: order.settlementPlan } : {}),
         status: order.status,
+        ...(order.deliveryStatus ? { deliveryStatus: order.deliveryStatus } : {}),
         ...(order.effectApplied !== undefined ? { effectApplied: order.effectApplied } : {}),
       },
     ];
@@ -545,7 +479,7 @@ export async function savePoliticalMediaSettlementPlans(
 ): Promise<Map<string, PoliticalMediaSettlementPlan>> {
   const saved = new Map<string, PoliticalMediaSettlementPlan>();
   if (plans.length === 0) return saved;
-  const orders = db.collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION);
+  const orders = bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db);
   const keys = plans.map((entry) => politicalMediaOrderKey(entry.orderId));
   const stored = new Map(
     (
@@ -630,7 +564,7 @@ export async function settlePoliticalMediaOrder(
   turn: number
 ): Promise<MoneyMoveResult[]> {
   const key = politicalMediaOrderKey(orderId);
-  const orders = db.collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION);
+  const orders = bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db);
   const order = await orders.findOne({ _id: key, kind: POLITICAL_MEDIA_ORDER_KIND });
   const saved = order?.politicalMediaOrder;
   if (!order || order.status !== "applied" || !saved?.settlementPlan)
@@ -644,27 +578,7 @@ export interface PoliticalMediaSettlementOutcome {
   results: MoneyMoveResult[];
   /** True when the order's escrow was spent and the order counts as settled. */
   settled: boolean;
-}
-
-/** Stable key for one order's whole settlement, instead of a move per seller. */
-function politicalMediaSettlementKey(orderId: string, plannedTurn: number): string {
-  return `political-media-settlement:${orderId}:${plannedTurn}`;
-}
-
-/**
- * How far the payer refund may sit from the plan's unfilled anchor before it is
- * worth a leg. Funding credited the exact requested anchor, so the escrow is
- * spent whole and a residue below this stays in escrow instead of being paid out
- * as dust.
- */
-const SETTLEMENT_DUST_ANCHOR = 1e-9;
-
-interface BuiltSettlementMove {
-  move: MoneyMove;
-  /** Leg index carrying each plan seller's credit, in plan order, or -1 if it has no target. */
-  sellerLegIndex: number[];
-  /** True when a credit target was gone, so the move stops before it and the order stays open. */
-  truncated: boolean;
+  deliveryConfirmed?: boolean;
 }
 
 /**
@@ -679,11 +593,6 @@ const POLITICAL_MEDIA_CREDIT_COLLECTIONS: readonly PoliticalMediaCreditCollectio
   "characters",
   "campaigns",
 ];
-
-/** A credit target, as the preflight remembers which ones were not there. */
-function creditTargetKey(collection: string, id: unknown): string {
-  return `${collection}\u0000${String(id)}`;
-}
 
 /** One `$in` read of the ids a collection does hold. Bounded by the whole cohort. */
 async function existingTargetIds(
@@ -763,229 +672,15 @@ async function loadMissingSettlementTargets(
 }
 
 /**
- * One journaled move for a whole order: the escrow leaves once, and each payee
- * is credited once.
+ * Return the anchor of every credit leg that did not land.
  *
- * The per-allocation settlement spent one move per seller receipt, each with its
- * own debit from the same escrow document, so an order that paid N sellers
- * landed N receipts at thirteen round trips each. This move pays the same plan
- * through one receipt: a single debit guarded by the same escrow balance, one
- * credit per payee, the no-outlet fallback and the payer refund. Every leg nets
- * to zero and every balance guard is the one the per-seller path used.
- *
- * Credits are declared in the order the per-seller path paid them: the plan's
- * sellers, then the no-outlet fallback, then the unfilled refund. A credit whose
- * target document is gone stops the list there, so the move spends exactly what
- * the per-seller path would have spent before the same refusal, and an order
- * that stopped short keeps its settling status instead of closing over a hole.
- */
-function settlementMove(
-  order: Pick<PoliticalMediaOrderForClearing, "orderId" | "identity" | "settlementPlan"> & {
-    settlementPlan: PoliticalMediaSettlementPlan;
-  },
-  turn: number,
-  missing: ReadonlySet<string>
-): BuiltSettlementMove {
-  const { orderId, identity } = order;
-  const plan = order.settlementPlan;
-  const orderKey = politicalMediaOrderKey(orderId);
-  const payer = identity.payer;
-  const payerId = persistedId(payer.documentId, payer.documentIdIsObjectId);
-  const fallback = plan.fallbackSpend;
-  const fallbackAnchor = fallback && fallback.amountAnchor > 0 ? fallback.amountAnchor : 0;
-  const sellerAnchor = plan.sellers.reduce((sum, seller) => sum + seller.amountAnchor, 0);
-  const residual = identity.requestedAnchor - sellerAnchor - fallbackAnchor;
-  const refundAnchor = residual > SETTLEMENT_DUST_ANCHOR ? residual : 0;
-
-  const intents: { target: string; leg: MoneyMoveLeg }[] = [];
-  const sellerIntent: number[] = [];
-  // One credit per payee: two allocations paid to one corporation in one
-  // currency are one transfer carrying both allocations' receipts.
-  const payeeIntent = new Map<string, number>();
-  for (const seller of plan.sellers) {
-    const sellerId = persistedId(seller.corporationId, ObjectId.isValid(seller.corporationId));
-    const payeeKey = `${seller.corporationId}\u0000${seller.sellerCurrencyCode}\u0000${seller.sellerLocalPerAnchor}`;
-    const existing = payeeIntent.get(payeeKey);
-    if (existing !== undefined) {
-      const leg = intents[existing].leg;
-      leg.amount += seller.sellerLocalAmount;
-      leg.set = {
-        ...leg.set,
-        [`politicalMediaReceipts.${orderId}.${seller.allocationId}`]: settlementReceipt({
-          orderId,
-          identity,
-          seller,
-        }),
-      };
-      sellerIntent.push(existing);
-      continue;
-    }
-    const index = intents.length;
-    payeeIntent.set(payeeKey, index);
-    intents.push({
-      target: creditTargetKey("corporations", sellerId),
-      leg: {
-        kind: "credit",
-        amount: seller.sellerLocalAmount,
-        valuation: {
-          currencyCode: seller.sellerCurrencyCode,
-          localPerAnchor: seller.sellerLocalPerAnchor,
-        },
-        collection: "corporations",
-        filter: { _id: sellerId },
-        path: "liquidCapital",
-        set: {
-          [`politicalMediaReceipts.${orderId}.${seller.allocationId}`]: settlementReceipt({
-            orderId,
-            identity,
-            seller,
-          }),
-        },
-        note: `political advertising receipt for order ${orderId}`,
-      },
-    });
-    sellerIntent.push(index);
-  }
-  if (fallback && fallbackAnchor > 0) {
-    const rawCurrencyGuard = fallback.currencyCodePresent
-      ? [{ currencyCode: { $exists: true } }, { currencyCode: fallback.rawCurrencyCode }]
-      : [{ currencyCode: { $exists: false } }];
-    intents.push({
-      target: creditTargetKey("federalBudget", fallback.budgetId),
-      leg: {
-        kind: "credit",
-        amount: fallback.amountLocal,
-        valuation: {
-          currencyCode: fallback.currencyCode,
-          localPerAnchor: fallback.localPerAnchor,
-        },
-        collection: "federalBudget",
-        filter: {
-          _id: fallback.budgetId,
-          countryId: fallback.countryId,
-          $and: rawCurrencyGuard,
-        },
-        path: fallback.balancePath,
-        note: `credit local no-outlet broadcaster fund for political advertising order ${orderId}`,
-      },
-    });
-  }
-  if (refundAnchor > 0) {
-    intents.push({
-      target: creditTargetKey(payer.collection, payerId),
-      leg: {
-        kind: "credit",
-        amount: refundAnchor * payer.localPerAnchor,
-        valuation: {
-          currencyCode: payer.currencyCode,
-          localPerAnchor: payer.localPerAnchor,
-        },
-        collection: payer.collection,
-        filter: { _id: payerId },
-        path: payer.path,
-        note: `refund unfilled political advertising order ${orderId}`,
-      },
-    });
-  }
-  const cut = intents.findIndex((intent) => missing.has(intent.target));
-  const kept = cut >= 0 ? intents.slice(0, cut) : intents;
-  const credits = kept.map((intent) => intent.leg);
-  const sellerLegIndex = sellerIntent.map((index) => (kept[index] ? index + 1 : -1));
-  const debitAmount = credits.reduce(
-    (sum, leg) => sum + leg.amount / (leg.valuation?.localPerAnchor ?? 1),
-    0
-  );
-
-  const quoteIdentity = {
-    orderId,
-    plannedTurn: plan.plannedTurn,
-    targetStateId: identity.targetStateId,
-    deliveredAnchor: plan.deliveredAnchor,
-    unfilledAnchor: plan.unfilledAnchor,
-    deliveredUnits: plan.deliveredUnits,
-    refundAnchor,
-    sellers: plan.sellers.map((seller) => ({
-      allocationId: seller.allocationId,
-      sectorId: seller.sectorId,
-      corporationId: seller.corporationId,
-      units: seller.units,
-      amountAnchor: seller.amountAnchor,
-      sellerLocalAmount: seller.sellerLocalAmount,
-      sellerCurrencyCode: seller.sellerCurrencyCode,
-      sellerLocalPerAnchor: seller.sellerLocalPerAnchor,
-    })),
-    fallbackSpend: plan.fallbackSpend ?? null,
-    unpayableCredits: intents.slice(kept.length).map((intent) => intent.target),
-  };
-  // Every credit was undeliverable, so there is nothing to move and no receipt to
-  // claim: the order simply stays open with its escrow untouched.
-  const legs: MoneyMoveLeg[] =
-    debitAmount > 0
-      ? [
-          {
-            kind: "debit",
-            amount: debitAmount,
-            valuation: {
-              currencyCode: POLITICAL_MEDIA_ESCROW_CURRENCY,
-              localPerAnchor: POLITICAL_MEDIA_ESCROW_RATE,
-            },
-            collection: MONEY_MOVE_COLLECTION,
-            filter: { _id: orderKey, kind: POLITICAL_MEDIA_ORDER_KIND, status: "applied" },
-            path: "politicalMediaOrder.escrowBalanceAnchor",
-            note: `spend escrow for political advertising order ${orderId}`,
-          },
-          ...credits,
-        ]
-      : [];
-  return {
-    truncated: cut >= 0,
-    move: {
-      key: politicalMediaSettlementKey(orderId, plan.plannedTurn),
-      kind: "political-media-settlement",
-      turn,
-      quoteIdentity,
-      record: {
-        politicalMediaOrderIdentity: quoteIdentity,
-        politicalMediaSettlement: { orderId, plannedTurn: plan.plannedTurn },
-      },
-      legs,
-    },
-    sellerLegIndex,
-  };
-}
-
-/** The receipt one seller allocation leaves on the corporation it is paid to. */
-function settlementReceipt(args: {
-  orderId: string;
-  identity: PoliticalMediaOrderIdentity;
-  seller: PoliticalMediaSellerReceiptPlan;
-}): Record<string, unknown> {
-  return {
-    orderId: args.orderId,
-    allocationId: args.seller.allocationId,
-    targetStateId: args.identity.targetStateId,
-    sectorId: args.seller.sectorId,
-    corporationId: args.seller.corporationId,
-    units: args.seller.units,
-    amountAnchor: args.seller.amountAnchor,
-    sellerLocalAmount: args.seller.sellerLocalAmount,
-    sellerCurrencyCode: args.seller.sellerCurrencyCode,
-    sellerLocalPerAnchor: args.seller.sellerLocalPerAnchor,
-  };
-}
-
-/**
- * Give back the anchor of every credit leg that did not land.
- *
- * The preflight keeps a target that no longer exists out of the move, so a
- * credit still undelivered here is one its own document refused: a contended
- * generation, or a currency guard on the no-outlet fund. Its escrow was debited
- * for it, so the amount goes back through its own keyed receipt and the order
- * settles with that allocation unpaid. The anchor stays visible in escrow rather
- * than being retried against a guard that just rejected it, which is where the
- * per-seller path converged after the same refusal. A credit whose delivery
- * receipt is still stamped may have landed, so only reconciliation may decide
- * that one and the order stays open for another pass.
+ * A credit still undelivered here was refused by its own document (a
+ * contended generation or a currency guard on the no-outlet fund), so its
+ * escrow is returned through its own keyed receipt and the order settles
+ * with that allocation unpaid. The anchor stays visible in escrow rather
+ * than being retried against a guard that just rejected it. A credit whose
+ * delivery receipt is still stamped may have landed, so only reconciliation
+ * may decide it and the order stays open.
  */
 async function returnUndeliveredCredits(
   db: Db,
@@ -1068,44 +763,85 @@ export async function settleLoadedPoliticalMediaOrders(
   db: Db,
   orders: readonly Pick<
     PoliticalMediaOrderForClearing,
-    "orderId" | "status" | "identity" | "settlementPlan"
+    "orderId" | "status" | "identity" | "settlementPlan" | "deliveryStatus"
   >[],
   turn: number
 ): Promise<Map<string, PoliticalMediaSettlementOutcome>> {
   const outcomes = new Map<string, PoliticalMediaSettlementOutcome>();
-  const settledKeys: string[] = [];
+  const updates: AnyBulkWriteOperation<PoliticalMediaMoveRecord>[] = [];
   const missing = await loadMissingSettlementTargets(db, orders);
+  const dustyKeys = orders.flatMap(({ orderId, status, settlementPlan }) =>
+    status !== "settled" && settlementPlan && hasSellerCashDust(settlementPlan)
+      ? [politicalMediaSettlementKey(orderId, settlementPlan.plannedTurn)]
+      : []
+  );
+  const legacy = dustyKeys.length
+    ? await bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db)
+        .find(
+          { _id: { $in: dustyKeys } },
+          { projection: { status: 1, moneyMoveBindingError: 1, "legs.applied": 1 } }
+        )
+        .toArray()
+    : [];
+  const blocked = new Set(
+    legacy
+      .filter(
+        (record) =>
+          record.status !== "rejected" ||
+          !record.moneyMoveBindingError?.includes("cannot represent its cash amount") ||
+          !record.legs?.every((leg) => !leg.applied)
+      )
+      .map((record) => record._id)
+  );
+  const omitDust = new Set(dustyKeys.filter((key) => !blocked.has(key)));
   for (const order of orders) {
-    const outcome = await settleLoadedOrder(db, order, turn, missing);
+    const outcome = await settleLoadedOrder(db, order, turn, missing, omitDust);
     outcomes.set(order.orderId, outcome);
-    if (outcome.settled && order.status !== "settled")
-      settledKeys.push(politicalMediaOrderKey(order.orderId));
-  }
-  if (settledKeys.length > 0) {
-    await db.collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION).bulkWrite(
-      settledKeys.map((key) => ({
+    if ((outcome.settled && order.status !== "settled") || outcome.deliveryConfirmed) {
+      updates.push({
         updateOne: {
-          filter: { _id: key, kind: POLITICAL_MEDIA_ORDER_KIND, status: "applied" },
-          update: { $set: { "politicalMediaOrder.status": "settled" } },
+          filter: {
+            _id: politicalMediaOrderKey(order.orderId),
+            kind: POLITICAL_MEDIA_ORDER_KIND,
+            status: "applied",
+          },
+          update: {
+            $set: outcome.settled
+              ? { "politicalMediaOrder.status": "settled" }
+              : { "politicalMediaOrder.deliveryStatus": "confirmed" },
+          },
         },
-      })),
-      { ordered: false }
-    );
+      });
+    }
+  }
+  if (updates.length > 0) {
+    await bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db).bulkWrite(updates, {
+      ordered: false,
+    });
   }
   return outcomes;
 }
 
 async function settleLoadedOrder(
   db: Db,
-  order: Pick<PoliticalMediaOrderForClearing, "orderId" | "status" | "identity" | "settlementPlan">,
+  order: Pick<
+    PoliticalMediaOrderForClearing,
+    "orderId" | "status" | "identity" | "settlementPlan" | "deliveryStatus"
+  >,
   turn: number,
-  missing: ReadonlySet<string>
+  missing: ReadonlySet<string>,
+  omitDust: ReadonlySet<string>
 ): Promise<PoliticalMediaSettlementOutcome> {
   const { orderId } = order;
   const plan = order.settlementPlan;
   if (!plan) throw new Error(`Political media order ${orderId} has no funded settlement plan.`);
   if (order.status === "settled") return { results: [], settled: true };
-  const built = settlementMove({ ...order, settlementPlan: plan }, turn, missing);
+  const built = settlementMove(
+    { ...order, settlementPlan: plan },
+    turn,
+    missing,
+    omitDust.has(politicalMediaSettlementKey(orderId, plan.plannedTurn))
+  );
   if (built.move.legs.length === 0)
     return {
       results: plan.sellers.map(() => ({ status: "rejected" as const, applied: [] })),
@@ -1136,13 +872,24 @@ async function settleLoadedOrder(
       ? { status: "applied", applied: [leg] }
       : { status: "rejected", applied: [] };
   });
-  return { results, settled };
+  // The missing refund account can keep the escrow open after all airtime was paid.
+  const deliveryConfirmed =
+    order.deliveryStatus === "pending" &&
+    built.refundOnlyTruncation &&
+    paid.status === "applied" &&
+    applied.size === built.move.legs.length &&
+    plan.deliveredAnchor > 0 &&
+    results.every((result) => result.status === "applied");
+  return { results, settled, ...(deliveryConfirmed ? { deliveryConfirmed } : {}) };
 }
 
 /** Settle one order the turn loaded for clearing, for callers that have just one. */
 export async function settleLoadedPoliticalMediaOrder(
   db: Db,
-  order: Pick<PoliticalMediaOrderForClearing, "orderId" | "status" | "identity" | "settlementPlan">,
+  order: Pick<
+    PoliticalMediaOrderForClearing,
+    "orderId" | "status" | "identity" | "settlementPlan" | "deliveryStatus"
+  >,
   turn: number
 ): Promise<MoneyMoveResult[]> {
   const outcomes = await settleLoadedPoliticalMediaOrders(db, [order], turn);
@@ -1152,7 +899,7 @@ export async function settleLoadedPoliticalMediaOrder(
 /** Apply a fully paid order's game effect once, after its seller receipts land. */
 export async function applyPoliticalMediaOrderEffect(db: Db, orderId: string): Promise<boolean> {
   const key = politicalMediaOrderKey(orderId);
-  const orders = db.collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION);
+  const orders = bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db);
   const record = await orders.findOne({
     _id: key,
     kind: POLITICAL_MEDIA_ORDER_KIND,
@@ -1167,6 +914,17 @@ type PoliticalMediaTargetCollection = Extract<
   PoliticalMediaOrderEffect,
   { kind: "favorability" }
 >["targetCollection"];
+
+const effectReadyFilter = {
+  $or: [
+    { "politicalMediaOrder.status": "settled" },
+    { "politicalMediaOrder.deliveryStatus": "confirmed" },
+  ],
+};
+
+function isEffectReady(order: PoliticalMediaOrderRecord): boolean {
+  return order.status === "settled" || order.deliveryStatus === "confirmed";
+}
 
 /**
  * Raise every listed document's favour by its own amount, one round trip.
@@ -1203,7 +961,7 @@ export async function applyPoliticalMediaOrderEffects(
   orderIds: readonly string[]
 ): Promise<number> {
   if (orderIds.length === 0) return 0;
-  const orders = db.collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION);
+  const orders = bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db);
   const records = await orders
     .find(
       {
@@ -1227,7 +985,7 @@ export async function applyPoliticalMediaOrderEffects(
   for (const orderId of orderIds) {
     const order = byKey.get(politicalMediaOrderKey(orderId));
     if (!order) continue;
-    if (order.status !== "settled" || !order.settlementPlan) continue;
+    if (!isEffectReady(order) || !order.settlementPlan) continue;
     if (order.effectApplied) {
       applied += 1;
       continue;
@@ -1322,7 +1080,7 @@ export async function applyPoliticalMediaOrderEffects(
           filter: {
             _id: key,
             kind: POLITICAL_MEDIA_ORDER_KIND,
-            "politicalMediaOrder.status": "settled",
+            ...effectReadyFilter,
           },
           update: { $set: { "politicalMediaOrder.effectApplied": true } },
         },
@@ -1339,8 +1097,8 @@ async function applyPoliticalMediaOrderEffectToOrder(
   order: PoliticalMediaOrderRecord
 ): Promise<boolean> {
   const key = politicalMediaOrderKey(orderId);
-  const orders = db.collection<PoliticalMediaMoveRecord>(MONEY_MOVE_COLLECTION);
-  if (order.status !== "settled" || !order.settlementPlan) return false;
+  const orders = bankMoneyMovesCollection<PoliticalMediaMoveRecord>(db);
+  if (!isEffectReady(order) || !order.settlementPlan) return false;
   if (order.effectApplied) return true;
 
   const rawEffect = order.identity.details.effect;
@@ -1348,7 +1106,7 @@ async function applyPoliticalMediaOrderEffectToOrder(
     rawEffect === undefined ? { kind: "none" as const } : parsePoliticalMediaOrderEffect(rawEffect);
   if (effect?.kind === "none") {
     await orders.updateOne(
-      { _id: key, kind: POLITICAL_MEDIA_ORDER_KIND, "politicalMediaOrder.status": "settled" },
+      { _id: key, kind: POLITICAL_MEDIA_ORDER_KIND, ...effectReadyFilter },
       { $set: { "politicalMediaOrder.effectApplied": true } }
     );
     return true;
@@ -1462,7 +1220,7 @@ async function applyPoliticalMediaOrderEffectToOrder(
   }
 
   const marked = await orders.updateOne(
-    { _id: key, kind: POLITICAL_MEDIA_ORDER_KIND, "politicalMediaOrder.status": "settled" },
+    { _id: key, kind: POLITICAL_MEDIA_ORDER_KIND, ...effectReadyFilter },
     { $set: { "politicalMediaOrder.effectApplied": true } }
   );
   return marked.matchedCount > 0 || Boolean(order.effectApplied);

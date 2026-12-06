@@ -11,11 +11,14 @@ import { rejectDuringTurn } from "@/lib/api/rejectDuringTurn";
 import { convertSectorIndustrySchema } from "@/lib/api/schemas/corporations";
 import type { CorporateSector, GameState } from "@/lib/db/types";
 import type { StateResourceCapacity } from "@/lib/db/types/stateResourceCapacity";
-import { operatingSectorIdentity, type OperatingSectorType } from "@/lib/constants/corporations";
+import { type OperatingSectorType } from "@/lib/constants/corporations";
 import { SECTOR_STRATEGIES, STRATEGY_COOLDOWN_TURNS } from "@/lib/constants/sectorStrategies";
 import { isExtractionStrategyZeroYield } from "@/lib/corporations/extractionStrategyAvailability";
 import { industryConversionFields } from "@/lib/corporations/retooling/conversion";
 import { freeTransitionConversion } from "@/lib/market/producerMarket/transitionRules";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { stateResourceCapacityCollection } from "@/lib/db/repositories/stateResourceCapacity";
 
 interface RouteParams {
   params: Promise<{ id: string; sectorId: string }>;
@@ -41,15 +44,14 @@ export async function convertSectorIndustryCore(
   }
 ): Promise<ConvertSectorOutcome> {
   const [sector, gameState] = await Promise.all([
-    db
-      .collection<CorporateSector>("corporateSectors")
-      .findOne({ _id: input.sectorId, corporationId: input.corporationId }),
-    db
-      .collection<GameState>("gameState")
-      .findOne(
-        { _id: "current" },
-        { projection: { currentTurn: 1, worldEpochId: 1, producerOpening: 1 } }
-      ),
+    corporateSectorsCollection(db).findOne({
+      _id: input.sectorId,
+      corporationId: input.corporationId,
+    }),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { currentTurn: 1, worldEpochId: 1, producerOpening: 1 } }
+    ),
   ]);
   if (!sector) return { ok: false, status: 404, error: "Sector not found" };
   const currentTurn = gameState?.currentTurn ?? 0;
@@ -69,17 +71,14 @@ export async function convertSectorIndustryCore(
 
   const result = industryConversionFields(sector, input.targetLane, input.strategyId);
   if (!result.ok) return { ok: false, status: 400, error: result.reason };
-  const to = operatingSectorIdentity(input.targetLane);
   const strategyId = result.set.strategyId as string;
 
-  const duplicate = await db.collection<CorporateSector>("corporateSectors").findOne(
+  const duplicate = await corporateSectorsCollection(db).findOne(
     {
       _id: { $ne: sector._id },
       corporationId: input.corporationId,
       stateId: sector.stateId,
-      sectorType: to.sectorType,
-      industryModel: to.industryModel,
-      mediaDiscriminator: to.mediaDiscriminator,
+      sectorType: input.targetLane,
     },
     { projection: { _id: 1 } }
   );
@@ -90,11 +89,12 @@ export async function convertSectorIndustryCore(
       error: "You already run that industry in this state. Expand that business instead.",
     };
 
-  if (to.sectorType === "extraction") {
+  if (input.targetLane === "extraction") {
     const strategy = (SECTOR_STRATEGIES[input.targetLane] ?? []).find((s) => s.id === strategyId);
-    const capacity = await db
-      .collection<StateResourceCapacity>("stateResourceCapacity")
-      .findOne({ stateId: sector.stateId }, { projection: { resources: 1 } });
+    const capacity = await stateResourceCapacityCollection(db).findOne(
+      { stateId: sector.stateId },
+      { projection: { resources: 1 } }
+    );
     if (
       strategy &&
       isExtractionStrategyZeroYield(strategy, capacity ? (capacity.resources ?? null) : undefined)
@@ -107,7 +107,7 @@ export async function convertSectorIndustryCore(
   }
 
   const now = new Date();
-  const write = await db.collection<CorporateSector>("corporateSectors").updateOne(
+  const write = await corporateSectorsCollection(db).updateOne(
     {
       _id: sector._id,
       corporationId: input.corporationId,
@@ -169,7 +169,7 @@ export async function convertSectorIndustry(request: Request, { params }: RouteP
     const resolved = await resolveCorporation(db, id);
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     const busy = await rejectDuringTurn(db);

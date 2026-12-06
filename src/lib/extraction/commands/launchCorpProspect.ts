@@ -1,6 +1,7 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
 import { getEraContext } from "@/lib/era/context";
 import type { Db } from "mongodb";
-import type { Corporation, CorporateSector } from "@/lib/db/types";
+import type { Corporation } from "@/lib/db/types";
 import type { ProspectingSurvey } from "@/lib/db/types/prospectingSurvey";
 import type { ExtractableResource } from "@/lib/constants/commodities";
 import type { CurrencyCode } from "@/lib/constants/currencies";
@@ -13,12 +14,17 @@ import {
 } from "@/lib/currency/corporationCapital";
 import { insufficientCapitalMessage } from "@/lib/currency/insufficientCapitalMessage";
 import { emitTx } from "@/lib/financialTxLog/emit";
+import { depositProspectCostMultiplier } from "@/lib/energyTransition/prospecting";
 import {
   prospectDurationTurns,
   PROSPECT_MAX_ACTIVE_PER_INITIATOR,
   prospectCostAnchor,
   prospectCostMultiplier,
+  corpCanProspect,
+  PROSPECT_NOT_EXTRACTION_MESSAGE,
 } from "@/lib/constants/prospecting";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 export interface CorpProspectCosts {
   costAnchor: number;
@@ -38,8 +44,7 @@ export type LaunchCorpProspectResult =
  * Caller handles auth (requireCeo), the prospecting feature gate, corp-actions
  * pause, and resolving the corporation. This command owns eligibility, cost
  * escalation, the atomic guarded liquidCapital debit, the tx emit, and the
- * survey insert. Designed to be correct on the standalone-Mongo (no-transaction)
- * path: the only balance-critical write is the single guarded `updateOne`.
+ * survey insert in one required transaction.
  */
 export async function launchCorpProspect(
   db: Db,
@@ -48,26 +53,45 @@ export async function launchCorpProspect(
   turn: number,
   now: Date
 ): Promise<LaunchCorpProspectResult> {
+  return withSessionDb(db, (transactionDb) =>
+    launchInTransaction(transactionDb, corporation, args, turn, now)
+  );
+}
+
+async function launchInTransaction(
+  db: Db,
+  corporation: Corporation,
+  args: { stateId: string; resource: ExtractableResource },
+  turn: number,
+  now: Date
+): Promise<LaunchCorpProspectResult> {
   const { stateId, resource } = args;
 
-  if (corporation.type !== "extraction" && corporation.secondaryType !== "extraction") {
-    return {
-      ok: false,
-      status: 400,
-      error: "Only corporations with an extraction sector can prospect.",
-    };
-  }
-
-  // Corp must operate a sector in the target state. The sector is authoritative
-  // for the state's owning country (cross-country state-id collisions).
-  const sector = await db
-    .collection<CorporateSector>("corporateSectors")
-    .findOne({ corporationId: corporation._id, stateId }, { projection: { countryId: 1 } });
+  // Extraction-typed companies may survey any state they operate in. Any other
+  // company needs an extraction sector in the target state. The sector is
+  // authoritative for the state's owning country (cross-country state-id
+  // collisions).
+  const sectors = corporateSectorsCollection(db);
+  const projection = { projection: { countryId: 1 } };
+  const extractionSector = await sectors.findOne(
+    { corporationId: corporation._id, stateId, sectorType: "extraction" },
+    projection
+  );
+  const sector =
+    extractionSector ??
+    (corpCanProspect(corporation)
+      ? await sectors.findOne({ corporationId: corporation._id, stateId }, projection)
+      : null);
   if (!sector) {
+    const anySector =
+      !corpCanProspect(corporation) &&
+      (await sectors.findOne({ corporationId: corporation._id, stateId }, projection));
     return {
       ok: false,
       status: 400,
-      error: "Your company has no operations in that state.",
+      error: anySector
+        ? PROSPECT_NOT_EXTRACTION_MESSAGE
+        : "Your company has no operations in that state.",
     };
   }
   const countryId = sector.countryId;
@@ -110,6 +134,7 @@ export async function launchCorpProspect(
   const dup = await surveysCol.findOne({
     corporationId: corporation._id,
     stateId,
+    countryId,
     resource,
     status: "active",
   });
@@ -124,22 +149,29 @@ export async function launchCorpProspect(
   // Cost escalation: succeeded surveys (any initiator) for this (state, resource).
   const priorSuccessCount = await surveysCol.countDocuments({
     stateId,
+    countryId,
     resource,
     status: "succeeded",
   });
-  const costAnchor = prospectCostAnchor(priorSuccessCount);
+  // Energy transition worlds: a worked-out deposit costs more to survey from 2035.
+  const era = await getEraContext(db);
+  const depletionMultiplier = depositProspectCostMultiplier(cap, resource, era);
+  const costAnchor = prospectCostAnchor(priorSuccessCount) * depletionMultiplier;
   const fxRate = await getCorpFxRate(db, corporation);
   const costLocal = anchorToCorpLiquidCapital(costAnchor, corporation, fxRate);
   const currencyCode = resolveCorpLiquidCurrencyCode(corporation) ?? "USD";
 
   // Atomic guarded debit — the affordability guard lives in the filter so the
   // $inc can never overdraw under concurrency.
-  const debit = await db
-    .collection<Corporation>("corporations")
-    .updateOne(
-      { _id: corporation._id, liquidCapital: { $gte: costLocal } },
-      { $inc: { liquidCapital: -costLocal }, $set: { updatedAt: now } }
-    );
+  const debit = await corporationsCollection(db).updateOne(
+    {
+      _id: corporation._id,
+      countryId: corporation.countryId,
+      liquidCurrencyCode: corporation.liquidCurrencyCode ?? { $exists: false },
+      liquidCapital: { $gte: costLocal },
+    },
+    { $inc: { liquidCapital: -costLocal }, $set: { updatedAt: now } }
+  );
   if (debit.modifiedCount === 0) {
     return {
       ok: false,
@@ -153,7 +185,7 @@ export async function launchCorpProspect(
     };
   }
 
-  void emitTx(db, {
+  await emitTx(db, {
     type: "corp_prospecting_cost",
     turn,
     createdAt: now,
@@ -179,7 +211,7 @@ export async function launchCorpProspect(
     // digitally-processed one. Stamped at LAUNCH so a survey already in the
     // ground keeps the duration it was sold with, even if the clock rolls
     // into a new era before it resolves.
-    completesTurn: turn + prospectDurationTurns((await getEraContext(db)).year),
+    completesTurn: turn + prospectDurationTurns(era.year),
     costAnchor,
     rdScoreAtStart: corporation.rdScore ?? 0,
     status: "active",
@@ -198,7 +230,7 @@ export async function launchCorpProspect(
       costLocal,
       currencyCode,
       priorSuccessCount,
-      costMultiplier: prospectCostMultiplier(priorSuccessCount),
+      costMultiplier: prospectCostMultiplier(priorSuccessCount) * depletionMultiplier,
     },
   };
 }

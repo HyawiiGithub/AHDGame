@@ -1,19 +1,10 @@
-/**
- * NPP CEO careers and pay demands: the turn shell around
- * `corporations/rules/nppCeoCareer`.
- *
- * Every corporation run by an NPP CEO (NPP companies, subsidiaries with an NPP
- * CEO, caretakers) gets a pay review every 24 turns. The CEO asks for a salary
- * sized to its level and the company's trailing profit; the owner accepts,
- * counters or replaces the CEO. When nobody answers within the window, the
- * corporation's operator policy decides. Salary already flows to the NPP's own
- * funds through the corporation turn, so this pass only sets `ceoSalary`.
- *
- * Runs once per turn before the sector calculations, so a salary set here is
- * paid this turn. Reads: one `npps` $in, one `corporationHistory` aggregate,
- * and the free-NPP pool once per country that needs a replacement. Writes:
- * one corporations bulkWrite.
- */
+import { logger } from "@/lib/observability/logger";
+import { recordAutopilotAssistants } from "./autopilotAssistantRecord";
+// Every NPP-run corporation gets a pay review every 24 turns: the CEO
+// demands a salary sized to level and trailing profit; owner accepts,
+// counters, or replaces. Unanswered windows fall to the operator policy.
+// Salary flows via the corporation turn; this pass only sets ceoSalary.
+// Runs before sector calcs so today's salary pays this turn.
 import type { AnyBulkWriteOperation, Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import type { Corporation, CorporationCeoPay } from "@/lib/db/types/corporation";
@@ -38,6 +29,14 @@ import {
 } from "@/lib/corporations/caretakerCeo";
 import { isStateOwned } from "@/lib/nationalization/nationalCorporation";
 import { recordNppCeoTrackRecords } from "./nppCeoTrackRecord";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { isSingleplayer } from "@/lib/singleplayer";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { corporationHistoryCollection } from "@/lib/db/repositories/corporationHistory";
+import type { Document } from "mongodb";
 
 type NppCareer = Pick<NPP, "_id" | "ceoTrackRecord" | "personality">;
 
@@ -59,10 +58,7 @@ export function earliestReviewTurn(startTurn: number): number {
 }
 
 /** The CEO's level in the corporation's operating lane. */
-export function levelFor(
-  corp: Pick<Corporation, "type" | "industryModel" | "mediaDiscriminator">,
-  npp: NppCareer | undefined
-): number {
+export function levelFor(corp: Pick<Corporation, "type">, npp: NppCareer | undefined): number {
   const lane = corporationLane(corp);
   return ceoLevel(lane ? npp?.ceoTrackRecord?.[lane] : undefined);
 }
@@ -118,8 +114,7 @@ export async function processNppCeoPay(
     const nppIds = [...new Set([...involved, ...newlySeen].map((c) => c.ceoId!.toString()))]
       .filter((id) => ObjectId.isValid(id))
       .map((id) => new ObjectId(id));
-    const npps = await db
-      .collection<NPP>("npps")
+    const npps = await nppsCollection(db)
       .find({ _id: { $in: nppIds } })
       .project<NppCareer>({ ceoTrackRecord: 1, personality: 1 })
       .toArray();
@@ -211,7 +206,7 @@ export async function processNppCeoPay(
   }
 
   if (ops.length > 0) {
-    await db.collection<Corporation>("corporations").bulkWrite(ops, { ordered: true });
+    await corporationsCollection(db).bulkWrite(ops, { ordered: true });
   }
   return result;
 }
@@ -315,8 +310,7 @@ export async function trailingDailyResults(
   const out = new Map<string, { revenue: number; profit: number; priorProfit: number }>();
   if (corpIds.length === 0) return out;
   const window = CEO_PAY_REVIEW_TURNS;
-  const rows = await db
-    .collection("corporationHistory")
+  const rows = await corporationHistoryCollection<Document>(db)
     .aggregate<{ _id: ObjectId; revenue: number; profit: number; priorProfit: number }>([
       {
         $match: {
@@ -366,14 +360,70 @@ export async function runNppCeoCareerPasses(
   lookups: Pick<CorporationLookups, "corporations" | "sectorsByCorp" | "nppCeoPayStartTurn">,
   turn: number
 ): Promise<void> {
+  if (!isSingleplayer()) {
+    const [state, config] = await Promise.all([
+      gameStateCollection(db).findOne(
+        { _id: "current" },
+        { projection: { fastMode: 1, subhourNppTurns: 1 } }
+      ),
+      gameConfigCollection(db).findOne({ _id: "default" }, { projection: { simSandbox: 1 } }),
+    ]);
+    const completed = (
+      state as typeof state & { subhourNppTurns?: { completed?: { nppCeoCareerPasses?: number } } }
+    )?.subhourNppTurns?.completed?.nppCeoCareerPasses;
+    if (completed === turn && !state?.fastMode && !config?.simSandbox) return;
+  }
+  try {
+    await recordAutopilotAssistants(db, lookups, turn);
+  } catch (error) {
+    logger.error("corporationTurn", "Autopilot assistant record pass failed", error);
+  }
   try {
     await recordNppCeoTrackRecords(db, lookups, turn);
   } catch (error) {
-    console.error("[corporationTurn] NPP CEO track record pass failed", error);
+    logger.error("corporationTurn", "NPP CEO track record pass failed", error);
   }
   try {
     await processNppCeoPay(db, lookups, turn, lookups.nppCeoPayStartTurn);
   } catch (error) {
-    console.error("[corporationTurn] NPP CEO pay pass failed", error);
+    logger.error("corporationTurn", "NPP CEO pay pass failed", error);
   }
+}
+
+export async function runNppCeoCareerSubhour(db: Db, turn: number): Promise<{ completed: true }> {
+  const [corporations, sectors, state] = await Promise.all([
+    corporationsCollection(db).find({}).toArray(),
+    corporateSectorsCollection(db)
+      .find(
+        {},
+        {
+          projection: {
+            corporationId: 1,
+            countryId: 1,
+            sectorType: 1,
+            revenue: 1,
+            realizedRevenue: 1,
+            profitMargin: 1,
+            effectiveProfitMargin: 1,
+            mothballed: 1,
+            plantsPnl: 1,
+            plantCount: 1,
+          },
+        }
+      )
+      .toArray(),
+    gameStateCollection(db).findOne({ _id: "current" }, { projection: { nppCeoPayStartTurn: 1 } }),
+  ]);
+  const sectorsByCorp = new Map<string, typeof sectors>();
+  for (const sector of sectors) {
+    const key = sector.corporationId.toString();
+    const group = sectorsByCorp.get(key) ?? [];
+    group.push(sector);
+    sectorsByCorp.set(key, group);
+  }
+  const lookups = { corporations, sectorsByCorp };
+  await recordAutopilotAssistants(db, lookups, turn);
+  await recordNppCeoTrackRecords(db, lookups, turn);
+  await processNppCeoPay(db, lookups, turn, state?.nppCeoPayStartTurn);
+  return { completed: true };
 }

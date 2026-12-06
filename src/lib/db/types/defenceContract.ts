@@ -26,6 +26,26 @@ export interface DefenceContract {
   _id: ObjectId;
   /** Public tender whose winning bid created this contract; absent on existing contracts. */
   tenderId?: string;
+  /**
+   * The requirements-board posting this order was signed from, and the platform it named.
+   *
+   * Absent on tenders and on legacy awards. Present orders carry a delivery deadline and a
+   * late fee, which is the whole difference between a posted requirement and a negotiated
+   * contract: the board is buying against a shortage, so it needs the materiel by a date.
+   */
+  boardOfferId?: string;
+  programmeName?: string;
+  /** Turn this order must be fully delivered by. Absent means no deadline applies. */
+  dueTurn?: number;
+  /** Turns from signing to `dueTurn`, as posted, so the deadline is legible afterwards. */
+  deliveryWindowTurns?: number;
+  /** Turn the last outstanding lot was delivered, stamped once on completion. */
+  completedTurn?: number;
+  /** Late fee this order accrued at completion, and whether it was actually collected. */
+  lateFee?: number;
+  lateFeePaid?: boolean;
+  /** Set once the fee has been settled, so a later sweep cannot charge it again. */
+  lateFeeSettled?: boolean;
   /** The buying country. Equals the supplying corporation's `countryId` — see above. */
   countryId: CountryId;
   corporationId: ObjectId;
@@ -72,6 +92,14 @@ export interface DefenceContract {
   encumberedAmount?: number;
   /** Local currency actually paid to the supplier so far, across every delivery. */
   amountPaid?: number;
+  /**
+   * Bond (deposit) the supplier posted at signing, 10-20% of estimated build cost. Deducted
+   * from the corporation's liquidCapital at signing and refunded (proportionally) as lots
+   * are delivered. Forfeited on cancellation or termination.
+   */
+  bondAmount?: number;
+  /** How much of the bond has been refunded so far, across deliveries. */
+  bondRefunded?: number;
   /** Production cost the supplier has borne so far, so margin is legible on the order book. */
   productionCostPaid?: number;
   /**
@@ -90,14 +118,12 @@ export interface DefenceContract {
   /** Plant-issued sequence fences delayed CEO allocation writes. */
   factoryAllocationSequence?: number;
   /**
-   * Why this contract shipped less than it could have on its last delivery turn, or absent
-   * when it shipped everything it built.
+   * Why this contract shipped less than it could have on its last delivery turn,
+   * or absent when it shipped everything it built.
    *
-   * Every boundary in the sweep - a sub-lot output, an appropriation that cannot cover the
-   * turn, an order down to its last part-lot - now CARRIES the work in `deliveryCarry` and
-   * records why here. Nothing is discarded silently any more: a plant that appeared to be
-   * building nothing for ten turns was in fact having a finished lot destroyed every turn
-   * (ticket #1099), and the order book gave the CEO no way to see it.
+   * Every sweep boundary (sub-lot output, unaffordable appropriation, order down
+   * to its last part-lot) carries the work in `deliveryCarry` and records why
+   * here, so nothing is discarded silently.
    */
   carryReason?: DefenceCarryReason;
   /** Turn `carryReason` was last written, so a stale reason is legible as stale. */
@@ -158,20 +184,19 @@ export interface DefenceContract {
     turn: number;
   };
   /**
-   * Which economics settle this contract's deliveries (ticket #1134).
+   * Which economics settle this contract's deliveries.
    *
-   * `"margin"` means build cost is a share of `pricePerLot` at `TARGET_SUPPLIER_MARGIN`, so a
-   * delivery converts the appropriation into materiel and pays the supplier a normal return.
+   * `"margin"` means build cost is a share of `pricePerLot` at `TARGET_SUPPLIER_MARGIN`,
+   * so a delivery converts appropriation into materiel and pays the supplier a normal
+   * return.
    *
-   * **ABSENT means the contract predates that fix and settles under the old economics**, where
-   * cost was a raw commodity bill unrelated to the price and the supplier kept nearly the whole
-   * contract. That is deliberate and it is a rule, not an exception for one order: a player who
-   * signed under the old terms keeps them for the lots they have left. A repair never takes
-   * away what a player already holds.
+   * **ABSENT means the contract predates that change and settles under the old
+   * economics**, where cost was a raw commodity bill and the supplier kept nearly the
+   * whole contract. A player who signed under the old terms keeps them for remaining
+   * lots.
    *
-   * Absence is the marker precisely so no backfill is needed. Every contract awarded before the
-   * deploy lacks the field and is grandfathered by construction, including any awarded between
-   * the merge and the release.
+   * Absence is the marker so no backfill is needed: every pre-existing contract is
+   * grandfathered by construction.
    */
   costBasis?: "margin";
   status: DefenceContractStatus;
@@ -208,8 +233,9 @@ export const DEFENCE_CARRY_REASON_TEXT: Record<DefenceCarryReason, string> = {
     "The supplier cannot currently be paid from this appropriation, so nothing shipped.",
   no_output: "The plant produced nothing this turn, so nothing shipped.",
   supplier_cannot_fund_loss:
-    "Input prices have risen above the price this order was struck at, and the supplier does " +
-    "not have the cash to deliver at a loss. Nothing shipped.",
+    "Input prices have risen above the price this order was struck at. The company cant afford " +
+    "these losses with the current cash stockpile so you will take a bond to keep the company " +
+    "above its minimum limit to keep all sectors running. The company's cash is now below zero.",
   turn_spend_cap:
     "Lots are built and waiting. The appropriation is limited in how much it can pay out in a " +
     "single turn, so they ship over the next few turns rather than all at once.",

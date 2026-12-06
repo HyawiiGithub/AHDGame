@@ -53,7 +53,7 @@ export function canViewNationalTreasuryInsights(
 /**
  * Who may reach the national NPP Management surface (Influence Actions
  * and NPP Move): chair, vice-chair, admins, and committee-confirmed
- * campaigners (suggestion #269).
+ * campaigners.
  *
  * Campaigners reach this surface only after the National Committee
  * confirms the chair's nomination, and the chair can fire them back out
@@ -195,13 +195,54 @@ export function resolveSpenderScope(
   return "state";
 }
 
+/** A national chair or vice chair may explicitly use a vacant state pool. */
+export function canProxyVacantStateBuildOrg(
+  party: PoliticalParty,
+  stateParty: Pick<StatePartyOrg, "chairId" | "viceChairId" | "treasurerId"> | null | undefined,
+  user: AuthUserWithCharacter
+): boolean {
+  if (!stateParty || stateParty.chairId || stateParty.viceChairId || stateParty.treasurerId)
+    return false;
+  if (!isNationalPartyMember(party, user.character)) return false;
+  const role = getNationalPartyLeadershipRole(party, user.character?._id);
+  return role === "chair" || role === "viceChair";
+}
+
+export function resolveBuildOrgScopeEligibility(
+  party: PoliticalParty,
+  stateParty:
+    | Pick<StatePartyOrg, "chairId" | "viceChairId" | "treasurerId" | "campaignerId">
+    | null
+    | undefined,
+  user: AuthUserWithCharacter
+): SpenderScopeEligibility {
+  const eligibility = resolveSpenderScopeEligibility(party, stateParty, user);
+  return {
+    ...eligibility,
+    state: eligibility.state || canProxyVacantStateBuildOrg(party, stateParty, user),
+  };
+}
+
+export function resolveBuildOrgScope(
+  party: PoliticalParty,
+  stateParty:
+    | Pick<StatePartyOrg, "chairId" | "viceChairId" | "treasurerId" | "campaignerId">
+    | null
+    | undefined,
+  user: AuthUserWithCharacter,
+  preferred?: "state" | "national-targeted"
+): "state" | "national-targeted" {
+  if (preferred === "state" && canProxyVacantStateBuildOrg(party, stateParty, user)) return "state";
+  return resolveSpenderScope(party, stateParty, user, preferred);
+}
+
 /**
  * Tighter auth predicate for actions still excluded from the campaigner
  * role: NPP Recruitment. Same shape as `canSpendOnStateParty` minus the
  * campaigner inclusions.
  *
  * NPP Move (`relocate_state`) moved out of this set with suggestion
- * #269 — it is NPP Management, which confirmed campaigners now hold.
+ *, it is NPP Management, which confirmed campaigners now hold.
  */
 export function canRelocateOrRecruit(
   party: PoliticalParty,

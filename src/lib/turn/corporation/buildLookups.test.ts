@@ -3,10 +3,10 @@ import { RESET_V2_SEED_REVISION } from "@/lib/resetVersions/rules";
 import { evaluateResetApprovalModifiers } from "@/lib/resetMetrics/rules/approval";
 import { computeRegionalConditionMargin } from "@/lib/states/conditions/marginEffects";
 /**
- * Unit tests for buildCorporationLookups — focuses on bond holdings classification.
+ * Unit tests for buildCorporationLookups : focuses on bond holdings classification.
  * Sovereign bonds held by a corp must contribute to bondsHeldByCorpId so they
  * flow into the share-price portfolio anchor (the API already counts them as
- * portfolio assets — the share-price formula must too).
+ * portfolio assets : the share-price formula must too).
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId, type Db } from "mongodb";
@@ -26,7 +26,7 @@ function makeCursor(docs: unknown[]) {
   };
 }
 
-describe("buildCorporationLookups — bond holdings", () => {
+describe("buildCorporationLookups : bond holdings", () => {
   let db: MockDb;
   const holderCorp: Corporation = {
     _id: new ObjectId(),
@@ -102,7 +102,7 @@ describe("buildCorporationLookups — bond holdings", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     db = createMockDb();
-    // Pre-create every collection that buildCorporationLookups reads — defaults
+    // Pre-create every collection that buildCorporationLookups reads : defaults
     // to empty cursors except bonds + corporations which we override below.
     for (const name of [
       "corporations",
@@ -152,7 +152,7 @@ describe("buildCorporationLookups — bond holdings", () => {
           sourceTurn: 1,
           completedAt: "verified",
           verificationHash: "verified",
-          countries: ["IE"],
+          countries: ["US", "UK", "JP", "IE"],
         },
       },
     });
@@ -170,7 +170,7 @@ describe("buildCorporationLookups — bond holdings", () => {
         evaluateResetApprovalModifiers(observations, {
           countryId: "UK",
           preset: "1991-default",
-          year: null,
+          year: 1991,
         })
       )
     );
@@ -193,6 +193,84 @@ describe("buildCorporationLookups — bond holdings", () => {
     const result = await buildCorporationLookups(db as unknown as Db);
     expect(result.countryClearingBooks?.has("SCO")).toBe(true);
     expect(result.countryClearingBooks?.has("WAL")).toBe(true);
+  });
+
+  it("builds trade routes on a modern world once a block embargo is in force", async () => {
+    db.collection("tradeEmbargoes").find.mockReturnValue(
+      makeCursor([
+        {
+          sourceCountry: "US",
+          targetCountry: "JP",
+          commodity: "iron",
+          direction: "export",
+          mode: "block",
+        },
+      ])
+    );
+    const result = await buildCorporationLookups(db as unknown as Db);
+    expect(result.countryClearingBooks).toBeNull();
+    expect(result.tradeRoutes).not.toBeNull();
+    expect(result.tradeRoutes!.affinityFor("iron" as never, "US" as never, "JP" as never)).toBe(0);
+    expect(
+      result.tradeRoutes!.affinityFor("iron" as never, "JP" as never, "US" as never)
+    ).toBeGreaterThan(0);
+  });
+
+  it("builds no trade routes on a modern world whose only embargo is a cap", async () => {
+    db.collection("tradeEmbargoes").find.mockReturnValue(
+      makeCursor([
+        {
+          sourceCountry: "US",
+          targetCountry: "JP",
+          commodity: "iron",
+          direction: "export",
+          mode: "cap",
+          cap: 100,
+        },
+      ])
+    );
+    const result = await buildCorporationLookups(db as unknown as Db);
+    expect(result.tradeRoutes).toBeNull();
+  });
+
+  it("uses allocated tightness alone with the staffing slack stage on", async () => {
+    const labourEmployment = {
+      version: 1,
+      lastTurn: 10,
+      laborForce: 1_000_000,
+      corporateEmployed: 200_000,
+      backgroundEmployed: 670_000,
+      backgroundDemand: 670_000,
+      referenceCorporateShare: 0.2,
+      corporateDemand: 250_000,
+      corporateDemandKnown: true,
+      structuralRate: 4,
+      vacancies: 0,
+      vacancyToUnemployment: 0,
+      hires: 0,
+      separations: 0,
+    };
+    db.collection("macroMetrics").find.mockReturnValue(
+      makeCursor([
+        {
+          _id: "CA",
+          countryId: "US",
+          labourEmployment,
+          economic: { labourTightness: { value: 2 } },
+        },
+      ])
+    );
+
+    db.collection("gameConfig").findOne.mockResolvedValue(null);
+    const off = await buildCorporationLookups(db as unknown as Db);
+    expect(off.labourTightnessByState.get("CA")).toBe(2);
+
+    db.collection("gameConfig").findOne.mockResolvedValue({
+      _id: "default",
+      labourStaffingSlackStage: 1,
+    });
+    const on = await buildCorporationLookups(db as unknown as Db);
+    expect(on.labourTightnessByState.get("CA")).toBeCloseTo(250_000 / 330_000, 8);
   });
 
   it("includes sovereign bond holdings in bondsHeldByCorpId", async () => {
@@ -279,16 +357,41 @@ describe("buildCorporationLookups — bond holdings", () => {
     const corporationFind = db.collectionMocks.corporations.find;
     const projection = sectorFind.mock.calls[0]?.[1]?.projection;
     const corporationProjection = corporationFind.mock.calls[0]?.[1]?.projection;
-    expect(projection).toMatchObject({
-      outputUnitsByCommodity: 0,
-      outputAnchorByCommodity: 0,
-      productQualityByCommodity: 0,
-    });
+    expect(projection).not.toHaveProperty("outputUnitsByCommodity");
+    expect(projection).not.toHaveProperty("outputAnchorByCommodity");
+    expect(projection).not.toHaveProperty("productQualityByCommodity");
+    expect(projection).toHaveProperty("capacityBookAnchor", 1);
     expect(corporationProjection).toHaveProperty("manufacturingProductAdvertisingObligationsV2", 0);
     expect(corporationProjection).toHaveProperty("manufacturingProductAdvertisingReceiptV2", 0);
     expect(corporationProjection).toHaveProperty("manufacturingProductDevelopmentReceiptV2", 0);
     expect(corporationProjection).toHaveProperty("manufacturingProductDevelopmentPaidTurnV2", 0);
     expect(corporationProjection).toHaveProperty("mediaProductAdvertisingObligationsV1", 0);
+  });
+
+  it("loads legacy shadow fields only for a legacy corporation turn", async () => {
+    await buildCorporationLookups(db as unknown as Db, { funded: true });
+    const fundedProjection =
+      db.collectionMocks.corporateSectors.find.mock.calls[0]?.[1]?.projection;
+    for (const field of [
+      "legacyRevenueShadow",
+      "legacyGrowthRateShadow",
+      "legacyTargetGrowthRateShadow",
+      "foldedRevenue",
+      "foldedWorkers",
+      "foldedGrowthCost",
+      "internalSupplyReceipt",
+      "nationalizationProvenance",
+      "nppPickupReceipts",
+      "productLineQualityByCommodity",
+      "revenueShareByCommodity",
+    ])
+      expect(fundedProjection).not.toHaveProperty(field);
+    db.collectionMocks.corporateSectors.find.mockClear();
+    await buildCorporationLookups(db as unknown as Db);
+    const legacyProjection =
+      db.collectionMocks.corporateSectors.find.mock.calls[0]?.[1]?.projection;
+    expect(legacyProjection).toHaveProperty("legacyRevenueShadow", 1);
+    expect(legacyProjection).toHaveProperty("foldedRevenue", 1);
   });
 
   it("excludes the construction-claim fields and write-only receipts from the turn reads", async () => {
@@ -300,10 +403,8 @@ describe("buildCorporationLookups — bond holdings", () => {
       db.collectionMocks.corporations.find.mock.calls[0]?.[1]?.projection;
     // No turn module reads either construction field; the banking commands do,
     // under their own projections.
-    expect(sectorProjection).toMatchObject({
-      constructionFinancing: 0,
-      constructionPropertyTransition: 0,
-    });
+    expect(sectorProjection).not.toHaveProperty("constructionFinancing");
+    expect(sectorProjection).not.toHaveProperty("constructionPropertyTransition");
     // Written by the paying money move, never read back.
     expect(corporationProjection).toMatchObject({
       settledKeys: 0,
@@ -318,9 +419,9 @@ describe("buildCorporationLookups — bond holdings", () => {
     const corporationFind = db.collectionMocks.corporations.find;
     const projection = sectorFind.mock.calls[0]?.[1]?.projection;
     const corporationProjection = corporationFind.mock.calls[0]?.[1]?.projection;
-    expect(projection).not.toHaveProperty("outputUnitsByCommodity");
-    expect(projection).not.toHaveProperty("outputAnchorByCommodity");
-    expect(projection).not.toHaveProperty("productQualityByCommodity");
+    expect(projection).toHaveProperty("outputUnitsByCommodity", 1);
+    expect(projection).toHaveProperty("outputAnchorByCommodity", 1);
+    expect(projection).toHaveProperty("productQualityByCommodity", 1);
     expect(corporationProjection).not.toHaveProperty(
       "manufacturingProductAdvertisingObligationsV2"
     );
@@ -342,7 +443,9 @@ describe("buildCorporationLookups — bond holdings", () => {
   it("projects the budget outlay and currency the producer market shadow funds public buyers from", async () => {
     await buildCorporationLookups(db as unknown as Db);
 
-    const projection = db.collectionMocks.federalBudget.find.mock.calls[0]?.[1]?.projection;
+    const projection = db.collectionMocks.federalBudget.find.mock.calls.find(
+      ([, options]) => options?.projection?.currencyCode === 1
+    )?.[1]?.projection;
     expect(projection).toMatchObject({ currencyCode: 1, "spending.byCategory": 1 });
   });
 
@@ -375,7 +478,7 @@ describe("buildCorporationLookups — bond holdings", () => {
   it("issuer-side bondsByCorpId still excludes sovereign bonds (credit rating uses corporate only)", async () => {
     const lookups = await buildCorporationLookups(db as unknown as Db);
 
-    // Sovereign bond's synthetic issuer must NOT appear in bondsByCorpId — the
+    // Sovereign bond's synthetic issuer must NOT appear in bondsByCorpId : the
     // map is consumed by the credit-rating logic which is corporate-only.
     expect(lookups.bondsByCorpId.has("700000000000000000000011")).toBe(false);
     // Corporate bond's issuer DOES appear.
@@ -396,7 +499,7 @@ describe("buildCorporationLookups — bond holdings", () => {
 
     const lookups = await buildCorporationLookups(db as unknown as Db);
 
-    // Natcorp's bond debt must NOT contribute — government backstops principal.
+    // Natcorp's bond debt must NOT contribute : government backstops principal.
     expect(lookups.issuedBondDebtByCorpId.has(issuerCorp._id.toString())).toBe(false);
   });
 
@@ -482,7 +585,7 @@ describe("buildCorporationLookups — bond holdings", () => {
   });
 });
 
-describe("buildCorporationLookups — sovereign default contagion FX normalization", () => {
+describe("buildCorporationLookups : sovereign default contagion FX normalization", () => {
   // Regression: federalBudget.gdp is in local currency. Without FX
   // normalization the cross-country `defaultingCountryGdp / globalGdp`
   // contagion ratio mixes denominations (yen-denominated GDP would dominate
@@ -508,7 +611,6 @@ describe("buildCorporationLookups — sovereign default contagion FX normalizati
       "exchangeRates",
       "stateResourceCapacity",
       "freeTradeAgreements",
-      "unownedSectors",
     ]) {
       db.collection(name);
     }

@@ -96,9 +96,9 @@ export interface StateBill {
   votes: Record<string, "for" | "against" | "abstain">;
   /** Per-voter ideology movement this bill has caused; see Bill.policyShiftLedger. */
   policyShiftLedger?: Record<string, PolicyShiftLedgerEntry>;
-  /** Frozen origin-chamber result, set when the bill leaves `active` (#0982). */
+  /** Frozen origin-chamber result, set when the bill leaves `active`. */
   voteSnapshot?: BillVoteSnapshot;
-  /** Frozen veto-override result, set when the bill leaves `veto_override` (#0982). */
+  /** Frozen veto-override result, set when the bill leaves `veto_override`. */
   overrideVoteSnapshot?: BillVoteSnapshot;
 
   // Effects
@@ -147,6 +147,17 @@ export interface StateBill {
   proposalNpiCost?: number;
   /** Action points spent to propose — refunded if bill passes */
   proposalActionCost?: number;
+  proposalPartyStrength?: {
+    statePartyOrgId: string;
+    countryId: CountryId;
+    stateId: string;
+    partyId: string;
+    amount: number;
+    refunded?: boolean;
+    refundDisposition?: "credited" | "pool_missing";
+    refundCredited?: number;
+    refundSettledAt?: Date;
+  };
   /** Requesting chair pays for an NPP-sponsored bill; absent on legacy bills. */
   proposalPayerId?: ObjectId;
 

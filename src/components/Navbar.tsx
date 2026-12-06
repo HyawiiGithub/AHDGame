@@ -1,5 +1,6 @@
 "use client";
 
+import { CampaignDropdown } from "@/components/navbar/CampaignDropdown";
 import React, { useEffect, useRef, useCallback, useState } from "react";
 import dynamic from "next/dynamic";
 import { useTranslations } from "next-intl";
@@ -18,10 +19,11 @@ import {
   type NavbarUser,
 } from "./navbar/navbarTypes";
 import { isActionRequiredType } from "@/lib/inbox/priority";
+import { NavMailLink } from "@/components/navbar/NavMailLink";
 import type { NotificationType } from "@/lib/db/types/notifications";
-import Link from "next/link";
+import Link from "@/components/navbar/NavigationLink";
 import Image from "next/image";
-import { CDN_LOGO_URL } from "@/lib/images/cdnStaticUrls";
+import { SHELL_LOGO_URL } from "@/lib/images/cdnStaticUrls";
 import { usePathname } from "next/navigation";
 import { StateDropdown } from "./StateDropdown";
 import { SingleplayerEndTurnButton } from "@/components/singleplayer/SingleplayerEndTurnButton";
@@ -64,6 +66,7 @@ import { UK_NATIONS, UK_REGIONS } from "@/lib/constants/uk";
 import { ImperialMark } from "./navbar/ImperialMark";
 import { viewerIsSingleplayerOwner } from "@/components/navbar/staffNavItems";
 import { Wordmark } from "@/components/Wordmark";
+import { announceCharacterSwitch } from "@/lib/characterSwitchSignal";
 
 interface NavbarProps {
   clientShell?: boolean;
@@ -89,7 +92,6 @@ interface NavbarProps {
   imperialCharacter?: ImperialCharacterNav;
   isImperialMode?: boolean;
   wikiDisabled?: boolean;
-  conflictsEnabled?: boolean;
   unionsEnabled?: boolean;
   settlementCrisisLive?: boolean;
   initialPageCountry?: CountryId | null;
@@ -136,7 +138,6 @@ export const Navbar = React.memo(function Navbar({
   imperialCharacter,
   isImperialMode = false,
   wikiDisabled = false,
-  conflictsEnabled = false,
   unionsEnabled = false,
   settlementCrisisLive = false,
   initialPageCountry,
@@ -285,6 +286,10 @@ export const Navbar = React.memo(function Navbar({
           body: JSON.stringify({ characterId }),
         });
         if (res.ok) {
+          announceCharacterSwitch({
+            characterId,
+            name: adminCharacters?.find((c) => c.id === characterId)?.name ?? null,
+          });
           window.location.reload();
         } else {
           // Defensive parse of the error body; surfaced via console.error below.
@@ -354,21 +359,25 @@ export const Navbar = React.memo(function Navbar({
         {/* Logo */}
         <Link
           href="/profile"
+          aria-label="A House Divided"
           className="flex items-center gap-2 transition-opacity hover:opacity-80 shrink-0"
           onClick={closeMobileMenu}
         >
+          {/* Decorative: the wordmark next to it names the link, and the link
+              carries the aria-label so the label survives below `sm`, where the
+              wordmark is hidden. */}
           <Image
-            src={CDN_LOGO_URL}
+            src={SHELL_LOGO_URL}
             priority
             unoptimized
-            alt="A House Divided Logo"
+            alt=""
             width={36}
             height={36}
             className="object-contain shrink-0"
           />
           {/* Site name fades on sub-md displays when search is open so the search field can slide over it */}
           <span
-            className={`text-base font-semibold tracking-tight hidden sm:inline transition-opacity duration-300 ${searchOpen ? "opacity-0 md:opacity-100" : "opacity-100"} ${typedWordmark ? "font-mono" : ""}`}
+            className={`text-body-lg font-semibold tracking-tight hidden sm:inline transition-opacity duration-300 ${searchOpen ? "opacity-0 md:opacity-100" : "opacity-100"} ${typedWordmark ? "font-mono" : ""}`}
             aria-hidden={searchOpen ? "true" : undefined}
           >
             <Wordmark typed={typedWordmark} />
@@ -389,7 +398,7 @@ export const Navbar = React.memo(function Navbar({
                   onClick={() => dispatch({ type: "TOGGLE_DROPDOWN", key: "profile" })}
                   onPointerEnter={preloadProfileSwitcher}
                   onFocus={preloadProfileSwitcher}
-                  className={`relative flex items-center gap-2 px-2.5 py-1 text-sm transition-colors hover:text-foreground ${isNavActive(pathname, "/profile") ? "font-medium text-foreground after:absolute after:bottom-0 after:left-1 after:right-1 after:h-px after:rounded-full after:bg-primary after:opacity-70" : "text-muted"}`}
+                  className={`relative flex items-center gap-2 px-2.5 py-1 text-body transition-colors hover:text-foreground ${isNavActive(pathname, "/profile") ? "font-medium text-foreground after:absolute after:bottom-0 after:left-1 after:right-1 after:h-px after:rounded-full after:bg-primary after:opacity-70" : "text-muted"}`}
                   aria-expanded={profileOpen}
                   aria-haspopup="menu"
                 >
@@ -435,7 +444,7 @@ export const Navbar = React.memo(function Navbar({
               showProfile && (
                 <Link
                   href="/profile"
-                  className={`relative px-2.5 py-1 text-sm transition-colors hover:text-foreground ${isNavActive(pathname, "/profile") ? "font-medium text-foreground after:absolute after:bottom-0 after:left-1 after:right-1 after:h-px after:rounded-full after:bg-primary after:opacity-70" : "text-muted"}`}
+                  className={`relative px-2.5 py-1 text-body transition-colors hover:text-foreground ${isNavActive(pathname, "/profile") ? "font-medium text-foreground after:absolute after:bottom-0 after:left-1 after:right-1 after:h-px after:rounded-full after:bg-primary after:opacity-70" : "text-muted"}`}
                   aria-current={isNavActive(pathname, "/profile") ? "page" : undefined}
                 >
                   {t("common.profile")}
@@ -443,16 +452,7 @@ export const Navbar = React.memo(function Navbar({
               )
             )}
 
-            {showProfile && !isImperialMode && (
-              <Link
-                href="/actions"
-                data-coach="nav-actions"
-                className={`relative px-2.5 py-1 text-sm transition-colors hover:text-foreground ${isNavActive(pathname, "/actions") ? "font-medium text-foreground after:absolute after:bottom-0 after:left-1 after:right-1 after:h-px after:rounded-full after:bg-primary after:opacity-70" : "text-muted"}`}
-                aria-current={isNavActive(pathname, "/actions") ? "page" : undefined}
-              >
-                {t("common.actions")}
-              </Link>
-            )}
+            {showProfile && !isImperialMode && <CampaignDropdown />}
 
             {homeState && (
               <StateDropdown
@@ -476,18 +476,19 @@ export const Navbar = React.memo(function Navbar({
                 isUKContext={isUKContext}
                 countryId={pageCountry}
                 userCountry={userCountry}
+                homeState={homeState}
                 unionsEnabled={unionsEnabled}
               />
             )}
 
             {showProfile && (
               <WorldDropdown
+                cabinetOffice={cabinetOffice}
                 isUKContext={isUKContext}
                 countryId={pageCountry}
                 myCorporationId={myCorporationId}
                 myCorporationHasGroup={myCorporationHasGroup}
                 myUnionId={myUnionId}
-                conflictsEnabled={conflictsEnabled}
                 unionsEnabled={unionsEnabled}
                 settlementCrisisLive={settlementCrisisLive}
               />
@@ -496,7 +497,7 @@ export const Navbar = React.memo(function Navbar({
             {!user?.singleplayer && (
               <Link
                 href="/contests"
-                className={`relative px-2.5 py-1 text-sm transition-colors hover:text-foreground ${isNavActive(pathname, "/contests") ? "font-medium text-foreground after:absolute after:bottom-0 after:left-1 after:right-1 after:h-px after:rounded-full after:bg-primary after:opacity-70" : "text-muted"}`}
+                className={`relative px-2.5 py-1 text-body transition-colors hover:text-foreground ${isNavActive(pathname, "/contests") ? "font-medium text-foreground after:absolute after:bottom-0 after:left-1 after:right-1 after:h-px after:rounded-full after:bg-primary after:opacity-70" : "text-muted"}`}
                 aria-current={isNavActive(pathname, "/contests") ? "page" : undefined}
               >
                 {t("common.contests")}
@@ -513,6 +514,7 @@ export const Navbar = React.memo(function Navbar({
             <StaffDropdown
               isAdmin={!!user?.isAdmin}
               isModerator={!!user?.isModerator}
+              isJuniorDev={!!user?.isJuniorDev}
               isSingleplayerOwner={viewerIsSingleplayerOwner(user)}
             />
 
@@ -579,6 +581,10 @@ export const Navbar = React.memo(function Navbar({
             )}
 
             {showProfile && (
+              <NavMailLink className="rounded-lg p-2 text-muted hover:bg-card hover:text-foreground" />
+            )}
+
+            {showProfile && (
               <div className="relative" ref={notifDropdownRef}>
                 <button
                   onClick={() => dispatch({ type: "SET_POPOVER", key: "notif", open: !notifOpen })}
@@ -635,13 +641,13 @@ export const Navbar = React.memo(function Navbar({
               <div className="hidden md:flex items-center gap-2">
                 <Link
                   href="/login"
-                  className="text-sm font-medium text-muted transition-colors hover:text-foreground"
+                  className="text-body font-medium text-muted transition-colors hover:text-foreground"
                 >
                   {t("common.signIn")}
                 </Link>
                 <Link
                   href="/register"
-                  className="inline-flex items-center justify-center rounded-lg bg-primary px-3.5 h-9 text-sm font-semibold text-white transition-all duration-150 hover:bg-primary-dark active:scale-[0.98]"
+                  className="inline-flex items-center justify-center rounded-lg bg-primary px-3.5 h-9 text-body font-semibold text-primary-foreground transition-all duration-150 hover:bg-primary-dark active:scale-[0.98]"
                 >
                   {t("common.register")}
                 </Link>
@@ -707,7 +713,6 @@ export const Navbar = React.memo(function Navbar({
           onOpenFeedback={onOpenFeedback}
           feedbackCapturing={feedbackCapturing}
           wikiDisabled={wikiDisabled}
-          conflictsEnabled={conflictsEnabled}
           unionsEnabled={unionsEnabled}
           settlementCrisisLive={settlementCrisisLive}
           pageCountry={pageCountry}

@@ -4,12 +4,15 @@ import { useState } from "react";
 import { useCurrency } from "@/contexts/CurrencyContext";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { formatFundsCompact } from "@/lib/utils/formattersCore";
+import { YAxisGrid } from "./YAxisGrid";
+import { axisTickFormatter } from "./axisTicks";
 
 interface HistoryPoint {
   turn: number;
   totalValue: number;
   stockValue?: number;
   bondValue?: number;
+  fundValue?: number;
   cashValue?: number;
   /** FX rates captured at snapshot time. See PortfolioChart for rationale. */
   exchangeRatesSnapshot?: Partial<Record<CurrencyCode, number>>;
@@ -32,6 +35,7 @@ const INNER_H = HEIGHT - PAD_TOP - PAD_BOTTOM;
 
 const COLORS = {
   stocks: "var(--color-success, #22c55e)",
+  funds: "var(--color-primary, #8b5cf6)",
   bonds: "var(--color-warning, #f59e0b)",
   cash: "var(--color-info, #3b82f6)",
 };
@@ -42,12 +46,13 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
   const [visibleSeries, setVisibleSeries] = useState({
     stocks: true,
     bonds: true,
+    funds: true,
     cash: !hideCashSeries,
   });
 
   if (history.length < 2) {
     return (
-      <div className="flex h-24 items-center justify-center text-sm text-muted">
+      <div className="flex h-24 items-center justify-center text-body text-muted">
         Not enough data yet — check back after the next turn.
       </div>
     );
@@ -59,6 +64,7 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
     const snap = p.exchangeRatesSnapshot;
     return {
       stocks: p.stockValue !== undefined ? resolveDisplayAt(p.stockValue, snap).value : undefined,
+      funds: p.fundValue !== undefined ? resolveDisplayAt(p.fundValue, snap).value : undefined,
       bonds: p.bondValue !== undefined ? resolveDisplayAt(p.bondValue, snap).value : undefined,
       cash: p.cashValue !== undefined ? resolveDisplayAt(p.cashValue, snap).value : undefined,
     };
@@ -70,13 +76,14 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
   const allValues: number[] = [];
   seriesByPoint.forEach((p) => {
     if (visibleSeries.stocks && p.stocks !== undefined) allValues.push(p.stocks);
+    if (visibleSeries.funds && p.funds !== undefined) allValues.push(p.funds);
     if (visibleSeries.bonds && p.bonds !== undefined) allValues.push(p.bonds);
     if (visibleSeries.cash && p.cash !== undefined) allValues.push(p.cash);
   });
 
   if (allValues.length === 0) {
     return (
-      <div className="flex h-24 items-center justify-center text-sm text-muted">
+      <div className="flex h-24 items-center justify-center text-body text-muted">
         No data available for selected series.
       </div>
     );
@@ -85,6 +92,8 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
   const minVal = Math.min(...allValues);
   const maxVal = Math.max(...allValues);
   const range = maxVal - minVal || 1;
+  const axisValues = Array.from({ length: 5 }, (_, i) => minVal + (range * i) / 4);
+  const axisFmt = axisTickFormatter(axisValues, lastSymbol);
 
   function toX(i: number): number {
     if (history.length <= 1) return PAD_LEFT + INNER_W / 2;
@@ -110,6 +119,14 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
         x: toX(i),
         y: toY(seriesByPoint[i].bonds ?? 0),
         displayValue: seriesByPoint[i].bonds,
+        ...p,
+      }))
+    : [];
+  const fundPoints = visibleSeries.funds
+    ? history.map((p, i) => ({
+        x: toX(i),
+        y: toY(seriesByPoint[i].funds ?? 0),
+        displayValue: seriesByPoint[i].funds,
         ...p,
       }))
     : [];
@@ -144,7 +161,7 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
       <div className="flex items-center gap-4 mb-3">
         <button
           onClick={() => setVisibleSeries((s) => ({ ...s, stocks: !s.stocks }))}
-          className={`flex items-center gap-1.5 text-xs transition-opacity ${
+          className={`flex items-center gap-1.5 text-body-sm transition-opacity ${
             visibleSeries.stocks ? "opacity-100" : "opacity-40"
           }`}
         >
@@ -153,17 +170,26 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
         </button>
         <button
           onClick={() => setVisibleSeries((s) => ({ ...s, bonds: !s.bonds }))}
-          className={`flex items-center gap-1.5 text-xs transition-opacity ${
+          className={`flex items-center gap-1.5 text-body-sm transition-opacity ${
             visibleSeries.bonds ? "opacity-100" : "opacity-40"
           }`}
         >
           <span className="w-3 h-3 rounded-full" style={{ backgroundColor: COLORS.bonds }} />
           <span className="text-muted">Bonds</span>
         </button>
+        <button
+          onClick={() => setVisibleSeries((s) => ({ ...s, funds: !s.funds }))}
+          className={`flex items-center gap-1.5 text-body-sm transition-opacity ${
+            visibleSeries.funds ? "opacity-100" : "opacity-40"
+          }`}
+        >
+          <span className="w-3 h-3 rounded-full" style={{ backgroundColor: COLORS.funds }} />
+          <span className="text-muted">Index funds</span>
+        </button>
         {!hideCashSeries && (
           <button
             onClick={() => setVisibleSeries((s) => ({ ...s, cash: !s.cash }))}
-            className={`flex items-center gap-1.5 text-xs transition-opacity ${
+            className={`flex items-center gap-1.5 text-body-sm transition-opacity ${
               visibleSeries.cash ? "opacity-100" : "opacity-40"
             }`}
           >
@@ -180,34 +206,13 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
         onMouseLeave={() => setHovered(null)}
       >
         {/* Y-axis grid + labels */}
-        {Array.from({ length: 5 }, (_, i) => {
-          const v = minVal + (range * i) / 4;
-          const y = toY(v);
-          return (
-            <g key={i}>
-              <line
-                x1={PAD_LEFT}
-                y1={y}
-                x2={WIDTH - PAD_RIGHT}
-                y2={y}
-                stroke="currentColor"
-                strokeWidth={1}
-                strokeDasharray={i === 0 || i === 4 ? undefined : "4 3"}
-                className="text-card-border/60"
-                opacity={0.4}
-              />
-              <text
-                x={PAD_LEFT - 4}
-                y={y + 4}
-                textAnchor="end"
-                fontSize={9}
-                className="fill-muted/70"
-              >
-                {fmt(v)}
-              </text>
-            </g>
-          );
-        })}
+        <YAxisGrid
+          values={axisValues}
+          toY={toY}
+          left={PAD_LEFT}
+          right={WIDTH - PAD_RIGHT}
+          format={axisFmt}
+        />
 
         {/* Stock line */}
         {visibleSeries.stocks && stockPoints.length > 0 && (
@@ -248,6 +253,31 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
                 cy={bondPoints[hovered].y}
                 r={4}
                 fill={COLORS.bonds}
+              />
+            )}
+          </>
+        )}
+
+        {/* Fund line */}
+        {visibleSeries.funds && fundPoints.length > 0 && (
+          <>
+            <polyline
+              points={fundPoints
+                .filter((p) => p.displayValue !== undefined)
+                .map((p) => `${p.x},${p.y}`)
+                .join(" ")}
+              fill="none"
+              stroke={COLORS.funds}
+              strokeWidth={2}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+            {hovered !== null && fundPoints[hovered]?.displayValue !== undefined && (
+              <circle
+                cx={fundPoints[hovered].x}
+                cy={fundPoints[hovered].y}
+                r={4}
+                fill={COLORS.funds}
               />
             )}
           </>
@@ -325,7 +355,7 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
 
       {/* Tooltip */}
       {hoveredPoint && hovered !== null && (
-        <div className="pointer-events-none absolute top-2 right-3 rounded-md border border-card-border bg-card px-2.5 py-1.5 text-xs shadow-card">
+        <div className="pointer-events-none absolute top-2 right-3 rounded-md border border-card-border bg-card px-2.5 py-1.5 text-body-sm shadow-card">
           <div className="text-muted mb-1">Turn {hoveredPoint.turn}</div>
           {visibleSeries.stocks && seriesByPoint[hovered]?.stocks !== undefined && (
             <div className="flex items-center justify-between gap-3">
@@ -346,6 +376,17 @@ export function PortfolioBreakdownChart({ history, hideCashSeries = false }: Pro
               </span>
               <span className="font-semibold tabular-nums">
                 {fmt(seriesByPoint[hovered].bonds!)}
+              </span>
+            </div>
+          )}
+          {visibleSeries.funds && seriesByPoint[hovered]?.funds !== undefined && (
+            <div className="flex items-center justify-between gap-3">
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full" style={{ backgroundColor: COLORS.funds }} />
+                <span>Index funds</span>
+              </span>
+              <span className="font-semibold tabular-nums">
+                {fmt(seriesByPoint[hovered].funds!)}
               </span>
             </div>
           )}

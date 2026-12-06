@@ -4,13 +4,10 @@
  * scores never stand in for owned healthcare access.
  */
 import { inheritedCalibrationRegion } from "./rules/conversionCalibration";
+import { metricHistoryDue } from "./rules/history";
+import { preferredNationalMetricWeight } from "./rules/nationalAggregation";
 import type { Db } from "mongodb";
-import type { FederalBudget, StateBudget } from "@/lib/db/types/budget";
 import type { MacroMetricsDoc } from "@/lib/db/types/macroMetrics";
-import type { MilitaryUnit } from "@/lib/db/types/militaryUnit";
-import type { State } from "@/lib/db/types/state";
-import type { GameState } from "@/lib/db/types/gameState";
-import type { TradeFlowSnapshot } from "@/lib/db/types/tradeFlowSnapshot";
 import { getGdpAnchorRate } from "@/lib/currency/gdpAnchorRate";
 import { commodityTradeBalance } from "./rules/tradeOwner";
 import { loadTurnoutReadings } from "./loadTurnoutReadings";
@@ -21,8 +18,6 @@ import {
 } from "./openingSeed1991";
 import { prepareCalibratedHouseholds } from "./rules/calibratedHouseholdCohorts";
 import { prepareCalibratedHousing } from "./rules/calibratedHousing";
-import type { CommodityPrice } from "@/lib/db/types/commodityPrice";
-import type { RegionalBudget } from "@/lib/db/types/regionalBudget";
 import { fiscalOwnerReadings } from "./rules/fiscalOwner";
 import { nationalForceReadiness } from "./rules/forceReadiness";
 import { provisionalRealPurchasingPower } from "./rules/realPurchasingPower";
@@ -33,7 +28,7 @@ import {
   POLICY_DRIFT_RATE_PER_TURN,
 } from "./rules/policyDrift";
 import { linkedOutcomeTargets } from "./rules/linkedOutcomes";
-import { outputGrowth, productivityBasis, productivityGrowth } from "./rules/productivity";
+import { productivityBasis, productivityGrowth } from "./rules/productivity";
 import { compatibleConditionChange, gameplayMetricPressure } from "./rules/gameplayDrivers";
 import { marketServicePressure } from "./rules/marketServices";
 import { resetMetricConditionScore } from "./conditionScore";
@@ -52,6 +47,16 @@ import type { HouseholdProductionStatus } from "./rules/householdSources";
 import { modelHouseholdIncome } from "./rules/modelHouseholdIncome";
 import { resolveRegionalBudgetCadence } from "@/simulation/phases/regionalBudgetCadence";
 import { COUNTRY_CONFIGS } from "@/lib/constants/countries";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { stateBudgetsCollection } from "@/lib/db/repositories/stateBudgets";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import { commodityPricesCollection } from "@/lib/db/repositories/commodityPrices";
+import { militaryUnitsCollection } from "@/lib/db/repositories/militaryUnits";
+import { tradeFlowSnapshotsCollection } from "@/lib/db/repositories/tradeFlowSnapshots";
+import { regionalBudgetsCollection } from "@/lib/db/repositories/regionalBudgets";
 
 let openingCalibrationCache: {
   gross: ReturnType<typeof openingGrossPurchasingInputs1991>;
@@ -105,9 +110,8 @@ export async function collectResetMetricOwnerReadings(
     (board) =>
       board.scope === "national" && dueResetMetricIds(board, turn, false, false).includes("57")
   );
-  const [macro, budgets, units] = await Promise.all([
-    db
-      .collection<MacroMetricsDoc>("macroMetrics")
+  const [macro, budgets, units, trade, states, world] = await Promise.all([
+    macroMetricsCollection<MacroMetricsDoc>(db)
       .find(
         { _id: { $in: regionalIds } },
         {
@@ -128,8 +132,7 @@ export async function collectResetMetricOwnerReadings(
         }
       )
       .toArray(),
-    db
-      .collection<FederalBudget>("federalBudget")
+    federalBudgetCollection(db)
       .find(
         { countryId: { $in: countryIds } },
         {
@@ -147,8 +150,7 @@ export async function collectResetMetricOwnerReadings(
       )
       .toArray(),
     readinessDue
-      ? db
-          .collection<MilitaryUnit>("militaryUnits")
+      ? militaryUnitsCollection(db)
           .find(
             { countryId: { $in: countryIds } },
             {
@@ -164,14 +166,10 @@ export async function collectResetMetricOwnerReadings(
           )
           .toArray()
       : Promise.resolve([]),
-  ]);
-  const [trade, states, world] = await Promise.all([
-    db
-      .collection<TradeFlowSnapshot>("tradeFlowSnapshots")
+    tradeFlowSnapshotsCollection(db)
       .find({ turn }, { projection: { turn: 1, national: 1 } })
       .toArray(),
-    db
-      .collection<State>("states")
+    statesCollection(db)
       .find(
         { _id: { $in: regionalIds }, countryId: { $in: countryIds } },
         {
@@ -186,39 +184,40 @@ export async function collectResetMetricOwnerReadings(
         }
       )
       .toArray(),
-    db
-      .collection<GameState>("gameState")
-      .findOne({ _id: "current" }, { projection: { preset: 1 } }),
+    gameStateCollection(db).findOne({ _id: "current" }, { projection: { preset: 1 } }),
   ]);
-  const turnout = await loadTurnoutReadings(db, {
-    turn,
-    sourceTurn: Math.min(...boards.map((b) => b.sourceTurn)),
-    countries: countryIds,
-    states,
-  });
-  const stateById = new Map(states.map((s) => [s._id, s]));
-  const serviceMarkets = await db
-    .collection<CommodityPrice>("commodityPrices")
-    .find(
-      {
-        commodity: { $in: ["healthcare_services", "energy", "food", "coal", "oil", "natural_gas"] },
-        turn,
-      },
-      {
-        projection: {
-          _id: 0,
-          commodity: 1,
-          turn: 1,
-          ...Object.fromEntries(
-            regionalIds.flatMap((id) => [
-              [`stateDemand.${id}`, 1],
-              [`stateDeliveredSupply.${id}`, 1],
-            ])
-          ),
+  const [turnout, serviceMarkets] = await Promise.all([
+    loadTurnoutReadings(db, {
+      turn,
+      sourceTurn: Math.min(...boards.map((b) => b.sourceTurn)),
+      countries: countryIds,
+      states,
+    }),
+    commodityPricesCollection(db)
+      .find(
+        {
+          commodity: {
+            $in: ["healthcare_services", "energy", "food", "coal", "oil", "natural_gas"],
+          },
+          turn,
         },
-      }
-    )
-    .toArray();
+        {
+          projection: {
+            _id: 0,
+            commodity: 1,
+            turn: 1,
+            ...Object.fromEntries(
+              regionalIds.flatMap((id) => [
+                [`stateDemand.${id}`, 1],
+                [`stateDeliveredSupply.${id}`, 1],
+              ])
+            ),
+          },
+        }
+      )
+      .toArray(),
+  ]);
+  const stateById = new Map(states.map((s) => [s._id, s]));
   const automaticCountries = countryIds.filter(
     (country) =>
       world?.preset === "1991-default" &&
@@ -284,8 +283,7 @@ export async function collectResetMetricOwnerReadings(
     ]),
   ];
   const modeledRegionalTaxes = modeledCountryIds.length
-    ? await db
-        .collection<StateBudget>("stateBudgets")
+    ? await stateBudgetsCollection(db)
         .find(
           { _id: { $in: regionalIds }, countryId: { $in: modeledCountryIds } },
           { projection: { _id: 1, countryId: 1, taxRates: 1 } }
@@ -294,13 +292,12 @@ export async function collectResetMetricOwnerReadings(
     : [];
   const taxesByRegion = new Map(modeledRegionalTaxes.map((r) => [r._id, r]));
   // UK and JP regional tax owners publish annual assessments, not StateBudget rates.
-  const cohortRegionalBudgets = automaticCountries.some((c) => c !== "US")
-    ? await db
-        .collection<RegionalBudget>("regionalBudgets")
+  const cohortRegionalBudgets = automaticCountries.some((c) => !countryHasFeature("usSeeds", c))
+    ? await regionalBudgetsCollection(db)
         .find(
           {
             _id: { $in: regionalIds },
-            countryId: { $in: automaticCountries.filter((c) => c !== "US") },
+            countryId: { $in: automaticCountries.filter((c) => !countryHasFeature("usSeeds", c)) },
           },
           {
             projection: {
@@ -348,7 +345,7 @@ export async function collectResetMetricOwnerReadings(
                   costOfLiving:
                     macroByRegion.get(b.regionId!)?.economic?.costOfLiving?.value ?? NaN,
                   regionalTaxes: tax?.countryId === countryId ? tax.taxRates : undefined,
-                  ...(pack?.model && countryId !== "US"
+                  ...(pack?.model && !countryHasFeature("usSeeds", countryId)
                     ? {
                         annualHouseholdLevy:
                           regionalBudget?.countryId === countryId &&
@@ -468,7 +465,7 @@ export async function collectResetMetricOwnerReadings(
       householdSourceByCountry.get(country)?.calibration
   );
   const constructionMarket = housingCandidates.length
-    ? await db.collection<CommodityPrice>("commodityPrices").findOne(
+    ? await commodityPricesCollection(db).findOne(
         { commodity: "construction_services", turn },
         {
           projection: {
@@ -620,6 +617,24 @@ export async function collectResetMetricOwnerReadings(
       const dueIds = dueResetMetricIds(board, turn, cohortDue, electionDue);
       const due = new Set(dueIds);
       const updates: Record<string, ResetMetricSnapshot["observations"][string]> = {};
+      const state = board.regionId ? stateById.get(board.regionId) : undefined;
+      const historyWeights =
+        board.asOfTurn !== turn &&
+        metricHistoryDue(board.sourceTurn, turn) &&
+        state &&
+        Number.isFinite(state.population) &&
+        state.population > 0
+          ? Object.fromEntries(
+              Object.keys(board.observations).map((id) => [
+                id,
+                preferredNationalMetricWeight(id, {
+                  ...state,
+                  regionId: state._id,
+                  observations: board.observations,
+                }).value,
+              ])
+            )
+          : undefined;
       if (board.asOfTurn === turn)
         return [
           board._id,
@@ -666,7 +681,12 @@ export async function collectResetMetricOwnerReadings(
           };
         }
         if (due.has("57")) {
-          const readiness = nationalForceReadiness(unitsByCountry.get(board.countryId) ?? [], turn);
+          const readiness = nationalForceReadiness(
+            unitsByCountry.get(board.countryId) ?? [],
+            turn,
+            countryHasFeature("scoSeeds", board.countryId) ||
+              countryHasFeature("walSeeds", board.countryId)
+          );
           if (readiness !== null) {
             updates["57"] = {
               ...board.observations["57"]!,
@@ -723,16 +743,11 @@ export async function collectResetMetricOwnerReadings(
           candidateMacro?.countryId === board.countryId ? candidateMacro : undefined;
         for (const [id, field] of DIRECT_ECONOMIC_OWNERS) {
           if (!due.has(id)) continue;
-          if (id === "05" || id === "06") {
+          if (id === "06") {
             const basis = productivityReady.has(board.countryId)
               ? productivityBasis(liveMacro?.labourProductivity)
               : null;
-            const growth =
-              basis?.endTurn === turn
-                ? id === "06"
-                  ? productivityGrowth([basis])
-                  : outputGrowth([basis])
-                : null;
+            const growth = basis?.endTurn === turn ? productivityGrowth([basis]) : null;
             if (growth !== null && basis) {
               updates[id] = {
                 ...board.observations[id]!,
@@ -740,14 +755,8 @@ export async function collectResetMetricOwnerReadings(
                 status: "proxy",
                 observedAtTurn: turn,
                 growthBasis: basis,
-                source:
-                  id === "06"
-                    ? "modeled real output per modeled hour worked"
-                    : "matching modeled real-output endpoints",
-                note:
-                  id === "06"
-                    ? "Trailing 48-turn growth. Whole-economy real output and background plus corporate employment share the same window. Hours use a fixed country assumption, not recorded timecards. Funded policies affect output and employment through their owning systems, not a second headline bonus."
-                    : "Trailing 48-turn growth in the economy engine's real-output level. National growth pools opening and closing output before calculating the change. This is a game model, not observed national accounts.",
+                source: "modeled real output per modeled hour worked",
+                note: "Trailing 48-turn growth. Whole-economy real output and background plus corporate employment share the same window. Hours use a fixed country assumption, not recorded timecards. Funded policies affect output and employment through their owning systems, not a second headline bonus.",
               };
               continue;
             }
@@ -758,15 +767,21 @@ export async function collectResetMetricOwnerReadings(
           }
           const value = liveMacro?.economic?.[field]?.value;
           if (typeof value !== "number" || !Number.isFinite(value)) continue;
+          // Output growth is the economy's current annual rate, the same reading the
+          // budget shows. A retained trailing-window basis would pin an old value.
+          const { growthBasis: _retiredBasis, ...carried } = board.observations[id]!;
           updates[id] = {
-            ...board.observations[id]!,
+            ...carried,
+            ...(id === "05" ? { observedAtTurn: turn } : {}),
             value,
             status: id === "03" || id === "06" ? "proxy" : "derived",
             source: `current regional economy engine: ${field}`,
             note:
-              id === "03"
-                ? "Modeled population-share estimate, not surveyed household poverty. Current funded law delivery replaces booked social spending in v2 countries; historical adjustments decay over time."
-                : "Current model result, not a political-board score or an independently measured statistic.",
+              id === "05"
+                ? "The economy's current annual real-growth rate, updated every turn. The budget's Real GDP growth reads the same figure. National growth is the GDP-weighted mean of regional rates. This is a game model, not observed national accounts."
+                : id === "03"
+                  ? "Share of people under the game's own modeled poverty line, driven by joblessness, inequality, crime and delivered relief. It is not the half-of-median-income measure used in published statistics, so it will not match real figures for a country and two countries should not be compared one for one."
+                  : "Current model result, not a political-board score or an independently measured statistic.",
             ratioBasis:
               id === "01" &&
               liveMacro?.labourEmployment?.lastTurn === turn &&
@@ -787,7 +802,11 @@ export async function collectResetMetricOwnerReadings(
             ]?.[inheritedCalibrationRegion(board.countryId, board.regionId!).regionId];
           const income = current?.economic?.medianIncome?.value;
           const basket = current?.economic?.costOfLiving?.value;
-          if (opening && typeof income === "number" && typeof basket === "number") {
+          if (
+            (board.modeledOpening || opening) &&
+            typeof income === "number" &&
+            typeof basket === "number"
+          ) {
             try {
               updates["02"] = {
                 ...board.observations["02"]!,
@@ -797,7 +816,7 @@ export async function collectResetMetricOwnerReadings(
                 }),
                 status: "proxy",
                 source: "game-calibrated gross household income and consumer basket",
-                note: "Annual real household income in local currency at constant 1991 prices. Taxes and transfers are not yet included.",
+                note: `Annual real household income in local currency at constant ${board.modeledOpening?.preset ?? "1991"} prices. Taxes and transfers are not yet included.`,
               };
             } catch {
               // The missing due reading is surfaced by the persistence shell.
@@ -807,6 +826,7 @@ export async function collectResetMetricOwnerReadings(
         const cohort = liveMacro?.resetCohortReading;
         if (cohort?.asOfTurn === turn) {
           const lifeCalibration =
+            board.modeledOpening?.life ??
             openingLife[
               inheritedCalibrationRegion(board.countryId, board.regionId!)
                 .countryId as keyof typeof openingLife
@@ -821,7 +841,7 @@ export async function collectResetMetricOwnerReadings(
                     cohort.periodLifeExpectancy -
                     lifeCalibration.modeledYears
                   : null,
-              "Period life expectancy from this turn's age-specific mortality curve, calibrated to the 1991 opening regional anchor.",
+              "Period life expectancy from this turn's age-specific mortality curve, calibrated to the world opening regional anchor.",
             ],
             [
               "54",
@@ -887,15 +907,12 @@ export async function collectResetMetricOwnerReadings(
           }
         }
       }
-      // Several v2 outcomes do not yet have a more granular physical ledger in
-      // the game. They carry their opening value forward instead of reading the
-      // retired v1 political score, and the funded law and Cabinet pressure the
-      // board already displays moves them toward its settlement on each refresh
-      // (ticket 1539: the pressure used to be display-only, so energy security
-      // sat at its opening value for 170 turns of enacted energy law). This is
-      // deliberately labelled as a game-calibrated estimate so the UI never
-      // presents it as a fresh measurement. Owners with live ledgers above
-      // remain fail-closed.
+      // These v2 outcomes have no granular physical ledger yet. They carry
+      // their opening value forward rather than reading the retired v1
+      // political score, and funded law plus Cabinet pressure move them toward
+      // settlement on each refresh. Deliberately labelled a game-calibrated
+      // estimate so the UI never presents it as a fresh measurement. Owners
+      // with live ledgers remain fail-closed.
       const pressure = { ...(pressureByBoard.get(board._id) ?? {}) };
       const regions =
         board.scope === "regional"
@@ -1101,6 +1118,7 @@ export async function collectResetMetricOwnerReadings(
         board._id,
         {
           updates,
+          historyWeights,
           cohortDue,
           electionDue,
           housingState: housingByRegion.get(board._id)?.state,

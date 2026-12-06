@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { Character, GameConfig } from "@/lib/db/types";
+const settlementPhases = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/mongodb", () => ({
   getDb: vi.fn(),
@@ -22,7 +23,6 @@ const roleFixtures = vi.hoisted(() => ({
   oppositionLeaderIds: new Set<string>(),
   shadowCabinetIds: new Set<string>(),
   presidingOfficers: [] as { characterId: unknown; role: string }[],
-  statePartyChairIds: new Set<string>(),
   orgHeadIds: new Set<string>(),
   ceoCandidates: new Map<string, { corporationId: string; tier: "major" | "standard" }>(),
 }));
@@ -35,7 +35,6 @@ vi.mock("./actionRefreshRoles", async (importOriginal) => {
       shadowCabinetIds: roleFixtures.shadowCabinetIds,
     })),
     loadPresidingOfficerRoles: vi.fn(async () => roleFixtures.presidingOfficers),
-    loadStatePartyChairIds: vi.fn(async () => roleFixtures.statePartyChairIds),
     loadOrgHeadIds: vi.fn(async () => roleFixtures.orgHeadIds),
     loadCeoCandidates: vi.fn(async () => roleFixtures.ceoCandidates),
   };
@@ -132,15 +131,26 @@ describe("processActionRefresh", () => {
   let seatedJusticeRows: { justiceCharacterId: unknown }[] = [];
   let persistFixture = false;
   let characterRows: Character[] = [];
-  let gameStateRow: { currentTurn: number } | null = null;
+  let gameStateRow: { currentTurn: number; preIteration?: { active: boolean } } | null = null;
+  let partyRows: { chairId?: string; viceChairId?: string; treasurerId?: string }[] = [];
+  let statePartyRows: { chairId: string }[] = [];
   const mockNppBulkWrite = vi.fn();
+
+  async function runRefresh(
+    run: typeof import("./actionRefresh").processActionRefresh,
+    rows: Character[],
+    config: GameConfig | null,
+    now: Date
+  ) {
+    characterRows = rows;
+    return run(rows, config, now);
+  }
 
   beforeEach(async () => {
     vi.clearAllMocks();
     roleFixtures.oppositionLeaderIds = new Set();
     roleFixtures.shadowCabinetIds = new Set();
     roleFixtures.presidingOfficers = [];
-    roleFixtures.statePartyChairIds = new Set();
     roleFixtures.orgHeadIds = new Set();
     roleFixtures.ceoCandidates = new Map();
     chairRows = [];
@@ -154,6 +164,8 @@ describe("processActionRefresh", () => {
     persistFixture = false;
     characterRows = [];
     gameStateRow = null;
+    partyRows = [];
+    statePartyRows = [];
     mockBulkWrite.mockImplementation(async (ops: unknown[]) => {
       if (persistFixture) {
         for (const op of ops as {
@@ -227,10 +239,12 @@ describe("processActionRefresh", () => {
             }),
           };
         }
-        if (name === "politicalParties") {
+        if (name === "politicalParties" || name === "statePartyOrg") {
           return {
             find: vi.fn().mockReturnValue({
-              toArray: vi.fn().mockResolvedValue([]),
+              toArray: vi
+                .fn()
+                .mockResolvedValue(name === "politicalParties" ? partyRows : statePartyRows),
             }),
           };
         }
@@ -296,9 +310,11 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     expect(mockBulkWrite).toHaveBeenCalledTimes(1);
+    expect(mockBulkWrite.mock.calls[0]?.[1]).toEqual({ ordered: false });
+    expect(settlementPhases.mock.calls.map(([phase]) => phase)).toEqual(["actor-stat-refresh"]);
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     expect(ops).toHaveLength(2);
     const grantOp = actionsGrantOp(ops, "char1");
@@ -354,7 +370,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as unknown as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     const grantOp = actionsGrantOp(ops, "midTurnSpend");
@@ -398,7 +414,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     // 105 - 4 (penalty) + 4 (base) = 105
@@ -436,7 +452,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, now);
+    await runRefresh(processActionRefresh, [char], config, now);
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     const grantOp = actionsGrantOp(ops, "charLog");
@@ -467,7 +483,8 @@ describe("processActionRefresh", () => {
 
   it("caps the grant log at the 48 most recent entries", async () => {
     const { processActionRefresh } = await import("./actionRefresh");
-    await processActionRefresh(
+    await runRefresh(
+      processActionRefresh,
       [
         {
           _id: "capLog" as never,
@@ -523,7 +540,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     const update = fieldsSet(ops);
@@ -572,7 +589,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([mild, doomed], config, new Date());
+    await runRefresh(processActionRefresh, [mild, doomed], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0];
     const byId = Object.fromEntries(
@@ -624,7 +641,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     // 10 + base 4 + sangiin 1 + chair 3 = 18
@@ -663,7 +680,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     // 0 + base 4 + chair 3 = 7
@@ -705,7 +722,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     const update = fieldsSet(ops);
@@ -754,10 +771,9 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
-    const update = fieldsSet(ops);
     // 0 + base 4 + bundestag seat 1 + cabinet 1 = 6
     expect(applyActionsPipeline(actionsGrantOp(ops), 0)).toBe(6);
   });
@@ -791,7 +807,7 @@ describe("processActionRefresh", () => {
       updatedAt: new Date(),
     } as Character;
 
-    await processActionRefresh([character], null, new Date());
+    await runRefresh(processActionRefresh, [character], null, new Date());
 
     const update = fieldsSet(mockBulkWrite.mock.calls[0][0] as BulkOp[]);
     // Acting tier 0.75; state influence 25 adds nothing.
@@ -824,7 +840,7 @@ describe("processActionRefresh", () => {
       updatedAt: new Date(),
     } as Character;
 
-    await processActionRefresh([character], null, new Date());
+    await runRefresh(processActionRefresh, [character], null, new Date());
 
     const ops = mockBulkWrite.mock.calls[0][0] as BulkOp[];
     const update = fieldsSet(ops);
@@ -862,7 +878,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     const granted = applyActionsPipeline(actionsGrantOp(ops), 201);
@@ -899,7 +915,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([char], config, new Date());
+    await runRefresh(processActionRefresh, [char], config, new Date());
 
     const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
     const update = fieldsSet(ops);
@@ -946,7 +962,7 @@ describe("processActionRefresh", () => {
       chairActionBonus: 3,
     } as GameConfig;
 
-    await processActionRefresh([player], config, new Date());
+    await runRefresh(processActionRefresh, [player], config, new Date());
 
     // Player still decays below 10 (floor 0).
     const playerUpdate = fieldsSet(mockBulkWrite.mock.calls[0][0] as BulkOp[]);
@@ -959,9 +975,9 @@ describe("processActionRefresh", () => {
     const byId = Object.fromEntries(
       nppOps.map((op) => [op.updateOne.filter._id, op.updateOne.update.$set])
     );
-    expect(byId.nppOnFloor.politicalInfluence).toBe(10);
+    expect(byId.nppOnFloor).toBeUndefined();
     expect(byId.nppAbove.politicalInfluence).toBeCloseTo(30 - 30 * 0.0075, 5);
-    expect(byId.nppShell.politicalInfluence).toBe(1);
+    expect(byId.nppShell).toBeUndefined();
   });
 
   it("applies the government approval drain to an NPP head of government", async () => {
@@ -981,7 +997,7 @@ describe("processActionRefresh", () => {
     ];
     governmentApprovalRows = [{ _id: "DD", approvalRating: 20 }];
 
-    await processActionRefresh([], null, new Date());
+    await runRefresh(processActionRefresh, [], null, new Date());
 
     const update = mockNppBulkWrite.mock.calls.at(-1)![0][0].updateOne.update.$set;
     expect(update.favorability).toBeCloseTo(49.8875, 5);
@@ -1065,7 +1081,7 @@ describe("processActionRefresh", () => {
       ];
       persistFixture = true;
 
-      await processActionRefresh(characterRows, config, new Date());
+      await runRefresh(processActionRefresh, characterRows, config, new Date());
       return { usMember, usPartyMember, ruPm, ceremonialPresident, nppExecutive };
     };
 
@@ -1133,9 +1149,11 @@ describe("processActionRefresh", () => {
       currentOffice: { type: "house", state: "CA" },
     } as unknown as Character;
 
-    await processActionRefresh([deputy, rep], config, new Date());
+    await runRefresh(processActionRefresh, [deputy, rep], config, new Date());
 
-    const [ops] = mockBulkWrite.mock.calls[0] as [BulkOp[]];
+    const [ops] = mockBulkWrite.mock.calls.find(([writes]) =>
+      (writes as BulkOp[]).some((write) => isPipelineUpdate(write.updateOne.update))
+    ) as [BulkOp[]];
     // 5 + 4 base + 1 seat bonus - identical to the US representative.
     expect(applyActionsPipeline(actionsGrantOp(ops, "ddDeputy"), 5)).toBe(10);
     expect(applyActionsPipeline(actionsGrantOp(ops, "usRep"), 5)).toBe(10);
@@ -1171,7 +1189,7 @@ describe("processActionRefresh", () => {
       config: GameConfig | null = null
     ): Promise<Record<string, unknown> & { actions: number }> => {
       const { processActionRefresh } = await import("./actionRefresh");
-      await processActionRefresh([character], config, new Date());
+      await runRefresh(processActionRefresh, [character], config, new Date());
       const ops = mockBulkWrite.mock.calls[0][0] as BulkOp[];
       const fields = fieldsSet(ops);
       return {
@@ -1233,9 +1251,21 @@ describe("processActionRefresh", () => {
       expect(update.nationalInfluence).toBeCloseTo(2, 5);
     });
 
-    it("gives a state party chair the 0.5 tier", async () => {
-      roleFixtures.statePartyChairIds = new Set(["c1"]);
-      expect((await refreshOne(baseCharacter({}))).nationalInfluence).toBeCloseTo(0.5, 5);
+    it("awards only international NPI to a party officer who also heads an organization", async () => {
+      gameStateRow = { currentTurn: 49, preIteration: { active: false } };
+      partyRows = [{ chairId: "c1", viceChairId: "c2", treasurerId: "c4" }];
+      statePartyRows = [{ chairId: "c1" }, { chairId: "c3" }];
+      roleFixtures.orgHeadIds.add("c1");
+
+      async function readBonus(id: string) {
+        mockBulkWrite.mockClear();
+        return (await refreshOne(baseCharacter({ _id: id as never }))).positionNiBonus;
+      }
+
+      expect(await readBonus("c1")).toBe(1);
+      expect(await readBonus("c2")).toBe(0);
+      expect(await readBonus("c3")).toBe(0);
+      expect(await readBonus("c4")).toBe(0);
     });
 
     it("waits out the CEO tenure before granting CEO NI, then grants the tier", async () => {
@@ -1250,7 +1280,7 @@ describe("processActionRefresh", () => {
         baseCharacter({ ceoNiTenure: { corporationId: "corp1", sinceTurn: -12 } })
       );
       expect(later.ceoNiTier).toBe("major");
-      expect(later.nationalInfluence).toBeCloseTo(0.3, 5);
+      expect(later.nationalInfluence).toBeCloseTo(0.2, 5);
     });
 
     it("restarts CEO tenure when the qualifying corporation changes", async () => {
@@ -1272,7 +1302,8 @@ describe("processActionRefresh", () => {
       ];
       governmentApprovalRows = [{ _id: "DD", approvalRating: 20 }];
       const { processActionRefresh } = await import("./actionRefresh");
-      await processActionRefresh(
+      await runRefresh(
+        processActionRefresh,
         [
           baseCharacter({
             _id: "member" as never,
@@ -1308,3 +1339,16 @@ describe("processActionRefresh", () => {
     });
   });
 });
+
+// Formula fixture; atomic refresh tests exercise the phase proof.
+vi.mock("./withTurnValueSettlement", () => ({
+  withTurnValueSettlement: async (
+    db: unknown,
+    phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => {
+    settlementPhases(phase);
+    return work(db);
+  },
+}));

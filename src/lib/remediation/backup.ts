@@ -9,17 +9,17 @@
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import type { HealBackup, HealResult, TouchedDocs } from "./types";
+import { healBackupsCollection } from "@/lib/db/repositories/healBackups";
 
 export const HEAL_BACKUPS_COLLECTION = "healBackups";
 
 export async function ensureBackupIndexes(db: Db): Promise<void> {
-  await db.collection<HealBackup>(HEAL_BACKUPS_COLLECTION).createIndex({ runId: 1 });
-  await db
-    .collection<HealBackup>(HEAL_BACKUPS_COLLECTION)
-    .createIndex({ runId: 1, collection: 1, docId: 1 }, { unique: true });
-  await db
-    .collection<HealBackup>(HEAL_BACKUPS_COLLECTION)
-    .createIndex({ defectId: 1, createdAt: -1 });
+  await healBackupsCollection<HealBackup>(db).createIndex({ runId: 1 });
+  await healBackupsCollection<HealBackup>(db).createIndex(
+    { runId: 1, collection: 1, docId: 1 },
+    { unique: true }
+  );
+  await healBackupsCollection<HealBackup>(db).createIndex({ defectId: 1, createdAt: -1 });
 }
 
 /**
@@ -51,11 +51,21 @@ export async function snapshot(
   const rows: HealBackup[] = [];
   const missing: SnapshotSummary["missing"] = [];
 
+  // Read in batches: one round trip per document made a 31k-document plan
+  // spend most of its turn gap on the snapshot.
+  const SNAPSHOT_READ_BATCH = 500;
   for (const entry of args.touched) {
-    for (const docId of entry.ids) {
-      const doc = await db
+    const byId = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < entry.ids.length; i += SNAPSHOT_READ_BATCH) {
+      const chunk = entry.ids.slice(i, i + SNAPSHOT_READ_BATCH);
+      const found = await db
         .collection(entry.collection)
-        .findOne({ _id: { $in: idCandidates(docId) } } as Record<string, unknown>);
+        .find({ _id: { $in: chunk.flatMap(idCandidates) } } as Record<string, unknown>)
+        .toArray();
+      for (const doc of found) byId.set(String(doc._id), doc as Record<string, unknown>);
+    }
+    for (const docId of entry.ids) {
+      const doc = byId.get(docId);
       if (!doc) {
         missing.push({ collection: entry.collection, docId });
         continue;
@@ -72,12 +82,12 @@ export async function snapshot(
   }
 
   if (rows.length > 0) {
-    await db.collection<HealBackup>(HEAL_BACKUPS_COLLECTION).insertMany(rows, { ordered: true });
+    await healBackupsCollection<HealBackup>(db).insertMany(rows, { ordered: true });
   }
 
-  const readBack = await db
-    .collection<HealBackup>(HEAL_BACKUPS_COLLECTION)
-    .countDocuments({ runId: args.runId });
+  const readBack = await healBackupsCollection<HealBackup>(db).countDocuments({
+    runId: args.runId,
+  });
   if (readBack !== rows.length) {
     throw new Error(
       `[remediation] snapshot readback mismatch for run ${args.runId}: wrote ${rows.length}, read ${readBack}. ` +
@@ -104,10 +114,7 @@ export async function rollback(
   db: Db,
   args: { runId: string; result?: HealResult }
 ): Promise<RollbackSummary> {
-  const backups = await db
-    .collection<HealBackup>(HEAL_BACKUPS_COLLECTION)
-    .find({ runId: args.runId })
-    .toArray();
+  const backups = await healBackupsCollection<HealBackup>(db).find({ runId: args.runId }).toArray();
 
   const notes: string[] = [];
   let restored = 0;

@@ -8,10 +8,7 @@ interface CrisesTableProps {
   crises: Crisis[];
   loading: boolean;
   startingYear: number | undefined;
-  /**
-   * Founding-phase clock; crisis turns are stored RAW (#1208). REQUIRED on
-   * purpose: an optional one let a call site be missed silently.
-   */
+  /** Crisis turns are stored RAW. REQUIRED on purpose: an optional clock let call sites be missed silently. */
   clock: CalendarClock;
   onResolve: (id: string) => void;
   onDelete: (id: string) => void;
@@ -27,7 +24,7 @@ export function CrisesTable({
 }: CrisesTableProps) {
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-sm border-collapse">
+      <table className="w-full text-body border-collapse">
         <thead>
           <tr className="text-left text-muted border-b border-border">
             <th className="py-2 pr-4">Name</th>

@@ -1,3 +1,4 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
 import type { Db } from "mongodb";
 import type { Character, Union } from "@/lib/db/types";
 import type { UnionOrganizer } from "@/lib/db/types/union";
@@ -18,6 +19,9 @@ import {
   type UndergroundHeatText,
   type UndergroundStatus,
 } from "@/lib/unions/underground";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { unionsCollection } from "@/lib/db/repositories/unions";
+import { unionOrganizersCollection } from "@/lib/db/repositories/unionOrganizers";
 
 export type OrganizeUndergroundResult =
   | {
@@ -54,7 +58,7 @@ function isDuplicateKeyError(error: unknown): boolean {
  * contention reasoning as the legal drive; heat is clamped on read and by
  * the turn step.
  */
-export async function organizeUnderground(
+async function organizeUndergroundInTransaction(
   db: Db,
   character: Character,
   union: Union,
@@ -80,7 +84,7 @@ export async function organizeUnderground(
   }
 
   const currentTurn = await getCurrentTurn(db);
-  const organizers = db.collection<UnionOrganizer>("unionOrganizers");
+  const organizers = unionOrganizersCollection(db);
   // Prosecution follows the character across unions, not only the cell that
   // the government caught. The organizer row remains the authoritative bar.
   const prosecuted = await organizers.findOne({
@@ -123,7 +127,7 @@ export async function organizeUnderground(
   }
 
   const now = new Date();
-  const spend = await db.collection<Character>("characters").updateOne(
+  const spend = await charactersCollection(db).updateOne(
     {
       _id: character._id,
       actions: { $gte: UNDERGROUND_ACTION_COST },
@@ -184,7 +188,7 @@ export async function organizeUnderground(
   }
 
   if (!organizer) {
-    await db.collection<Character>("characters").updateOne(
+    await charactersCollection(db).updateOne(
       { _id: character._id, lastUndergroundDriveTurn: currentTurn },
       {
         $inc: { actions: UNDERGROUND_ACTION_COST },
@@ -198,7 +202,7 @@ export async function organizeUnderground(
     };
   }
 
-  const updatedUnion = await db.collection<Union>("unions").findOneAndUpdate(
+  const updatedUnion = await unionsCollection(db).findOneAndUpdate(
     { _id: union._id },
     [
       {
@@ -221,7 +225,7 @@ export async function organizeUnderground(
   );
   if (!updatedUnion) {
     // Refund: the union vanished between the read and the write.
-    await db.collection<Character>("characters").updateOne(
+    await charactersCollection(db).updateOne(
       { _id: character._id, lastUndergroundDriveTurn: currentTurn },
       {
         $inc: { actions: UNDERGROUND_ACTION_COST },
@@ -257,4 +261,11 @@ export async function organizeUnderground(
     actionsSpent: UNDERGROUND_ACTION_COST,
     crisisExtended,
   };
+}
+
+export async function organizeUnderground(
+  ...args: Parameters<typeof organizeUndergroundInTransaction>
+): Promise<Awaited<ReturnType<typeof organizeUndergroundInTransaction>>> {
+  const [db, ...rest] = args;
+  return withAtomicResult(db, (tx) => organizeUndergroundInTransaction(tx, ...rest));
 }

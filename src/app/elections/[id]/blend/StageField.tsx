@@ -1,5 +1,6 @@
 "use client";
 
+import { campaignPageHref } from "@/lib/campaignManager/links";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { Avatar } from "@/components/Avatar";
@@ -32,17 +33,23 @@ export interface StageFieldRow {
 /** Profile, party and campaign links for a candidate, from the race payload. */
 export function candidateLinks(
   c: CandidateDetail | undefined,
-  countryId: string
+  race: { id: string; countryId: string }
 ): Pick<StageFieldRow, "href" | "avatarUrl" | "partyId" | "partyHref" | "campaignHref"> {
   if (!c)
     return { href: null, avatarUrl: null, partyId: null, partyHref: null, campaignHref: null };
-  const country = countryId.toLowerCase();
+  const country = race.countryId.toLowerCase();
   return {
     href: c.isNPP && c.nppId ? `/politicians/npp/${c.nppId}` : `/character/${c.characterId}`,
     avatarUrl: c.avatarUrl ?? null,
     partyId: c.party ?? null,
     partyHref: c.party ? `/country/${country}/parties/${c.party}` : null,
-    campaignHref: c.campaignId ? `/campaign/${c.campaignId}` : null,
+    campaignHref: c.campaignId
+      ? campaignPageHref({
+          campaignId: c.campaignId,
+          electionId: race.id,
+          countryId: race.countryId,
+        })
+      : null,
   };
 }
 
@@ -93,7 +100,7 @@ function PartyMark({ row, countryId }: { row: StageFieldRow; countryId: string }
           overflow: "hidden",
           textOverflow: "ellipsis",
           whiteSpace: "nowrap",
-          fontSize: 11,
+          fontSize: 12,
           fontWeight: 400,
           color: BLEND.mutedDim,
         }}
@@ -242,7 +249,7 @@ export function StageField({
                 <span
                   style={{
                     fontFamily: FONT.mono,
-                    fontSize: 10,
+                    fontSize: 12,
                     color: BLEND.accentInk,
                     flex: "0 0 auto",
                   }}
@@ -265,7 +272,7 @@ export function StageField({
             }}
           >
             {r.sub ? (
-              <span style={{ fontFamily: FONT.mono, fontSize: 11, color: BLEND.mutedDim }}>
+              <span style={{ fontFamily: FONT.mono, fontSize: 12, color: BLEND.mutedDim }}>
                 {r.sub}
               </span>
             ) : null}
@@ -273,7 +280,7 @@ export function StageField({
               <Link
                 href={r.campaignHref}
                 className="hover:underline"
-                style={{ ...linkStyle, fontSize: 11.5, color: BLEND.accentInk, flexShrink: 0 }}
+                style={{ ...linkStyle, fontSize: 12, color: BLEND.accentInk, flexShrink: 0 }}
               >
                 Campaign
               </Link>

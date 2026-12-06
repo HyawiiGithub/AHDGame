@@ -5,14 +5,16 @@ import type { ConflictDoc, TreatyEntry } from "@/lib/db/types/conflict";
 import { getConflictsCollection } from "@/lib/db/collections/conflicts";
 import { mobilizeImmediateWarEntry } from "@/lib/nppAutonomy/autonomousWarCommands";
 import { joinSide } from "@/lib/military/joinSide";
-import type { CountryAlignment } from "@/lib/db/types/countryAlignment";
-import type { GovernmentApproval } from "@/lib/db/types/governmentApproval";
-import type { MilitaryUnit } from "@/lib/db/types/militaryUnit";
 import type { PersistedSphereMembership } from "@/lib/world/spheres/membershipStore";
 import type { AlignmentPoleId } from "@/lib/constants/alignmentEras";
 import type { InternationalOrganizationDef } from "@/lib/constants/internationalOrganizations";
 import { getTrucesCollection, trucePairId } from "@/lib/military/truce";
 import { opposedBelligerents } from "@/lib/military/occupation";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { governmentApprovalsCollection } from "@/lib/db/repositories/governmentApprovals";
+import { militaryUnitsCollection } from "@/lib/db/repositories/militaryUnits";
+import { countryAlignmentsCollection } from "@/lib/db/repositories/countryAlignments";
+import { sphereMembershipsCollection } from "@/lib/db/repositories/sphereMemberships";
 
 type WarEntryOrganization = Pick<
   InternationalOrganizationDef,
@@ -174,13 +176,13 @@ export async function assessWarEntryPoliticalPressure(params: {
 }): Promise<WarEntryPoliticalPressure> {
   const { db, countryId, organizationId, organization, stake, currentTurn } = params;
   const [alignment, sphere, approval, budget, units] = await Promise.all([
-    db.collection<CountryAlignment>("countryAlignments").findOne({ entityId: countryId }),
-    db.collection<PersistedSphereMembership>("sphereMemberships").findOne({ entityId: countryId }),
-    db.collection<GovernmentApproval>("governmentApprovals").findOne({ _id: countryId }),
-    db
-      .collection<{ countryId: CountryId; debtToGdpRatio?: number }>("federalBudget")
-      .findOne({ countryId }),
-    db.collection<MilitaryUnit>("militaryUnits").find({ countryId }).toArray(),
+    countryAlignmentsCollection(db).findOne({ entityId: countryId }),
+    sphereMembershipsCollection<PersistedSphereMembership>(db).findOne({ entityId: countryId }),
+    governmentApprovalsCollection(db).findOne({ _id: countryId }),
+    federalBudgetCollection<{ countryId: CountryId; debtToGdpRatio?: number }>(db).findOne({
+      countryId,
+    }),
+    militaryUnitsCollection(db).find({ countryId }).toArray(),
   ]);
 
   const customPole = organization?.alignment?.poleId;
@@ -230,7 +232,7 @@ export async function assessWarEntryPoliticalPressure(params: {
     ready.length > 0 ? ready.reduce((sum, unit) => sum + unit.readiness, 0) / ready.length : 15;
   const readiness = (averageReadiness - 55) * 0.25;
   const approvalForce = ((approval?.approvalRating ?? 45) - 50) * 0.3;
-  const debtBrake = Math.max(0, (budget?.debtToGdpRatio ?? 0) - 80) * 0.15;
+  const debtBrake = Math.max(0, 100 * (budget?.debtToGdpRatio ?? 0) - 80) * 0.15;
   const domesticPolitics = approvalForce - debtBrake;
   const total = clamp(blocRelations + securityStakes + readiness + domesticPolitics, -40, 40);
 

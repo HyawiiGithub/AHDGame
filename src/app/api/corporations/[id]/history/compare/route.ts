@@ -4,7 +4,6 @@ import { handleRouteError } from "@/lib/api/errors";
 import { resolveCorporation } from "@/lib/api/corporations/resolveQuery";
 import { getAuthUser } from "@/lib/auth";
 import { shouldRedactCorporationForViewer } from "@/lib/corporations/reservedCorporateHoldings";
-import { getRoundedPublicMarketCap } from "@/lib/corporations/marketQuote";
 import { loadCorporationHistoryComparePoints } from "@/lib/corporations/queries/corporationHistoryCompare";
 
 interface RouteParams {
@@ -39,7 +38,8 @@ export async function GET(request: Request, { params }: RouteParams) {
         corporation,
         authUser?.userId,
         authUser?.isAdmin === true,
-        modViewEnabled
+        modViewEnabled,
+        authUser?.activeCharacterId
       )
     ) {
       return NextResponse.json(
@@ -55,21 +55,6 @@ export async function GET(request: Request, { params }: RouteParams) {
     }
 
     const data = await loadCorporationHistoryComparePoints({ db, corporation });
-
-    // Mirror the /history route (#963): the newest snapshot's market cap freezes
-    // at last turn-processing time and can disagree with the live Overview card
-    // (getRoundedPublicMarketCap, recomputed from the live corp each request).
-    // Overwrite just the latest point's market cap with that live figure and
-    // stamp the corp's current currency (dropping fxRateAtWrite so the client
-    // converts this one live-valued point at the live rate), so the "now" column
-    // agrees with the header. Older points stay frozen snapshots.
-    const latest = data.points[data.points.length - 1];
-    if (latest) {
-      latest.marketCap = getRoundedPublicMarketCap(corporation, corporation.totalShares ?? 0);
-      latest.currencyCode = corporation.liquidCurrencyCode;
-      delete latest.fxRateAtWrite;
-      data.currencyCode = corporation.liquidCurrencyCode ?? data.currencyCode;
-    }
 
     return NextResponse.json(data, {
       headers: {

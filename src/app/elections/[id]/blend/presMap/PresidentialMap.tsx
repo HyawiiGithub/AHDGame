@@ -1,4 +1,9 @@
 "use client";
+import {
+  MapControls,
+  DataViewPicker,
+  DataViewKey,
+} from "@/app/elections/[id]/blend/presMap/PresidentialMapControls";
 
 import {
   useCallback,
@@ -15,20 +20,15 @@ import { BLEND, BLEND_LABEL, FONT } from "@/components/blend/tokens";
 import { useBlendGround } from "@/components/blend/useBlendGround";
 import {
   DATA_VIEWS,
-  MOMENTUM_FULL_PP,
-  SHARE_RAMP,
-  PRESENCE_FULL_LEVEL,
   PRESENCE_VIEW,
   applyCountyView,
   applyDataView,
   applyPresenceView,
   hasShareData,
-  mixToward,
   shareCandidates,
-  shareStrength,
   type MapDataView,
 } from "./dataViews";
-import type { PresMapCandidate } from "./presMapModel";
+
 import styles from "@/components/blend/blend.module.css";
 import { shadeColorForTier } from "@/lib/elections/marginTierShade";
 import { TIER_BANDS } from "../generalBlendViewModel";
@@ -42,6 +42,18 @@ import { MIN_ZOOM, MAX_ZOOM, visibleBox } from "./mapView";
 import { COUNTY_ZOOM, CountyPaths, countyOpacity, useCountyRows } from "./CountyLayer";
 import { countyFadeGround, type CountyRow } from "./countyModel";
 import type { CountySource } from "./countyStore";
+import {
+  applyFieldOfficeStateView,
+  fieldOfficeCountyRows,
+  fieldOfficeViewOptions,
+  isFieldOfficeView,
+  leanSourceNote,
+  officesByState,
+} from "./fieldOfficeMath";
+import { FieldOfficeKey, FieldOfficeOverlay, FieldOfficeTip } from "./FieldOfficeMapParts";
+import { FieldOfficeStatePanel } from "./FieldOfficeStatePanel";
+import { FieldOfficeMapProvider } from "./fieldOfficeMapContext";
+import { useFieldOfficeLayer, type FieldOfficeLayerConfig } from "./useFieldOfficeLayer";
 
 /** Container width at which the state overview sits over the map instead of rising as a sheet. */
 const PANEL_MIN_WIDTH = 640;
@@ -55,6 +67,9 @@ const SELECTED_COUNTY_ZOOM = 1.5;
 function countiesAllowed(s: PresMapState): boolean {
   return !s.broadcast || s.broadcast.countiesOpen;
 }
+
+/** Stable empty list, so a hook argument does not change identity every render. */
+const NO_STATES: string[] = [];
 
 /** Width of the state overview docked over the stage's right edge. */
 const STAGE_PANEL_WIDTH = 380;
@@ -102,6 +117,18 @@ export interface PresidentialMapProps {
   presence?: { levels: Readonly<Record<string, number>>; color: string } | null;
   /** Appended to the state overview (the reader's campaign actions there). */
   panelExtra?: (stateId: string) => ReactNode;
+  /**
+   * The campaign whose field offices the map can show (Campaign mode, US):
+   * adds the field-office colour-by views, county pins and the county detail
+   * with the open-office action.
+   */
+  fieldOffices?: FieldOfficeLayerConfig | null;
+  /**
+   * The stage sits in a page that scrolls (the race page's Campaign mode)
+   * rather than filling the viewport. On desktop it then starts locked, like
+   * the phone, so the wheel scrolls the page until the reader unlocks the map.
+   */
+  inPage?: boolean;
 }
 
 type Hover = { id: string; county?: string; x: number; y: number } | null;
@@ -160,6 +187,8 @@ export function PresidentialMap({
   focusRequest,
   presence,
   panelExtra,
+  fieldOffices = null,
+  inPage = false,
 }: PresidentialMapProps) {
   const stage = variant === "stage";
   const frameRef = useRef<HTMLDivElement>(null);
@@ -180,11 +209,13 @@ export function PresidentialMap({
   // The desktop stage is the whole viewport and nothing scrolls under it, so it
   // owns its gestures from the start. Everywhere else the map sits in a
   // scrolling page and stays locked until the reader unlocks it.
-  const freeGestures = stage && desk;
+  const freeGestures = stage && desk && !inPage;
   // Where the state overview opens: docked over the map, or as a bottom sheet.
   const docked = stage ? desk : wide;
   const ground = useBlendGround();
-  const [dataView, setDataView] = useState<MapDataView>("margin");
+  const [dataView, setDataView] = useState<MapDataView>(
+    fieldOffices?.startInFieldView ? "fieldLean" : "margin"
+  );
   const [shareCandId, setShareCandId] = useState<string | null>(null);
 
   const [geo, setGeo] = useState<StateGeo[] | null>(null);
@@ -213,24 +244,37 @@ export function PresidentialMap({
     frame: stage ? { frameWidth: frameW, frameHeight: frameH, maxZoom: STAGE_MAX_ZOOM } : undefined,
   });
 
+  // Field offices: the state whose counties are loaded is the open one, and
+  // only when the map shows them (a field-office view) or sits behind the
+  // overview (a phone), where the overview lists the best counties instead.
+  const field = useFieldOfficeLayer(
+    stage ? fieldOffices : null,
+    selected && (isFieldOfficeView(dataView) || !docked) ? selected : null
+  );
+  const fieldOptions = fieldOfficeViewOptions(field?.meta ?? null);
   const shareOn = hasShareData(model);
   const presenceOn = stage && !!presence;
-  const viewsOn = stage && (shareOn || presenceOn);
+  const viewsOn = stage && (shareOn || presenceOn || fieldOptions.length > 0);
   const viewOptions = [
     ...(shareOn ? DATA_VIEWS : DATA_VIEWS.filter((v) => v.id === "margin")),
     ...(presenceOn ? [PRESENCE_VIEW] : []),
+    ...fieldOptions,
   ];
   const pickable = useMemo(() => (viewsOn ? shareCandidates(model) : []), [viewsOn, model]);
   const shareCand =
     (shareCandId ? pickable.find((c) => c.id === shareCandId) : undefined) ?? pickable[0] ?? null;
   const activeView: MapDataView =
     viewsOn && viewOptions.some((v) => v.id === dataView) ? dataView : "margin";
+  const fieldActive = isFieldOfficeView(activeView);
+  const fieldRegions = field?.meta?.regions;
   const viewModel = useMemo(
     () =>
-      activeView === "presence" && presence
-        ? applyPresenceView(model, ground, presence)
-        : applyDataView(model, activeView, ground, shareCand),
-    [model, activeView, ground, shareCand, presence]
+      fieldActive && fieldRegions
+        ? applyFieldOfficeStateView(model, ground, officesByState(fieldRegions))
+        : activeView === "presence" && presence
+          ? applyPresenceView(model, ground, presence)
+          : applyDataView(model, activeView, ground, shareCand),
+    [model, activeView, fieldActive, fieldRegions, ground, shareCand, presence]
   );
   const states = viewModel.states;
   const geoById = useMemo(() => new Map((geo ?? []).map((g) => [g.id, g])), [geo]);
@@ -262,11 +306,13 @@ export function PresidentialMap({
   );
   const k = pz.view.k;
   const countyStates = useMemo(() => {
-    if (!stage || !counties || !geo) return [];
+    if (!stage || !(counties || fieldActive) || !geo) return [];
     // The open state shows its counties as soon as the map has flown to it;
     // the rest fade in only on deep zoom.
     const open =
       selected && states[selected] && countiesAllowed(states[selected]) ? selected : null;
+    // A field-office view paints the open state's counties and no others.
+    if (fieldActive) return open && k >= SELECTED_COUNTY_ZOOM ? [open] : [];
     if (k < COUNTY_ZOOM) return open && k >= SELECTED_COUNTY_ZOOM ? [open] : [];
     const box = visibleBox(pz.view, MAP_WIDTH, MAP_HEIGHT, {
       frameWidth: frameW,
@@ -282,11 +328,29 @@ export function PresidentialMap({
       })
       .map((g) => g.id)
       .sort();
-  }, [stage, counties, geo, k, pz.view, frameW, frameH, states, selected]);
-  const countyRows = useCountyRows(electionId, turn, countyStates, candidate, countySource);
+  }, [stage, counties, fieldActive, geo, k, pz.view, frameW, frameH, states, selected]);
+  const countyRows = useCountyRows(
+    electionId,
+    turn,
+    fieldActive ? NO_STATES : countyStates,
+    candidate,
+    countySource
+  );
+  // The open state's counties painted for the field-office view.
+  const fieldRegionView = field?.regionView ?? null;
+  const fieldRows = useMemo<Record<string, CountyRow[]>>(() => {
+    const map = fieldActive ? fieldRegionView?.map : null;
+    return map && isFieldOfficeView(activeView)
+      ? { [map.regionId]: fieldOfficeCountyRows(map.subdivisions, activeView) }
+      : {};
+  }, [fieldActive, fieldRegionView, activeView]);
   // Rows for states that are in view now; ones loaded earlier stay cached.
   const shownCountyRows = useMemo(() => {
     const out: Record<string, CountyRow[]> = {};
+    if (fieldActive) {
+      for (const id of countyStates) if (fieldRows[id]) out[id] = fieldRows[id];
+      return out;
+    }
     for (const id of countyStates) {
       const rows = countyRows[id]
         ? applyCountyView(countyRows[id], activeView, countyFadeGround(ground), shareCand)
@@ -294,15 +358,19 @@ export function PresidentialMap({
       if (rows) out[id] = rows;
     }
     return out;
-  }, [countyStates, countyRows, activeView, ground, shareCand]);
+  }, [countyStates, countyRows, fieldActive, fieldRows, activeView, ground, shareCand]);
   // Momentum has no county series, so that view stays at state level.
   const countyAlpha =
     activeView === "momentum" || activeView === "presence"
       ? 0
-      : k < COUNTY_ZOOM && countyStates.length > 0
-        ? 1
-        : countyOpacity(k);
-  const countyLoading = countyStates.some((id) => !countyRows[id]);
+      : fieldActive
+        ? countyStates.length > 0
+          ? 1
+          : 0
+        : k < COUNTY_ZOOM && countyStates.length > 0
+          ? 1
+          : countyOpacity(k);
+  const countyLoading = countyStates.some((id) => !(fieldActive ? fieldRows : countyRows)[id]);
 
   useEffect(() => {
     if (!selectedState) return;
@@ -325,6 +393,9 @@ export function PresidentialMap({
     // The stage never toggles a state shut on a second click, so a double
     // click (which zooms) leaves the state it zoomed to open.
     if (!id) return;
+    // A county of the open state, in a field-office view, opens its detail.
+    const countyId = (e.target as Element).getAttribute?.("data-county");
+    if (fieldActive && countyId && id === selected) field?.selectCounty(countyId);
     if (!stage) {
       select(id === selected ? null : id);
       return;
@@ -390,15 +461,48 @@ export function PresidentialMap({
   const atRest = pz.view.k === pz.rest.k && pz.view.x === pz.rest.x && pz.view.y === pz.rest.y;
   const hoverCounty =
     hover?.county && countyAlpha > 0
-      ? countyRows[hover.id]?.find((r) => r.id === hover.county)
+      ? (fieldActive ? fieldRows : countyRows)[hover.id]?.find((r) => r.id === hover.county)
       : undefined;
   const pulsing = useMemo(() => Object.values(states).filter((s) => s.pulse), [states]);
 
-  const panel = selectedState ? (
+  // From the overview's "open a field office" link: switch to the field-office
+  // view and fly into the state. A locked map is unlocked for it when it sits
+  // beside the overview; on a phone the overview lists the counties instead.
+  const showFieldOffices = (id: string) => {
+    if (!isFieldOfficeView(dataView)) setDataView("fieldLean");
+    select(id);
+    if (!docked) return;
+    if (!freeGestures) setUnlocked(true);
+    zoomToState(id);
+  };
+  // Choosing a field-office colouring with a state open does the same as that
+  // link: a locked map unlocks and flies into the state.
+  const chooseView = (view: MapDataView) => {
+    const wasField = isFieldOfficeView(dataView);
+    setDataView(view);
+    if (!isFieldOfficeView(view) || !selected || !docked) return;
+    if (wasField && (freeGestures || unlocked)) return;
+    if (!freeGestures) setUnlocked(true);
+    zoomToState(selected);
+  };
+  const fieldPanel =
+    selectedState && field ? (
+      <FieldOfficeStatePanel
+        layer={field}
+        stateId={selectedState.id}
+        stateName={selectedState.name}
+        active={fieldActive}
+        listCounties={!docked}
+        onShowOnMap={() => showFieldOffices(selectedState.id)}
+      />
+    ) : null;
+
+  const panelBody = selectedState ? (
     renderPanel ? (
       <div ref={panelRef} tabIndex={-1} style={{ outline: "none" }}>
         {renderPanel(selectedState, () => select(null))}
         {panelExtra?.(selectedState.id)}
+        {fieldPanel}
       </div>
     ) : (
       <>
@@ -412,8 +516,14 @@ export function PresidentialMap({
           onClose={() => select(null)}
         />
         {panelExtra?.(selectedState.id)}
+        {fieldPanel}
       </>
     )
+  ) : null;
+  const panel = panelBody ? (
+    <FieldOfficeMapProvider value={{ showFieldOffices, canZoom: docked }}>
+      {panelBody}
+    </FieldOfficeMapProvider>
   ) : null;
 
   const callouts = CALLOUT_STATES.map((id) => states[id]).filter((s): s is PresMapState => !!s);
@@ -482,6 +592,13 @@ export function PresidentialMap({
               <OverlayDefs states={states} />
               <StatePaths geo={geo} states={states} />
               <CountyPaths rows={shownCountyRows} opacity={countyAlpha} />
+              {fieldActive && countyAlpha > 0 && fieldRegionView?.map ? (
+                <FieldOfficeOverlay
+                  rows={fieldRows[fieldRegionView.map.regionId] ?? []}
+                  viewBox={fieldRegionView.map.viewBox}
+                  selected={field?.selectedCounty ?? null}
+                />
+              ) : null}
               {countyAlpha > 0 ? (
                 <StateBorders geo={geo} ids={countyStates} opacity={countyAlpha} />
               ) : null}
@@ -577,7 +694,15 @@ export function PresidentialMap({
           </div>
         ) : null}
 
-        {hoverState && hover && hoverCounty ? (
+        {hoverState && hover && hoverCounty?.field ? (
+          <FieldOfficeTip
+            county={hoverCounty}
+            stateId={hoverState.id}
+            x={hover.x}
+            y={hover.y}
+            frameWidth={width}
+          />
+        ) : hoverState && hover && hoverCounty ? (
           <CountyTip
             county={hoverCounty}
             state={hoverState}
@@ -634,7 +759,7 @@ export function PresidentialMap({
               <DataViewPicker
                 options={viewOptions}
                 view={activeView}
-                onView={setDataView}
+                onView={chooseView}
                 candidates={pickable}
                 shareCand={shareCand}
                 onShareCand={setShareCandId}
@@ -648,6 +773,11 @@ export function PresidentialMap({
           </div>
           {activeView === "margin" ? (
             (legend ?? <MapKey model={model} />)
+          ) : isFieldOfficeView(activeView) ? (
+            <FieldOfficeKey
+              view={activeView}
+              note={field?.meta ? leanSourceNote(field.meta) : null}
+            />
           ) : (
             <DataViewKey
               view={activeView}
@@ -705,7 +835,9 @@ function CalloutChips({
             }
             aria-label={
               s.caption
-                ? `${s.name}, ${s.ev} electoral votes, ${s.caption}`
+                ? s.evLabel !== undefined
+                  ? `${s.name}, ${s.caption}`
+                  : `${s.name}, ${s.ev} electoral votes, ${s.caption}`
                 : `${s.name}, ${s.ev} electoral votes, ${s.leaderName} leads by ${s.margin.toFixed(1)} points`
             }
             aria-pressed={s.id === selected}
@@ -853,124 +985,6 @@ function CountyTip({
       <div style={{ marginTop: 2, fontFamily: FONT.mono, fontSize: 11, color: BLEND.mutedDim }}>
         {Math.round(county.votes).toLocaleString("en-US")} votes
       </div>
-    </div>
-  );
-}
-
-function ControlButton({
-  label,
-  onClick,
-  disabled,
-  active,
-  children,
-}: {
-  label: string;
-  onClick: () => void;
-  disabled?: boolean;
-  active?: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      aria-label={label}
-      title={label}
-      style={{
-        width: 34,
-        height: 34,
-        display: "grid",
-        placeItems: "center",
-        cursor: disabled ? "default" : "pointer",
-        opacity: disabled ? 0.4 : 1,
-        font: "inherit",
-        fontFamily: FONT.mono,
-        fontSize: 16,
-        lineHeight: 1,
-        color: active ? BLEND.accentInk : BLEND.ink,
-        background: active ? "rgba(220,38,38,.16)" : BLEND.rail,
-        border: `1px solid ${active ? BLEND.accent : BLEND.hairlineStrong}`,
-      }}
-    >
-      {children}
-    </button>
-  );
-}
-
-function MapControls({
-  stage,
-  unlocked,
-  canZoomIn,
-  canZoomOut,
-  atRest,
-  onToggle,
-  onZoom,
-  onReset,
-}: {
-  stage: boolean;
-  unlocked: boolean;
-  canZoomIn: boolean;
-  canZoomOut: boolean;
-  atRest: boolean;
-  onToggle: () => void;
-  onZoom: (direction: 1 | -1) => void;
-  onReset: () => void;
-}) {
-  return (
-    <div
-      style={{
-        position: "absolute",
-        top: stage ? 36 : 8,
-        left: stage ? 14 : 8,
-        display: "flex",
-        flexDirection: "column",
-        gap: 4,
-      }}
-    >
-      {stage ? null : (
-        <ControlButton
-          label={unlocked ? "Lock map (page scrolling resumes)" : "Unlock map to pan and zoom"}
-          onClick={onToggle}
-          active={unlocked}
-        >
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            aria-hidden
-          >
-            <rect x="3" y="7" width="10" height="7" />
-            {unlocked ? <path d="M5 7V5a3 3 0 0 1 5.6-1.5" /> : <path d="M5 7V5a3 3 0 0 1 6 0v2" />}
-          </svg>
-        </ControlButton>
-      )}
-      {stage || unlocked ? (
-        <>
-          <ControlButton label="Zoom in" onClick={() => onZoom(1)} disabled={!canZoomIn}>
-            +
-          </ControlButton>
-          <ControlButton label="Zoom out" onClick={() => onZoom(-1)} disabled={!canZoomOut}>
-            &minus;
-          </ControlButton>
-          <ControlButton label="Reset view" onClick={onReset} disabled={atRest}>
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              aria-hidden
-            >
-              <path d="M3 8a5 5 0 1 0 1.8-3.8M3 2v3h3" />
-            </svg>
-          </ControlButton>
-        </>
-      ) : null}
     </div>
   );
 }
@@ -1147,184 +1161,4 @@ function useIsDesktop(): boolean {
     return () => mq.removeEventListener("change", read);
   }, []);
   return desk;
-}
-
-const chipStyle = (on: boolean): React.CSSProperties => ({
-  padding: "4px 10px",
-  cursor: "pointer",
-  font: "inherit",
-  fontFamily: FONT.mono,
-  fontSize: 10.5,
-  letterSpacing: ".06em",
-  textTransform: "uppercase",
-  border: `1px solid ${on ? BLEND.ink : BLEND.hairlineStrong}`,
-  color: on ? BLEND.ink : BLEND.muted,
-  background: on ? BLEND.hairlineStrong : "transparent",
-});
-
-/** What the map is coloured by, and for the share view, whose share. */
-function DataViewPicker({
-  options,
-  view,
-  onView,
-  candidates,
-  shareCand,
-  onShareCand,
-}: {
-  options: { id: MapDataView; label: string }[];
-  view: MapDataView;
-  onView: (v: MapDataView) => void;
-  candidates: PresMapCandidate[];
-  shareCand: PresMapCandidate | null;
-  onShareCand: (id: string) => void;
-}) {
-  return (
-    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-      <span style={{ ...BLEND_LABEL, marginRight: 4 }}>Colour by</span>
-      <div
-        role="radiogroup"
-        aria-label="Colour the map by"
-        style={{ display: "inline-flex", gap: 4 }}
-      >
-        {options.map((v) => (
-          <button
-            key={v.id}
-            type="button"
-            role="radio"
-            aria-checked={view === v.id}
-            onClick={() => onView(v.id)}
-            style={chipStyle(view === v.id)}
-          >
-            {v.label}
-          </button>
-        ))}
-      </div>
-      {view === "share" && candidates.length > 0 ? (
-        <div
-          role="radiogroup"
-          aria-label="Whose vote share"
-          style={{ display: "inline-flex", flexWrap: "wrap", gap: 4, marginLeft: 8 }}
-        >
-          {candidates.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              role="radio"
-              aria-checked={shareCand?.id === c.id}
-              onClick={() => onShareCand(c.id)}
-              style={{ ...chipStyle(shareCand?.id === c.id), textTransform: "none" }}
-            >
-              <i
-                aria-hidden
-                style={{
-                  display: "inline-block",
-                  width: 8,
-                  height: 8,
-                  marginRight: 6,
-                  background: c.color,
-                }}
-              />
-              {c.name}
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/** Colour key for the non-margin views. */
-function DataViewKey({
-  view,
-  model,
-  shareCand,
-  ground,
-  presenceColor,
-}: {
-  view: MapDataView;
-  model: PresMapModel;
-  shareCand: PresMapCandidate | null;
-  ground: string;
-  presenceColor: string | null;
-}) {
-  const keyStyle: React.CSSProperties = {
-    display: "flex",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: "6px 16px",
-    fontFamily: FONT.mono,
-    fontSize: 10,
-    color: BLEND.mutedDim,
-  };
-  const swatch = (bg: string) => (
-    <i aria-hidden style={{ width: 9, height: 9, display: "block", background: bg }} />
-  );
-  if (view === "presence" && presenceColor) {
-    return (
-      <div style={keyStyle}>
-        <span style={{ letterSpacing: ".1em" }}>YOUR CAMPAIGN PRESENCE:</span>
-        {[0, 2, 5, 10].map((lvl) => (
-          <span key={lvl} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            {swatch(
-              mixToward(
-                ground,
-                presenceColor,
-                lvl > 0 ? 0.2 + 0.8 * Math.min(1, lvl / PRESENCE_FULL_LEVEL) : 0.06
-              )
-            )}
-            {lvl === 10 ? "level 10+" : `level ${lvl}`}
-          </span>
-        ))}
-      </div>
-    );
-  }
-  if (view === "winner") {
-    return (
-      <div style={keyStyle}>
-        <span style={{ letterSpacing: ".1em" }}>LEADING IN EACH STATE:</span>
-        {shareCandidates(model).map((c) => (
-          <span key={c.id} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            {swatch(c.color)}
-            {c.name}
-          </span>
-        ))}
-      </div>
-    );
-  }
-  if (view === "share" && shareCand) {
-    const stops = [SHARE_RAMP.lo, 35, 50, SHARE_RAMP.hi];
-    return (
-      <div style={keyStyle}>
-        <span style={{ letterSpacing: ".1em" }}>{shareCand.name.toUpperCase()} VOTE SHARE:</span>
-        {stops.map((p) => (
-          <span key={p} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            {swatch(mixToward(ground, shareCand.color, shareStrength(p)))}
-            {p === SHARE_RAMP.lo
-              ? `${p}% or less`
-              : p === SHARE_RAMP.hi
-                ? `${p}% or more`
-                : `${p}%`}
-          </span>
-        ))}
-      </div>
-    );
-  }
-  return (
-    <div style={keyStyle}>
-      <span style={{ letterSpacing: ".1em" }}>MOMENTUM, LAST FEW TURNS:</span>
-      {shareCandidates(model)
-        .slice(0, 2)
-        .map((c) => (
-          <span key={c.id} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            {swatch(mixToward(ground, c.color, 0.4))}
-            {swatch(c.color)}
-            toward {c.name} (up to {MOMENTUM_FULL_PP}pp)
-          </span>
-        ))}
-      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-        {swatch(mixToward(ground, "#8f8f9d", 0.22))}
-        steady
-      </span>
-    </div>
-  );
 }

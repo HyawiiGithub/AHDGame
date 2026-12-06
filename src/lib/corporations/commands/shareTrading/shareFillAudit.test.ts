@@ -1,3 +1,8 @@
+// Collection-spy fixtures isolate transport; native and atomic suites test transaction recovery.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId, type Collection, type Db } from "mongodb";
 import type { MoneyFlowReceipt } from "@/lib/db/nonAtomicMoneyFlow";
@@ -1096,7 +1101,7 @@ describe("orphan scan fairness", () => {
   });
 
   it("reaches committed receipts stranded behind persistent uncommitted ones", async () => {
-    // Starvation regression (issue #1672): uncommitted receipts never settle,
+    // Starvation regression: uncommitted receipts never settle,
     // so a head-of-queue scan burns its whole budget on them and never reaches
     // later receipts. Committed plans are visited first, so one bounded pass
     // still recovers the actionable tail.

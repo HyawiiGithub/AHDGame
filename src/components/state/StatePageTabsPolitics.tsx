@@ -1,5 +1,6 @@
 "use client";
 
+import { isPremierLabel, PREMIER_ELECTION_NOTE } from "@/lib/states/premierElectionNote";
 import type { State } from "@/lib/db/types";
 import { isParliamentarySystem } from "@/lib/constants/countriesCore";
 import {
@@ -36,6 +37,7 @@ import type {
   SerializedOfficial,
   SerializedPlayer,
 } from "./StatePageTabsTypes";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 interface PoliticsTabPartyBudget {
   gotvBudgetPercent: number;
@@ -186,6 +188,12 @@ export function PoliticsTab({
     : upperIsProportional
       ? (upperOffice?.label ?? "Senator")
       : "Senator";
+  const subNationalOffice = config.subNationalChamber
+    ? config.officeTypes.find(
+        (o) => o.chamberKey === config.subNationalChamber?.key && !o.isExecutive && o.isSubNational
+      )
+    : undefined;
+  const subNationalMemberTitle = subNationalOffice?.label ?? "State senator";
   const lowerMemberTitle =
     config.legislature?.lowerChamber?.key === "shugiin"
       ? `${lowerChamberName} Member`
@@ -196,7 +204,7 @@ export function PoliticsTab({
       aria-labelledby="politics-lean-title"
       className="rounded-xl border border-card-border bg-card p-5 sm:p-6"
     >
-      <h2 id="politics-lean-title" className="text-heading-lg font-semibold text-foreground">
+      <h2 id="politics-lean-title" className="text-heading font-semibold text-foreground">
         Lean and organization
       </h2>
       <div className="mt-6 grid gap-x-12 gap-y-10 lg:grid-cols-2">
@@ -342,7 +350,7 @@ export function PoliticsTab({
   const officialsSections = (
     <section aria-labelledby="politics-officials-title">
       <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
-        <h2 id="politics-officials-title" className="text-heading-lg font-semibold text-foreground">
+        <h2 id="politics-officials-title" className="text-heading font-semibold text-foreground">
           Officials
         </h2>
         <p className="text-body-sm text-muted">
@@ -404,12 +412,16 @@ export function PoliticsTab({
             governor={officials.governor}
             label={regionalExecutiveLabel}
             officeType={regionalExecutiveOfficeType}
+            note={isPremierLabel(regionalExecutiveLabel) ? PREMIER_ELECTION_NOTE : undefined}
           />
-          <StateSenateSection
-            state={state}
-            stateSenators={officials.stateSenators}
-            label={subNationalName}
-          />
+          {config.subNationalChamber && (
+            <StateSenateSection
+              state={state}
+              stateSenators={officials.stateSenators}
+              label={subNationalName}
+              memberTitle={subNationalMemberTitle}
+            />
+          )}
         </div>
       </div>
     </section>
@@ -417,7 +429,7 @@ export function PoliticsTab({
 
   return (
     <div className="space-y-10">
-      {isAdmin && state.countryId === "US" ? (
+      {isAdmin && countryHasFeature("usUi", state.countryId) ? (
         <AdminRedistrictPanel countryCode={state.countryId} stateId={state._id} />
       ) : null}
 
@@ -434,10 +446,7 @@ export function PoliticsTab({
       )}
 
       <section aria-labelledby="politics-operations-title" className="space-y-4">
-        <h2
-          id="politics-operations-title"
-          className="text-heading-lg font-semibold text-foreground"
-        >
+        <h2 id="politics-operations-title" className="text-heading font-semibold text-foreground">
           Party operations
         </h2>
         {agendaBanner}
@@ -446,7 +455,7 @@ export function PoliticsTab({
         {quickActions}
       </section>
 
-      {state.countryId === "US" ? (
+      {countryHasFeature("usUi", state.countryId) ? (
         <StateDistrictsSection
           countryCode={state.countryId}
           stateId={state._id}

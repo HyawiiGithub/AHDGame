@@ -1,3 +1,6 @@
+vi.mock("@/lib/db/withAtomicResult", () => ({
+  withAtomicResult: (_db: Db, work: (db: Db) => Promise<unknown>) => work(_db),
+}));
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
@@ -7,12 +10,15 @@ import { CEO_INITIAL_SHARES } from "@/lib/constants/corporations";
 
 vi.mock("@/lib/financialTxLog/emit", () => ({ emitTx: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("@/lib/nationalization/treasury", () => ({
-  creditTreasuryProceeds: vi.fn(async (_db, _country, amount: number) => Math.round(amount)),
+  creditTreasuryProceedsPaired: vi.fn(async (_db, input: { amountLocal: number }) =>
+    Math.round(input.amountLocal)
+  ),
 }));
 
 import { emitTx } from "@/lib/financialTxLog/emit";
-import { creditTreasuryProceeds } from "@/lib/nationalization/treasury";
+import { creditTreasuryProceedsPaired } from "@/lib/nationalization/treasury";
 import { spinOff } from "./spinOff";
+import { spinOffCostAnchor } from "../constants";
 import { autoGrantedNodeIds } from "@/lib/constants/techTree";
 
 const parentId = new ObjectId();
@@ -130,9 +136,10 @@ describe("spinOff", () => {
     expect(result.ok).toBe(true);
 
     // The fee is government revenue, not destroyed money.
-    const credited = vi.mocked(creditTreasuryProceeds).mock.calls[0];
-    expect(credited[1]).toBe("US");
-    const feeToTreasury = credited[2] as number;
+    const credited = vi.mocked(creditTreasuryProceedsPaired).mock.calls[0][1];
+    expect(credited.countryId).toBe("US");
+    expect(credited.flow).toBe("incorporation_fee");
+    const feeToTreasury = credited.amountLocal as number;
     expect(feeToTreasury).toBeGreaterThan(0);
 
     const legs = vi.mocked(emitTx).mock.calls.map((c) => c[1]);
@@ -155,6 +162,35 @@ describe("spinOff", () => {
     expect(setArg.$set).toHaveProperty("corporationId");
     // Same currency (USD→USD) ⇒ revenue is preserved through the re-denomination.
     expect(setArg.$set.revenue).toBe(5_000_000);
+  });
+
+  it("moves and charges only the selected operations", async () => {
+    const result = await spinOff(db as unknown as Db, {
+      parent: parentCorp(),
+      ...baseInput,
+      sectorIds: [sectorA.toString()],
+    });
+    expect(result.ok).toBe(true);
+    const updateOperation = db.collection("corporateSectors").updateOne as ReturnType<typeof vi.fn>;
+    const moves = updateOperation.mock.calls.filter(([, update]) => update?.$set?.corporationId);
+    expect(moves).toHaveLength(1);
+    expect(moves[0][0]._id).toEqual(sectorA);
+    const fee = vi.mocked(creditTreasuryProceedsPaired).mock.calls[0][1].amountLocal;
+    expect(fee).toBe(spinOffCostAnchor(1));
+  });
+
+  it.each([
+    { sectorIds: [] },
+    { sectorIds: [sectorA.toString(), sectorA.toString()] },
+    { sectorIds: [new ObjectId().toString()] },
+  ])("rejects invalid selection %j before writes", async ({ sectorIds }) => {
+    const result = await spinOff(db as unknown as Db, {
+      parent: parentCorp(),
+      ...baseInput,
+      sectorIds,
+    });
+    expect(result.ok).toBe(false);
+    expect(db.collection("corporations").insertOne).not.toHaveBeenCalled();
   });
 
   it("mid-build spin-off: the queue and CIP move with the sector and are NOT FX-rescaled", async () => {

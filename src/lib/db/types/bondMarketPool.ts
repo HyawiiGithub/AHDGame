@@ -20,14 +20,15 @@ export type BondMarketPoolFlowKind =
   | "retiredIn"
   | "estateOut"
   | "recoveriesIn"
+  | "openingAllocationIn"
   | "inflowIn"
-  | "sweepOut";
+  | "sweepOut"
+  | "householdPayoutOut";
 
 /**
- * The counterparty for every bond trade that used to hit an infinite "AI
- * market maker". One pool per currency. `publicFloat` on a bond is the number
- * of units this pool holds of that issue; this document is the cash side of
- * the same balance sheet.
+ * The counterparty for every bond trade against the AI market maker. One pool
+ * per currency. `publicFloat` on a bond is the number of units this pool holds
+ * of that issue; this document is the cash side of the same balance sheet.
  *
  * Cash is in the pool's own currency (LOCAL, never anchor). A buy from the
  * float credits `cashLocal`; a sale to the float debits it and is refused when
@@ -38,6 +39,8 @@ export type BondMarketPoolFlowKind =
 export interface BondMarketPool {
   _id: CurrencyCode;
   cashLocal: number;
+  /** Coupon cash smaller than the increment representable in cashLocal. */
+  cashRemainderLocal?: number;
   /**
    * Where the pool's cash is steered toward over time. Seeded from a share of
    * the currency's broad money on migration; the turn engine nudges cash

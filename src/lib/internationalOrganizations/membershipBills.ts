@@ -1,3 +1,4 @@
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
 import {
   organizationCashContext,
   organizationLocalPerAnchor,
@@ -9,7 +10,7 @@ import {
 import { ObjectId, type Db } from "mongodb";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
-import type { Bill, FederalBudget } from "@/lib/db/types";
+import type { Bill } from "@/lib/db/types";
 import { loadWorldPreset } from "@/lib/currency/gdpAnchorRate";
 import type { InternationalOrganizationProvision } from "@/lib/db/types/legislation";
 import { isMember, recordOrgHistoryEvent } from "@/lib/internationalOrganizations/service";
@@ -25,6 +26,7 @@ import {
 } from "./organizationFund";
 import { removeOrganizationMembership } from "./withdrawalBills";
 import { resolveJoinApplication } from "./joinApplication";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
 
 /**
  * Enactment effects for the `international_organization` bill provision. Each
@@ -42,7 +44,26 @@ export async function applyOrgFundProvision(
   db: Db,
   countryId: CountryId,
   p: InternationalOrganizationProvision,
-  billId?: string
+  billId?: string,
+  provisionIndex = 0
+): Promise<void> {
+  if (!billId) throw new Error("Organization capitalization requires its source bill");
+  const turn = await getCurrentTurn(db);
+  return withTurnValueSettlement(
+    db,
+    "organization-capitalization",
+    turn,
+    (db) => applyOrgFundProvisionWork(db, countryId, p, billId, provisionIndex),
+    { sourceKey: `${billId}:${provisionIndex}` }
+  );
+}
+
+async function applyOrgFundProvisionWork(
+  db: Db,
+  countryId: CountryId,
+  p: InternationalOrganizationProvision,
+  billId: string,
+  provisionIndex: number
 ): Promise<void> {
   const amountLocal = p.amountLocal ?? 0;
   if (!(amountLocal > 0)) return;
@@ -82,7 +103,7 @@ export async function applyOrgFundProvision(
           { upsert: true }
         );
         const result = await settleOrganizationFundedCashMove(db, batch, {
-          key: `organization-capitalization:${billId}`,
+          key: `organization-capitalization:${billId}:${provisionIndex}`,
           kind: "organization_capitalization",
           source: {
             collection: "federalBudget",
@@ -106,32 +127,13 @@ export async function applyOrgFundProvision(
         if (result.status !== "applied" && result.status !== "replayed") {
           return { fundCountry, amountFund: 0 };
         }
-        if (result.status === "applied") {
-          await witnessOrganizationCash(db, batch, {
-            kind: "government",
-            ref: countryId,
-            countryId,
-            amount: -amountLocal,
-            site: "capitalization_treasury",
-            now: new Date(),
-          });
-          await witnessOrganizationCash(db, batch, {
-            kind: "org",
-            ref: p.organizationId,
-            countryId: fundCountry,
-            amount: amountFund,
-            site: "capitalization_fund",
-            now: new Date(),
-          });
-        }
         return { fundCountry, amountFund: result.status === "applied" ? amountFund : 0 };
       }
-      const debit = await db
-        .collection<FederalBudget>("federalBudget")
-        .updateOne(
-          { countryId },
-          { $inc: { treasuryBalance: -amountLocal }, $set: { updatedAt: new Date() } }
-        );
+      const debit = await federalBudgetCollection(db).updateOne(
+        { countryId },
+        { $inc: { treasuryBalance: -amountLocal }, $set: { updatedAt: new Date() } }
+      );
+      if (debit.matchedCount !== 1) throw new Error("Organization funding Treasury disappeared");
       if (debit.modifiedCount > 0) {
         await witnessOrganizationCash(db, batch, {
           kind: "government",

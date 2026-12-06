@@ -14,7 +14,7 @@ state-ps-reserve
 
 **NPP Action Points.** A separate pool for managing NPPs, spent only on NPP work.
 
-Spending PS in one state makes the next spend there dearer by 1 PS, up to 8, and the extra falls by 3 each turn. Other states are unaffected, so space out Build Org clicks in one state to keep the ladder low.
+Spending PS in one state makes the next spend there dearer by 1 PS, until the total cost of a spend reaches 8, and the extra falls by 3 each turn. Other states are unaffected, so space out Build Org clicks in one state to keep the ladder low.
 
 ![Resource flow from member taxes into the treasury, the treasury into Political Strength, Build Org and budgets for GOTV, suppression and registration, and NPP Action Points into NPP management.](/wiki-images/diagrams/party-actions-resource-flow.svg)
 
@@ -35,7 +35,7 @@ Every party is **Major** or **Minor**, shown as a badge on its page. The tier se
 | Treasury-bought PS | Up to 20 per turn |
 | National PS cap | 280 (Major); 100 + 10 per earned region (Minor) |
 | State PS cap | 30 (7.5 if the state party has no player members) |
-| Ladder: extra PS cost per spend in one state | +1, up to a cost of 8; falls 3 per turn |
+| Ladder: extra PS cost per spend in one state | +1, total cost capped at 8; falls 3 per turn |
 | Region earned / lost | At 20% Org / below 10% Org |
 | Demotion grace | 240 turns |
 | NPP Action Points: cap | National 160 Major / 80 Minor; state 40 Major / 20 Minor |
@@ -54,20 +54,24 @@ Budgets are set once as a percentage of the party's income and then run every tu
 - If the treasury goes negative, every budget percentage is reset to 0% and has to be set again.
 - The old Org-building budget is gone. Build Org is now a click that costs PS and money.
 
+Registration also grows through passive drift toward regional Org. A party with positive Org and registration below both its Org and 5% gets extra drift when it has a local member, active NPP or officeholder. The extra starts at up to 0.01 percentage points per turn at zero registration and tapers to zero at 5%. It cannot carry registration past the Org target or 5%. Available voters limit the gain, and ordinary registration decay still applies. This applies across countries and is separate from the funded registration drive.
+
+For example, a party with 10% Org and 2.5% registration has a local member. Its extra drift can add 0.005 percentage points that turn before limits and decay.
+
 GOTV and suppression change the turnout of the voter groups described in [Demographics & Targeting](/wiki/demographics-targeting).
 
 ## Steering NPPs
 
 | Action | Who | Cost | Effect |
 | --- | --- | --- | --- |
-| Boost Favorability or Political Influence | National chair, vice chair or campaigner; state chair or vice chair | 1 NPP Action Point plus a fee (₳5,000 in the US) | Raises that stat on a same-party NPP; always succeeds |
-| Strengthen Loyalty or Improve Cooperation | Same | 1 NPP Action Point plus a fee (₳12,500 in the US) | Raises loyalty or lowers stubbornness; always succeeds |
+| Boost Favorability or Political Influence | National chair, vice chair or campaigner; state chair or vice chair | 1 NPP Action Point plus a fee (₳5,000 in the US) | Raises that stat on a same-party NPP, subject to diminishing gains and caps |
+| Strengthen Loyalty or Improve Cooperation | Same | 1 NPP Action Point plus a fee (₳12,500 in the US) | Raises loyalty or lowers stubbornness within the stat limits |
 | Relocate an NPP | National leaders | 1 NPP Action Point | Moves the NPP to another home state |
 | Recruit an NPP | Chair or vice chair, national or state | 5 NPP Action Points plus ₳50,000 (US) | Creates a new party NPP, within the party's NPP capacity |
 | Slate | National or state chair and vice chair | No cost | Assigns a same-party NPP or player to a race |
 | Whip | See [Party Leadership](/wiki/party-leadership) | Free | Directs NPPs on bills, leadership votes and other floor votes |
 
-Recruitment and management spend resources to add and steer NPPs; see [NPPs Overview](/wiki/npps-overview).
+The four stat actions apply their effect once the target and payment pass validation. Recruitment and management spend resources to add and steer NPPs; see [NPPs Overview](/wiki/npps-overview).
 
 **Slate: getting NPPs to run.** Assign a same-party NPP to a race on the Slate board ([Party Slate](/wiki/party-slate)). The NPP accepts if its loyalty is at least 40 and its stubbornness is at most 70, which is why the loyalty and cooperation actions change whether a slated NPP is likely to accept. State and regional leaders get 5 points of leeway on each. The board shows "Likely to Accept" or "Likely to Decline" before the turn, then "Accepted" or "Declined" after. NPP entry is covered in [NPP Elections](/wiki/npp-elections).
 
@@ -75,5 +79,5 @@ Recruitment and management spend resources to add and steer NPPs; see [NPPs Over
 
 Check the demotion countdown if you are Major and slipping below 10% in many regions.
 
-Live in every world and country with parties. Prices shown in ₳ are for the US and scale to each country's currency. Last checked 2026-10-30, version 1.18.0. Exact rules: [Party Influence design page](https://docs.lakesidegames.net/design/party-influence.html) and [Party Building design page](https://docs.lakesidegames.net/design/party-building.html)
+Live in worlds and countries with parties; worlds started with no parties have no NPPs. Prices shown in ₳ are for the US and scale to each country's currency. Last checked 2026-12-01, version 1.20.0. Exact rules: [Party Influence design page](https://docs.lakesidegames.net/design/party-influence.html) and [Party Building design page](https://docs.lakesidegames.net/design/party-building.html)
 `;

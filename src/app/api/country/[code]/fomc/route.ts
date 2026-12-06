@@ -1,3 +1,4 @@
+import { isFedChairCountry } from "@/lib/centralBank/rules/fedChair";
 /**
  * GET /api/country/[code]/fomc — committee state for the FOMC panel: the board
  * roster, the active meeting (motion + live tally), the per-term rate-change
@@ -11,7 +12,6 @@ import { handleRouteError, notFound } from "@/lib/api/errors";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { COMMAND_CEILING, scheduledMarketizationLevel } from "@/lib/constants/commandEconomy";
 import { getNationalBudgetId } from "@/lib/bonds/sovereign";
-import type { FederalBudget } from "@/lib/db/types/budget";
 import { getGameState } from "@/lib/gameState";
 import { resolveJurisdiction } from "@/lib/monetaryGovernance/jurisdiction";
 import { bankToJurisdictionState } from "@/lib/monetaryGovernance/governanceShell";
@@ -19,7 +19,7 @@ import { computeRateLimits } from "@/lib/centralBank/rateLimits";
 import { loadInflationVsTarget } from "@/lib/monetaryGovernance/inflationGap";
 import { allowedActionsFor } from "@/lib/monetaryGovernance/rules/allowedActions";
 import { isBankGovernmentControlledLive } from "@/lib/centralBank/governance";
-import type { CentralBank, FomcNomination } from "@/lib/db/types/centralBank";
+import type { FomcNomination } from "@/lib/db/types/centralBank";
 import type { ExchangeRate } from "@/lib/db/types/exchangeRate";
 import {
   RATE_CHANGES_PER_TERM,
@@ -35,6 +35,13 @@ import {
   tallyMeeting,
 } from "@/lib/centralBank/fomc";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { fomcNominationsCollection } from "@/lib/db/repositories/fomcNominations";
 
 /** Resolved sessions returned to the panel (newest last in storage). */
 const MEETING_HISTORY_LIMIT = 10;
@@ -57,7 +64,7 @@ export async function GET(_request: Request, context: RouteContext) {
     const db = await getDb();
     const jurisdiction = await resolveJurisdiction(db, countryId);
     const { institutionId: bankId, memberCountryIds: memberCountries } = jurisdiction;
-    const bank = await db.collection<CentralBank>("centralBanks").findOne({ _id: bankId });
+    const bank = await centralBanksCollection(db).findOne({ _id: bankId });
     if (!bank?.fomcBoard) return NextResponse.json({ hasCommittee: false, governance: null });
 
     const board = bank.fomcBoard;
@@ -75,8 +82,7 @@ export async function GET(_request: Request, context: RouteContext) {
       .map((s) => s.nppId!);
     const nppNameById = new Map<string, string>();
     if (nppIds.length > 0) {
-      const npps = await db
-        .collection<NPP>("npps")
+      const npps = await nppsCollection(db)
         .find({ _id: { $in: nppIds } }, { projection: { name: 1 } })
         .toArray();
       for (const npp of npps) nppNameById.set(npp._id.toString(), npp.name);
@@ -85,7 +91,7 @@ export async function GET(_request: Request, context: RouteContext) {
     const callerCountryId = auth.character.countryId as CountryId;
     const execOffice = COUNTRY_CONFIGS[callerCountryId]?.officeTypes.find((o) => o.isExecutive);
     const callerOffice = auth.character.currentOffice;
-    const canNominate = Boolean(
+    const hasExecutiveOffice = Boolean(
       execOffice &&
       memberCountries.includes(callerCountryId) &&
       callerOffice &&
@@ -95,16 +101,27 @@ export async function GET(_request: Request, context: RouteContext) {
     // Active Senate confirmations for this bank, and whether the viewer is a
     // senator who may vote on them. This is the "Senate confirms and it actually
     // works" surface — player senators cast ballots via the vote route.
-    const [activeNoms, viewerSenator] = await Promise.all([
-      db
-        .collection<FomcNomination>("fomcNominations")
+    const [activeNoms, viewerSenator, viewerPresident] = await Promise.all([
+      fomcNominationsCollection(db)
         .find({ countryId, status: "active" })
         .sort({ proposedAt: 1 })
         .toArray(),
-      db
-        .collection<ElectedOfficial>("electedOfficials")
-        .findOne({ characterId: viewerId, officeType: "senate", countryId }),
+      electedOfficialsCollection(db).findOne({
+        characterId: viewerId,
+        officeType: "senate",
+        countryId,
+      }),
+      isFedChairCountry(countryId)
+        ? electedOfficialsCollection(db).findOne({
+            characterId: viewerId,
+            officeType: "president",
+            countryId,
+          })
+        : Promise.resolve(null),
     ]);
+    const canNominate = isFedChairCountry(countryId)
+      ? Boolean(viewerPresident)
+      : hasExecutiveOffice;
     const viewerIsSenator = Boolean(viewerSenator);
     const seatLabelById = new Map(board.map((s) => [s.seatId, s.isChair ? "Chair" : s.seatId]));
     const nominations = activeNoms.map((n) => ({
@@ -142,12 +159,13 @@ export async function GET(_request: Request, context: RouteContext) {
         : null;
     // Machine-driven eligibility: what this viewer may do right now, why not,
     // the next deadline, and the grid of rates a direct set may pick.
-    const fxDoc = await db
-      .collection<ExchangeRate>("exchangeRates")
-      .findOne({ countryId }, { projection: { fxRegime: 1, capitalControls: 1 } });
-    const gameConfig = await db
-      .collection<{ _id: string; commandEconomyEnabled?: boolean }>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } });
+    const fxDoc = await exchangeRatesCollection(db).findOne(
+      { countryId },
+      { projection: { fxRegime: 1, capitalControls: 1 } }
+    );
+    const gameConfig = await gameConfigCollection<{ _id: string; commandEconomyEnabled?: boolean }>(
+      db
+    ).findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } });
     const commandEconomyEnabled = gameConfig?.commandEconomyEnabled === true;
     // Per-country command gate (ticket #1270): the global flag alone blocked
     // EVERY bank, including the US Fed. Mirror the central-bank rate POST gate:
@@ -155,11 +173,12 @@ export async function GET(_request: Request, context: RouteContext) {
     // falling back to the era schedule.
     const gameState = await getGameState(db);
     const rateBudget = commandEconomyEnabled
-      ? await db
-          .collection<FederalBudget>("federalBudget")
-          .findOne({ _id: getNationalBudgetId(countryId) } as { _id: "federal" }, {
+      ? await federalBudgetCollection(db).findOne(
+          { _id: getNationalBudgetId(countryId) } as { _id: "federal" },
+          {
             projection: { "economicFactors.marketizationLevel": 1 },
-          })
+          }
+        )
       : null;
     const persistedLevel = rateBudget?.economicFactors?.marketizationLevel;
     const resolvedLevel =

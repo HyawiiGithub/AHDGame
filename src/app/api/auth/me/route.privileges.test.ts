@@ -62,16 +62,8 @@ vi.mock("@/lib/currency/featureFlag", () => ({
   isForexEnabled: async () => false,
 }));
 
-vi.mock("@/lib/stats/featureFlag", () => ({
-  isRpgStatsEnabled: async () => false,
-}));
-
 vi.mock("@/lib/gameState", () => ({
   getGameState: async () => ({}),
-}));
-
-vi.mock("@/lib/redistricting/flag", () => ({
-  isRedistrictingEnabled: () => false,
 }));
 
 vi.mock("@/lib/currency/corporationCapital", () => ({
@@ -110,7 +102,12 @@ describe("GET /api/auth/me privilege flags", () => {
           };
         }
         if (name === "characters") {
-          return { findOne: vi.fn().mockResolvedValue(null) };
+          return {
+            findOne: vi.fn().mockResolvedValue(null),
+            find: vi.fn().mockReturnValue({
+              limit: vi.fn().mockReturnValue({ toArray: vi.fn().mockResolvedValue([]) }),
+            }),
+          };
         }
         return { countDocuments: vi.fn().mockResolvedValue(0) };
       },

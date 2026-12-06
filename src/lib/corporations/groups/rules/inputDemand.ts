@@ -1,9 +1,7 @@
 /** Input demand uses the market ledger recipe, production utilization and era unit scale. */
-import {
-  energyProductivityMultiplier,
-  plantUtilizationForInputs,
-} from "@/lib/corporations/rules/energyProductivityRamp";
-import { getEffectiveStrategyRatesForOperatingModel } from "@/lib/constants/sectorStrategies";
+import { plantUtilizationForInputs } from "@/lib/corporations/rules/energyProductivityRamp";
+import { plantThroughputMultiplier } from "@/lib/corporations/rules/plantThroughput";
+import { getEffectiveStrategyRates } from "@/lib/constants/sectorStrategies";
 import { getInputMultiplier } from "@/lib/utils/productionPolicy";
 import {
   COMMODITY_BASE_PRICES,
@@ -19,12 +17,9 @@ import type { SupplyAgreementDemandSector } from "@/lib/turn/corporation/settleS
 /**
  * Input units one sector demands this turn, keyed by commodity.
  *
- * The per-sector form exists because the internal-supply and group-supply
- * passes need each sector's own demand to split an agreement across its
- * plants. `computeSupplyAgreementBuyerDemand` used to be called with a
- * one-element array for that, which built an outer corporation map and threw it
- * away once per sector. State-scope keys are the buyer aggregate's business,
- * so this returns the commodity totals alone.
+ * Per-sector form lets internal-supply and group-supply passes split an
+ * agreement across each sector's plants without rebuilding a discarded
+ * corporation-wide map. State-scope keys belong to the buyer aggregate.
  */
 export function computeSupplyAgreementSectorDemand(args: {
   preset?: string;
@@ -38,14 +33,12 @@ export function computeSupplyAgreementSectorDemand(args: {
   const sector = args.sector;
   if (args.plantsEnabled && sector.mothballed === true) return units;
   const unitScale = Number.isFinite(args.unitScale) && args.unitScale > 0 ? args.unitScale : 1;
-  const rates = getEffectiveStrategyRatesForOperatingModel(
+  const rates = getEffectiveStrategyRates(
     sector.sectorType,
     sector.strategyId ?? "standard",
     sector.transitionFromStrategyId,
     sector.transitionStartTurn,
     args.currentTurn,
-    sector.industryModel,
-    sector.mediaDiscriminator,
     args.preset,
     args.hardwareInputReliefStartTurn
   );
@@ -57,7 +50,7 @@ export function computeSupplyAgreementSectorDemand(args: {
       ? plantUtilizationForInputs(
           sector.producedUnits,
           sector.capacityUnits,
-          energyProductivityMultiplier(sector.sectorType, args.currentTurn, args.preset)
+          plantThroughputMultiplier(sector, args.currentTurn, args.preset)
         )
       : 1;
   const inputMultiplier = getInputMultiplier(sector.productionPolicyLevel ?? 0);

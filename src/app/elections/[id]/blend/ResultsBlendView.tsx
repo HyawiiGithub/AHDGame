@@ -1,4 +1,5 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
 import { useBlendGround } from "@/components/blend/useBlendGround";
 import { useEffect, useMemo, useState } from "react";
@@ -31,6 +32,7 @@ import {
   PRESIDENTIAL_EV_NEEDED,
   resolvePresidentialWinnerCandidateId,
 } from "@/lib/elections/presidentialResolutionDisplay";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 export interface ResultsBlendViewProps {
   data: ElectionResultsResponse;
@@ -120,7 +122,7 @@ function EvBar({ vm, height }: { vm: ResultsBlendVM; height: number }) {
               color: "#fff",
               fontFamily: FONT.mono,
               fontWeight: 700,
-              fontSize: 13,
+              fontSize: 12,
             }}
           >
             {s.label}
@@ -144,7 +146,7 @@ function EvBar({ vm, height }: { vm: ResultsBlendVM; height: number }) {
           display: "flex",
           justifyContent: "space-between",
           fontFamily: FONT.mono,
-          fontSize: 10,
+          fontSize: 12,
           letterSpacing: ".1em",
           color: BLEND.mutedDimmer,
         }}
@@ -175,10 +177,10 @@ function TileBoard({ vm, columns }: { vm: ResultsBlendVM; columns: number }) {
             background: t.background,
           }}
         >
-          <span style={{ fontFamily: FONT.mono, fontSize: 10.5, fontWeight: 700 }}>
-            {t.stateId}
+          <span style={{ fontFamily: FONT.mono, fontSize: 12, fontWeight: 700 }}>
+            {displayCanadianRegionCode(t.stateId)}
           </span>
-          <span style={{ fontFamily: FONT.mono, fontSize: 9, opacity: 0.75 }}>{t.ev}</span>
+          <span style={{ fontFamily: FONT.mono, fontSize: 12, opacity: 0.75 }}>{t.ev}</span>
         </div>
       ))}
     </div>
@@ -204,13 +206,13 @@ function TicketRows({ vm }: { vm: ResultsBlendVM }) {
                 flex: 1,
                 minWidth: 0,
                 fontFamily: FONT.sans,
-                fontSize: 15,
+                fontSize: 14,
                 fontWeight: 600,
               }}
             >
               {c.name}
             </span>
-            <span style={{ fontFamily: FONT.mono, fontSize: 15 }}>{c.ev}</span>
+            <span style={{ fontFamily: FONT.mono, fontSize: 14 }}>{c.ev}</span>
             {c.isWinner ? <span style={{ color: BLEND.gold }}>★</span> : null}
           </div>
           <div style={{ marginTop: 7, height: 4, background: BLEND.trackAlt }}>
@@ -229,7 +231,7 @@ function TicketRows({ vm }: { vm: ResultsBlendVM }) {
               display: "flex",
               justifyContent: "space-between",
               fontFamily: FONT.mono,
-              fontSize: 10.5,
+              fontSize: 12,
               color: BLEND.mutedDim,
             }}
           >
@@ -260,7 +262,7 @@ function ClosestRows({ vm }: { vm: ResultsBlendVM }) {
           }}
         >
           <span style={{ fontFamily: FONT.sans, fontSize: 14 }}>{s.name}</span>
-          <span style={{ fontFamily: FONT.mono, fontSize: 11, color: s.color }}>{s.margin}</span>
+          <span style={{ fontFamily: FONT.mono, fontSize: 12, color: s.color }}>{s.margin}</span>
         </div>
       ))}
     </>
@@ -303,7 +305,7 @@ export function ResultsBlendView({
   // Race replay: the concluded race week by week, from the payload's per-state
   // snapshots. Null while showing the final result.
   const replayTurnList = useMemo(() => (election ? replayTurns(election) : []), [election]);
-  const canReplay = data.election.countryId === "US" && replayTurnList.length > 1;
+  const canReplay = countryHasFeature("usUi", data.election.countryId) && replayTurnList.length > 1;
   const [replay, setReplay] = useState<{
     index: number;
     playing: boolean;
@@ -379,7 +381,7 @@ export function ResultsBlendView({
         }}
       >
         <button type="button" onClick={() => sort("state")} style={headStyle(sortBy === "state")}>
-          {vm.sortLabels.state}
+          {displayCanadianRegionCode(vm.sortLabels.state)}
         </button>
         <button type="button" onClick={() => sort("ev")} style={headStyle(sortBy === "ev", true)}>
           {vm.sortLabels.ev}
@@ -408,7 +410,7 @@ export function ResultsBlendView({
         >
           <span style={{ fontFamily: FONT.sans, fontSize: 16, fontWeight: 600 }}>{s.name}</span>
           <span
-            style={{ textAlign: "right", fontFamily: FONT.mono, fontSize: 13, color: BLEND.muted }}
+            style={{ textAlign: "right", fontFamily: FONT.mono, fontSize: 12, color: BLEND.muted }}
           >
             {s.ev} EV
           </span>
@@ -418,7 +420,7 @@ export function ResultsBlendView({
               alignItems: "center",
               gap: 8,
               fontFamily: FONT.sans,
-              fontSize: 13.5,
+              fontSize: 14,
               color: BLEND.muted,
             }}
           >
@@ -429,7 +431,7 @@ export function ResultsBlendView({
             style={{
               textAlign: "right",
               fontFamily: FONT.mono,
-              fontSize: 13,
+              fontSize: 12,
               color: s.marginColor,
             }}
           >
@@ -510,7 +512,7 @@ export function ResultsBlendView({
                       return {
                         id: t.id,
                         name: t.name,
-                        ...candidateLinks(c, data.election.countryId),
+                        ...candidateLinks(c, data.election),
                         partyName: t.party,
                         color: t.color,
                         figure: `${t.ev} EV`,
@@ -555,7 +557,7 @@ export function ResultsBlendView({
             />
           }
           strip={
-            data.election.countryId === "US" ? (
+            countryHasFeature("usUi", data.election.countryId) ? (
               <>
                 {replay && frame ? (
                   <ReplayControls
@@ -604,11 +606,11 @@ export function ResultsBlendView({
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                     <i style={{ width: 8, height: 8, display: "block", background: s.dot }} />
-                    <span style={{ fontFamily: FONT.sans, fontSize: 15, fontWeight: 600 }}>
+                    <span style={{ fontFamily: FONT.sans, fontSize: 14, fontWeight: 600 }}>
                       {s.name}
                     </span>
                   </span>
-                  <span style={{ fontFamily: FONT.mono, fontSize: 11.5, color: s.marginColor }}>
+                  <span style={{ fontFamily: FONT.mono, fontSize: 12, color: s.marginColor }}>
                     {s.winner === "Not reporting" ? "—" : `+${s.marginPct}%`} · {s.ev} EV
                   </span>
                 </div>

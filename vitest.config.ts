@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 import path from "path";
+import { BalancedTestSequencer } from "./scripts/ci/balancedTestSequencer";
 // TODO: Consider adding E2E test configuration support in future iterations
 
 export default defineConfig({
@@ -25,16 +26,16 @@ export default defineConfig({
     // module graph. Sharing the graph leaks that state between files, and which
     // suites break shifts from run to run with worker scheduling.
     pool: "threads",
+    sequence: { sequencer: BalancedTestSequencer },
     include: [
       "src/**/*.test.ts",
       "src/**/*.test.tsx",
       "src/**/*.spec.ts",
-      "shared/**/*.test.ts",
       "tests/**/*.test.ts",
       "scripts/**/*.test.ts",
     ],
     globals: true,
-    setupFiles: ["./vitest.setup.ts"],
+    setupFiles: ["./tests/setup.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text", "json-summary"],
@@ -45,7 +46,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
-      "@shared": path.resolve(__dirname, "./shared"),
+      "@shared": path.resolve(__dirname, "./src/shared"),
     },
   },
 });

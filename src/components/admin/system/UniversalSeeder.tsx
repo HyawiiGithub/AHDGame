@@ -6,6 +6,7 @@ import { type CountryId } from "@/lib/constants/countriesCore";
 import { COUNTRY_CLIENT_CONFIGS } from "@/lib/constants/countryClientConfig";
 import { useRegisteredCountries } from "@/contexts/RegisteredCountriesContext";
 import { INDEX_TARGETS } from "@/lib/admin/seed/indexTargets";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 interface SeedTarget {
   id: string;
@@ -45,7 +46,7 @@ const SEED_TARGETS: SeedTarget[] = [
   {
     id: "parties",
     label: "Political parties",
-    description: "Default US parties (Democrat, Republican) with positions and colors",
+    description: "US default parties available in the selected preset, with positions and colors",
     destructiveWarning: "Drops and recreates all political parties (custom parties lost)",
   },
   {
@@ -125,11 +126,6 @@ const SEED_TARGETS: SeedTarget[] = [
     id: "partyBudgets",
     label: "Party budgets",
     description: "Ensures party budget documents exist for all default parties",
-  },
-  {
-    id: "unownedSectors",
-    label: "Unowned sectors",
-    description: "Corporate sectors not owned by any corporation (market baseline)",
   },
   {
     id: "stateSectorSpecializations",
@@ -219,7 +215,7 @@ const SEED_TARGETS: SeedTarget[] = [
   {
     id: "jpDemographics",
     label: "JP demographics",
-    description: "10 voter archetypes, 8 region demographics, and turnout modifiers",
+    description: "10 voter groups, 8 region demographics, and turnout modifiers",
     destructiveWarning: "Drops and recreates JP demographic data",
     scope: "JP",
   },
@@ -274,7 +270,7 @@ const SEED_TARGETS: SeedTarget[] = [
   {
     id: "deDemographics",
     label: "DE demographics",
-    description: "8 voter archetypes, 16 Land demographics, and turnout modifiers",
+    description: "8 voter groups, 16 Land demographics, and turnout modifiers",
     destructiveWarning: "Drops and recreates DE demographic data",
     scope: "DE",
   },
@@ -303,13 +299,6 @@ const SEED_TARGETS: SeedTarget[] = [
     id: "deGovernmentFormation",
     label: "DE government",
     description: "Germany government formation document for Chancellor appointment",
-    scope: "DE",
-  },
-  {
-    id: "deLegislation",
-    label: "DE legislation",
-    description: "DE-scoped legislation types (tax, labor, energy, immigration)",
-    destructiveWarning: "Deletes and re-inserts all DE legislation types",
     scope: "DE",
   },
   {
@@ -360,7 +349,7 @@ const SEED_TARGETS: SeedTarget[] = [
   {
     id: "ieDemographics",
     label: "IE demographics",
-    description: "8 voter archetypes, 8 region demographics, and turnout modifiers",
+    description: "8 voter groups, 8 region demographics, and turnout modifiers",
     destructiveWarning: "Drops and recreates IE demographic data",
     scope: "IE",
   },
@@ -416,7 +405,7 @@ const SEED_TARGETS: SeedTarget[] = [
   {
     id: "brDemographics",
     label: "BR demographics",
-    description: "8 voter archetypes, 5 region demographics, and turnout modifiers",
+    description: "8 voter groups, 5 region demographics, and turnout modifiers",
     destructiveWarning: "Drops and recreates BR demographic data",
     scope: "BR",
   },
@@ -464,7 +453,7 @@ const SEED_TARGETS: SeedTarget[] = [
   {
     id: "ngDemographics",
     label: "NG demographics",
-    description: "Nigeria voter archetypes, region demographics, and turnout modifiers",
+    description: "Nigeria voter groups, region demographics, and turnout modifiers",
     destructiveWarning: "Drops and recreates NG demographic data",
     scope: "NG",
   },
@@ -519,7 +508,7 @@ const SEED_TARGETS: SeedTarget[] = [
   {
     id: "cnDemographics",
     label: "CN demographics",
-    description: "7 voter archetypes, 7 region demographics, and turnout modifiers",
+    description: "7 voter groups, 7 region demographics, and turnout modifiers",
     destructiveWarning: "Drops and recreates CN demographic data",
     scope: "CN",
   },
@@ -576,9 +565,7 @@ type SeedScope = CountryId | "all";
 type YearTab = "2019" | "1991";
 type SeedMode = "full" | "partial";
 
-// Maps the UI year tab to the engine preset id consumed by /api/admin/seed.
-// The "2019" baseline is the January-2019 era (116th Congress, post-2019 UK
-// general election) — historically the codebase keyed this as "2019-default".
+// Maps UI year tab to the engine preset id consumed by /api/admin/seed.
 const PRESET_BY_YEAR: Record<YearTab, string> = {
   "2019": "2019-default",
   "1991": "1991-default",
@@ -676,14 +663,18 @@ export function UniversalSeeder() {
 
   const [partialFilter, setPartialFilter] = useState<CountryId | null>(null);
 
-  const usTargets = SEED_TARGETS.filter((t) => !t.scope || t.scope === "US" || t.scope === "both");
-  const ukTargets = SEED_TARGETS.filter((t) => t.scope === "UK" || t.scope === "both");
-  const jpTargets = SEED_TARGETS.filter((t) => t.scope === "JP");
-  const deTargets = SEED_TARGETS.filter((t) => t.scope === "DE");
-  const ieTargets = SEED_TARGETS.filter((t) => t.scope === "IE");
-  const brTargets = SEED_TARGETS.filter((t) => t.scope === "BR");
-  const ngTargets = SEED_TARGETS.filter((t) => t.scope === "NG");
-  const cnTargets = SEED_TARGETS.filter((t) => t.scope === "CN");
+  const usTargets = SEED_TARGETS.filter(
+    (t) => !t.scope || countryHasFeature("usUi", t.scope) || t.scope === "both"
+  );
+  const ukTargets = SEED_TARGETS.filter(
+    (t) => countryHasFeature("ukUi", t.scope) || t.scope === "both"
+  );
+  const jpTargets = SEED_TARGETS.filter((t) => countryHasFeature("jpUi", t.scope));
+  const deTargets = SEED_TARGETS.filter((t) => countryHasFeature("deUi", t.scope));
+  const ieTargets = SEED_TARGETS.filter((t) => countryHasFeature("ieUi", t.scope));
+  const brTargets = SEED_TARGETS.filter((t) => countryHasFeature("brUi", t.scope));
+  const ngTargets = SEED_TARGETS.filter((t) => countryHasFeature("ngUi", t.scope));
+  const cnTargets = SEED_TARGETS.filter((t) => countryHasFeature("cnUi", t.scope));
 
   const YEAR_TABS: { id: YearTab; label: string; description: string }[] = [
     {
@@ -719,7 +710,7 @@ export function UniversalSeeder() {
           style={{ transform: resetMode ? "translateX(1.25rem)" : "translateX(0)" }}
         />
       </button>
-      <span className="text-sm">
+      <span className="text-body">
         Reset mode{" "}
         <span className={resetMode ? "font-semibold text-red-400" : "text-muted"}>
           {resetMode
@@ -736,24 +727,24 @@ export function UniversalSeeder() {
     <div className="space-y-6">
       {/* ── Year Tabs ──────────────────────────────────────────────── */}
       <div className="rounded-xl border border-card-border bg-card p-5 sm:p-6 shadow-sm">
-        <h3 className="mb-3 text-lg font-semibold">Seed data</h3>
-        <p className="mb-4 text-sm text-muted">
+        <h3 className="mb-3 text-body-lg font-semibold">Seed data</h3>
+        <p className="mb-4 text-body text-muted">
           Select a year baseline and seed mode. Each year tab contains reference data calibrated to
           that historical starting point.
         </p>
 
         {/* Year selector */}
         <div className="mb-4 flex items-center gap-3">
-          <span className="text-sm font-medium text-muted">Year:</span>
+          <span className="text-body font-medium text-muted">Year:</span>
           <div className="flex rounded-lg border border-card-border p-0.5">
             {YEAR_TABS.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveYear(tab.id)}
-                className={`rounded-md px-4 py-1.5 text-sm font-medium transition-colors ${
+                className={`rounded-md px-4 py-1.5 text-body font-medium transition-colors ${
                   activeYear === tab.id
-                    ? "bg-primary text-white"
+                    ? "bg-primary text-primary-foreground"
                     : "text-muted hover:text-foreground hover:bg-card-elevated"
                 }`}
               >
@@ -762,7 +753,7 @@ export function UniversalSeeder() {
             ))}
           </div>
         </div>
-        <p className="mb-4 text-xs text-muted">
+        <p className="mb-4 text-body-sm text-muted">
           {YEAR_TABS.find((t) => t.id === activeYear)?.description}
         </p>
 
@@ -771,7 +762,7 @@ export function UniversalSeeder() {
           <button
             type="button"
             onClick={() => setSeedMode("full")}
-            className={`rounded-md px-4 py-1.5 text-sm font-medium transition-colors ${
+            className={`rounded-md px-4 py-1.5 text-body font-medium transition-colors ${
               seedMode === "full"
                 ? "bg-green-600 text-white"
                 : "text-muted hover:text-foreground hover:bg-card-elevated"
@@ -782,7 +773,7 @@ export function UniversalSeeder() {
           <button
             type="button"
             onClick={() => setSeedMode("partial")}
-            className={`rounded-md px-4 py-1.5 text-sm font-medium transition-colors ${
+            className={`rounded-md px-4 py-1.5 text-body font-medium transition-colors ${
               seedMode === "partial"
                 ? "bg-blue-600 text-white"
                 : "text-muted hover:text-foreground hover:bg-card-elevated"
@@ -795,27 +786,29 @@ export function UniversalSeeder() {
         {/* ── Full Seed Panel ──────────────────────────────────────── */}
         {seedMode === "full" && (
           <div>
-            <p className="mb-4 text-sm text-muted">
+            <p className="mb-4 text-body text-muted">
               Seeds all game data for the selected scope. Idempotent — skips collections that
               already have data unless reset mode is enabled.
             </p>
 
             {/* Scope toggle */}
             <div className="mb-4 flex flex-wrap items-center gap-3">
-              <span className="text-sm font-medium text-muted">Scope:</span>
+              <span className="text-body font-medium text-muted">Scope:</span>
               <div className="flex flex-wrap rounded-lg border border-card-border p-0.5">
                 {[...registered, "all" as const].map((s) => {
                   const hasTargets =
                     s === "all" ||
-                    SEED_TARGETS.some((t) => t.scope === s || (!t.scope && s === "US"));
+                    SEED_TARGETS.some(
+                      (t) => t.scope === s || (!t.scope && countryHasFeature("usUi", s))
+                    );
                   return (
                     <button
                       key={s}
                       type="button"
                       onClick={() => setScope(s)}
-                      className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                      className={`rounded-md px-3 py-1.5 text-body font-medium transition-colors ${
                         scope === s
-                          ? "bg-primary text-white"
+                          ? "bg-primary text-primary-foreground"
                           : "text-muted hover:text-foreground hover:bg-card-elevated"
                       } ${!hasTargets ? "opacity-50" : ""}`}
                       title={
@@ -823,24 +816,29 @@ export function UniversalSeeder() {
                       }
                     >
                       {s === "all" ? "All" : (COUNTRY_CLIENT_CONFIGS[s as CountryId]?.name ?? s)}
-                      {!hasTargets && <span className="ml-1 text-xs opacity-60">(no data)</span>}
+                      {!hasTargets && (
+                        <span className="ml-1 text-body-sm opacity-60">(no data)</span>
+                      )}
                     </button>
                   );
                 })}
               </div>
-              <span className="text-xs text-muted">
-                {scope === "US" && "50 states + DC, policies, demographics, parties, etc."}
-                {scope === "UK" && "12 UK regions, parties, demographics, party orgs"}
-                {scope === "JP" && "8 JP regions, parties, demographics, government formation"}
-                {scope === "DE" &&
+              <span className="text-body-sm text-muted">
+                {countryHasFeature("usUi", scope) &&
+                  "50 states + DC, policies, demographics, parties, etc."}
+                {countryHasFeature("ukUi", scope) &&
+                  "12 UK regions, parties, demographics, party orgs"}
+                {countryHasFeature("jpUi", scope) &&
+                  "8 JP regions, parties, demographics, government formation"}
+                {countryHasFeature("deUi", scope) &&
                   "16 Länder, parties, demographics, government formation, budgets"}
-                {scope === "IE" &&
+                {countryHasFeature("ieUi", scope) &&
                   "8 NUTS III regions, parties, demographics, government formation, budgets"}
-                {scope === "BR" &&
+                {countryHasFeature("brUi", scope) &&
                   "5 macro-regions, parties, demographics, government formation, budgets"}
-                {scope === "NG" &&
+                {countryHasFeature("ngUi", scope) &&
                   "6 geopolitical zones, parties, demographics, government formation, budgets"}
-                {scope === "CN" &&
+                {countryHasFeature("cnUi", scope) &&
                   "7 geographic regions, parties, demographics, government formation, budgets"}
                 {scope === "all" && "All countries: US, UK, JP, DE, IE, BR, CN, NG"}
               </span>
@@ -851,7 +849,7 @@ export function UniversalSeeder() {
             <button
               onClick={handleFullSeed}
               disabled={loading}
-              className="min-h-[44px] rounded-lg bg-green-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-green-500 disabled:opacity-50 transition-colors"
+              className="min-h-[44px] rounded-lg bg-green-600 px-5 py-2.5 text-body font-medium text-white hover:bg-green-500 disabled:opacity-50 transition-colors"
             >
               {loading ? "Seeding..." : "Run full seed"}
             </button>
@@ -861,7 +859,7 @@ export function UniversalSeeder() {
         {/* ── Partial Seed Panel ───────────────────────────────────── */}
         {seedMode === "partial" && (
           <div>
-            <p className="mb-3 text-sm text-muted">
+            <p className="mb-3 text-body text-muted">
               Choose specific datasets to seed. Useful for updating individual collections without
               touching everything.
             </p>
@@ -871,7 +869,7 @@ export function UniversalSeeder() {
               <button
                 type="button"
                 onClick={() => setPartialFilter(null)}
-                className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`rounded-md border px-3 py-1.5 text-body-sm font-medium transition-colors ${
                   partialFilter === null
                     ? "border-primary bg-primary/10 text-foreground"
                     : "border-card-border text-muted hover:text-foreground"
@@ -889,7 +887,7 @@ export function UniversalSeeder() {
                       hasTargets ? setPartialFilter(partialFilter === cid ? null : cid) : undefined
                     }
                     disabled={!hasTargets}
-                    className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    className={`rounded-md border px-3 py-1.5 text-body-sm font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       partialFilter === cid
                         ? "border-primary bg-primary/10 text-foreground"
                         : "border-card-border text-muted hover:text-foreground"
@@ -908,14 +906,14 @@ export function UniversalSeeder() {
               <button
                 type="button"
                 onClick={selectAll}
-                className="rounded-md border border-card-border px-3 py-1.5 text-xs font-medium text-muted hover:text-foreground transition-colors"
+                className="rounded-md border border-card-border px-3 py-1.5 text-body-sm font-medium text-muted hover:text-foreground transition-colors"
               >
                 Select all
               </button>
               <button
                 type="button"
                 onClick={selectNone}
-                className="rounded-md border border-card-border px-3 py-1.5 text-xs font-medium text-muted hover:text-foreground transition-colors"
+                className="rounded-md border border-card-border px-3 py-1.5 text-body-sm font-medium text-muted hover:text-foreground transition-colors"
               >
                 Clear
               </button>
@@ -958,12 +956,12 @@ export function UniversalSeeder() {
                               className="mt-0.5 h-4 w-4 shrink-0 rounded border-card-border accent-primary"
                             />
                             <div className="min-w-0">
-                              <span className="text-sm font-medium">{target.label}</span>
-                              <p className="mt-0.5 text-xs text-muted leading-snug">
+                              <span className="text-body font-medium">{target.label}</span>
+                              <p className="mt-0.5 text-body-sm text-muted leading-snug">
                                 {target.description}
                               </p>
                               {resetMode && target.destructiveWarning && (
-                                <p className="mt-1 text-xs text-red-400 leading-snug">
+                                <p className="mt-1 text-body-sm text-red-400 leading-snug">
                                   Reset: {target.destructiveWarning}
                                 </p>
                               )}
@@ -979,7 +977,7 @@ export function UniversalSeeder() {
             <button
               onClick={handlePartialSeed}
               disabled={loading || selectedTargets.size === 0}
-              className="min-h-[44px] rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors"
+              className="min-h-[44px] rounded-lg bg-blue-600 px-5 py-2.5 text-body font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors"
             >
               {loading
                 ? "Seeding..."
@@ -1008,14 +1006,14 @@ export function UniversalSeeder() {
             />
           </svg>
         </div>
-        <h3 className="mb-1 text-lg font-semibold">Migrations</h3>
-        <p className="mb-4 text-sm text-muted">
+        <h3 className="mb-1 text-body-lg font-semibold">Migrations</h3>
+        <p className="mb-4 text-body text-muted">
           One-time data migrations. Safe to re-run — only fills in missing data, never overwrites
           admin-defined values.
         </p>
 
         <div className="space-y-4">
-          <p className="text-xs text-muted">
+          <p className="text-body-sm text-muted">
             Pre-reset migrations have been removed. Use the Migrations tab for database index setup.
           </p>
         </div>
@@ -1024,7 +1022,7 @@ export function UniversalSeeder() {
       {/* ── Result output ───────────────────────────────────────────── */}
       {result && (
         <div
-          className={`rounded-xl border p-4 text-sm ${
+          className={`rounded-xl border p-4 text-body ${
             result.success
               ? "border-green-500/30 bg-green-500/10"
               : "border-red-500/30 bg-red-500/10"
@@ -1034,10 +1032,10 @@ export function UniversalSeeder() {
             {result.success ? "Success" : "Error"}: {result.message}
           </p>
           {result.targets && result.targets.length > 0 && (
-            <p className="mt-1 text-xs text-muted">Targets: {result.targets.join(", ")}</p>
+            <p className="mt-1 text-body-sm text-muted">Targets: {result.targets.join(", ")}</p>
           )}
           {result.logs && result.logs.length > 0 && (
-            <ul className="mt-3 space-y-0.5 text-xs opacity-80 font-mono">
+            <ul className="mt-3 space-y-0.5 text-body-sm opacity-80 font-mono">
               {result.logs.map((l: string, i: number) => (
                 <li key={i} className="flex items-start gap-2">
                   <span className="text-green-500/60 shrink-0">{">"}</span>

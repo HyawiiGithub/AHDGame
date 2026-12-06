@@ -1,25 +1,41 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
+import { fenceEconomicTurn } from "@/lib/api/withAtomicEconomicCommand";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import {
+  loadFxRatesByCurrency,
+  requireCurrencyRate,
+  resolveCorpLiquidCurrencyCode,
+} from "@/lib/currency/corporationCapital";
+import { computeDrawAllowance } from "./ceoFinance";
+import { DEFAULT_TREASURY_DRAW_CAP } from "./constants";
+import { buildTxDocs, loadTxThresholds } from "@/lib/financialTxLog/emit";
+import { loadTurnLengthMinutes } from "@/lib/financialTxLog/expiresAt";
+import { financialTxLogCollection } from "@/lib/db/repositories/financialTxLog";
+export { settleFundedTreasuryCompensation } from "@/lib/nationalization/treasuryCompensation";
 import type { Db, ObjectId } from "mongodb";
-import type { Corporation, FederalBudget } from "@/lib/db/types";
+import type { FederalBudget } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
 import { resolveCountryCurrencyCode, writeGovBudgetLocal } from "@/lib/currency/govBudgetFields";
 import { getCurrencyFxRate } from "@/lib/currency/corporationCapital";
-import { roundSavingsAmount } from "@/lib/currency/savingsInterest";
+import { roundSavingsAmount } from "@/lib/currency/rules/savingsInterest";
 import { treasuryAnchorValuation } from "@/lib/budget/rules/treasuryAccrual";
-import {
-  anchorToCorpLiquidCapital,
-  resolveCorpLiquidCurrencyCode,
-} from "@/lib/currency/corporationCapital";
+
 import {
   resolveTreasuryCashOptions,
   witnessTreasuryCash,
   type TreasuryCashFlow,
   type TreasuryCashOptions,
+  FLOW_ACCOUNTING,
 } from "./treasuryLedger";
 import type { BankingTransition, TransitionProjection } from "@/lib/banking/rules/boundary";
 import { resumeSettlement, settleTransition } from "@/lib/banking/settlementJournal";
-import { MONEY_MOVE_COLLECTION, type MoneyMoveRecordLeg } from "@/lib/banking/moneyMove";
+import { type MoneyMoveRecordLeg } from "@/lib/banking/moneyMove";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
+import { treasuryPaymentWitness } from "@/lib/budget/treasuryPaymentWitness";
 
 /**
  * Opt-in government-side witness for an event-driven caller whose own rows do
@@ -29,6 +45,8 @@ import { MONEY_MOVE_COLLECTION, type MoneyMoveRecordLeg } from "@/lib/banking/mo
 export interface TreasuryWitness {
   flow: TreasuryCashFlow;
   key?: string;
+  /** Applies the credit at most once: a replay under the same key matches no treasury and moves nothing. */
+  onceKey?: string;
   site?: string;
   /** Internal marker set after the funded cash receipt has landed. */
   fundedTransitionLanded?: boolean;
@@ -79,6 +97,7 @@ function fundedTreasuryExpenseTransition(input: {
   countryId: CountryId;
   amount: number;
   currency: CurrencyCode;
+  rate: number;
   turn: number;
   now: Date;
   witness: TreasuryWitness & { key: string };
@@ -109,6 +128,18 @@ function fundedTreasuryExpenseTransition(input: {
         note: "Update signed fiscal position after the funded expense",
       },
       ...(input.effects ?? []),
+      ...treasuryPaymentWitness({
+        key: `treasury-nationalization:${witness.key}`,
+        country: countryId,
+        currency: input.currency,
+        amount,
+        rate: input.rate,
+        turn: input.turn,
+        now: input.now,
+        signedPositionOwned: true,
+        txType: FLOW_ACCOUNTING[witness.flow].txType,
+        reason: FLOW_ACCOUNTING[witness.flow].reason,
+      }),
     ],
     event: {
       kind: "monetary.executed",
@@ -126,7 +157,7 @@ function fundedTreasuryExpenseTransition(input: {
  *
  * Every nationalization/SOE/privatization cash flow funnels through here as a
  * cash-only `$inc` (concurrent-safe). `debt.principal` belongs to the bond
- * ledger (see bonds/sovereignPrincipal.ts) and is correctly left alone (#1975).
+ * ledger (see bonds/sovereignPrincipal.ts) and is correctly left alone.
  * Returns whether a treasury matched, so callers witness only cash that landed.
  */
 async function incTreasuryBalance(
@@ -152,6 +183,12 @@ async function incTreasuryBalance(
       countryId,
       amount: Math.abs(delta),
       currency,
+      rate: treasuryAnchorValuation({
+        countryId,
+        currencyCode: currency,
+        preset: ledger.context.preset,
+        observedRate: ledger.context.rates.get(currency),
+      }).anchorRate,
       turn: ledger.context.turn,
       now,
       witness: { ...witness, key: witness.key },
@@ -162,17 +199,36 @@ async function incTreasuryBalance(
     }
     return result.status === "applied" || result.status === "replayed";
   }
-  const result = await db
-    .collection<FederalBudget>("federalBudget")
-    .updateOne({ countryId }, { $inc: { treasuryBalance: delta }, $set: { updatedAt: now } });
+  const receipt = witness?.onceKey ? `appliedRecoveryCredits.${witness.onceKey}` : null;
+  const result = await federalBudgetCollection(db).updateOne(
+    receipt ? { countryId, [receipt]: { $exists: false } } : { countryId },
+    {
+      $inc: { treasuryBalance: delta },
+      $set: { updatedAt: now, ...(receipt ? { [receipt]: now } : {}) },
+    }
+  );
   return (result?.matchedCount ?? 0) > 0;
+}
+
+/** The country's Treasury account identity, for receipts that must freeze the exact document. */
+async function loadTreasuryAccount(
+  db: Db,
+  countryId: CountryId
+): Promise<{ _id: FederalBudget["_id"] }> {
+  const treasury = await federalBudgetCollection(db).findOne(
+    { countryId },
+    { projection: { _id: 1 } }
+  );
+  if (!treasury) throw new Error(`Treasury for ${countryId} is unavailable`);
+  return treasury;
 }
 
 /** Resolve the denomination of the persisted treasury, including 2027 EUR budgets. */
 export async function loadTreasuryCurrency(db: Db, countryId: CountryId): Promise<CurrencyCode> {
-  const budget = await db
-    .collection<FederalBudget>("federalBudget")
-    .findOne({ countryId }, { projection: { countryId: 1, currencyCode: 1 } });
+  const budget = await federalBudgetCollection(db).findOne(
+    { countryId },
+    { projection: { countryId: 1, currencyCode: 1 } }
+  );
   return resolveCountryCurrencyCode(budget ?? { countryId }) ?? "USD";
 }
 
@@ -203,238 +259,6 @@ export async function debitTreasuryCompensation(
     await witnessTreasuryLeg(db, witness, countryId, -payoutLocal, now, "compensation");
   }
   return payoutLocal;
-}
-
-/**
- * Pay a sector-taking compensation claim from funded Treasury cash directly to
- * the donor corporation. The Treasury debit, donor credit, and signed fiscal
- * projection share one durable receipt; callers must not separately credit the
- * corporation after this resolves.
- */
-export async function settleFundedTreasuryCompensation(
-  db: Db,
-  input: {
-    countryId: CountryId;
-    donor: Corporation;
-    payoutAnchor: number;
-    fxByCurrency: ReadonlyMap<CurrencyCode, number>;
-    now: Date;
-    key: string;
-    ledger: TreasuryCashOptions;
-  }
-): Promise<{
-  donorAmountLocal: number;
-  treasuryAmountLocal: number;
-  payoutAnchor: number;
-  newlySettled: boolean;
-}> {
-  const settlementKey = `treasury-nationalization-compensation:${input.key}`;
-  const prior = await db
-    .collection<{
-      _id: string;
-      status?: string;
-      legs?: { kind: string; amount: number; collection?: string; path?: string }[];
-      event?: { meta?: { payoutAnchor?: number } };
-    }>("bankMoneyMoves")
-    .findOne({ _id: settlementKey }, { projection: { status: 1, legs: 1, event: 1 } });
-  if (prior) {
-    const wasApplied = prior.status === "applied";
-    const settled = await resumeSettlement(db, settlementKey);
-    if (
-      settled.status === "rejected" ||
-      settled.status === "partial" ||
-      (settled.status === "replayed" && settled.error)
-    ) {
-      throw new Error(settled.error ?? "Funded compensation settlement is incomplete");
-    }
-    const frozenDebit = prior.legs?.find(
-      (leg) =>
-        leg.kind === "debit" &&
-        leg.collection === "federalBudget" &&
-        leg.path === "treasuryCashLocal"
-    );
-    const frozenCredit = prior.legs?.find(
-      (leg) =>
-        leg.kind === "credit" && leg.collection === "corporations" && leg.path === "liquidCapital"
-    );
-    if (!frozenDebit || !frozenCredit)
-      throw new Error("Funded compensation receipt is missing its frozen cash legs");
-    const payoutAnchor = prior.event?.meta?.payoutAnchor;
-    if (typeof payoutAnchor !== "number" || !Number.isFinite(payoutAnchor) || payoutAnchor <= 0)
-      throw new Error("Funded compensation receipt is missing its frozen anchor amount");
-    return {
-      donorAmountLocal: frozenCredit.amount,
-      treasuryAmountLocal: frozenDebit.amount,
-      payoutAnchor,
-      newlySettled: !wasApplied && settled.status === "applied",
-    };
-  }
-  if (!Number.isFinite(input.payoutAnchor) || input.payoutAnchor < 0)
-    throw new Error("Funded compensation requires a finite nonnegative quote");
-  if (input.payoutAnchor === 0)
-    return {
-      donorAmountLocal: 0,
-      treasuryAmountLocal: 0,
-      payoutAnchor: 0,
-      newlySettled: false,
-    };
-  const context = input.ledger.context;
-  if (!context?.treasuryCashLedgerEnabled)
-    throw new Error("Funded compensation requires the Treasury cash ledger");
-
-  const treasuryCurrency =
-    context.treasuryCurrencies.get(input.countryId) ??
-    COUNTRY_CURRENCY_MAP[input.countryId] ??
-    "USD";
-  const treasuryRate = treasuryAnchorValuation({
-    countryId: input.countryId,
-    currencyCode: treasuryCurrency,
-    preset: context.preset,
-    observedRate: context.rates.get(treasuryCurrency),
-  }).anchorRate;
-  const donorCurrency = resolveCorpLiquidCurrencyCode(input.donor) ?? "USD";
-  const donorRate = input.fxByCurrency.get(donorCurrency);
-  if (donorRate === undefined || !Number.isFinite(donorRate) || donorRate <= 0)
-    throw new Error(`Missing valid compensation FX rate for donor currency ${donorCurrency}`);
-
-  const treasuryAmountLocal = Math.round(
-    writeGovBudgetLocal(input.payoutAnchor, treasuryCurrency, treasuryRate)
-  );
-  const donorAmountLocal = Math.round(
-    anchorToCorpLiquidCapital(input.payoutAnchor, input.donor, donorRate)
-  );
-  if (!(treasuryAmountLocal > 0) || !(donorAmountLocal > 0))
-    throw new Error("Funded compensation rounded to a non-positive cash leg");
-  const budget = await db
-    .collection<{ countryId: string; currencyCode?: CurrencyCode | null }>("federalBudget")
-    .findOne({ countryId: input.countryId }, { projection: { countryId: 1, currencyCode: 1 } });
-  if (!budget) throw new Error("Funded compensation Treasury account is missing");
-  const budgetFilter: Record<string, unknown> = { countryId: budget.countryId };
-  if (Object.prototype.hasOwnProperty.call(budget, "currencyCode"))
-    budgetFilter.currencyCode = budget.currencyCode === null ? { $type: 10 } : budget.currencyCode;
-  else budgetFilter.currencyCode = { $exists: false };
-
-  const donorFilter: Record<string, unknown> = { _id: input.donor._id };
-  if (input.donor.liquidCurrencyCode === undefined) {
-    donorFilter.liquidCurrencyCode = { $exists: false };
-  } else if (input.donor.liquidCurrencyCode === null) {
-    donorFilter.liquidCurrencyCode = { $type: 10 };
-  } else {
-    donorFilter.liquidCurrencyCode = input.donor.liquidCurrencyCode;
-  }
-  if (!input.donor.liquidCurrencyCode || !String(input.donor.liquidCurrencyCode).trim()) {
-    donorFilter.countryId =
-      input.donor.countryId === undefined ? { $exists: false } : input.donor.countryId;
-  }
-
-  const transition: BankingTransition = {
-    key: settlementKey,
-    kind: "nationalization_compensation",
-    turn: context.turn,
-    currency: treasuryCurrency,
-    retryCreditLegOnGuardFailure: true,
-    legs: [
-      {
-        kind: "debit",
-        amount: treasuryAmountLocal,
-        valuation: {
-          currencyCode: treasuryCurrency,
-          localPerAnchor: treasuryAmountLocal / input.payoutAnchor,
-        },
-        collection: "federalBudget",
-        filter: { ...budgetFilter, treasuryCashLocal: { $gte: treasuryAmountLocal } },
-        path: "treasuryCashLocal",
-        note: "Fund sector nationalization compensation from spendable Treasury cash",
-      },
-      {
-        kind: "credit",
-        amount: donorAmountLocal,
-        valuation: {
-          currencyCode: donorCurrency,
-          localPerAnchor: donorAmountLocal / input.payoutAnchor,
-        },
-        collection: "corporations",
-        filter: donorFilter,
-        path: "liquidCapital",
-        note: "Deliver nationalization compensation to the frozen donor denomination",
-      },
-    ],
-    projections: [
-      {
-        collection: "federalBudget",
-        filter: budgetFilter,
-        update: { $inc: { treasuryBalance: -treasuryAmountLocal }, $set: { updatedAt: input.now } },
-        note: "Update the signed fiscal position after funded compensation",
-      },
-    ],
-    event: {
-      kind: "monetary.executed",
-      command: "nationalization.compensation",
-      subjectType: "corporation",
-      subjectId: input.donor._id.toString(),
-      amount: treasuryAmountLocal,
-      meta: { flow: "nationalization_compensation", payoutAnchor: input.payoutAnchor },
-    },
-  };
-
-  let settled = await settleTransition(db, transition);
-  let newlySettled = settled.status === "applied";
-  if (
-    (settled.status === "rejected" &&
-      settled.error?.includes("different valued settlement quote")) ||
-    (settled.status === "replayed" && settled.error)
-  ) {
-    // A concurrent retry may have won the same operation key with its frozen
-    // FX quote, or the original receipt may have stopped between legs. Resume
-    // that receipt rather than leaving its debit undelivered.
-    const receiptWasApplied = settled.status === "replayed" && !settled.error;
-    settled = await resumeSettlement(db, transition.key);
-    newlySettled = !receiptWasApplied && settled.status === "applied";
-  }
-  if (
-    settled.status === "rejected" ||
-    settled.status === "partial" ||
-    (settled.status === "replayed" && settled.error)
-  ) {
-    throw new Error(settled.error ?? "Funded compensation settlement is incomplete");
-  }
-  if (!newlySettled) {
-    const original = await db
-      .collection<{
-        _id: string;
-        status?: string;
-        legs?: { kind: string; amount: number; collection?: string; path?: string }[];
-        event?: { meta?: { payoutAnchor?: number } };
-      }>("bankMoneyMoves")
-      .findOne({ _id: transition.key }, { projection: { status: 1, legs: 1, event: 1 } });
-    const frozenDebit = original?.legs?.find(
-      (leg) =>
-        leg.kind === "debit" &&
-        leg.collection === "federalBudget" &&
-        leg.path === "treasuryCashLocal"
-    );
-    const frozenCredit = original?.legs?.find(
-      (leg) =>
-        leg.kind === "credit" && leg.collection === "corporations" && leg.path === "liquidCapital"
-    );
-    if (!frozenDebit || !frozenCredit)
-      throw new Error("Funded compensation receipt is missing its frozen cash legs");
-    const payoutAnchor = original?.event?.meta?.payoutAnchor;
-    if (typeof payoutAnchor !== "number" || !Number.isFinite(payoutAnchor) || payoutAnchor <= 0)
-      throw new Error("Funded compensation receipt is missing its frozen anchor amount");
-    return {
-      donorAmountLocal: frozenCredit.amount,
-      treasuryAmountLocal: frozenDebit.amount,
-      payoutAnchor,
-      newlySettled: false,
-    };
-  }
-  return {
-    donorAmountLocal,
-    treasuryAmountLocal,
-    payoutAnchor: input.payoutAnchor,
-    newlySettled: true,
-  };
 }
 
 /**
@@ -490,7 +314,7 @@ export async function creditTreasuryProceeds(
  * corporation in the CORPORATION's currency; handing that same figure to
  * `creditTreasuryProceeds`, which expects country-local units, silently treats
  * (say) 50,000 GBP as 50,000 USD, so a cross-border payer over- or under-pays
- * the government by the whole exchange-rate difference (#808).
+ * the government by the whole exchange-rate difference.
  *
  * Returns the local amount credited.
  */
@@ -510,6 +334,231 @@ export async function creditTreasuryProceedsFromAnchor(
     await witnessTreasuryLeg(db, witness, countryId, amount, now, "proceedsFromAnchor");
   }
   return amount;
+}
+
+/** Flows whose payer's own rows evidence the cash, so the Treasury leg adds no witness of its own. */
+export type PayerEvidencedProceedsFlow =
+  "incorporation_fee" | "founding_confidence_premium" | "index_fund_charter_fee";
+
+type PairedProceedsFlow =
+  | "privatization_ipo"
+  | "privatization_auction_proceeds"
+  | "nationalization_compensation"
+  | PayerEvidencedProceedsFlow;
+
+function isWitnessedProceedsFlow(
+  flow: PairedProceedsFlow
+): flow is Extract<PairedProceedsFlow, TreasuryCashFlow> {
+  return (
+    flow !== "incorporation_fee" &&
+    flow !== "founding_confidence_premium" &&
+    flow !== "index_fund_charter_fee"
+  );
+}
+
+/**
+ * Credit Treasury proceeds whose payer already parted with the cash outside
+ * the Treasury ledger (a bid escrow, an IPO float that no buyer funds). Under
+ * the funded Treasury ledger the credit settles as one durable receipt: the
+ * spendable-cash credit, the named mint that is its source leg, and the signed
+ * fiscal projection, keyed so a retry cannot pay twice. With the funded ledger
+ * off it is the plain proceeds credit.
+ *
+ * Pass `amountAnchor` when the figure is in anchor units, `amountLocal` when it
+ * is already in the country's own currency. Returns the local amount credited.
+ */
+export async function creditTreasuryProceedsPaired(
+  db: Db,
+  input: {
+    countryId: CountryId;
+    now: Date;
+    flow: PairedProceedsFlow;
+    key: string;
+    site: string;
+    amountLocal?: number;
+    amountAnchor?: number;
+    ledger?: TreasuryCashOptions;
+  }
+): Promise<number> {
+  const options = await resolveTreasuryCashOptions(db, input.ledger);
+  const context = options.context;
+  const funded = context?.treasuryCashLedgerEnabled === true;
+  const currencyOf = async (): Promise<CurrencyCode> =>
+    context?.treasuryCurrencies.get(input.countryId) ??
+    (await loadTreasuryCurrency(db, input.countryId));
+  let amount = input.amountLocal ?? 0;
+  if (input.amountAnchor !== undefined) {
+    const currency = await currencyOf();
+    amount = writeGovBudgetLocal(
+      input.amountAnchor,
+      currency,
+      await getCurrencyFxRate(db, currency)
+    );
+  }
+  amount = Math.round(amount);
+  if (!(amount > 0)) return 0;
+  if (!funded || !context) {
+    // Fee flows are already evidenced by the payer's own rows, so the plain credit must not witness them again.
+    await creditTreasuryProceeds(
+      db,
+      input.countryId,
+      amount,
+      input.now,
+      isWitnessedProceedsFlow(input.flow) ? { flow: input.flow, ledger: input.ledger } : undefined
+    );
+    return amount;
+  }
+
+  const currency = await currencyOf();
+  const rate = treasuryAnchorValuation({
+    countryId: input.countryId,
+    currencyCode: currency,
+    preset: context.preset,
+    observedRate: context.rates.get(currency),
+  }).anchorRate;
+  const valuation = { currencyCode: currency, localPerAnchor: rate };
+  const treasury = await loadTreasuryAccount(db, input.countryId);
+  const settled = await settleTransition(db, {
+    key: `treasury-proceeds:${input.key}`,
+    kind: "treasury_paired_proceeds",
+    turn: context.turn,
+    currency,
+    legs: [
+      {
+        kind: "credit",
+        amount,
+        valuation,
+        collection: "federalBudget",
+        filter: { _id: treasury._id, countryId: input.countryId },
+        path: "treasuryCashLocal",
+        note: "Deliver the proceeds to spendable Treasury cash",
+      },
+      {
+        kind: "mint",
+        amount,
+        valuation,
+        note: "Source of cash the payer already gave up outside the Treasury ledger",
+      },
+    ],
+    projections: [
+      {
+        collection: "federalBudget",
+        filter: { _id: treasury._id },
+        update: { $inc: { treasuryBalance: amount }, $set: { updatedAt: input.now } },
+        note: "Update signed fiscal position after the paired proceeds",
+      },
+    ],
+    event: {
+      kind: "monetary.executed",
+      command: input.site,
+      subjectType: "government",
+      subjectId: input.countryId,
+      amount,
+      meta: { flow: input.flow },
+    },
+  });
+  if (settled.status !== "applied" && settled.status !== "replayed") {
+    throw new Error(settled.error ?? "Paired Treasury proceeds are incomplete");
+  }
+  if (settled.error) throw new Error(settled.error);
+  return amount;
+}
+
+/**
+ * Collect a corporation's payment (a fine or assessment) into spendable
+ * Treasury cash as one durable receipt: the guarded corporation debit, the
+ * Treasury credit and the signed fiscal projection settle together under `key`.
+ * Returns `null` when the funded Treasury ledger is off (the caller keeps its
+ * legacy path), `0` when the corporation cannot cover the payment (nothing
+ * moved) and the Treasury amount credited otherwise.
+ */
+export async function collectFundedCorporationPayment(
+  db: Db,
+  input: {
+    countryId: CountryId;
+    corpId: ObjectId;
+    corpCurrency: CurrencyCode;
+    amountLocal: number;
+    key: string;
+    now: Date;
+    flow: "regulatory_fine";
+    site: string;
+    ledger?: TreasuryCashOptions;
+  }
+): Promise<number | null> {
+  const options = await resolveTreasuryCashOptions(db, input.ledger);
+  const context = options.context;
+  if (!context?.treasuryCashLedgerEnabled) return null;
+  const amount = Math.round(input.amountLocal);
+  if (!(amount > 0)) return 0;
+
+  const treasuryCurrency =
+    context.treasuryCurrencies.get(input.countryId) ??
+    COUNTRY_CURRENCY_MAP[input.countryId] ??
+    "USD";
+  const corporationRate = context.rates.get(input.corpCurrency) ?? 1;
+  const treasuryRate = treasuryAnchorValuation({
+    countryId: input.countryId,
+    currencyCode: treasuryCurrency,
+    preset: context.preset,
+    observedRate: context.rates.get(treasuryCurrency),
+  }).anchorRate;
+  const treasuryAmount = roundSavingsAmount(
+    (amount / corporationRate) * treasuryRate,
+    treasuryCurrency
+  );
+  if (!(treasuryAmount > 0)) return 0;
+  const treasury = await loadTreasuryAccount(db, input.countryId);
+
+  const key = `treasury-corporation-payment:${input.key}`;
+  const settled = await settleTransition(db, {
+    key,
+    kind: "treasury_corporation_payment",
+    turn: context.turn,
+    currency: input.corpCurrency,
+    legs: [
+      {
+        kind: "debit",
+        amount,
+        valuation: { currencyCode: input.corpCurrency, localPerAnchor: corporationRate },
+        collection: "corporations",
+        filter: { _id: input.corpId, liquidCapital: { $gte: amount } },
+        path: "liquidCapital",
+        note: "Take the fine or assessment from the corporation's actual cash",
+      },
+      {
+        kind: "credit",
+        amount: treasuryAmount,
+        valuation: { currencyCode: treasuryCurrency, localPerAnchor: treasuryRate },
+        collection: "federalBudget",
+        filter: { _id: treasury._id, countryId: input.countryId },
+        path: "treasuryCashLocal",
+        note: "Deliver the payment to spendable Treasury cash",
+      },
+    ],
+    projections: [
+      {
+        collection: "federalBudget",
+        filter: { _id: treasury._id },
+        update: { $inc: { treasuryBalance: treasuryAmount }, $set: { updatedAt: input.now } },
+        note: "Update signed fiscal position after the funded corporation payment",
+      },
+    ],
+    event: {
+      kind: "monetary.executed",
+      command: input.site,
+      subjectType: "corporation",
+      subjectId: input.corpId.toString(),
+      amount: treasuryAmount,
+      meta: { flow: input.flow },
+    },
+  });
+  if (settled.status === "replayed" && !settled.error) return treasuryAmount;
+  if (settled.status === "rejected" && (await refusedBeforeAnyCashMoved(db, key))) return 0;
+  if (settled.status !== "applied") {
+    throw new Error(settled.error ?? "Funded corporation payment is incomplete");
+  }
+  return treasuryAmount;
 }
 
 /**
@@ -644,6 +693,12 @@ export async function settleFundedSoeCapexGrant(
       countryId: input.countryId,
       amount: amountLocal,
       currency,
+      rate: treasuryAnchorValuation({
+        countryId: input.countryId,
+        currencyCode: currency,
+        preset: context.preset,
+        observedRate: context.rates.get(currency),
+      }).anchorRate,
       turn: context.turn,
       now: input.now,
       witness: { flow: "soe_capex_grant", key: input.key, site: "treasury:debitTreasurySoeCapex" },
@@ -672,25 +727,151 @@ export async function settleFundedSoeCapexGrant(
  */
 export async function drawFromTreasury(
   db: Db,
-  input: TreasuryTransferInput,
+  input: TreasuryTransferInput & { actorId?: ObjectId },
   now: Date,
   ledger?: TreasuryCashOptions
-): Promise<{ ok: true; amount: number }> {
+): Promise<{ ok: true; amount: number; corporationAmount: number } | { ok: false; error: string }> {
   const amount = Math.round(input.amountLocal);
-  if (amount <= 0) return { ok: true, amount: 0 };
-
-  const debited = await incTreasuryBalance(db, input.countryId, -amount, now);
-  const credited = await db
-    .collection<Corporation>("corporations")
-    .updateOne(
-      { _id: input.corpId },
-      { $inc: { liquidCapital: amount }, $set: { updatedAt: now } }
+  if (!Number.isFinite(amount) || amount <= 0)
+    return { ok: false, error: "Draw must be a positive finite amount." };
+  return withAtomicResult(db, async (db) => {
+    const blocked = await fenceEconomicTurn(db);
+    if (blocked) return { ok: false as const, error: blocked.error };
+    const [corp, budget, state, options, rates] = await Promise.all([
+      corporationsCollection(db).findOne(
+        { _id: input.corpId, countryOwnerId: input.countryId },
+        {
+          projection: {
+            name: 1,
+            countryId: 1,
+            countryOwnerId: 1,
+            liquidCurrencyCode: 1,
+            ceoId: 1,
+            ceoVacant: 1,
+            treasuryDrawCap: 1,
+            treasuryDrawTurn: 1,
+            treasuryDrawnThisTurn: 1,
+          },
+        }
+      ),
+      federalBudgetCollection(db).findOne(
+        { countryId: input.countryId },
+        { projection: { countryId: 1, currencyCode: 1, treasuryBalance: 1, treasuryCashLocal: 1 } }
+      ),
+      gameStateCollection(db).findOne({ _id: "current" }, { projection: { currentTurn: 1 } }),
+      resolveTreasuryCashOptions(db, ledger),
+      loadFxRatesByCurrency(db),
+    ]);
+    if (
+      !corp ||
+      !budget ||
+      !state ||
+      (input.actorId && (corp.ceoVacant || !corp.ceoId?.equals(input.actorId)))
+    )
+      return {
+        ok: false as const,
+        error: "Treasury, corporation or seated CEO changed. Refresh and try again.",
+      };
+    const turn = state.currentTurn;
+    const allowance = computeDrawAllowance({
+      cap: corp.treasuryDrawCap ?? DEFAULT_TREASURY_DRAW_CAP,
+      drawnThisTurn: corp.treasuryDrawnThisTurn ?? 0,
+      sameTurn: corp.treasuryDrawTurn === turn,
+    });
+    if (amount > allowance)
+      return {
+        ok: false as const,
+        error: `Draw exceeds this turn's remaining allowance (${allowance}).`,
+      };
+    const treasuryCurrency = resolveCountryCurrencyCode(budget);
+    const corporationCurrency = resolveCorpLiquidCurrencyCode(corp);
+    if (!treasuryCurrency || !corporationCurrency || corporationCurrency !== input.corpCurrency)
+      return { ok: false as const, error: "Treasury draw denomination is unavailable or changed." };
+    const sourceRate = requireCurrencyRate(treasuryCurrency, rates.get(treasuryCurrency));
+    const destinationRate = requireCurrencyRate(
+      corporationCurrency,
+      rates.get(corporationCurrency)
     );
-  await witnessTreasuryTransfer(db, ledger, "soe_treasury_draw", input, now, {
-    treasury: debited ? -amount : 0,
-    corporation: (credited?.matchedCount ?? 0) > 0 ? amount : 0,
+    const anchor = amount / sourceRate;
+    const corporationAmount = anchor * destinationRate;
+    if (!Number.isFinite(corporationAmount) || corporationAmount <= 0)
+      return { ok: false as const, error: "Draw conversion is outside the supported range." };
+    const funded = options.context?.treasuryCashLedgerEnabled === true;
+    const debit = await federalBudgetCollection(db).updateOne(
+      { _id: budget._id, ...(funded ? { treasuryCashLocal: { $gte: amount } } : {}) },
+      {
+        $inc: { treasuryBalance: -amount, ...(funded ? { treasuryCashLocal: -amount } : {}) },
+        $set: { updatedAt: now },
+      }
+    );
+    if (debit.matchedCount !== 1)
+      return {
+        ok: false as const,
+        error: "Treasury has insufficient spendable cash for this draw.",
+      };
+    const credit = await corporationsCollection(db).updateOne(
+      { _id: corp._id },
+      {
+        $inc: { liquidCapital: corporationAmount },
+        $set: {
+          treasuryDrawnThisTurn:
+            (corp.treasuryDrawTurn === turn ? (corp.treasuryDrawnThisTurn ?? 0) : 0) + amount,
+          treasuryDrawTurn: turn,
+          updatedAt: now,
+        },
+      }
+    );
+    if (credit.matchedCount !== 1) throw new Error("Treasury draw recipient disappeared");
+    const [thresholds, turnLengthMinutes] = await Promise.all([
+      loadTxThresholds(db),
+      loadTurnLengthMinutes(db),
+    ]);
+    const rows = buildTxDocs(
+      [
+        {
+          type: "soe_treasury_draw",
+          turn,
+          createdAt: now,
+          subjectType: "government",
+          countryId: input.countryId,
+          subjectName: input.countryId,
+          amount: -amount,
+          anchorAmount: -anchor,
+          currencyCode: treasuryCurrency,
+          counterpartyType: "corporation",
+          counterpartyId: corp._id,
+          meta: { countryId: input.countryId },
+        },
+        {
+          type: "soe_treasury_draw",
+          turn,
+          createdAt: now,
+          subjectType: "corporation",
+          subjectId: corp._id,
+          subjectName: corp.name,
+          amount: corporationAmount,
+          anchorAmount: anchor,
+          currencyCode: corporationCurrency,
+          counterpartyType: "government",
+
+          meta: { countryId: input.countryId },
+        },
+      ],
+      thresholds,
+      turnLengthMinutes,
+      rates
+    );
+    if (rows.length) await financialTxLogCollection(db).insertMany(rows);
+    await witnessTreasuryTransfer(
+      db,
+      { context: options.context ? { ...options.context, pending: undefined } : null },
+      "soe_treasury_draw",
+      input,
+      now,
+      { treasury: -amount, corporation: corporationAmount }
+    );
+    return { ok: true as const, amount, corporationAmount };
   });
-  return { ok: true, amount };
 }
 
 /**
@@ -734,10 +915,7 @@ export async function remitToTreasury(
     }).anchorRate;
     const amountAnchor = amount / corporationRate;
     const treasuryAmount = roundSavingsAmount(amountAnchor * treasuryRate, treasuryCurrency);
-    const treasury = await db
-      .collection<FederalBudget>("federalBudget")
-      .findOne({ countryId: input.countryId }, { projection: { _id: 1 } });
-    if (!treasury) throw new Error(`Treasury for ${input.countryId} is unavailable`);
+    const treasury = await loadTreasuryAccount(db, input.countryId);
     const settled = await settleTransition(db, {
       key,
       kind: "soe_profit_remittance",
@@ -770,6 +948,19 @@ export async function remitToTreasury(
           update: { $inc: { treasuryBalance: treasuryAmount }, $set: { updatedAt: now } },
           note: "Update signed fiscal position after the funded SOE remittance",
         },
+        soeRemittanceCashWitness({
+          key,
+          turn: context.turn,
+          now,
+          corporation: input.corpId.toString(),
+          country: input.countryId,
+          corporationCurrency: input.corpCurrency,
+          treasuryCurrency,
+          amount,
+          treasuryAmount,
+          corporationRate,
+          treasuryRate,
+        }),
       ],
       event: {
         kind: "monetary.executed",
@@ -794,12 +985,10 @@ export async function remitToTreasury(
   }
 
   if (amount <= 0) return 0;
-  const debited = await db
-    .collection<Corporation>("corporations")
-    .updateOne(
-      { _id: input.corpId },
-      { $inc: { liquidCapital: -amount }, $set: { updatedAt: now } }
-    );
+  const debited = await corporationsCollection(db).updateOne(
+    { _id: input.corpId },
+    { $inc: { liquidCapital: -amount }, $set: { updatedAt: now } }
+  );
   const credited = await incTreasuryBalance(db, input.countryId, amount, now);
   await witnessTreasuryTransfer(db, options, "soe_remittance", input, now, {
     corporation: (debited?.matchedCount ?? 0) > 0 ? -amount : 0,
@@ -836,8 +1025,7 @@ export async function loadSoeRemittanceReceipts(
   corpIds: readonly ObjectId[]
 ): Promise<Map<string, SoeRemittanceReceipt>> {
   if (corpIds.length === 0) return new Map();
-  const rows = await db
-    .collection<SoeRemittanceReceipt>(MONEY_MOVE_COLLECTION)
+  const rows = await bankMoneyMovesCollection<SoeRemittanceReceipt>(db)
     .find(
       { _id: { $in: corpIds.map((id) => soeRemittanceKey(turn, id)) } },
       {
@@ -946,11 +1134,11 @@ async function resumeSoeRemittanceReceipt(
  * the same key. Partial receipts and malformed transitions do not qualify.
  */
 async function refusedBeforeAnyCashMoved(db: Db, key: string): Promise<boolean> {
-  const receipt = await db
-    .collection<{ _id: string; status?: string; legs?: MoneyMoveRecordLeg[] }>(
-      MONEY_MOVE_COLLECTION
-    )
-    .findOne({ _id: key }, { projection: { status: 1, legs: 1 } });
+  const receipt = await bankMoneyMovesCollection<{
+    _id: string;
+    status?: string;
+    legs?: MoneyMoveRecordLeg[];
+  }>(db).findOne({ _id: key }, { projection: { status: 1, legs: 1 } });
   const legs = receipt?.legs ?? [];
   return (
     receipt?.status === "rejected" &&
@@ -995,3 +1183,4 @@ async function witnessTreasuryTransfer(
     site,
   });
 }
+import { soeRemittanceCashWitness } from "./soeRemittanceLedger";

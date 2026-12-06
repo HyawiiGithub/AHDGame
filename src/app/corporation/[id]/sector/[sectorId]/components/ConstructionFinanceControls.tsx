@@ -152,9 +152,9 @@ export default function ConstructionFinanceControls({
       className="min-w-0 rounded-lg border border-card-border p-4 space-y-3"
     >
       <div className="flex flex-wrap items-baseline justify-between gap-1">
-        <h3 className="text-body-sm font-semibold text-foreground">{t("paymentTitle")}</h3>
-        <p className="text-body-xs text-muted">
-          {t("cashBalance", { amount: native(cashAnchor * view.localPerAnchor) })}
+        <h3 className="text-body-lg font-semibold text-foreground">{t("paymentTitle")}</h3>
+        <p className="text-body-sm text-muted">
+          {t("cashBalance", { amount: native(Math.round(cashAnchor * view.localPerAnchor)) })}
         </p>
       </div>
       <label
@@ -171,7 +171,6 @@ export default function ConstructionFinanceControls({
         />
         <span>
           <span className="block font-medium text-foreground">{t("financeToggle")}</span>
-          <span className="mt-1 block text-body-xs text-muted">{t("financeHelp")}</span>
         </span>
       </label>
       {!enabled ? (
@@ -233,7 +232,7 @@ export default function ConstructionFinanceControls({
                   setConsent(false);
                 }}
               />
-              <span className="mt-1.5 block text-body-xs font-normal text-muted">
+              <span className="mt-1.5 block text-body-sm font-normal text-muted">
                 {t("principalLimit", { amount: native(limit) })}
               </span>
             </label>
@@ -250,9 +249,6 @@ export default function ConstructionFinanceControls({
                   setConsent(false);
                 }}
               />
-              <span className="mt-1.5 block text-body-xs font-normal text-muted">
-                {t("termHelp")}
-              </span>
             </label>
           </div>
           <dl className="space-y-2 rounded-lg bg-background/60 p-3 text-body-sm">
@@ -288,7 +284,7 @@ export default function ConstructionFinanceControls({
             />
             <span>
               <span className="block font-medium text-foreground">{t("loanPledge")}</span>
-              <span className="mt-1 block text-body-xs text-muted">{t("loanPledgeHelp")}</span>
+              <span className="mt-1 block text-body-sm text-muted">{t("loanPledgeHelp")}</span>
             </span>
           </label>
           {!affordable && (

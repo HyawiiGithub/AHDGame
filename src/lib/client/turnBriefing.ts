@@ -1,3 +1,5 @@
+import { campaignManagerHref } from "@/lib/campaignManager/links";
+
 export interface TurnBriefingItem {
   category: "markets" | "corporation" | "election";
   label: string;
@@ -9,8 +11,9 @@ export interface TurnBriefingItem {
 
 interface CorporationBriefingSource {
   sequentialId: number;
+  isPrivate?: boolean;
   history: {
-    sharePrice: number;
+    sharePrice?: number;
     marketingStrength: number;
     liquidCapital: number;
   }[];
@@ -41,12 +44,13 @@ export function buildTurnBriefing(
       ["corporation", "Liquid capital", "liquidCapital", "currency"],
       ["corporation", "Marketing strength", "marketingStrength", "points"],
     ] as const) {
-      const delta = finiteDelta(current[key], previous[key]);
+      if (key === "sharePrice" && corporation.isPrivate) continue;
+      const delta = finiteDelta(current[key] ?? Number.NaN, previous[key] ?? Number.NaN);
       if (delta != null)
         items.push({
           category,
           label,
-          value: current[key],
+          value: current[key] ?? 0,
           delta,
           unit,
           href: `/corporation/${corporation.sequentialId}`,
@@ -65,7 +69,7 @@ export function buildTurnBriefing(
         value: current.pct,
         delta: voteDelta,
         unit: "percent",
-        href: `/elections/${election.electionId}`,
+        href: campaignManagerHref({ race: election.electionId }),
       });
     if (current.seats != null && previous.seats != null) {
       const seatDelta = finiteDelta(current.seats, previous.seats);
@@ -76,7 +80,7 @@ export function buildTurnBriefing(
           value: current.seats,
           delta: seatDelta,
           unit: "points",
-          href: `/elections/${election.electionId}`,
+          href: campaignManagerHref({ race: election.electionId }),
         });
     }
   }

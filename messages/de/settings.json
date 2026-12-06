@@ -110,7 +110,7 @@
         "label": "Verknüpfte Konten",
         "summary": "Discord, Google"
       },
-      "appearance": { "label": "Darstellung", "summary": "Design und Oberflächenstil" },
+      "appearance": { "label": "Darstellung", "summary": "Design, Oberflächenstil und Navigation" },
       "patreon": { "label": "Patreon", "summary": "Unterstützervorteile" },
       "supporterPerks": {
         "label": "Unterstützer-Extras",
@@ -199,7 +199,8 @@
         "highContrast": "Hoher Kontrast",
         "highContrastHint": "Ränder, Sekundärtext und Tastaturfokus verstärken.",
         "language": "Sprache",
-        "languageHint": "A House Divided erscheint derzeit auf Englisch.",
+        "languageHint": "Menüs, Einstellungen und Tutorial. Spielinhalte wie Nachrichten, Post und Gesetzgebung bleiben auf Englisch.",
+        "currencyNote": "Es gibt keine Einstellung für die Anzeigewährung. Preise erscheinen in der Währung des Landes oder Marktes, den du ansiehst. Das Symbol ₳ ist die gemeinsame Recheneinheit, mit der Beträge über Länder hinweg vergleichbar werden.",
         "english": "Englisch"
       },
       "audio": {
@@ -299,6 +300,7 @@
     "security": {
       "introChange": "Aktualisiere dein Kontopasswort. Verwende ein starkes, einzigartiges Passwort.",
       "introSet": "Lege ein Passwort fest, um dich zusätzlich zum Social-Login mit Benutzername/E-Mail anzumelden.",
+      "notAvailable": "Diese Seite ändert nur dein Passwort. Es gibt keine Zwei-Faktor-Anmeldung, keine Liste angemeldeter Geräte und keinen Datenschutzschalter. Deine Bestände und privaten Finanzen sind auf jedem Profil nur für dich sichtbar, der Rest deines öffentlichen Profils folgt festen Regeln statt einer Einstellung.",
       "currentPassword": "Aktuelles Passwort",
       "newPassword": "Neues Passwort",
       "password": "Passwort",
@@ -363,9 +365,13 @@
     "experimental": {
       "intro": "Teste Funktionen, die noch in Arbeit sind. Sie können sich ändern, ausfallen oder wieder verschwinden. Wenn du dies ausschaltest, sind sie sofort weg. Derzeit schaltet das den ASCII-Seitenaufbau ein: Jede Seite setzt sich aus einem Zeichenraster zusammen.",
       "toggleLabel": "Experimentelle Funktionen einschalten",
-      "toggleHint": "Standardmäßig aus. Ändert nur etwas für dich.",
+      "toggleHintOn": "Für dich eingeschaltet. Schalte es aus, dann verschwinden die Experimente sofort. Ändert nur etwas für dich.",
+      "toggleHintOff": "Für dich ausgeschaltet. Schalte es ein, um die Experimente auszuprobieren. Ändert nur etwas für dich.",
+      "saveError": "Speichern fehlgeschlagen. Versuche es erneut."
+    },
+    "navigationLayout": {
       "saveError": "Speichern fehlgeschlagen. Versuche es erneut.",
-      "desktopNavigation": {
+      "desktop": {
         "title": "Desktop-Navigation",
         "hint": "Wähle das Layout der Desktop-Menüs. Die Auswahl wird in deinem Konto gespeichert.",
         "classicHint": "Diese Layouts gelten für die moderne Oberfläche. Deine klassische Oberfläche bleibt gleich.",
@@ -380,13 +386,13 @@
           }
         }
       },
-      "mobileNavigation": {
+      "mobile": {
         "title": "Navigation am Handy",
         "hint": "Wähle, wie du dich am Handy bewegst. Wird in deinem Konto gespeichert.",
         "classicHint": "Diese Layouts gelten für die moderne Oberfläche. Deine klassische Oberfläche bleibt gleich.",
         "options": {
           "dock": {
-            "title": "A · Leiste unten (Standard)",
+            "title": "Leiste unten (Standard)",
             "hint": "Tabs unten für dein Unternehmen, deinen Heimatstaat, deine Nation, Aktionen und alles andere. Deine Werte stehen direkt darüber."
           },
           "standard": {
@@ -410,7 +416,7 @@
       "viewDocs": "API-Dokumentation ansehen →",
       "personalTitle": "Persönliche API-Schlüssel",
       "personalHint": "Schlüssel, die an dein Konto gebunden sind. Öffentliche Schlüssel können nur öffentliche Daten lesen. Private Schlüssel können außerdem Wahlkampfgelder senden und Devisen in deinem Namen handeln, behandle sie also wie ein Passwort.",
-      "rateLimitHint": "Für Lese-Endpunkte gilt ein Ratenlimit pro Schlüssel. Supporter+-Schlüssel erhalten das 1,5-Fache des Standardkontingents, Supporter++-Schlüssel das 3-Fache. Jede Antwort enthält dein aktuelles Kontingent im Header X-RateLimit-Limit.",
+      "rateLimitHint": "Für Lese-Endpunkte gilt ein Ratenlimit pro Schlüssel. Supporter+-Schlüssel erhalten das 1,5-Fache des Standardkontingents, Champion-Schlüssel das 3-Fache. Jede Antwort enthält dein aktuelles Kontingent im Header X-RateLimit-Limit.",
       "keyNamePlaceholder": "Schlüsselname",
       "readOnly": "Nur lesen",
       "readSend": "Lesen + Geld senden",
@@ -528,9 +534,9 @@
       "submit": "Einreichen",
       "alreadyPending": "Du hast bereits eine ausstehende Anfrage.",
       "subscribeToClaim": "Abonniere eine beliebige Unterstützerstufe, um einen Wand-Namen zu erhalten.",
-      "renameTitle": "Politiker umbenennen (Supporter++)",
+      "renameTitle": "Politiker umbenennen (Champion)",
       "renameHint": "Du kannst einen Politiker einmalig umbenennen. Wähle sorgfältig.",
-      "requiresPlusPlus": "Dieses Extra erfordert die Stufe Supporter++.",
+      "requiresPlusPlus": "Dieses Extra erfordert die Stufe Champion.",
       "renameUsed": "Deine einmalige Umbenennung wurde bereits genutzt.",
       "pendingRename": "Wird geprüft: \"{from}\" zu \"{to}\"",
       "findPolitician": "Politiker finden",

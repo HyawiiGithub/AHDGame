@@ -46,6 +46,7 @@ import { states1999 } from "@/lib/seeds/reference/states1999";
 import { states2007 } from "@/lib/seeds/reference/states2007";
 import { states2023 } from "@/lib/seeds/reference/states2023";
 import { states2027 } from "@/lib/seeds/reference/states2027";
+import { caRegions2027 } from "@/lib/countries/ca/data/caRegions2027";
 import { deRegions } from "@/lib/seeds/de/deRegions";
 import { deRegions1953 } from "@/lib/seeds/de/deRegions1953";
 import { deRegions1979 } from "@/lib/seeds/de/deRegions1979";
@@ -102,6 +103,10 @@ import { ddRegions1953 } from "@/lib/seeds/dd/ddRegions1953";
 // takes the 2019-default fallback (`seedRURegions`).
 import { ruRegions } from "@/lib/seeds/ru/ruRegions";
 import { ruRegions1953 } from "@/lib/seeds/ru/ruRegions1953";
+import { ruRegions2027 } from "@/lib/countries/ru/data/ruRegions2027";
+// SCO and WAL ship one latent bundle each, inserted on secession.
+import { scoRegions } from "@/lib/countries/sco/data/scoRegions";
+import { walRegions } from "@/lib/countries/wal/data/walRegions";
 import {
   gdpBaselinePerCapita,
   getGdpBaselineTable,
@@ -222,8 +227,23 @@ const BUNDLES: Record<GdpBaselineCountry, Record<EraId, RegionRow[]>> = {
     "2007": ruRegions,
     "2019": ruRegions,
     "2023": ruRegions,
-    "2027": ruRegions,
+    "2027": ruRegions2027,
   },
+  // One latent bundle each (no per-era seeding), so every era uses it; only
+  // 2019 is recomputed and the rest are asserted as repeats.
+  SCO: Object.fromEntries(ERAS.map((era) => [era, scoRegions])) as unknown as Record<
+    EraId,
+    RegionRow[]
+  >,
+  WAL: Object.fromEntries(ERAS.map((era) => [era, walRegions])) as unknown as Record<
+    EraId,
+    RegionRow[]
+  >,
+  // One 2027 bundle; only 2027 is recomputed and the rest are asserted as repeats.
+  CA: Object.fromEntries(ERAS.map((era) => [era, caRegions2027])) as unknown as Record<
+    EraId,
+    RegionRow[]
+  >,
 };
 
 /**
@@ -244,6 +264,11 @@ const BUNDLES: Record<GdpBaselineCountry, Record<EraId, RegionRow[]>> = {
 const NON_DERIVABLE_ERAS: Partial<Record<GdpBaselineCountry, { eras: EraId[]; repeats: EraId }>> = {
   DD: { eras: ["1991", "1999", "2007", "2019", "2023", "2027"], repeats: "1979" },
   RU: { eras: ["1991"], repeats: "2019" },
+  // No authored national GDP to reconcile against: every pre-2019 and later era
+  // repeats the one bundle's 2019 cell.
+  SCO: { eras: ERAS.filter((era) => era !== "2019"), repeats: "2019" },
+  WAL: { eras: ERAS.filter((era) => era !== "2019"), repeats: "2019" },
+  CA: { eras: ERAS.filter((era) => era !== "2027"), repeats: "2027" },
 };
 
 function derivableEras(country: GdpBaselineCountry): EraId[] {
@@ -277,8 +302,10 @@ const EXPECTED_BUNDLE_PRESET: Partial<Record<GdpBaselineCountry, Partial<Record<
       "1999": "2019-default",
       "2007": "2019-default",
       "2023": "2019-default",
-      "2027": "2019-default",
     },
+    SCO: Object.fromEntries(ERAS.filter((e) => e !== "2019").map((e) => [e, "2019-default"])),
+    WAL: Object.fromEntries(ERAS.filter((e) => e !== "2019").map((e) => [e, "2019-default"])),
+    CA: Object.fromEntries(ERAS.filter((e) => e !== "2027").map((e) => [e, "2027-default"])),
   };
 
 function expectedBundlePreset(country: GdpBaselineCountry, era: EraId): string {
@@ -375,6 +402,17 @@ describe("gdpBaseline table derivation (issue #798)", () => {
     expect(scalar).toBeLessThanOrEqual(1.5);
   });
 
+  it("prices SCO and WAL in every era, the rows whose absence aborted a turn", () => {
+    const table = getGdpBaselineTable();
+    expect(table.SCO["2019"]).toBe(29_963);
+    expect(table.WAL["2019"]).toBe(23_344);
+    for (const country of ["SCO", "WAL"] as const) {
+      for (const era of ERAS) {
+        expect(() => gdpBaselinePerCapita(country, `${era}-default`)).not.toThrow();
+      }
+    }
+  });
+
   it("pins absolute values for the cross-era anchors", () => {
     const table = getGdpBaselineTable();
     // Modern anchors (DEFAULT_SEED_PRESET era).
@@ -406,7 +444,7 @@ describe("gdpBaseline table derivation (issue #798)", () => {
     expect(table.CN["1999"]).toBe(7_341);
     expect(table.CN["2007"]).toBe(21_028);
     expect(table.CN["2023"]).toBe(98_268);
-    expect(table.CN["2027"]).toBe(110_339);
+    expect(table.CN["2027"]).toBe(125_658);
     // Scale assertion: the 1953 USD-anchored cell is three orders of magnitude
     // below the modern yuan cells — mixing the denominations would pin every
     // CN scalar to a clamp.
@@ -483,13 +521,14 @@ describe("gdpBaseline table derivation (issue #798)", () => {
 
   it("fails loudly for countries without an explicit baseline", () => {
     expect(() => resolveCampaignGdpBaseline("XX", "2019-default")).toThrow(/no GDP baseline/);
-    // CA sat in the old hardcoded table but is not playable: no silent row.
-    expect(() => resolveCampaignGdpBaseline("CA", "2019-default")).toThrow(/no GDP baseline/);
+    expect(() => resolveCampaignGdpBaseline("FR", "2019-default")).toThrow(/no GDP baseline/);
     expect(() => gdpBaselinePerCapita("BR", "1953-default")).toThrow(/no GDP baseline/);
     expect(hasGdpBaseline("US")).toBe(true);
     expect(hasGdpBaseline("NG")).toBe(true);
     expect(hasGdpBaseline("XX")).toBe(false);
-    expect(hasGdpBaseline("CA")).toBe(false);
+    // Canada is playable in 2027 and carries a row derived from its 2027 bundle.
+    expect(hasGdpBaseline("CA")).toBe(true);
+    expect(resolveCampaignGdpBaseline("CA", "2027-default").baseline).toBe(82_558);
     expect(hasGdpBaseline("BR")).toBe(false);
   });
 

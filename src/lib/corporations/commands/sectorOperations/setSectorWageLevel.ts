@@ -6,10 +6,10 @@ import { parseJsonBody } from "@/lib/api/validate";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
 import { clampWageLevel } from "@/lib/labour/laborCost";
-import { isLabourWagesEnabled } from "@/lib/labour/featureFlag";
 import type { CorporateSector } from "@/lib/db/types";
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { setSectorWageLevelSchema } from "@/lib/api/schemas/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 interface RouteParams {
   params: Promise<{ id: string; sectorId: string }>;
@@ -19,7 +19,7 @@ interface RouteParams {
  * POST /api/corporations/[id]/sectors/[sectorId]/wage
  * Set the CEO-directed wage level for a sector.
  * 1.0 is the profit-invariant baseline; lower cuts wages, higher pays up.
- * CEO only. Available only when labourSystemMode ≥ "wages".
+ * CEO only. Available to the CEO.
  */
 export async function setSectorWageLevel(request: Request, { params }: RouteParams) {
   try {
@@ -27,9 +27,6 @@ export async function setSectorWageLevel(request: Request, { params }: RoutePara
     if (!auth.ok) return auth.response;
 
     // Gate: the wage lever only exists when the labour system is on.
-    if (!(await isLabourWagesEnabled())) {
-      return errorResponse(403, "The labour system is not enabled.");
-    }
 
     const rateLimit = checkRateLimit(
       `lib/corporations/commands/sectorOperations/setSectorWageLevel:${auth.user.userId}`,
@@ -52,7 +49,7 @@ export async function setSectorWageLevel(request: Request, { params }: RoutePara
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
 
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     // Resolve sector
@@ -60,9 +57,10 @@ export async function setSectorWageLevel(request: Request, { params }: RoutePara
       return errorResponse(400, "Invalid sector ID");
     }
 
-    const sector = await db
-      .collection<CorporateSector>("corporateSectors")
-      .findOne({ _id: new ObjectId(sectorId), corporationId: corporation._id });
+    const sector = await corporateSectorsCollection(db).findOne({
+      _id: new ObjectId(sectorId),
+      corporationId: corporation._id,
+    });
 
     if (!sector) {
       return errorResponse(404, "Sector not found");
@@ -70,9 +68,10 @@ export async function setSectorWageLevel(request: Request, { params }: RoutePara
 
     const clamped = clampWageLevel(wageLevel);
 
-    await db
-      .collection<CorporateSector>("corporateSectors")
-      .updateOne({ _id: sector._id }, { $set: { wageLevel: clamped, updatedAt: new Date() } });
+    await corporateSectorsCollection(db).updateOne(
+      { _id: sector._id },
+      { $set: { wageLevel: clamped, updatedAt: new Date() } }
+    );
 
     return NextResponse.json({ success: true, wageLevel: clamped });
   } catch (error) {

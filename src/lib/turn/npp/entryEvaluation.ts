@@ -1,27 +1,15 @@
 // src/lib/turn/npp/entryEvaluation.ts
 /**
- * Pre-pricing entry-gate evaluation for one NPP corporation (section 5 of
- * `makeNppCorpDecision` in `nppCorporationBehavior.ts`).
+ * Pre-pricing entry-gate evaluation for one NPP corporation (step 5 of makeNppCorpDecision).
  *
- * Selects the entry candidate, applies the ordinary expectational and pacing
- * gates (profitability, margin band, logistics, cohort eligibility, shortage
- * credit, glut, nominal cash surplus), scores shortage pressure, and builds
- * the funnel diagnostic naming the first binding gate. The frontier-entry
- * experiment overlay (`frontierEntryCandidate.ts`) consumes this evaluation:
- * the diagnostic reason selects relaxable rejections and the gate values are
- * re-verified there.
+ * Selects the entry candidate, applies expectational and pacing gates (profitability, margin band, logistics, cohort eligibility, shortage credit, glut, nominal cash surplus), scores shortage pressure, and builds the funnel diagnostic naming the first binding gate. The frontier-entry overlay consumes this: the diagnostic reason selects relaxable rejections and gate values are re-verified there.
  *
- * Pure evaluation over decision-local inputs: no database, clock, randomness,
- * environment, network, or async. Gate order mirrors the founding-gate order
- * in `capacityDecisionTelemetry` so the diagnostic names the gate that
- * actually bound. Relocation is behavior-preserving by construction; the
- * frontier turn-path tests pin the byte-equivalent flag-off behavior and the
- * entry-diagnostics tests pin the reason order.
+ * Pure over decision-local inputs: no db, clock, randomness, environment, network, or async. Gate order mirrors capacityDecisionTelemetry so the diagnostic names the gate that actually bound.
  */
 import {
   ESSENTIAL_SHORTAGE_SCORE,
   expansionFrontierStates,
-  findBestUnownedSector,
+  findBestMarketCandidate,
   sectorPeakShortageScore,
   type CommodityPriceRatioFn,
   type PlacementSignals,
@@ -31,20 +19,21 @@ import {
   blankNppCandidateExclusions,
   buildNppMarketEntryDiagnostic,
 } from "@/lib/turn/npp/entryDiagnostics";
-import { bucketKey } from "@/lib/nationalization/stateControlledBuckets";
+import { bucketKey } from "@/lib/market/marketBuckets";
+import { isPhysicallyShort } from "@/lib/turn/npp/rules/marketSaturation";
 import { ORDINARY_ENTRY_MIN_SHORTAGE } from "@/lib/turn/npp/nppCorporationTuning";
 import type { Corporation, CorporateSector } from "@/lib/db/types";
-import type { UnownedSector } from "@/lib/db/types/unownedSector";
+import type { MarketCandidate } from "@/lib/turn/npp/marketCandidates";
 import type { NppMarketEntryDiagnostic } from "@/lib/db/types/marketFormation";
 import type { CorporationType } from "@/lib/constants/corporations";
-import { getOperatingSectorType, SECTOR_STRATEGIES } from "@/lib/constants/sectorStrategies";
+import { SECTOR_STRATEGIES } from "@/lib/constants/sectorStrategies";
 import { foundingRecipeFor, type FoundingRecipeWorld } from "@/lib/turn/npp/foundingRecipeChoice";
 import { recipePeakOutputRatio } from "@/lib/turn/npp/rules/foundingRecipe";
 
 export interface NppEntryEvaluationInput {
   corp: Corporation;
   sectors: CorporateSector[];
-  unownedByCountry: Map<string, UnownedSector[]>;
+  candidatesByCountry: Map<string, MarketCandidate[]>;
   stateControlled: ReadonlySet<string>;
   priceRatioOf: CommodityPriceRatioFn;
   placementSignals: PlacementSignals | undefined;
@@ -79,8 +68,8 @@ export interface NppEntryEvaluationInput {
 }
 
 export interface NppEntryEvaluation {
-  entryCandidate: UnownedSector | null;
-  expansion: UnownedSector | null;
+  entryCandidate: MarketCandidate | null;
+  expansion: MarketCandidate | null;
   hasLogisticsCapacity: boolean;
   marketEntryEligible: boolean;
   /** The candidate's shortage is critical, so the profit and margin screens are bypassed. */
@@ -95,32 +84,29 @@ export interface NppEntryEvaluation {
 }
 
 export function evaluateNppEntry(input: NppEntryEvaluationInput): NppEntryEvaluation {
-  const { corp, sectors, unownedByCountry, stateControlled, priceRatioOf, placementSignals } =
+  const { corp, sectors, candidatesByCountry, stateControlled, priceRatioOf, placementSignals } =
     input;
   // Expansion has no fixed corporation-size ceiling. It proceeds one site at a
   // time on deterministic cohort slots, prefers the neighboring-state frontier,
   // and pauses when the current logistics strength cannot support another site.
   // A critical shortage may use corporate credit on that same cohort slot.
-  const existingBuckets = new Set(
-    sectors.map((s) => bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator))
-  );
+  const existingBuckets = new Set(sectors.map((s) => bucketKey(s.stateId, s.sectorType)));
   const frontierStates = expansionFrontierStates(corp.countryId, corp.headquartersState, sectors);
   const candidateExclusions = blankNppCandidateExclusions();
-  const entryCandidate = findBestUnownedSector(
+  const entryCandidate = findBestMarketCandidate(
     corp.countryId,
     corp.headquartersState,
     corp.type,
     corp.secondaryType,
     existingBuckets,
-    unownedByCountry,
+    candidatesByCountry,
     stateControlled,
     priceRatioOf,
     input.plantsEnabled,
     input.eraUnitScale,
     placementSignals,
     frontierStates,
-    candidateExclusions,
-    corp.industryModel
+    candidateExclusions
   );
   const {
     candidatePriceRatioOf: entryCandidatePriceRatioOf,
@@ -129,13 +115,7 @@ export function evaluateNppEntry(input: NppEntryEvaluationInput): NppEntryEvalua
   } = resolveFragileEntryTreatment(entryCandidate, placementSignals, priceRatioOf);
   // The fragile-market treatment keeps priority; otherwise a funded world
   // builds the candidate lane's shortest recipe.
-  const candidateLane = entryCandidate
-    ? getOperatingSectorType(
-        entryCandidate.sectorType,
-        entryCandidate.industryModel,
-        entryCandidate.mediaDiscriminator
-      )
-    : null;
+  const candidateLane = entryCandidate ? entryCandidate.sectorType : null;
   const foundingStrategyId =
     fragileStrategyId ??
     (entryCandidate && candidateLane && input.fundedRecipeWorld
@@ -149,7 +129,8 @@ export function evaluateNppEntry(input: NppEntryEvaluationInput): NppEntryEvalua
                 stateId: entryCandidate.stateId,
                 availabilityOf: placementSignals.stateInputAvailabilityOf,
               }
-            : undefined
+            : undefined,
+          corp
         )
       : undefined);
   const foundingRecipe =
@@ -177,18 +158,27 @@ export function evaluateNppEntry(input: NppEntryEvaluationInput): NppEntryEvalua
       )
     : undefined;
   const expansionShortageScore = entryCandidateShortageScore ?? 1;
-  const criticalShortage = expansionShortageScore >= ESSENTIAL_SHORTAGE_SCORE;
+  // Require a confirmed physical shortage (unmet demand > 0), not just a high
+  // nominal price ratio from cumulative inflation, so AI corps never pile into
+  // glutted goods (e.g. -64% building_materials or -31% consumer_goods).
+  const entryCandidatePhysicallyShort =
+    entryCandidate != null
+      ? isPhysicallyShort(placementSignals?.unmetDemandUnitsOf, () =>
+          placementSignals!.unmetDemandUnitsOf!(entryCandidate, { aggregate: "max" })
+        )
+      : false;
+  const criticalShortage =
+    expansionShortageScore >= ESSENTIAL_SHORTAGE_SCORE && entryCandidatePhysicallyShort;
   // A measured critical shortage is demand evidence in its own right. Let it
   // bypass the backward-looking profit and margin screen, but none of the
   // entry rails below: cohort, logistics, cash, build sizing and queue pacing
   // remain authoritative. This is deliberately limited to the same threshold
   // used by the exceptional-shortage credit path.
   //
-  // Freight cannot be traded between countries, so a critical logistics
-  // shortage additionally ignores the strategy expansion lever and uses a
-  // widened cohort slot. No other sector type gets either relaxation.
-  const criticalLogistics = criticalShortage && entryCandidate?.sectorType === "logistics";
-  const allowExpansion = input.allowExpansion || criticalLogistics;
+  // Uniform rule across all sectors: any measured critical shortage relaxes the
+  // strategy expansion lever and uses the widened cohort slot (no sector allowlist).
+  const criticalShortageOverride = criticalShortage && entryCandidate != null;
+  const allowExpansion = input.allowExpansion || criticalShortageOverride;
   const expansion =
     allowExpansion &&
     ((input.profitable && input.marginPct >= input.marginFloorPct) || criticalShortage) &&
@@ -198,10 +188,10 @@ export function evaluateNppEntry(input: NppEntryEvaluationInput): NppEntryEvalua
   const hasLogisticsCapacity = input.sectorCount < input.logisticsSupportedSectors;
   const marketEntryEligible =
     input.ordinaryEntryEligible !== false ||
-    (criticalLogistics && input.criticalLogisticsEntryEligible === true);
+    (criticalShortageOverride && input.criticalLogisticsEntryEligible === true);
   const shortageEntryEligible =
     input.shortageEntryEligible === true ||
-    (criticalLogistics && input.criticalLogisticsShortageEligible === true);
+    (criticalShortageOverride && input.criticalLogisticsShortageEligible === true);
   const exceptionalShortageEntry =
     expansion !== null &&
     criticalShortage &&

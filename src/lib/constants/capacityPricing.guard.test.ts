@@ -17,31 +17,27 @@ import { join, sep } from "path";
  * repay its capex in 0.22 turns instead of 72.
  *
  * So every call site is registered here with the strategy it passes and why.
- * `null` is legitimate in exactly one situation — the sector does not exist
- * yet, so it will be founded on the sector-type default — and every `null`
- * below states that. A new call site, or an existing one changing which
- * strategy it passes, fails this test until somebody writes down which it is.
+ * `null` is legitimate when a sector is founded on the sector-type default,
+ * or when its priced units were derived from that default. A founding quote
+ * with an explicit strategy must price and size the plant using that strategy.
+ * New or changed call sites fail until their strategy choice is registered.
  *
  * It is deliberately a REGISTRY plus a repo grep rather than a type-level rule:
  * `string | null` cannot distinguish "the default, deliberately" from "I did
  * not think about it".
  */
 
-type Expectation = "sector" | "null-greenfield" | "null-derived";
+type Expectation = "sector" | "null-greenfield" | "null-derived" | "founding-strategy";
 
 /**
- * file → how many calls it makes and what they pass.
- *
- *   "sector"          — passes the sector's own `strategyId`. The default and
- *                       correct answer for anything pricing an EXISTING sector.
- *   "null-greenfield" — no sector exists yet; it will be founded on the
- *                       sector-type default, and the quote must match.
- *   "null-derived"    — the units being priced were themselves derived at the
- *                       default mix, so both legs must read the same mix or the
- *                       units and their price disagree.
+ * Each file records its call count and strategy source.
+ * "sector" prices an existing sector at its own strategy.
+ * "null-greenfield" prices a new sector founded on the default.
+ * "null-derived" prices units derived from the same default mix.
+ * "founding-strategy" forwards the selected strategy or the default.
  */
 const REGISTRY: Record<string, { count: number; expect: Expectation; why: string }> = {
-  "src/lib/constants/capacityEconomy.ts": {
+  "src/lib/corporations/rules/capacityEconomy.ts": {
     count: 1,
     expect: "sector",
     why: "computeBuildCost forwards its own required strategyId to capacityPricePerUnit.",
@@ -61,11 +57,6 @@ const REGISTRY: Record<string, { count: number; expect: Expectation; why: string
     expect: "sector",
     why: "The reset scenario prices the exact standard recipe used for its capacity and operating outputs.",
   },
-  "src/lib/corporations/capacityCapture.ts": {
-    count: 3,
-    expect: "sector",
-    why: "Attack book transfer and the attack price floor value real, existing plants on both sides.",
-  },
   "src/lib/corporations/commands/sectorOperations/buildCapacity.ts": {
     count: 1,
     expect: "sector",
@@ -73,10 +64,10 @@ const REGISTRY: Record<string, { count: number; expect: Expectation; why: string
   },
   "src/lib/corporations/rules/marketEntry.ts": {
     count: 1,
-    expect: "null-greenfield",
-    why: "The founding quote shared by expandSector and expand-suggestions; a founded sector never has a strategyId, so it runs the sector-type default.",
+    expect: "founding-strategy",
+    why: "The founding quote prices the chosen strategy, or the sector default when no strategy is selected.",
   },
-  "src/lib/corporations/queries/sectorDetailSections.ts": {
+  "src/lib/corporations/queries/sectorDetailPlants.ts": {
     count: 2,
     expect: "sector",
     why: "The build quote a player is shown. Must equal what buildCapacity charges.",
@@ -111,18 +102,20 @@ const REGISTRY: Record<string, { count: number; expect: Expectation; why: string
     expect: "sector",
     why: "Prices the flip-turn growth credit for an existing sector.",
   },
-  "src/lib/turn/npp/makeCorpDecision.ts": {
-    count: 3,
+  "src/lib/turn/npp/corpDecisionFounding.ts": {
+    count: 1,
+    expect: "null-greenfield",
+    why: "The NPP greenfield founding quote: the sector does not exist yet.",
+  },
+  "src/lib/turn/npp/corpDecisionReinvestment.ts": {
+    count: 2,
     expect: "sector",
-    why: "One greenfield founding quote (null) and two growth quotes on existing sectors; see the per-call assertions below.",
+    why: "Two growth quotes on existing NPP sectors.",
   },
 };
 
 /** Call sites that legitimately pass `null` even though their file is 'sector'. */
-const PER_CALL_NULL_EXCEPTIONS: Record<string, number> = {
-  // NPP greenfield founding quote + its starter order.
-  "src/lib/turn/npp/makeCorpDecision.ts": 1,
-};
+const PER_CALL_NULL_EXCEPTIONS: Record<string, number> = {};
 
 const ROOT = join(__dirname, "..", "..", "..");
 const SRC = join(ROOT, "src");
@@ -305,7 +298,7 @@ describe("capacity pricing call-site registry", () => {
     }
   });
 
-  it("only passes a bare null where the registry says the sector does not exist yet", () => {
+  it("enforces each registered strategy or default choice", () => {
     for (const [file, calls] of found) {
       const entry = REGISTRY[file];
       const nulls = calls.filter((c) => {
@@ -313,7 +306,20 @@ describe("capacity pricing call-site registry", () => {
         const parts = splitTopLevel(c.args);
         return parts.length >= 4 && parts[3].trim() === "null";
       });
-      if (entry.expect === "sector") {
+      if (entry.expect === "founding-strategy") {
+        for (const call of calls) {
+          expect(call.fn, `${file}: founding quote must use computeBuildCost`).toBe(
+            "computeBuildCost"
+          );
+          expect(
+            call.args,
+            `${file}: founding quote must forward the selected strategy or null`
+          ).toMatch(/\bstrategyId\s*:\s*inputs\.strategyId\s*\?\?\s*null\s*(?:,|$)/);
+          expect(call.args, `${file}: quote must be for founding`).toMatch(
+            /\bfounding\s*:\s*true\b/
+          );
+        }
+      } else if (entry.expect === "sector") {
         const allowed = PER_CALL_NULL_EXCEPTIONS[file] ?? 0;
         expect(
           nulls.length,

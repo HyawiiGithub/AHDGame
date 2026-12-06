@@ -38,7 +38,7 @@ describe("POST general/train", () => {
     db.collection("gameState");
     db.collection("characters");
     db.collection("characterGenerals");
-    db.collectionMocks.gameState.findOne.mockResolvedValue({ conflictsEnabled: true });
+    db.collectionMocks.gameState.findOne.mockResolvedValue({});
     db.collectionMocks.characters.findOne.mockResolvedValue({ _id: CHAR_ID, name: "Jane Doe" });
     db.collectionMocks.characterGenerals.findOne.mockResolvedValue({
       characterId: CHAR_ID.toString(),
@@ -80,5 +80,13 @@ describe("POST general/train", () => {
     const { POST } = await import(ROUTE);
     const res = await POST(req({ nodeId: "tr1" }), call);
     expect(res.status).toBe(403);
+  });
+  it("refuses stale training rather than overwriting earned points or another trained node", async () => {
+    db.collectionMocks.characterGenerals.updateOne.mockResolvedValue({ matchedCount: 0 });
+    const { POST } = await import(ROUTE);
+    expect((await POST(req({ nodeId: "tr1" }), call)).status).toBe(409);
+    const filter = db.collectionMocks.characterGenerals.updateOne.mock.calls[0][0];
+    expect(filter.general).toBeDefined();
+    expect(filter.commissioned).toEqual({ $ne: false });
   });
 });

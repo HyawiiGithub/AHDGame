@@ -1,6 +1,5 @@
 import { ObjectId, type Db } from "mongodb";
 import type { CurrencyCode } from "@/lib/constants/currencies";
-import type { UnownedPoolBucket } from "@/lib/market/unownedPoolDraw";
 import { getCountryIdForCurrency } from "@/lib/constants/currencies";
 import { getBankId } from "@/lib/centralBank/helpers";
 import { isBlockedBorrower } from "@/lib/banking/blacklist";
@@ -27,10 +26,25 @@ import {
 import { quoteConstructionFinance } from "@/lib/banking/rules/constructionFinance";
 import { CAPACITY_BUILD_CANCEL_REFUND } from "@/lib/constants/capacityEconomy";
 import { resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
+import {
+  boundShortageGrowthFinanceCandidates,
+  type ShortageGrowthFinanceConfig,
+} from "@/lib/turn/npp/rules/shortageGrowthFinance";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { bankLoansCollection } from "@/lib/db/repositories/bankLoans";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
+import { corporationHistoryCollection } from "@/lib/db/repositories/corporationHistory";
 
 type ConstructionBorrowerLoan = Pick<
   BankLoan,
-  "borrowerId" | "currency" | "outstanding" | "ratePercent" | "originatedTurn" | "termTurns"
+  | "borrowerId"
+  | "currency"
+  | "outstanding"
+  | "ratePercent"
+  | "originatedTurn"
+  | "termTurns"
+  | "constructionCollateral"
 >;
 type BlacklistFund = { slug: string; targetConstituents?: Array<{ corporationId: ObjectId }> };
 
@@ -44,6 +58,8 @@ export interface NppConstructionFinanceIntent {
   cashContributionLimitLocal: number;
   priority: number;
   fill: number;
+  /** Short-lane growth request (rules/shortageGrowthFinance); ranked under its own cap. */
+  shortageGrowth?: { pressure: number; paybackTurns: number };
 }
 
 export interface NppConstructionFinanceCandidate extends NppConstructionFinanceIntent {
@@ -51,7 +67,6 @@ export interface NppConstructionFinanceCandidate extends NppConstructionFinanceI
   currency: CurrencyCode;
   buildContext: {
     destinationCurrency: CurrencyCode | null;
-    bucket: UnownedPoolBucket;
     eraUnitScale: number;
     growthUnits: number;
   };
@@ -75,7 +90,18 @@ export interface NppConstructionFundingPool {
   policy: BankingPolicySnapshot;
   lendersByCurrency: ReadonlyMap<CurrencyCode, readonly NppConstructionLender[]>;
   borrowersByCorpAndCurrency: ReadonlyMap<string, BorrowerSnapshot>;
+  /** Outstanding construction loans per borrower, converted to its cash currency. */
+  constructionOutstandingByCorpAndCurrency?: ReadonlyMap<string, number>;
   fxByCurrency: ReadonlyMap<CurrencyCode, number>;
+}
+
+export interface NppConstructionWorkingCapacity {
+  lenders: Map<string, BankingSnapshot>;
+  borrowers: Map<string, { cashContributionLimitLocal: number; committedPaymentPerTurn: number }>;
+}
+
+export function createNppConstructionWorkingCapacity(): NppConstructionWorkingCapacity {
+  return { lenders: new Map(), borrowers: new Map() };
 }
 
 function borrowerCurrencyKey(corporationId: string, currency: CurrencyCode): string {
@@ -111,8 +137,7 @@ export async function loadNppConstructionFundingPool(input: {
   const historyStart = Math.max(1, turn - CORP_INCOME_AVERAGING_TURNS + 1);
 
   const [bankCorporations, histories, loans] = await Promise.all([
-    db
-      .collection<Corporation>("corporations")
+    corporationsCollection(db)
       .find(
         {
           "bankCharter.status": "active",
@@ -129,10 +154,7 @@ export async function loadNppConstructionFundingPool(input: {
         }
       )
       .toArray(),
-    db
-      .collection<Pick<CorporationHistory, "corporationId" | "turn" | "income">>(
-        "corporationHistory"
-      )
+    corporationHistoryCollection<Pick<CorporationHistory, "corporationId" | "turn" | "income">>(db)
       .find({ corporationId: { $in: borrowerIds }, turn: { $gte: historyStart, $lte: turn } })
       .project<Pick<CorporationHistory, "corporationId" | "turn" | "income">>({
         corporationId: 1,
@@ -140,8 +162,7 @@ export async function loadNppConstructionFundingPool(input: {
         income: 1,
       })
       .toArray(),
-    db
-      .collection<BankLoan>("bankLoans")
+    bankLoansCollection(db)
       .find({
         borrowerType: "corporation",
         borrowerId: { $in: borrowerIds },
@@ -154,6 +175,7 @@ export async function loadNppConstructionFundingPool(input: {
         ratePercent: 1,
         originatedTurn: 1,
         termTurns: 1,
+        constructionCollateral: 1,
       })
       .toArray(),
   ]);
@@ -164,14 +186,12 @@ export async function loadNppConstructionFundingPool(input: {
   ];
   const [funds, centralBanks] = await Promise.all([
     fundIds.length > 0
-      ? db
-          .collection<BlacklistFund>("indexFunds")
+      ? indexFundsCollection<BlacklistFund>(db)
           .find({ slug: { $in: fundIds } })
           .project<BlacklistFund>({ slug: 1, targetConstituents: 1 })
           .toArray()
       : Promise.resolve([]),
-    db
-      .collection<CentralBank>("centralBanks")
+    centralBanksCollection(db)
       .find({
         _id: { $in: currencies.map((currency) => getBankId(getCountryIdForCurrency(currency))) },
       })
@@ -211,6 +231,7 @@ export async function loadNppConstructionFundingPool(input: {
   }
 
   const borrowersByCorpAndCurrency = new Map<string, BorrowerSnapshot>();
+  const constructionOutstandingByCorpAndCurrency = new Map<string, number>();
   for (const corporation of corporations) {
     const corporationId = corporation._id.toHexString();
     const currency = currencyByCorpId.get(corporationId);
@@ -236,6 +257,25 @@ export async function loadNppConstructionFundingPool(input: {
         )
       );
     }, 0);
+    const constructionOutstanding = (loansByCorp.get(corporationId) ?? []).reduce(
+      (sum, loan) =>
+        loan.constructionCollateral
+          ? sum +
+            convertFaceBetweenCurrencies(
+              Math.max(0, loan.outstanding),
+              loan.currency,
+              currency,
+              fxByCurrency.get(loan.currency) ?? 0,
+              fxByCurrency.get(currency) ?? 0
+            )
+          : sum,
+      0
+    );
+    if (constructionOutstanding > 0)
+      constructionOutstandingByCorpAndCurrency.set(
+        borrowerCurrencyKey(corporationId, currency),
+        constructionOutstanding
+      );
     borrowersByCorpAndCurrency.set(borrowerCurrencyKey(corporationId, currency), {
       type: "corporation",
       id: corporationId,
@@ -290,25 +330,41 @@ export async function loadNppConstructionFundingPool(input: {
     rows.sort((a, b) => a.bank._id.toHexString().localeCompare(b.bank._id.toHexString()));
   }
 
-  return { turn, policy, lendersByCurrency, borrowersByCorpAndCurrency, fxByCurrency };
+  return {
+    turn,
+    policy,
+    lendersByCurrency,
+    borrowersByCorpAndCurrency,
+    constructionOutstandingByCorpAndCurrency,
+    fxByCurrency,
+  };
 }
 
 /** Pick the lowest-rate eligible same-currency lender, with id as stable tie break. */
 export function selectNppConstructionFundingContext(
   pool: NppConstructionFundingPool,
-  candidate: NppConstructionFinanceCandidate
+  candidate: NppConstructionFinanceCandidate,
+  working?: NppConstructionWorkingCapacity
 ): { bankId: ObjectId; principal: number; context: PreloadedConstructionFundingContext } | null {
   const borrowerId = candidate.corporation._id.toHexString();
   const baseBorrower = pool.borrowersByCorpAndCurrency.get(
     borrowerCurrencyKey(borrowerId, candidate.currency)
   );
   if (!baseBorrower) return null;
+  const borrowerKey = borrowerCurrencyKey(borrowerId, candidate.currency);
+  const borrowerCapacity = working?.borrowers.get(borrowerKey) ?? {
+    cashContributionLimitLocal: candidate.cashContributionLimitLocal,
+    committedPaymentPerTurn: baseBorrower.committedPaymentPerTurn,
+  };
   const principal = candidate.costLocal * CAPACITY_BUILD_CANCEL_REFUND;
   const options = pool.lendersByCurrency.get(candidate.currency) ?? [];
   const eligible: Array<{
     lender: NppConstructionLender;
+    snapshot: BankingSnapshot;
     borrower: BorrowerSnapshot;
     ratePercent: number;
+    contribution: number;
+    proceeds: number;
   }> = [];
   for (const lender of options) {
     if (lender.bank._id.equals(candidate.corporation._id)) continue;
@@ -319,10 +375,15 @@ export function selectNppConstructionFundingContext(
       { corporationId: borrowerId },
       (fundId) => lender.fundConstituents.get(fundId) ?? []
     );
-    const borrower: BorrowerSnapshot = { ...baseBorrower, blocked };
+    const snapshot = working?.lenders.get(lender.snapshot.bankId) ?? lender.snapshot;
+    const borrower: BorrowerSnapshot = {
+      ...baseBorrower,
+      committedPaymentPerTurn: borrowerCapacity.committedPaymentPerTurn,
+      blocked,
+    };
     const quote = quoteConstructionFinance({
       enabled: true,
-      bank: lender.snapshot,
+      bank: snapshot,
       borrower,
       loanId: "000000000000000000000001",
       claimId: "npp-quote",
@@ -331,11 +392,20 @@ export function selectNppConstructionFundingContext(
       termTurns: NPP_CONSTRUCTION_FINANCE_TERM_TURNS,
       constructionCostLocal: candidate.costLocal,
       collateralCostLocal: candidate.costLocal,
-      borrowerCashLocal: candidate.cashContributionLimitLocal,
+      borrowerCashLocal: Math.min(
+        candidate.cashContributionLimitLocal,
+        borrowerCapacity.cashContributionLimitLocal
+      ),
     });
-    if (!quote.allowed || quote.borrowerContribution > candidate.cashContributionLimitLocal)
-      continue;
-    eligible.push({ lender, borrower, ratePercent: quote.ratePercent });
+    if (!quote.allowed) continue;
+    eligible.push({
+      lender,
+      snapshot,
+      borrower,
+      ratePercent: quote.ratePercent,
+      contribution: quote.borrowerContribution,
+      proceeds: quote.proceeds,
+    });
   }
   eligible.sort(
     (a, b) =>
@@ -344,8 +414,27 @@ export function selectNppConstructionFundingContext(
   );
   const selected = eligible[0];
   if (!selected) return null;
+  if (working) {
+    const charter = selected.snapshot.charter!;
+    working.lenders.set(selected.snapshot.bankId, {
+      ...selected.snapshot,
+      corporationLiquidCapital: selected.snapshot.corporationLiquidCapital,
+      charter: {
+        ...charter,
+        cashReserves: (charter.cashReserves ?? 0) - selected.proceeds,
+        totalLoans: (charter.totalLoans ?? 0) + principal,
+      },
+    });
+    working.borrowers.set(borrowerKey, {
+      cashContributionLimitLocal:
+        borrowerCapacity.cashContributionLimitLocal - selected.contribution,
+      committedPaymentPerTurn:
+        borrowerCapacity.committedPaymentPerTurn +
+        namedLoanPaymentDue(principal, selected.ratePercent, NPP_CONSTRUCTION_FINANCE_TERM_TURNS),
+    });
+  }
   const context: PreloadedConstructionFundingContext = {
-    bankSnapshot: selected.lender.snapshot,
+    bankSnapshot: selected.snapshot,
     bankCorporation: selected.lender.bank,
     borrowerSnapshot: selected.borrower,
     turn: pool.turn,
@@ -371,5 +460,54 @@ export function boundNppConstructionFinanceCandidates(
   return {
     selected: ordered.slice(0, safeLimit),
     backlogCount: Math.max(0, ordered.length - safeLimit),
+  };
+}
+
+/**
+ * Short-lane growth requests (rules/shortageGrowthFinance): rank by pressure
+ * over payback and keep each company within its construction exposure and
+ * cash-share limits, up to the configured cap. Without a funding pool there is
+ * no lender and no exposure reading, so every request is backlog.
+ */
+export function boundNppShortageGrowthFinanceCandidates(
+  candidates: readonly NppConstructionFinanceCandidate[],
+  config: ShortageGrowthFinanceConfig | null,
+  pool: NppConstructionFundingPool | null
+): { selected: NppConstructionFinanceCandidate[]; backlogCount: number } {
+  if (!config || !pool) return { selected: [], backlogCount: candidates.length };
+  const currencyByCorp = new Map<string, CurrencyCode>();
+  const facts = candidates.flatMap((candidate) => {
+    if (!candidate.shortageGrowth) return [];
+    const corporationId = candidate.corporation._id.toHexString();
+    currencyByCorp.set(corporationId, candidate.currency);
+    const principalLocal = candidate.costLocal * CAPACITY_BUILD_CANCEL_REFUND;
+    return [
+      {
+        candidate,
+        corporationId,
+        sectorId: candidate.sector._id.toHexString(),
+        pressure: candidate.shortageGrowth.pressure,
+        paybackTurns: candidate.shortageGrowth.paybackTurns,
+        principalLocal,
+        contributionLocal: candidate.costLocal - principalLocal,
+        cashContributionLimitLocal: candidate.cashContributionLimitLocal,
+        unitsOrdered: candidate.order.unitsOrdered,
+      },
+    ];
+  });
+  const { selected } = boundShortageGrowthFinanceCandidates(facts, config, (corporationId) => {
+    const currency = currencyByCorp.get(corporationId);
+    if (!currency) return undefined;
+    const key = borrowerCurrencyKey(corporationId, currency);
+    const borrower = pool.borrowersByCorpAndCurrency.get(key);
+    if (!borrower) return undefined;
+    return {
+      outstandingLocal: pool.constructionOutstandingByCorpAndCurrency?.get(key) ?? 0,
+      profitPerTurnLocal: borrower.incomePerTurn,
+    };
+  });
+  return {
+    selected: selected.map((fact) => fact.candidate),
+    backlogCount: candidates.length - selected.length,
   };
 }

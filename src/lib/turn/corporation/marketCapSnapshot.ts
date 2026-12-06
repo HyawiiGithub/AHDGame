@@ -1,4 +1,4 @@
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
+import { publishCorporateTurnHistory } from "./publishCorporateTurnHistory";
 import type { Db, ObjectId } from "mongodb";
 import type { Corporation, MarketCapHistory, CorporationHistory } from "@/lib/db/types";
 import type { OperatingSectorType } from "@/lib/constants/corporations";
@@ -12,8 +12,12 @@ import {
   type CorpCapitalCurrencyInfo,
 } from "@/lib/currency/corporationCapital";
 import { readCorpEconomicAnchor, writeCorpEconomicLocal } from "@/lib/currency/corpEconomyFields";
-import { runLaunchGuard } from "@/lib/market/launchGuard";
 import { computeMarketIndex } from "./marketIndex";
+import { mapCostBreakdown, type CostBreakdown } from "@/lib/corporations/rules/costBreakdown";
+import { corporationHistoryCollection } from "@/lib/db/repositories/corporationHistory";
+import { bankBranchSnapshot } from "@/lib/banking/rules/branchSnapshot";
+import type { Document } from "mongodb";
+import { marketCapHistoryCollection } from "@/lib/db/repositories/marketCapHistory";
 
 /**
  * Currency to DENOMINATE a corp's history rows in. Returns a `code` ONLY when
@@ -24,6 +28,36 @@ import { computeMarketIndex } from "./marketIndex";
  * `currencyCode`, and readers (ChartsTab) then divide by the live rate and
  * under-report by the full FX factor. When we can't convert, we must not label.
  */
+/**
+ * The revenue and costs a turn records. Revenue is the full value of goods
+ * sold: stores' goods resold are added to revenue and, as cost of goods, to
+ * costs, so recorded income is unchanged. `convert` is the currency write.
+ */
+export function recordedRevenueAndCosts(
+  s: Pick<CorpSnapshot, "revenue" | "totalCosts" | "storeGoods" | "costBreakdown">,
+  convert: (anchor: number) => number
+): {
+  revenue: number;
+  totalCosts: number;
+  storeGoodsCost?: number;
+  costBreakdown?: CostBreakdown;
+} {
+  const goods = s.storeGoods != null && s.storeGoods > 0 ? s.storeGoods : 0;
+  return {
+    revenue: convert(s.revenue + goods),
+    totalCosts: convert(s.totalCosts + goods),
+    ...(goods > 0 ? { storeGoodsCost: convert(goods) } : {}),
+    ...(s.costBreakdown
+      ? {
+          costBreakdown: mapCostBreakdown(
+            goods > 0 ? { ...s.costBreakdown, goodsResold: goods } : s.costBreakdown,
+            convert
+          ),
+        }
+      : {}),
+  };
+}
+
 export function resolveSnapshotDenomination(
   corp: CorpCapitalCurrencyInfo,
   fxByCurrency: ReadonlyMap<CurrencyCode, number>
@@ -53,10 +87,10 @@ function convertMapToLocalRecord(
 
 /**
  * Fold a corp's dividend-received-deduction tax (anchor, per home country) into
- * copies of its combined + domestic per-country tax maps, and return the total
- * folded amount. Pure and non-mutating (the input maps are shared with the tax
- * ledger emitter, which must not see the tax twice). Non-positive per-country
- * amounts are skipped. See #3115.
+ * copies of its combined and domestic per-country tax maps, returning the total
+ * folded amount. Pure and non-mutating: the input maps are shared with the tax
+ * ledger emitter, which must not see the tax twice. Non-positive per-country
+ * amounts are skipped.
  */
 export function foldDividendTaxIntoTaxMaps(
   taxByCountry: ReadonlyMap<string, number>,
@@ -90,12 +124,18 @@ export function foldDividendTaxIntoTaxMaps(
  */
 export async function loadPriorCreditRatings(
   db: Db,
-  corporationIds: ObjectId[]
+  corporationIds: ObjectId[],
+  beforeTurn?: number
 ): Promise<Map<string, string>> {
-  const history = db.collection<CorporationHistory>("corporationHistory");
+  const history = corporationHistoryCollection(db);
   const latestRows = await history
     .aggregate<{ _id: ObjectId; lastRating?: unknown }>([
-      { $match: { corporationId: { $in: corporationIds } } },
+      {
+        $match: {
+          corporationId: { $in: corporationIds },
+          ...(beforeTurn === undefined ? {} : { turn: { $lt: beforeTurn } }),
+        },
+      },
       { $sort: { corporationId: 1, turn: -1 } },
       { $group: { _id: "$corporationId", lastRating: { $first: "$creditRating" } } },
     ])
@@ -113,6 +153,7 @@ export async function loadPriorCreditRatings(
       {
         $match: {
           corporationId: { $in: unrated },
+          ...(beforeTurn === undefined ? {} : { turn: { $lt: beforeTurn } }),
           creditRating: { $exists: true, $type: "string" },
         },
       },
@@ -133,28 +174,19 @@ export async function snapshotMarketCap(
   fxByCurrency: ReadonlyMap<CurrencyCode, number>,
   now: Date,
   // Injectable [0,1) source, same pattern as decideNppAction
-  // (src/lib/npp/actionAi.ts) — defaults to Math.random so any future test
+  // (src/lib/npp/actionAi.ts) - defaults to Math.random so any future test
   // spying on it keeps working; the turn-path caller passes a seeded stream
   // (see turnPhaseRegistry.ts / turn/corporation/index.ts) per the "never
   // Math.random() in turn paths" doctrine (src/lib/events/substrate/rng.ts).
   rng: () => number = Math.random,
-  // Net dividend income (local ccy, per-turn) each corp received from holdings
-  // this turn — reporting only (cash already credited in Phase 3c). Persisted so
-  // the Financials can surface a "Dividend income (holdings)" P&L line (#3109).
+  // Net dividend income (local ccy, per-turn) received from holdings. Reporting only; cash already credited in Phase 3c. Persisted for the Financials P&L line.
   dividendIncomeReceivedByCorpId?: Map<string, number>,
-  // 50% dividend-received-deduction federal tax each corp owes this turn, keyed
-  // corpId → countryId → ₳ (anchor). Folded into this row's tax fields here
-  // because the row is INSERTED in Phase 8; the Phase-3c writer that produced it
-  // ran before the row existed, so its updateOne no-op'd (#3115). Home-country
-  // domestic federal tax, so it lands in federal/combined + the domestic split.
-  dividendTaxPaidByCountry?: Map<string, Map<string, number>>
+  // 50% dividend-received-deduction federal tax each corp owes this turn, keyed corpId -> countryId -> anchor. Folded into this row's tax fields because the Phase-3c writer ran before the row was inserted, so its update no-op'd. Home-country domestic federal tax, so it lands in federal/combined plus the domestic split.
+  dividendTaxPaidByCountry?: Map<string, Map<string, number>>,
+  defer?: (label: string, fn: () => Promise<void>) => void
 ): Promise<void> {
   let globalCap = 0;
-  // Aggregate fundamental valuation, and the slice of globalCap it accounts
-  // for — both consumed by the launch guard below.
-  let fundamentalCap = 0;
-  let fundamentalCoveredCap = 0;
-  // Per-exchange accumulation — keyed by apiKey (e.g. "nyse", "ftse", "nikkei")
+  // Per-exchange accumulation - keyed by apiKey (e.g. "nyse", "ftse", "nikkei")
   const exchangeCaps: Record<string, number> = {};
   for (const ex of ALL_EXCHANGES) exchangeCaps[ex.apiKey] = 0;
 
@@ -162,10 +194,9 @@ export async function snapshotMarketCap(
 
   const snapshotByCorpId = new Map(corpSnapshots.map((s) => [s.corpId.toString(), s]));
 
-  // Resolve each corp's home currency + rate once. Used to (a) normalize the
-  // per-corp sharePrice to ₳ for cross-corp market-cap aggregation, and
-  // (b) re-denominate the ₳-valued corp turn outputs into the corp's local
-  // currency when writing per-corp history rows.
+  // Resolve each corp's home currency and rate once: normalize per-corp
+  // sharePrice to ₳ for cross-corp aggregation, and re-denominate ₳ turn
+  // outputs to local currency for history rows.
   const currencyByCorpId = new Map<string, { code: CurrencyCode | undefined; rate: number }>();
   for (const corp of corporations) {
     currencyByCorpId.set(corp._id.toString(), resolveSnapshotDenomination(corp, fxByCurrency));
@@ -186,18 +217,6 @@ export async function snapshotMarketCap(
     if (isStockMarketCorporation(corp)) {
       globalCap += capAnchor;
 
-      // Parallel sum at the model's fundamental price, so the launch guard can
-      // tell an honest repricing (price and value fall together, e.g. a prime-rate
-      // rise discounting sectorNPV) from a market break (price alone falls).
-      // Corps with no fundamental price are excluded and tracked as missing
-      // coverage rather than counted at zero, which would fake a collapse.
-      const fundamentalPrice = corp.fundamentalSharePrice;
-      if (typeof fundamentalPrice === "number" && fundamentalPrice > 0) {
-        fundamentalCap +=
-          readCorpEconomicAnchor(fundamentalPrice, fx?.code, fx?.rate ?? 1) * totalShares;
-        fundamentalCoveredCap += capAnchor;
-      }
-
       // No `?? "US"`: a corp with no countryId must not be counted toward NYSE's
       // market cap.
       const apiKey = corp.countryId ? getExchangeApiKey(corp.countryId) : undefined;
@@ -205,224 +224,273 @@ export async function snapshotMarketCap(
         exchangeCaps[apiKey] += capAnchor;
       }
 
-      const lane = getOperatingSectorType(corp.type, corp.industryModel, corp.mediaDiscriminator);
+      const lane = corp.type;
       bySector[lane] = (bySector[lane] ?? 0) + capAnchor;
     }
   }
 
-  // Market capitalization is a balance-sheet total, but the chart is an index:
-  // removing a listed corporation must not look like a price crash. Read the
-  // latest prior cap row and the latest prior history for corporations that
-  // still survive. One grouped query gives us the prior survivor universe
-  // without a query per corporation.
-  const indexCorpIds = corporations.map((corp) => corp._id);
-  const [previousMarketCapRow, previousSurvivorRows] = await Promise.all([
-    db.collection<MarketCapHistory>("marketCapHistory").findOne(
-      { turn: { $lt: turn } },
-      {
-        projection: {
-          globalMarketCap: 1,
-          globalMarketIndex: 1,
-          globalMarketIndexDivisor: 1,
-          exchangeCaps: 1,
-          nyseMarketCap: 1,
-          ftseMarketCap: 1,
-          nyseHigh: 1,
-          ftseHigh: 1,
-        },
-        sort: { turn: -1 },
+  const spreadDrawCount =
+    (globalCap > 0 ? 4 : 0) + Object.values(exchangeCaps).filter((cap) => cap > 0).length * 4;
+  const spreadDraws = Array.from({ length: spreadDrawCount }, () => rng());
+  let spreadDrawIndex = 0;
+  const marketRng = () => spreadDraws[spreadDrawIndex++]!;
+  const publishMarketCap = async () => {
+    // Market capitalization is a balance-sheet total, but the chart is an index:
+    // removing a listed corporation must not look like a price crash. Read the
+    // latest prior cap row and the latest prior history for corporations that
+    // still survive. One grouped query gives us the prior survivor universe
+    // without a query per corporation.
+    const indexCorpIds = corporations.map((corp) => corp._id);
+    const [previousMarketCapRow, previousSurvivorRows, prevRatingByCorp] = await Promise.all([
+      marketCapHistoryCollection(db).findOne(
+        { turn: { $lt: turn } },
+        {
+          projection: {
+            globalMarketCap: 1,
+            globalMarketIndex: 1,
+            globalMarketIndexDivisor: 1,
+            exchangeCaps: 1,
+            nyseMarketCap: 1,
+            ftseMarketCap: 1,
+            nyseHigh: 1,
+            ftseHigh: 1,
+          },
+          sort: { turn: -1 },
+        }
+      ),
+      indexCorpIds.length > 0
+        ? (async () => {
+            const history = corporationHistoryCollection(db);
+            type PriorCap = {
+              _id: ObjectId;
+              marketCap: number;
+              currencyCode?: CurrencyCode;
+              fxRateAtWrite?: number;
+            };
+            const hasFind = typeof history.find === "function";
+            const immediate = hasFind
+              ? await history
+                  .find(
+                    { corporationId: { $in: indexCorpIds }, turn: turn - 1 },
+                    {
+                      projection: {
+                        corporationId: 1,
+                        marketCap: 1,
+                        currencyCode: 1,
+                        fxRateAtWrite: 1,
+                      },
+                    }
+                  )
+                  .toArray()
+              : [];
+            const found = new Set(immediate.map((row) => row.corporationId.toString()));
+            const missing = indexCorpIds.filter((id) => !found.has(id.toString()));
+            const older = missing.length
+              ? await history
+                  .aggregate<PriorCap>([
+                    {
+                      $match: {
+                        corporationId: { $in: missing },
+                        turn: hasFind ? { $lt: turn - 1 } : { $lt: turn },
+                      },
+                    },
+                    { $sort: { corporationId: 1, turn: -1 } },
+                    {
+                      $group: {
+                        _id: "$corporationId",
+                        marketCap: { $first: "$marketCap" },
+                        currencyCode: { $first: "$currencyCode" },
+                        fxRateAtWrite: { $first: "$fxRateAtWrite" },
+                      },
+                    },
+                  ])
+                  .toArray()
+              : [];
+            return [
+              ...immediate.map((row) => ({
+                _id: row.corporationId,
+                marketCap: row.marketCap,
+                currencyCode: row.currencyCode,
+                fxRateAtWrite: row.fxRateAtWrite,
+              })),
+              ...older,
+            ];
+          })()
+        : Promise.resolve([]),
+      corpSnapshots.length > 0
+        ? loadPriorCreditRatings(
+            db,
+            corpSnapshots.map((snapshot) => snapshot.corpId),
+            turn
+          )
+        : new Map<string, string>(),
+    ]);
+
+    const previousSurvivorCapsByExchange: Record<string, number> = {};
+    const previousSurvivorHistoryByExchange: Record<string, boolean> = {};
+    for (const ex of ALL_EXCHANGES) previousSurvivorCapsByExchange[ex.apiKey] = 0;
+    for (const ex of ALL_EXCHANGES) previousSurvivorHistoryByExchange[ex.apiKey] = false;
+    let previousSurvivorGlobalCap = 0;
+    let previousSurvivorHistoryAvailable = false;
+    for (const row of previousSurvivorRows) {
+      const corp = corpById.get(row._id.toString());
+      if (!corp || !isStockMarketCorporation(corp)) continue;
+      const capAnchor = readCorpEconomicAnchor(
+        row.marketCap,
+        row.currencyCode,
+        row.fxRateAtWrite ?? 1
+      );
+      if (!(capAnchor > 0)) continue;
+      previousSurvivorHistoryAvailable = true;
+      previousSurvivorGlobalCap += capAnchor;
+      const apiKey = corp.countryId ? getExchangeApiKey(corp.countryId) : undefined;
+      if (apiKey && previousSurvivorCapsByExchange[apiKey] !== undefined) {
+        previousSurvivorCapsByExchange[apiKey] += capAnchor;
+        previousSurvivorHistoryByExchange[apiKey] = true;
       }
-    ),
-    indexCorpIds.length > 0
-      ? db
-          .collection<CorporationHistory>("corporationHistory")
-          .aggregate<{
-            _id: ObjectId;
-            marketCap: number;
-            currencyCode?: CurrencyCode;
-            fxRateAtWrite?: number;
-          }>([
-            {
-              $match: {
-                corporationId: { $in: indexCorpIds },
-                turn: { $lt: turn },
-              },
-            },
-            // Sort on the group key first so the {corporationId, turn} index serves
-            // match, sort and $first as a DISTINCT_SCAN (one entry per corporation)
-            // instead of walking the whole history by turn (#2693).
-            { $sort: { corporationId: 1, turn: -1 } },
-            {
-              $group: {
-                _id: "$corporationId",
-                marketCap: { $first: "$marketCap" },
-                currencyCode: { $first: "$currencyCode" },
-                fxRateAtWrite: { $first: "$fxRateAtWrite" },
-              },
-            },
-          ])
-          .toArray()
-      : Promise.resolve([]),
-  ]);
-
-  const previousSurvivorCapsByExchange: Record<string, number> = {};
-  const previousSurvivorHistoryByExchange: Record<string, boolean> = {};
-  for (const ex of ALL_EXCHANGES) previousSurvivorCapsByExchange[ex.apiKey] = 0;
-  for (const ex of ALL_EXCHANGES) previousSurvivorHistoryByExchange[ex.apiKey] = false;
-  let previousSurvivorGlobalCap = 0;
-  let previousSurvivorHistoryAvailable = false;
-  for (const row of previousSurvivorRows) {
-    const corp = corpById.get(row._id.toString());
-    if (!corp || !isStockMarketCorporation(corp)) continue;
-    const capAnchor = readCorpEconomicAnchor(
-      row.marketCap,
-      row.currencyCode,
-      row.fxRateAtWrite ?? 1
-    );
-    if (!(capAnchor > 0)) continue;
-    previousSurvivorHistoryAvailable = true;
-    previousSurvivorGlobalCap += capAnchor;
-    const apiKey = corp.countryId ? getExchangeApiKey(corp.countryId) : undefined;
-    if (apiKey && previousSurvivorCapsByExchange[apiKey] !== undefined) {
-      previousSurvivorCapsByExchange[apiKey] += capAnchor;
-      previousSurvivorHistoryByExchange[apiKey] = true;
     }
-  }
 
-  const globalIndex = computeMarketIndex({
-    currentMarketCap: globalCap,
-    previousMarketCap: previousMarketCapRow?.globalMarketCap,
-    previousSurvivorMarketCap: previousSurvivorHistoryAvailable
-      ? previousSurvivorGlobalCap
-      : undefined,
-    previousIndex: previousMarketCapRow?.globalMarketIndex,
-    previousDivisor: previousMarketCapRow?.globalMarketIndexDivisor,
-  });
+    const globalIndex = computeMarketIndex({
+      currentMarketCap: globalCap,
+      previousMarketCap: previousMarketCapRow?.globalMarketCap,
+      previousSurvivorMarketCap: previousSurvivorHistoryAvailable
+        ? previousSurvivorGlobalCap
+        : undefined,
+      previousIndex: previousMarketCapRow?.globalMarketIndex,
+      previousDivisor: previousMarketCapRow?.globalMarketIndexDivisor,
+    });
 
-  function previousExchangeCap(apiKey: string): {
-    marketCap?: number;
-    marketIndex?: number;
-    marketIndexDivisor?: number;
-  } {
-    const stored = previousMarketCapRow?.exchangeCaps?.[apiKey];
-    if (stored) {
+    function previousExchangeCap(apiKey: string): {
+      marketCap?: number;
+      marketIndex?: number;
+      marketIndexDivisor?: number;
+    } {
+      const stored = previousMarketCapRow?.exchangeCaps?.[apiKey];
+      if (stored) {
+        return {
+          marketCap: stored.marketCap,
+          marketIndex: stored.marketIndex,
+          marketIndexDivisor: stored.marketIndexDivisor,
+        };
+      }
+      if (apiKey === "nyse") return { marketCap: previousMarketCapRow?.nyseMarketCap };
+      if (apiKey === "ftse") return { marketCap: previousMarketCapRow?.ftseMarketCap };
+      return {};
+    }
+
+    const exchangeIndexes = new Map<string, ReturnType<typeof computeMarketIndex>>();
+    for (const [apiKey, cap] of Object.entries(exchangeCaps)) {
+      const previous = previousExchangeCap(apiKey);
+      exchangeIndexes.set(
+        apiKey,
+        computeMarketIndex({
+          currentMarketCap: cap,
+          previousMarketCap: previous.marketCap,
+          previousSurvivorMarketCap: previousSurvivorHistoryByExchange[apiKey]
+            ? previousSurvivorCapsByExchange[apiKey]
+            : undefined,
+          previousIndex: previous.marketIndex,
+          previousDivisor: previous.marketIndexDivisor,
+        })
+      );
+    }
+
+    // Simulate intra-turn price range for candlestick charting (0.3-1.5% spread).
+    function candleSpread(close: number): { high: number; low: number } {
+      if (close <= 0) return { high: close, low: close };
+      const pct = 0.003 + marketRng() * 0.012;
+      const range = close * pct;
+      const upFrac = 0.2 + marketRng() * 0.6;
       return {
-        marketCap: stored.marketCap,
-        marketIndex: stored.marketIndex,
-        marketIndexDivisor: stored.marketIndexDivisor,
+        high: Math.round(close + range * upFrac),
+        low: Math.max(1, Math.round(close - range * (1 - upFrac))),
       };
     }
-    if (apiKey === "nyse") return { marketCap: previousMarketCapRow?.nyseMarketCap };
-    if (apiKey === "ftse") return { marketCap: previousMarketCapRow?.ftseMarketCap };
-    return {};
-  }
 
-  const exchangeIndexes = new Map<string, ReturnType<typeof computeMarketIndex>>();
-  for (const [apiKey, cap] of Object.entries(exchangeCaps)) {
-    const previous = previousExchangeCap(apiKey);
-    exchangeIndexes.set(
-      apiKey,
-      computeMarketIndex({
-        currentMarketCap: cap,
-        previousMarketCap: previous.marketCap,
-        previousSurvivorMarketCap: previousSurvivorHistoryByExchange[apiKey]
-          ? previousSurvivorCapsByExchange[apiKey]
-          : undefined,
-        previousIndex: previous.marketIndex,
-        previousDivisor: previous.marketIndexDivisor,
-      })
-    );
-  }
+    const globalSpread = candleSpread(globalCap);
+    const globalIndexSpread = candleSpread(globalIndex.index);
 
-  // Launch guard: automated kill switch for the clearing/capital flip. Cheap
-  // no-op unless opt-in (marketGuardEnabled) and the mode is clearing/capital.
-  await runLaunchGuard(
-    db,
-    turn,
-    globalCap,
-    fundamentalCap > 0
-      ? {
-          aggregateFundamentalMcap: fundamentalCap,
-          coverage: globalCap > 0 ? fundamentalCoveredCap / globalCap : 0,
-        }
-      : undefined
-  );
+    // Build per-exchange candlestick data
+    const exchangeCapsFormatted: NonNullable<MarketCapHistory["exchangeCaps"]> = {};
+    for (const [key, cap] of Object.entries(exchangeCaps)) {
+      const spread = candleSpread(cap);
+      const index = exchangeIndexes.get(key)!;
+      const indexSpread = candleSpread(index.index);
+      exchangeCapsFormatted[key] = {
+        marketCap: Math.round(cap),
+        high: spread.high,
+        low: spread.low,
+        marketIndex: Math.round(index.index),
+        marketIndexDivisor: index.divisor,
+        removedMarketCap: Math.round(index.removedMarketCap),
+        marketIndexHigh: indexSpread.high,
+        marketIndexLow: indexSpread.low,
+      };
+    }
 
-  // Simulate intra-turn price range for candlestick charting (0.3–1.5% spread).
-  function candleSpread(close: number): { high: number; low: number } {
-    if (close <= 0) return { high: close, low: close };
-    const pct = 0.003 + rng() * 0.012;
-    const range = close * pct;
-    const upFrac = 0.2 + rng() * 0.6;
-    return {
-      high: Math.round(close + range * upFrac),
-      low: Math.max(1, Math.round(close - range * (1 - upFrac))),
+    // Legacy fields for backward compat (NYSE/FTSE)
+    const nyseData = exchangeCapsFormatted.nyse ?? { marketCap: 0, high: 0, low: 0 };
+    const ftseData = exchangeCapsFormatted.ftse ?? { marketCap: 0, high: 0, low: 0 };
+
+    const snapshot: Omit<MarketCapHistory, "_id"> = {
+      turn,
+      listingUniverse: "public-only",
+      globalMarketCap: Math.round(globalCap),
+      globalHigh: globalSpread.high,
+      globalLow: globalSpread.low,
+      globalMarketIndex: Math.round(globalIndex.index),
+      globalMarketIndexHigh: globalIndexSpread.high,
+      globalMarketIndexLow: globalIndexSpread.low,
+      globalMarketIndexDivisor: globalIndex.divisor,
+      removedMarketCap: Math.round(globalIndex.removedMarketCap),
+      // Legacy named fields (preserved for backward compat)
+      nyseMarketCap: nyseData.marketCap,
+      nyseHigh: nyseData.high,
+      nyseLow: nyseData.low,
+      ftseMarketCap: ftseData.marketCap,
+      ftseHigh: ftseData.high,
+      ftseLow: ftseData.low,
+      // New format: per-exchange caps
+      exchangeCaps: exchangeCapsFormatted,
+      bySector: Object.fromEntries(
+        Object.entries(bySector).map(([k, v]) => [k, Math.round(v)])
+      ) as Partial<Record<OperatingSectorType, number>>,
+      createdAt: now,
     };
-  }
 
-  const globalSpread = candleSpread(globalCap);
-  const globalIndexSpread = candleSpread(globalIndex.index);
+    // Upsert by turn so that if the turn runs more than once (e.g. cron retry),
+    // the snapshot is replaced rather than appended, preventing duplicate points in charts.
+    await marketCapHistoryCollection<Document>(db).replaceOne({ turn }, snapshot, { upsert: true });
 
-  // Build per-exchange candlestick data
-  const exchangeCapsFormatted: NonNullable<MarketCapHistory["exchangeCaps"]> = {};
-  for (const [key, cap] of Object.entries(exchangeCaps)) {
-    const spread = candleSpread(cap);
-    const index = exchangeIndexes.get(key)!;
-    const indexSpread = candleSpread(index.index);
-    exchangeCapsFormatted[key] = {
-      marketCap: Math.round(cap),
-      high: spread.high,
-      low: spread.low,
-      marketIndex: Math.round(index.index),
-      marketIndexDivisor: index.divisor,
-      removedMarketCap: Math.round(index.removedMarketCap),
-      marketIndexHigh: indexSpread.high,
-      marketIndexLow: indexSpread.low,
-    };
-  }
-
-  // Legacy fields for backward compat (NYSE/FTSE)
-  const nyseData = exchangeCapsFormatted.nyse ?? { marketCap: 0, high: 0, low: 0 };
-  const ftseData = exchangeCapsFormatted.ftse ?? { marketCap: 0, high: 0, low: 0 };
-
-  const snapshot: Omit<MarketCapHistory, "_id"> = {
-    turn,
-    listingUniverse: "public-only",
-    globalMarketCap: Math.round(globalCap),
-    globalHigh: globalSpread.high,
-    globalLow: globalSpread.low,
-    globalMarketIndex: Math.round(globalIndex.index),
-    globalMarketIndexHigh: globalIndexSpread.high,
-    globalMarketIndexLow: globalIndexSpread.low,
-    globalMarketIndexDivisor: globalIndex.divisor,
-    removedMarketCap: Math.round(globalIndex.removedMarketCap),
-    // Legacy named fields (preserved for backward compat)
-    nyseMarketCap: nyseData.marketCap,
-    nyseHigh: nyseData.high,
-    nyseLow: nyseData.low,
-    ftseMarketCap: ftseData.marketCap,
-    ftseHigh: ftseData.high,
-    ftseLow: ftseData.low,
-    // New format: per-exchange caps
-    exchangeCaps: exchangeCapsFormatted,
-    bySector: Object.fromEntries(
-      Object.entries(bySector).map(([k, v]) => [k, Math.round(v)])
-    ) as Partial<Record<OperatingSectorType, number>>,
-    createdAt: now,
+    for (const s of corpSnapshots) {
+      const prev = prevRatingByCorp.get(s.corpId.toString());
+      if (prev == null || prev === s.creditRating) continue;
+      const c = corpById.get(s.corpId.toString());
+      if (!c) continue;
+      void logWireEvent(
+        "corp_credit_rating",
+        wireHeadlineCorpCreditRating(c.name, prev, s.creditRating),
+        { href: `/corporation/${c.sequentialId ?? c._id}` }
+      );
+      void createNotifications([
+        {
+          userId: c.userId,
+          type: "corp_credit_rating_change",
+          ...creditRatingCopy(c.name, prev, s.creditRating),
+          metadata: {
+            corporationId: s.corpId.toString(),
+            priorRating: prev,
+            newRating: s.creditRating,
+          },
+        },
+      ]);
+    }
   };
-
-  // Upsert by turn so that if the turn runs more than once (e.g. cron retry),
-  // the snapshot is replaced rather than appended, preventing duplicate points in charts.
-  await db.collection("marketCapHistory").replaceOne({ turn }, snapshot, { upsert: true });
-
   // Per-corporation history snapshots
   if (corpSnapshots.length > 0) {
-    const corpIdsForPrev = corpSnapshots.map((s) => s.corpId);
-    const prevRatingByCorp = await loadPriorCreditRatings(db, corpIdsForPrev);
-
     // Per-corp history fields are denominated in the corp's home currency.
     // CorpSnapshot fields are mostly ₳-valued (revenue, income, tax, bond flows,
-    // sectorNPV) — convert each to local via the corp's rate. liquidCapital is
+    // sectorNPV) - convert each to local via the corp's rate. liquidCapital is
     // already local (computed that way in sectorCalculations).
     //
     // sharePrice is now LOCAL in the snapshot (Task 18A re-denominated
@@ -431,28 +499,21 @@ export async function snapshotMarketCap(
     const corpHistoryDocs: Omit<CorporationHistory, "_id">[] = corpSnapshots.map((s) => {
       const id = s.corpId.toString();
       const fx = currencyByCorpId.get(id);
-      // resolveSnapshotDenomination already omits `code` when the rate isn't
-      // genuinely known/usable (#2973), so this is safe to stamp directly —
-      // and since it's a real rate whenever code is set, it doubles as the
-      // write-time rate readers need to reconvert this row correctly later
-      // instead of drifting with whatever the FX rate is at read time (#2958).
+      // resolveSnapshotDenomination omits `code` when the rate isn't usable, so stamping directly is safe. When code is set the rate is real, and it doubles as the write-time rate readers need to reconvert this row correctly instead of drifting with the FX rate at read time.
       const code = fx?.code;
       const rate = fx?.rate ?? 1;
       const localPrice = s.actualSharePrice;
       const sourceCorp = corpById.get(id);
 
-      // Fold in this turn's dividend-received-deduction tax (#3115). It's a
-      // home-country DOMESTIC federal tax, so it augments federalTaxPaid, the
-      // combined corporateTaxPaid, and both the combined + domestic per-country
-      // maps — keeping combined = domestic + foreign consistent. The helper
-      // builds fresh maps so the shared snapshot (also read by the tax-ledger
-      // emitter) is never mutated, which would double-count the tax there.
+      // Fold in this turn's dividend-received-deduction tax. It's a home-country DOMESTIC federal tax, so it augments federalTaxPaid, the combined corporateTaxPaid, and both the combined + domestic per-country maps, keeping combined = domestic + foreign consistent. The helper builds fresh maps so the shared snapshot (also read by the tax-ledger emitter) is never mutated, which would double-count the tax there.
       const { mergedTaxByCountry, mergedTaxByCountryDomestic, divTaxTotalAnchor } =
         foldDividendTaxIntoTaxMaps(
           s.taxPaidByCountry,
           s.taxPaidByCountryDomestic,
           dividendTaxPaidByCountry?.get(id)
         );
+
+      const bankBranch = bankBranchSnapshot(sourceCorp?.bankCharter);
 
       return {
         corporationId: s.corpId,
@@ -474,11 +535,13 @@ export async function snapshotMarketCap(
         ...(sourceCorp?.averageQuality != null
           ? { averageQuality: sourceCorp.averageQuality }
           : {}),
+        ...(sourceCorp?.qualityPillars ? { qualityPillars: { ...sourceCorp.qualityPillars } } : {}),
+        // Deposit ceiling history for deposit-taking banks: the charter keeps
+        // only current values.
+        ...(bankBranch ? { bankBranch } : {}),
         marketCap: Math.round(localPrice * s.totalShares),
         liquidCapital: Math.round(s.liquidCapital),
-        // SOE backing reconciliation (#2043): ₳-anchor snapshot fields to the
-        // row's local denomination, same as income/costs above. Absent unless
-        // the backing fold set it (SOE with a shortfall this turn).
+        // SOE backing fields converted from ₳-anchor to the row's local denomination. Absent unless the backing fold set it (SOE with a shortfall this turn).
         ...(s.soeBacking
           ? {
               soeBacking: {
@@ -499,12 +562,45 @@ export async function snapshotMarketCap(
           : {}),
         // Snapshot the market-making buyback escrow (already in local currency) so
         // trace_corp / forensics can chart true net cash (liquidCapital + escrow) and
-        // detect escrow going negative — the driver behind "the merger only gave me a
+        // detect escrow going negative - the driver behind "the merger only gave me a
         // fraction of the target's cash" reports (takeover transfers the net, not gross).
         shareEscrowBalance: Math.round(s.escrowBalanceAfter),
-        revenue: Math.round(writeCorpEconomicLocal(s.revenue, code, rate)),
-        totalCosts: Math.round(writeCorpEconomicLocal(s.totalCosts, code, rate)),
+        ...recordedRevenueAndCosts(s, (anchor) =>
+          Math.round(writeCorpEconomicLocal(anchor, code, rate))
+        ),
+        ...(s.headcount != null ? { headcount: Math.round(s.headcount) } : {}),
         income: Math.round(writeCorpEconomicLocal(s.income, code, rate)),
+        ...(s.settledImfInterestPaid != null
+          ? { settledImfInterestPaid: writeCorpEconomicLocal(s.settledImfInterestPaid, code, rate) }
+          : {}),
+        ...(s.settledImfInterestReceived != null
+          ? {
+              settledImfInterestReceived: writeCorpEconomicLocal(
+                s.settledImfInterestReceived,
+                code,
+                rate
+              ),
+            }
+          : {}),
+        ...(s.settledImfPrincipalPaid != null
+          ? {
+              settledImfPrincipalPaid: writeCorpEconomicLocal(
+                s.settledImfPrincipalPaid,
+                code,
+                rate
+              ),
+            }
+          : {}),
+        ...(s.settledImfPrincipalReceived != null
+          ? {
+              settledImfPrincipalReceived: writeCorpEconomicLocal(
+                s.settledImfPrincipalReceived,
+                code,
+                rate
+              ),
+            }
+          : {}),
+        ...(s.imfSettlementUnavailable ? { imfSettlementUnavailable: true } : {}),
         dividendPaidPerTurn: Math.round(writeCorpEconomicLocal(s.dividendPaidPerTurn, code, rate)),
         incomePreDividends: Math.round(writeCorpEconomicLocal(s.incomePreDividends, code, rate)),
         // Persisted so recomputeSharePricesAfterBondTurn can rebuild the
@@ -526,6 +622,20 @@ export async function snapshotMarketCap(
         corporateTaxPaid: Math.round(
           writeCorpEconomicLocal(s.federalTaxPaid + s.stateTaxPaid + divTaxTotalAnchor, code, rate)
         ),
+        ...(divTaxTotalAnchor > 0
+          ? {
+              dividendReceivedTax: Math.round(
+                writeCorpEconomicLocal(divTaxTotalAnchor, code, rate)
+              ),
+            }
+          : {}),
+        ...(s.sectorFxSpreadAnchor
+          ? {
+              sectorFxSpread: Math.round(
+                writeCorpEconomicLocal(s.sectorFxSpreadAnchor, code, rate)
+              ),
+            }
+          : {}),
         federalTaxPaid: Math.round(
           writeCorpEconomicLocal(s.federalTaxPaid + divTaxTotalAnchor, code, rate)
         ),
@@ -568,6 +678,7 @@ export async function snapshotMarketCap(
           : {}),
         marketingStrength: Math.round(s.marketingStrength * 100) / 100,
         logisticsStrength: s.logisticsStrength,
+        rdScore: s.rdScore,
         dividendRate: s.dividendRate,
         creditComposite: s.creditComposite,
         creditRating: s.creditRating,
@@ -578,32 +689,10 @@ export async function snapshotMarketCap(
         createdAt: now,
       };
     });
-    await db.collection("corporationHistory").insertMany(corpHistoryDocs);
-
-    for (const s of corpSnapshots) {
-      const prev = prevRatingByCorp.get(s.corpId.toString());
-      if (prev == null || prev === s.creditRating) continue;
-      const c = corpById.get(s.corpId.toString());
-      if (!c) continue;
-      void logWireEvent(
-        "corp_credit_rating",
-        wireHeadlineCorpCreditRating(c.name, prev, s.creditRating),
-        { href: `/corporation/${c.sequentialId ?? c._id}` }
-      );
-      void createNotifications([
-        {
-          userId: c.userId,
-          type: "corp_credit_rating_change",
-          ...creditRatingCopy(c.name, prev, s.creditRating),
-          metadata: {
-            corporationId: s.corpId.toString(),
-            priorRating: prev,
-            newRating: s.creditRating,
-          },
-        },
-      ]);
-    }
+    await publishCorporateTurnHistory(db, corpHistoryDocs);
   }
+  if (defer) defer("marketCapSnapshot", publishMarketCap);
+  else await publishMarketCap();
 }
 
 /** Which way a rating moved, in words: "AAA → AA" alone did not say. */

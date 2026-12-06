@@ -1,18 +1,18 @@
 import type { Db, ObjectId } from "mongodb";
-import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
 import { computeExpiresAt } from "@/lib/financialTxLog/expiresAt";
+import { financialTxLogCollection } from "@/lib/db/repositories/financialTxLog";
 
 /**
  * Stamp `subjectDeletedAt` / `counterpartyDeletedAt` on every tx row that
  * references the entity, then extend `expiresAt` so the row survives the
- * full 168-turn forensic window from event time.
+ * full 720-turn forensic window from event time.
  *
  * Usage: call this immediately before deleting a character / corporation /
  * party / imperial character. Tx history is the source of truth for admin
  * audit; cascade deletion would erase forensic trails.
  *
  * Why two-step (stamp + extend): a freshly-emitted tx that's about to fall
- * out of the 168-turn window would still drop after deletion. Re-pinning
+ * out of the 720-turn window would still drop after deletion. Re-pinning
  * expiresAt to the deletion moment guarantees admins have at least a full
  * turn-window after the entity is gone to investigate.
  *
@@ -40,7 +40,7 @@ export async function stampSubjectDeleted(
     counterpartySet.counterpartySequentialId = options.sequentialId;
   }
 
-  await db.collection<FinancialTxLogEntry>("financialTxLog").updateMany(
+  await financialTxLogCollection(db).updateMany(
     {
       subjectId: entityId,
       // Don't overwrite an already-stamped deletion — first stamp wins so
@@ -55,7 +55,7 @@ export async function stampSubjectDeleted(
     }
   );
 
-  await db.collection<FinancialTxLogEntry>("financialTxLog").updateMany(
+  await financialTxLogCollection(db).updateMany(
     {
       counterpartyId: entityId,
       counterpartyDeletedAt: { $exists: false },

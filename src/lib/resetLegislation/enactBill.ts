@@ -1,9 +1,10 @@
+import { boundSession } from "@/lib/db/sessionDb";
+import { bookRegionalLawDemand } from "./regionalEnactmentBudget";
 /** Transactional persistence shell for a server-authored v2 law bill. */
+import { applyV2VoterReactions, type V2BillBallots } from "./voterReactions";
 import type { Db, ObjectId } from "mongodb";
 import type { Bill, ResetLawProvision } from "@/lib/db/types/legislation";
 import type { StateBill } from "@/lib/db/types/stateBill";
-import type { GameState } from "@/lib/db/types/gameState";
-import type { FederalBudget } from "@/lib/db/types/budget";
 import { runRequiredTransaction } from "@/lib/db/runRequiredTransaction";
 import { RESET_V2_READY } from "@/lib/resetVersions/availability";
 import { RESET_V2_COUNTRIES, resetSystemVersionsForCountry } from "@/lib/resetVersions/rules";
@@ -14,6 +15,12 @@ import type { ResetLawOpeningBoard } from "./rules/openingBoard";
 import { enactReviewedBill } from "./rules/billEnactment";
 import type { ResetDepartmentAccountSnapshot } from "@/lib/resetFinance/rules/liveDepartmentAccount";
 import type { ResetLawEnactmentReceipt, ResetLawProgramDocument } from "./program";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { resetLawProgramsCollection } from "@/lib/db/repositories/resetLawPrograms";
+import { resetDepartmentAccountsCollection } from "@/lib/db/repositories/resetDepartmentAccounts";
+import { resetLawOpeningBoardsCollection } from "@/lib/db/repositories/resetLawOpeningBoards";
+import { resetLawEnactmentReceiptsCollection } from "@/lib/db/repositories/resetLawEnactmentReceipts";
 
 function resetLawProvisions(bill: Pick<Bill | StateBill, "provisions">): ResetLawProvision[] {
   return (bill.provisions ?? []).filter(
@@ -23,7 +30,8 @@ function resetLawProvisions(bill: Pick<Bill | StateBill, "provisions">): ResetLa
 
 export async function applyResetLawBillEnactment(
   db: Db,
-  bill: Pick<Bill | StateBill, "_id" | "countryId" | "provisions"> & { stateId?: string },
+  bill: Pick<Bill | StateBill, "_id" | "countryId" | "provisions"> &
+    V2BillBallots & { stateId?: string },
   turn: number
 ): Promise<{ applied: boolean; programs: number }> {
   const frozen = resetLawProvisions(bill);
@@ -38,16 +46,17 @@ export async function applyResetLawBillEnactment(
   const resetCountry = country as ResetCountry;
   if (!Number.isSafeInteger(turn) || turn < 1) throw new Error("Invalid v2 enactment turn");
   const receiptId = bill._id.toString();
-  return runRequiredTransaction(async (session) => {
-    const existingReceipt = await db
-      .collection<ResetLawEnactmentReceipt>("resetLawEnactmentReceipts")
-      .findOne({ _id: receiptId }, { session });
+  return enactmentTransaction(db, async (session) => {
+    const existingReceipt = await resetLawEnactmentReceiptsCollection<ResetLawEnactmentReceipt>(
+      db
+    ).findOne({ _id: receiptId }, { session });
     if (existingReceipt) return { applied: false, programs: existingReceipt.programIds.length };
-    const gameState = await db.collection<GameState>("gameState").findOne(
+    const gameState = await gameStateCollection(db).findOne(
       { _id: "current" },
       {
         session,
         projection: {
+          preset: 1,
           resetWorldId: 1,
           currentYear: 1,
           startingYear: 1,
@@ -68,15 +77,14 @@ export async function applyResetLawBillEnactment(
     }
     const worldId = gameState.resetWorldId;
     const [board, existingPrograms, accounts] = await Promise.all([
-      db
-        .collection<ResetLawOpeningBoard>("resetLawOpeningBoards")
-        .findOne({ _id: `${country}:national`, worldId }, { session }),
-      db
-        .collection<ResetLawProgramDocument>("resetLawPrograms")
+      resetLawOpeningBoardsCollection<ResetLawOpeningBoard>(db).findOne(
+        { _id: `${country}:national`, worldId },
+        { session }
+      ),
+      resetLawProgramsCollection<ResetLawProgramDocument>(db)
         .find({ worldId, country: resetCountry, scope: "national" }, { session })
         .toArray(),
-      db
-        .collection<ResetDepartmentAccountSnapshot>("resetDepartmentAccounts")
+      resetDepartmentAccountsCollection<ResetDepartmentAccountSnapshot>(db)
         .find({ worldId, countryId: resetCountry }, { session })
         .toArray(),
     ]);
@@ -153,9 +161,11 @@ export async function applyResetLawBillEnactment(
         balanceBasis: provision.balanceBasis,
         primaryMetricEffects: provision.primaryMetricEffectsSnapshot,
       };
-      await db
-        .collection<ResetLawProgramDocument>("resetLawPrograms")
-        .replaceOne({ _id: program._id, worldId }, program, { upsert: true, session });
+      await resetLawProgramsCollection<ResetLawProgramDocument>(db).replaceOne(
+        { _id: program._id, worldId },
+        program,
+        { upsert: true, session }
+      );
     }
     // The current-law roster only counts a family on its enacted funder, and
     // never on a national account once it is left to the states. Any demand
@@ -178,6 +188,7 @@ export async function applyResetLawBillEnactment(
       }
     }
     let defenseAnnualDelta = 0;
+    let intelligenceAnnualDelta = 0;
     for (const [accountId, familyDeltas] of deltas) {
       const account = accountById.get(accountId);
       if (!account) throw new Error(`Missing v2 funding account ${accountId}`);
@@ -202,41 +213,47 @@ export async function applyResetLawBillEnactment(
       ) {
         throw new Error(`V2 department authority does not reconcile ${accountId}`);
       }
-      const written = await db
-        .collection<ResetDepartmentAccountSnapshot>("resetDepartmentAccounts")
-        .updateOne(
-          {
-            _id: accountId,
-            worldId,
-            annualAuthority: account.annualAuthority,
-            familyAnnualDemand: account.familyAnnualDemand,
-          },
-          {
-            $set: {
-              annualAuthority: nextAuthority,
-              grossAnnualClaim: nextGross,
-              familyAnnualDemand: nextFamilies,
-              programAllocationPercents: {
-                ...account.programAllocationPercents,
-                ...Object.fromEntries([...familyDeltas.keys()].map((familyId) => [familyId, 100])),
-              },
+      const written = await resetDepartmentAccountsCollection<ResetDepartmentAccountSnapshot>(
+        db
+      ).updateOne(
+        {
+          _id: accountId,
+          worldId,
+          annualAuthority: account.annualAuthority,
+          familyAnnualDemand: account.familyAnnualDemand,
+        },
+        {
+          $set: {
+            annualAuthority: nextAuthority,
+            grossAnnualClaim: nextGross,
+            familyAnnualDemand: nextFamilies,
+            programAllocationPercents: {
+              ...account.programAllocationPercents,
+              ...Object.fromEntries([...familyDeltas.keys()].map((familyId) => [familyId, 100])),
             },
           },
-          { session }
-        );
+        },
+        { session }
+      );
       if (written.matchedCount !== 1)
         throw new Error("V2 department authority changed concurrently");
       if (account.externallySettled && familyDeltas.has("L48")) defenseAnnualDelta += accountDelta;
+      if (account.externallySettled && familyDeltas.has("L53"))
+        intelligenceAnnualDelta += accountDelta;
     }
     const totalSpendingDelta = enactment.annualAllocationDelta + strandedAnnualDelta;
-    if (totalSpendingDelta !== 0 || defenseAnnualDelta !== 0) {
+    if (totalSpendingDelta !== 0 || defenseAnnualDelta !== 0 || intelligenceAnnualDelta !== 0) {
       const spendingIncrement: Record<string, number> = {
         "spending.total": totalSpendingDelta,
       };
       if (defenseAnnualDelta !== 0) {
         spendingIncrement["spending.byCategory.defense"] = defenseAnnualDelta;
       }
-      const written = await db.collection<FederalBudget>("federalBudget").updateOne(
+      // The intelligence appropriation line reads this category each turn.
+      if (intelligenceAnnualDelta !== 0) {
+        spendingIncrement["spending.byCategory.intelligence"] = intelligenceAnnualDelta;
+      }
+      const written = await federalBudgetCollection(db).updateOne(
         { countryId: country },
         {
           $inc: spendingIncrement,
@@ -248,7 +265,15 @@ export async function applyResetLawBillEnactment(
     const programIds = frozen.map(
       (provision) => `${worldId}:${country}:national:${provision.familyId}`
     );
-    await db.collection<ResetLawEnactmentReceipt>("resetLawEnactmentReceipts").insertOne(
+    await applyV2VoterReactions(
+      db,
+      bill,
+      country,
+      frozen,
+      new Map(existingPrograms.map((program) => [program.familyId, program.choice])),
+      session
+    );
+    await resetLawEnactmentReceiptsCollection<ResetLawEnactmentReceipt>(db).insertOne(
       {
         _id: receiptId,
         worldId,
@@ -266,7 +291,7 @@ export async function applyResetLawBillEnactment(
 
 async function applyRegionalResetLawBillEnactment(
   db: Db,
-  bill: Pick<Bill | StateBill, "_id" | "countryId"> & { stateId?: string },
+  bill: Pick<Bill | StateBill, "_id" | "countryId"> & V2BillBallots & { stateId?: string },
   frozen: readonly ResetLawProvision[],
   turn: number
 ): Promise<{ applied: boolean; programs: number }> {
@@ -283,15 +308,16 @@ async function applyRegionalResetLawBillEnactment(
   if (!Number.isSafeInteger(turn) || turn < 1) throw new Error("Invalid v2 enactment turn");
   const resetCountry = country as ResetCountry;
   const receiptId = bill._id.toString();
-  return runRequiredTransaction(async (session) => {
-    const receipts = db.collection<ResetLawEnactmentReceipt>("resetLawEnactmentReceipts");
+  return enactmentTransaction(db, async (session) => {
+    const receipts = resetLawEnactmentReceiptsCollection<ResetLawEnactmentReceipt>(db);
     const existingReceipt = await receipts.findOne({ _id: receiptId }, { session });
     if (existingReceipt) return { applied: false, programs: existingReceipt.programIds.length };
-    const gameState = await db.collection<GameState>("gameState").findOne(
+    const gameState = await gameStateCollection(db).findOne(
       { _id: "current" },
       {
         session,
         projection: {
+          preset: 1,
           resetWorldId: 1,
           currentYear: 1,
           startingYear: 1,
@@ -309,11 +335,11 @@ async function applyRegionalResetLawBillEnactment(
     }
     const worldId = gameState.resetWorldId;
     const [board, existingPrograms] = await Promise.all([
-      db
-        .collection<ResetLawOpeningBoard>("resetLawOpeningBoards")
-        .findOne({ _id: `${country}:${regionId}`, worldId }, { session }),
-      db
-        .collection<ResetLawProgramDocument>("resetLawPrograms")
+      resetLawOpeningBoardsCollection<ResetLawOpeningBoard>(db).findOne(
+        { _id: `${country}:${regionId}`, worldId },
+        { session }
+      ),
+      resetLawProgramsCollection<ResetLawProgramDocument>(db)
         .find({ worldId, country: resetCountry, scope: "regional", regionId }, { session })
         .toArray(),
     ]);
@@ -348,6 +374,7 @@ async function applyRegionalResetLawBillEnactment(
       turn,
     });
     const programIds: string[] = [];
+    const bookedPrograms: ResetLawProgramDocument[] = [];
     for (const [index, transition] of enactment.transitions.entries()) {
       const provision = frozen[index]!;
       const program: ResetLawProgramDocument = {
@@ -361,11 +388,29 @@ async function applyRegionalResetLawBillEnactment(
         balanceBasis: provision.balanceBasis,
         primaryMetricEffects: provision.primaryMetricEffectsSnapshot,
       };
-      await db
-        .collection<ResetLawProgramDocument>("resetLawPrograms")
-        .replaceOne({ _id: program._id, worldId }, program, { upsert: true, session });
+      await resetLawProgramsCollection<ResetLawProgramDocument>(db).replaceOne(
+        { _id: program._id, worldId },
+        program,
+        { upsert: true, session }
+      );
       programIds.push(program._id);
+      bookedPrograms.push(program);
     }
+    await bookRegionalLawDemand(db, {
+      country: resetCountry,
+      regionId,
+      delta: enactment.annualAllocationDelta,
+      programs: bookedPrograms,
+      session,
+    });
+    await applyV2VoterReactions(
+      db,
+      bill,
+      country,
+      frozen,
+      new Map(existingPrograms.map((program) => [program.familyId, program.choice])),
+      session
+    );
     await receipts.insertOne(
       {
         _id: receiptId,
@@ -380,4 +425,12 @@ async function applyRegionalResetLawBillEnactment(
     );
     return { applied: true, programs: programIds.length };
   });
+}
+
+async function enactmentTransaction<T>(
+  db: Db,
+  work: (session: import("mongodb").ClientSession) => Promise<T>
+): Promise<T> {
+  const session = boundSession(db);
+  return session ? work(session) : runRequiredTransaction(work, { client: db.client });
 }

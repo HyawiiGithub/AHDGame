@@ -89,3 +89,39 @@ describe("makeNppCorpDecision autopilot signals", () => {
     expect(autopilot.autopilotSignals?.losingSectors).toBe(1);
   });
 });
+
+describe("makeNppCorpDecision autopilot budget record", () => {
+  it("sizes budgets from the current funded results when stored sector revenue is inflated", () => {
+    const decision = makeNppCorpDecision(
+      {
+        corp: corp(),
+        sectors: [{ ...lowFillSector(), realizedRevenue: 1_000_000_000 }],
+        turn: 100,
+        now: new Date(),
+        modifiers: AUTOPILOT_MODIFIERS,
+        settledBudgetBasis: { revenue: 1_000_000, incomePreDividends: 300_000 },
+      },
+      new Map(),
+      new Set<string>(),
+      noPrices
+    );
+    expect(decision.updates.logisticsBudget).toBe(720_000);
+    expect(decision.autopilotBudgetChanges?.logistics?.pctOfRevenue).toBe(0.03);
+  });
+
+  it("records each budget it changed, matching the update it writes", () => {
+    const decision = decide(corp({ marketingBudget: 1, logisticsBudget: 1, rdBudget: 1 }));
+    const changes = decision.autopilotBudgetChanges ?? {};
+    const updates = decision.updates as Record<string, number | undefined>;
+    expect(Object.keys(changes).length).toBeGreaterThan(0);
+    if (changes.marketing) {
+      expect(changes.marketing).toMatchObject({ turn: 100, from: 1, to: updates.marketingBudget });
+    }
+    if (changes.rd) expect(changes.rd.to).toBe(updates.rdBudget);
+  });
+
+  it("records nothing when the corporation is not on autopilot", () => {
+    const decision = decide(corp({ autopilot: undefined }));
+    expect(decision.autopilotBudgetChanges ?? {}).toEqual({});
+  });
+});

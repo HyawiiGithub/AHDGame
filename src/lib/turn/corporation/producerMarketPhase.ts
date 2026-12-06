@@ -1,8 +1,7 @@
 /** The corporation host loads real operating cash and settles one complete funded market. */
 import { ObjectId, type Db } from "mongodb";
 import { ZOD_CURRENCY_ENUM, type CurrencyCode } from "@/lib/constants/currencies";
-import type { Corporation, CorporateSector } from "@/lib/db/types";
-import type { ProducerEconomyAccount } from "@/lib/db/types/producerEconomy";
+import type { Corporation } from "@/lib/db/types";
 import type { ProducerCashBinding } from "@/lib/market/producerMarket/cashSettlementRules";
 import {
   assertProducerTurnFence,
@@ -10,10 +9,36 @@ import {
   settleProducerTurn,
 } from "@/lib/market/producerMarket/settlement";
 import type { prepareProducerSector } from "./producerSectorPlan";
+import { phaseTimeoutMs } from "@/lib/turn/processingLock";
 import { producerWalletId, type ProducerWalletScope } from "./producerWallets";
+import {
+  roundStageTimings,
+  stageClock,
+  type StageTimings,
+} from "@/lib/market/producerMarket/stageTimings";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { producerEconomyAccountsCollection } from "@/lib/db/repositories/producerEconomyAccounts";
 
-/** Planning passes for a live funded turn (the shadow uses 8). */
-export const LIVE_PLANNING_PASSES = 16;
+/** Stop on convergence, with a bounded fallback for difficult live markets. */
+export const LIVE_PLANNING_PASSES = 64;
+/**
+ * Cooperative budget includes market preparation (~20 s live); final clearing
+ * still completes. 30 s allowed one ~15 s planning pass, leaving 6,500+ plans
+ * still moving 40-65% (turn 746); 90 s allows about four within the market
+ * execution budget. Owner 2026-11-08.
+ */
+export const LIVE_PLANNING_BUDGET_MS = 90_000;
+/**
+ * Size the pre-settlement deadline from the corporation-specific timeout,
+ * leaving a quarter of the phase for durable settlement and other work.
+ */
+export function liveMarketExecutionBudgetMs(timeoutMs: number): number {
+  return Math.floor(timeoutMs * 0.75);
+}
+export const LIVE_MARKET_EXECUTION_BUDGET_MS = liveMarketExecutionBudgetMs(
+  phaseTimeoutMs("corporationTurn")
+);
 
 export { producerWalletId, type ProducerWalletScope };
 
@@ -37,9 +62,16 @@ export async function createProducerWallets(
   const unique = new Map(scopes.map((scope) => [producerWalletId(worldEpoch, scope), scope]));
   const entries = [...unique];
   if (entries.length === 0) return;
-  // One unordered bulk write; the driver splits it into server-sized batches.
-  await db.collection<ProducerEconomyAccount>("producerEconomyAccounts").bulkWrite(
-    entries.map(([_id, scope]) => ({
+  const collection = producerEconomyAccountsCollection(db);
+  const existing = await collection
+    .find({ _id: { $in: entries.map(([_id]) => _id) } }, { projection: { _id: 1 } })
+    .toArray();
+  const existingIds = new Set(existing.map((wallet) => wallet._id));
+  const missing = entries.filter(([_id]) => !existingIds.has(_id));
+  if (missing.length === 0) return;
+  // Upserts cover another turn host creating a wallet after the projected read.
+  await collection.bulkWrite(
+    missing.map(([_id, scope]) => ({
       updateOne: {
         filter: {
           _id,
@@ -67,6 +99,8 @@ export async function runCorporationProducerMarket(
   input: {
     worldEpoch: string;
     turn: number;
+    /** The funded host already checked for a frozen receipt under the turn fence. */
+    recoveryChecked?: boolean;
     corporations: readonly Corporation[];
     deferCorporateCreditsFor?: ReadonlySet<string>;
     prepare: () => readonly PreparedSector[];
@@ -74,24 +108,44 @@ export async function runCorporationProducerMarket(
     rates: ReadonlyMap<CurrencyCode, number>;
     demand?: Pick<
       TurnInput["production"],
+      | "electricityNetwork"
       | "households"
       | "externalOrders"
       | "externalOffers"
+      | "residualOrders"
+      | "residualOffers"
+      | "residualExportBuyers"
+      | "residualBoostOffers"
       | "inputReservations"
       | "eligibleOffersByOrder"
       | "spilloverShare"
+      | "storeMarkup"
+      | "ownSitesFirst"
+      | "demandCurve"
+      | "marketFirstAccounts"
       | "stockCoverTurns"
       | "clearingPriceByLane"
+      | "postureAnchorByLane"
       | "countryOfProducer"
       | "trackCountryBooks"
       | "credit"
+      | "salesAdvanceAtClearing"
+      | "salesAdvanceRevenueShare"
+      | "restartProbes"
+      | "householdIncomeSpend"
+      | "captiveShortValue"
+      | "shortageAsk"
+      | "importTariffs"
     >;
     /** Closing transfers frozen and published with the settlement (see applySettlementClose). */
     close?: Parameters<typeof settleProducerTurn>[1]["close"];
+    sectorTailFields?: Parameters<typeof settleProducerTurn>[1]["sectorTailFields"];
   }
 ) {
-  const resumed = await resumeProducerTurn(db, input);
+  const resumed = input.recoveryChecked ? null : await resumeProducerTurn(db, input);
   if (resumed) return publishHostState(db, input.corporations, resumed);
+  const timings: StageTimings = {};
+  const clock = stageClock(timings);
   await assertProducerTurnFence(db, input.worldEpoch, input.turn);
   const prepared = input.prepare();
   const corporationIds = new Set(input.corporations.map((corp) => corp._id.toHexString()));
@@ -106,15 +160,20 @@ export async function runCorporationProducerMarket(
   for (const scope of input.walletScopes) observedRate(scope.currency, input.rates);
   await createProducerWallets(db, input.worldEpoch, input.walletScopes);
   const [corporations, wallets] = await Promise.all([
-    db
-      .collection<Corporation>("corporations")
+    corporationsCollection(db)
       .find(
         { _id: { $in: [...corporationIds].map((id) => new ObjectId(id)) } },
-        { projection: { liquidCapital: 1, liquidCurrencyCode: 1, producerPayables: 1 } }
+        {
+          projection: {
+            liquidCapital: 1,
+            liquidCurrencyCode: 1,
+            producerPayables: 1,
+            blockedTradeCorporationIds: 1,
+          },
+        }
       )
       .toArray(),
-    db
-      .collection<ProducerEconomyAccount>("producerEconomyAccounts")
+    producerEconomyAccountsCollection(db)
       .find(
         { worldEpoch: input.worldEpoch },
         { projection: { cash: 1, currency: 1, producerPayables: 1 } }
@@ -156,29 +215,50 @@ export async function runCorporationProducerMarket(
     cash: Math.max(0, binding.openingCashLocal / binding.localPerAnchor),
   }));
   const targets = prepared.map((row) => row.target);
+  clock.lap("prepMs");
   const result = await settleProducerTurn(db, {
+    stageTimingsMs: timings,
     worldEpoch: input.worldEpoch,
+    planningBudgetMs: LIVE_PLANNING_BUDGET_MS,
+    executionBudgetMs: LIVE_MARKET_EXECUTION_BUDGET_MS,
     production: {
       ...input.demand,
-      // Settle like the shadow does, with headroom: 8 passes land within
-      // 0.02% of 32 on a t300 replay, while the default 128 let a slow turn
-      // spend well over a minute here against the phase timeout.
+      // Small aggregate differences can conceal large site-level errors.
+      // Stop when settled, or retain diagnostics when a safety limit is reached.
       maximumPlanningPasses: LIVE_PLANNING_PASSES,
       turn: input.turn,
       accounts: openingAccounts,
+      blockedAccountPairs: corporations.flatMap((corp) =>
+        corp.blockedTradeCorporationIds?.length
+          ? [[corp._id.toHexString(), corp.blockedTradeCorporationIds] as const]
+          : []
+      ),
       payables: [...corporations, ...wallets].flatMap((row) => row.producerPayables?.claims ?? []),
       producers: prepared.map((row) => row.plan),
     },
     bindings,
     targets,
     close: input.close,
+    sectorTailFields: input.sectorTailFields,
   });
-  return publishHostState(db, input.corporations, { result, bindings, targets, openingAccounts });
+  const publishStarted = performance.now();
+  const published = await publishHostState(db, input.corporations, {
+    result,
+    bindings,
+    targets,
+    openingAccounts,
+  });
+  timings.publishHostStateMs = performance.now() - publishStarted;
+  // Timing only: one line per turn so the next slow turn names the stage that grew.
+  console.info(
+    `[producer-timing] turn=${input.turn} ${JSON.stringify(roundStageTimings(timings))}`
+  );
+  return published;
 }
 
-type SettledContext = NonNullable<Awaited<ReturnType<typeof resumeProducerTurn>>>;
+type SettledContext = Omit<NonNullable<Awaited<ReturnType<typeof resumeProducerTurn>>>, "request">;
 
-async function publishHostState(
+export async function publishHostState(
   db: Db,
   corporations: readonly Corporation[],
   settled: SettledContext
@@ -189,33 +269,35 @@ async function publishHostState(
   // Read authoritative post-settlement state even on retry. Applying an old
   // receipt's delta to freshly loaded cash would credit the same proceeds twice.
   const [closingCorporations, closingSectors] = await Promise.all([
-    db
-      .collection<Corporation>("corporations")
+    corporationsCollection(db)
       .find(
         { _id: { $in: [...corporationIds].map((id) => new ObjectId(id)) } },
         { projection: { liquidCapital: 1, pendingOperatingCash: 1, producerPayables: 1 } }
       )
       .toArray(),
-    db
-      .collection<CorporateSector>("corporateSectors")
-      .find(
-        { _id: { $in: settled.targets.map((target) => new ObjectId(target.sectorId)) } },
-        {
-          projection: {
-            corporationId: 1,
-            producerSettlement: 1,
-            producerCapacity: 1,
-            producerInventory: 1,
-            capitalStock: 1,
-            capacityBookAnchor: 1,
-            buildQueue: 1,
-            constructionInProgressAnchor: 1,
-            plantCount: 1,
-            plantUnitRemainder: 1,
-          },
-        }
-      )
-      .toArray(),
+    settled.result.publishedSectors ??
+      corporateSectorsCollection(db)
+        .find(
+          { _id: { $in: settled.targets.map((target) => new ObjectId(target.sectorId)) } },
+          {
+            projection: {
+              corporationId: 1,
+              producerSettlement: 1,
+              producerCapacity: 1,
+              producerInventory: 1,
+              capitalStock: 1,
+              capacityBookAnchor: 1,
+              buildQueue: 1,
+              constructionInProgressAnchor: 1,
+              plantCount: 1,
+              plantUnitRemainder: 1,
+              mothballed: 1,
+              sectorType: 1,
+              strategyId: 1,
+            },
+          }
+        )
+        .toArray(),
   ]);
   if (
     closingCorporations.length !== corporationIds.length ||
@@ -254,5 +336,10 @@ async function publishHostState(
     totals.expenses += receipt.revenue - receipt.profit;
     totals.profit += receipt.profit;
   }
-  return { result: settled.result, closingSectors, operatingByCorporation };
+  return {
+    result: settled.result,
+    closingSectors,
+    operatingByCorporation,
+    openingAccounts: settled.openingAccounts,
+  };
 }

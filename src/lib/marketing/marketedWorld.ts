@@ -1,25 +1,15 @@
 /**
  * THE SINGLE SOURCE OF TRUTH for every public claim about what this game is.
  *
- * THE PROBLEM THIS SOLVES. "Which countries can you play?" and "what version
- * is live?" were answered independently by seven surfaces, and every one of
- * them was hand-maintained prose. On 2026-09-06 they disagreed four ways at
- * once: the FAQ said four nations, the about page said US/UK/Japan, the landing
- * promo pill advertised v1.0.0 while 1.6.0 was in production, and the studio
- * site said twenty-one playable countries next to a banner claiming the world
- * was paused. Each fix was a one-line edit somewhere, which is exactly why the
- * copy rotted again a fortnight later.
+ * No marketing surface may name a country or a version. They ask here, and this
+ * module answers from live game state:
  *
- * So no marketing surface is allowed to name a country or a version any more.
- * They ask here, and this module answers from live game state:
- *
- *   playable  = `countryGameStates.enabledForPlayers`, the same read the game
- *               itself uses to decide whether you may file for office. If a
- *               country opens or closes, the copy follows on the next request.
- *   economy   = the curated econ tier for the running era, minus anything that
- *               has since become playable.
- *   version   = `package.json`, which `npm run changelog:release` bumps as it
- *               mints a release. There is no second version string to forget.
+ *   playable  = `countryGameStates.enabledForPlayers`, the same read the game uses to
+ *               decide whether you may file for office. If a country opens or closes,
+ *               the copy follows on the next request.
+ *   economy   = the curated econ tier for the running era, minus anything since made
+ *               playable.
+ *   version   = `package.json`, bumped by `npm run changelog:release`.
  *
  * `publicCopy.test.ts` fails the build if a surface goes back to hardcoding.
  */
@@ -27,8 +17,10 @@ import { COUNTRY_ORDER, type CountryId } from "@/lib/constants/countriesCore";
 import { COUNTRY_CLIENT_CONFIGS, getCountryDisplayName } from "@/lib/constants/countryClientConfig";
 import { ERA_CONFIGS, type EraId } from "@/components/landing/eraThemes";
 import { GAME_VERSION } from "./gameVersion";
+import { countWord, resolveEraCopy } from "./eraCopy";
 
 export { GAME_VERSION };
+export { countWord, resolveEraCopy };
 
 /**
  * Countries with an authored world behind them, playable or not. This is the
@@ -56,9 +48,13 @@ export interface MarketedWorld {
   /** Simulated and browsable, but not open to play. Curated, not exhaustive. */
   economy: MarketedNation[];
   registeredCountryCount: number;
+  /** Countries present on the running preset’s public world roster. */
+  presentCountryCount: number;
+  /** Additional countries with a full, computer-run simulation. */
+  simulatedNpp: MarketedNation[];
 }
 
-export const DEFAULT_SEED_YEAR = 1979;
+export const DEFAULT_SEED_YEAR = 2027;
 
 /** Era ids the landing configs know about, newest first for the fallback pick. */
 export function toEraId(seedYear: number): EraId {
@@ -74,12 +70,19 @@ export function toEraId(seedYear: number): EraId {
  * manifest on every run, so it cannot silently rot. Reusing it here means the
  * globe and the prose can never name different countries.
  */
-export function eraRoster(eraId: EraId): { player: CountryId[]; econ: CountryId[] } {
+export function eraRoster(eraId: EraId): {
+  player: CountryId[];
+  econ: CountryId[];
+  npp: CountryId[];
+  presentCount: number;
+} {
   const nations = ERA_CONFIGS[eraId].nations;
   const known = (id: string): id is CountryId => Object.hasOwn(COUNTRY_CLIENT_CONFIGS, id);
   return {
     player: nations.filter((n) => n.tier === "player" && known(n.id)).map((n) => n.id as CountryId),
     econ: nations.filter((n) => n.tier === "econ" && known(n.id)).map((n) => n.id as CountryId),
+    npp: nations.filter((n) => n.tier === "npp" && known(n.id)).map((n) => n.id as CountryId),
+    presentCount: nations.length,
   };
 }
 
@@ -91,9 +94,7 @@ export function toNations(ids: readonly CountryId[], presetId: string): Marketed
  * The answer without a database: the era roster as authored.
  *
  * Used by the paths that cannot await Mongo (module-scope JSON-LD, error
- * pages) and as the failure mode for the ones that can. The `player` tier has
- * been US/UK/RU/DD across every authored era, so this is wrong only in the
- * window between an admin opening a country and the next release.
+ * pages) and as the failure mode for the ones that can.
  */
 export function fallbackMarketedWorld(seedYear: number = DEFAULT_SEED_YEAR): MarketedWorld {
   const eraId = toEraId(seedYear);
@@ -111,6 +112,8 @@ export function fallbackMarketedWorld(seedYear: number = DEFAULT_SEED_YEAR): Mar
     ),
     economy: toNations(roster.econ, presetId),
     registeredCountryCount: REGISTERED_COUNTRY_COUNT,
+    presentCountryCount: roster.presentCount,
+    simulatedNpp: toNations(roster.npp, presetId),
   };
 }
 
@@ -131,39 +134,4 @@ export function formatNationChoices(nations: readonly MarketedNation[]): string 
 /** SEO keyword fragment: "US politics, UK politics, Soviet Union politics". */
 export function nationKeywords(nations: readonly MarketedNation[]): string[] {
   return nations.map((n) => `${n.name} politics`);
-}
-
-const NUMBER_WORDS = [
-  "zero",
-  "one",
-  "two",
-  "three",
-  "four",
-  "five",
-  "six",
-  "seven",
-  "eight",
-  "nine",
-  "ten",
-  "eleven",
-  "twelve",
-];
-
-/** Prose copy counts nations in words, not digits. "Four are open to players." */
-export function countWord(n: number): string {
-  return NUMBER_WORDS[n] ?? String(n);
-}
-
-/** Sentence-leading form, which is where every `{playableCount}` slot sits. */
-function capitalize(word: string): string {
-  return word.charAt(0).toUpperCase() + word.slice(1);
-}
-
-/**
- * Fill the `{playableCount}` slot in authored era prose (`eraThemes`).
- *
- * The count always opens a sentence in that copy, so it is capitalised.
- */
-export function resolveEraCopy(text: string, world: MarketedWorld): string {
-  return text.replaceAll("{playableCount}", capitalize(countWord(world.playable.length)));
 }

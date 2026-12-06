@@ -1,8 +1,6 @@
-import { getCorporateSectorLaneQuery } from "@/lib/corporations/sectorLocation";
 import { ObjectId, type Db } from "mongodb";
 import type { BankLoan } from "@/lib/db/types/bank";
-import type { CentralBank } from "@/lib/db/types/centralBank";
-import type { Corporation, CorporateSector } from "@/lib/db/types/corporation";
+import type { CorporateSector } from "@/lib/db/types/corporation";
 import { getCorpFxRate, resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
 import {
   CURRENCY_ANCHOR_COUNTRY,
@@ -19,9 +17,15 @@ import {
   releaseConstructionServiceLease,
 } from "./constructionServiceLease";
 import { releaseCompletedConstructionFunding } from "./constructionFundingLease";
+import { sectorMergeStrategyRefusal } from "@/lib/corporations/sectorMergeStrategy";
+import { foldSoldSiteIntoSurvivor, securedSaleMergeRefusal } from "./constructionSaleMerge";
 import { ensureFund } from "./insurance";
 import { resumeSettlement, settleTransition } from "./settlementJournal";
 import type { TransitionLeg } from "./rules/boundary";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { bankLoansCollection } from "@/lib/db/repositories/bankLoans";
 
 type Result = { ok: true; quote: ConstructionSaleQuote } | { ok: false; error: string };
 
@@ -34,7 +38,7 @@ export async function buySecuredConstructionProperty(input: {
   turn: number;
 }): Promise<Result> {
   const { db, sectorId, borrowerId, buyerId, turn } = input;
-  const sectors = db.collection<CorporateSector>("corporateSectors");
+  const sectors = corporateSectorsCollection(db);
   const sector = await sectors.findOne({ _id: sectorId });
   const claim = sector?.constructionFinancing;
   if (
@@ -47,7 +51,7 @@ export async function buySecuredConstructionProperty(input: {
   let quote = claim.sale;
   if (quote?.buyerId !== undefined && quote.buyerId !== String(buyerId))
     return { ok: false, error: "Another buyer owns this sale receipt" };
-  const loans = db.collection<BankLoan>("bankLoans");
+  const loans = bankLoansCollection(db);
   const loan = await loans.findOne({ _id: new ObjectId(claim.loanId) });
   if (
     !loan ||
@@ -57,7 +61,7 @@ export async function buySecuredConstructionProperty(input: {
     loan.currency !== claim.currency
   )
     return { ok: false, error: "The original property creditor does not match" };
-  const cleanup = async (paid: ConstructionSaleQuote) => {
+  const cleanup = async (paid: ConstructionSaleQuote): Promise<string | null> => {
     if (paid.destination === "bank")
       await releaseConstructionServiceLease(
         db,
@@ -72,6 +76,18 @@ export async function buySecuredConstructionProperty(input: {
       { _id: loan._id, constructionSettlementOwner: paid.key },
       { $unset: { constructionSettlementOwner: "" } }
     );
+    if (paid.mergeIntoSectorId) {
+      // The sold row still names the seller. Folding it into the buyer's site
+      // deletes it, and a failed fold leaves its ownership marker in place so
+      // the next turn's recovery pass retries.
+      const folded = await foldSoldSiteIntoSurvivor(db, {
+        donorId: sectorId,
+        survivorId: new ObjectId(paid.mergeIntoSectorId),
+        buyerId: new ObjectId(paid.buyerId),
+        saleKey: paid.key,
+      });
+      return folded.ok ? null : folded.error;
+    }
     await sectors.updateOne(
       {
         _id: sectorId,
@@ -84,14 +100,15 @@ export async function buySecuredConstructionProperty(input: {
         $unset: { constructionPropertyTransition: "" },
       }
     );
+    return null;
   };
   if (quote?.completed) {
     // Title may be published before the original final projection is acknowledged.
     const acknowledged = await resumeSettlement(db, quote.transition.key);
     if (acknowledged.error || !["applied", "replayed"].includes(acknowledged.status))
       return { ok: false, error: acknowledged.error ?? "Sale acknowledgement is pending" };
-    await cleanup(quote);
-    return { ok: true, quote };
+    const unfinished = await cleanup(quote);
+    return unfinished ? { ok: false, error: unfinished } : { ok: true, quote };
   }
   if (quote?.aborted)
     return { ok: false, error: "This sale attempt was not funded; relist before retrying" };
@@ -111,11 +128,12 @@ export async function buySecuredConstructionProperty(input: {
     const owned = await acquireConstructionLoanLock(db, loan, key);
     if (!owned) return { ok: false, error: "Another receipt owns the pledged loan" };
     const [buyer, seller, bank] = await Promise.all([
-      db.collection<Corporation>("corporations").findOne({ _id: buyerId }),
-      db.collection<Corporation>("corporations").findOne({ _id: borrowerId }),
-      db
-        .collection<Corporation>("corporations")
-        .findOne({ _id: loan.bankCorporationId }, { projection: { bankCharter: 1 } }),
+      corporationsCollection(db).findOne({ _id: buyerId }),
+      corporationsCollection(db).findOne({ _id: borrowerId }),
+      corporationsCollection(db).findOne(
+        { _id: loan.bankCorporationId },
+        { projection: { bankCharter: 1 } }
+      ),
     ]);
     const refuse = async (error: string): Promise<Result> => {
       await releaseConstructionLoanLock(db, loan, key);
@@ -126,12 +144,14 @@ export async function buySecuredConstructionProperty(input: {
     const collision = await sectors.findOne({
       corporationId: buyerId,
       stateId: sector.stateId,
-      ...getCorporateSectorLaneQuery(sector),
+      sectorType: sector.sectorType,
     });
-    if (collision)
-      return refuse(
-        "A pledged property must transfer as a separate site; this buyer already owns that market"
-      );
+    // One site per market: a buyer who already runs this market takes the
+    // purchased site into it, once the price has settled with the lender.
+    const mergeRefusal = collision
+      ? (sectorMergeStrategyRefusal(sector, collision) ?? securedSaleMergeRefusal(collision))
+      : null;
+    if (mergeRefusal) return refuse(mergeRefusal);
     const buyerCurrency = resolveCorpLiquidCurrencyCode(buyer);
     if (!buyerCurrency) return refuse("The buyer currency is unavailable");
     const [buyerRate, creditorRate] = await Promise.all([
@@ -153,8 +173,7 @@ export async function buySecuredConstructionProperty(input: {
       const burned = feeLocal - revenue - reserve;
       if (burned < 0) return refuse("The FX fee rounding is invalid");
       const ids = [...new Set([sourceId, destinationId])];
-      const recipients = await db
-        .collection<CentralBank>("centralBanks")
+      const recipients = await centralBanksCollection(db)
         .find({ _id: { $in: ids } })
         .toArray();
       if (recipients.length !== ids.length) return refuse("The FX fee recipients are unavailable");
@@ -205,6 +224,7 @@ export async function buySecuredConstructionProperty(input: {
       feeLegs,
       turn,
       destination: liveEpoch ? "bank" : "insurance",
+      ...(collision ? { mergeIntoSectorId: String(collision._id) } : {}),
     });
     if (!candidate) return refuse("The secured sale quote is invalid");
     if (
@@ -292,16 +312,15 @@ export async function buySecuredConstructionProperty(input: {
     }
     return { ok: false, error: result.error ?? "Buyer-funded secured sale is incomplete" };
   }
-  await cleanup(quote);
-  return { ok: true, quote };
+  const unfinished = await cleanup(quote);
+  return unfinished ? { ok: false, error: unfinished } : { ok: true, quote };
 }
 
 export async function recoverConstructionSales(
   db: Db,
   turn: number
 ): Promise<Array<{ key: string; error: string }>> {
-  const sectors = await db
-    .collection<CorporateSector>("corporateSectors")
+  const sectors = await corporateSectorsCollection(db)
     .find(
       {
         "constructionFinancing.sale.turn": { $lt: turn },

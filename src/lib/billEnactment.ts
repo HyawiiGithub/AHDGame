@@ -1,17 +1,15 @@
-import { capitalGainsTierForTaxKey } from "@/lib/budget/rules/capitalGainsTax";
-import {
-  INCOME_TIERS,
-  INCOME_TAX_KEYS,
-  incomeTaxRate,
-  aggregateIncomeTaxRate,
-} from "@/lib/budget/rules/incomeTaxTiers";
+import { afterCommit } from "@/lib/db/sessionDb";
+import { applyTaxRateChange, applyBucketImpactsToVoters } from "@/lib/legislation/enactTaxRate";
+import { applyCorporateTaxBillChange } from "@/lib/legislature/corporateTaxEnactment";
+import type { V2BillBallots } from "@/lib/resetLegislation/voterReactions";
+
 import { loadEuroMonetaryUnion } from "@/lib/currency/euro/service";
 /**
  * Bill Enactment Hook
  *
  * Called when a bill is enacted (signed into law or veto overridden).
  * Updates the active policy for the state/federal level, records initial policy reactions,
- * and applies archetype approval impacts to legislators who voted for the bill.
+ * and applies bucket approval impacts to legislators who voted for the bill.
  *
  * ## Currency convention (v0.2.6)
  *
@@ -30,16 +28,14 @@ import { loadEuroMonetaryUnion } from "@/lib/currency/euro/service";
 
 import { recordEuroAdoption } from "@/lib/currency/euro/adoption";
 import { reconcileEnactedUKDevolution } from "@/lib/countries/uk/devolution/service";
-import type { AnyBulkWriteOperation, Db, ObjectId } from "mongodb";
-import { ObjectId as MongoObjectId } from "mongodb";
+import type { Db, ObjectId } from "mongodb";
+
 import type {
   Bill,
   StateBill,
   LegislationType,
   LegislationPolicyOption,
   StatePolicy,
-  Character,
-  NPP,
 } from "@/lib/db/types";
 import type { EnactedLaw } from "@/lib/db/types/budget";
 import { isPolicyProvision } from "@/lib/db/types/legislation";
@@ -48,15 +44,9 @@ import { computeLawCost } from "@/lib/politicalLegislation/costEngine";
 import { countryFiscalBase, regionFiscalBase } from "@/lib/politicalLegislation/fiscalBase";
 import type { LawCountryId } from "@/lib/politicalLegislation/types";
 import { recordAudit } from "@/lib/audit/recordAudit";
-import { needsPhaseIn, stepTaxRate } from "@/lib/budget/taxRatePhaseIn";
+
 import { getNationalBudgetId } from "@/lib/bonds/sovereign";
-import type {
-  FederalBudget,
-  FederalTaxRates,
-  StateBudget,
-  StateTaxRates,
-} from "@/lib/db/types/budget";
-import type { GameState } from "@/lib/db/types/gameState";
+
 import { applyElectoralLawProvision } from "@/lib/elections/electoralLaws";
 import type {
   CentralBankIndependenceProvision,
@@ -64,7 +54,7 @@ import type {
   ElectoralLawProvision,
 } from "@/lib/db/types/legislation";
 import { applyEconomicSystemReformProvision } from "@/lib/economy/economicSystemReform";
-import { FOMC_COMMITTEE_COUNTRY_IDS, type CentralBank } from "@/lib/db/types/centralBank";
+import { FOMC_COMMITTEE_COUNTRY_IDS } from "@/lib/db/types/centralBank";
 import { getBankId } from "@/lib/centralBank/helpers";
 import { seedFomcBoards } from "@/lib/centralBank/seedFomcBoard";
 import { scrutinyAfterRevocation } from "@/lib/centralBank/independence";
@@ -75,22 +65,14 @@ import { recordEnactedLaw } from "@/lib/budget/enactedLaws";
 import { sendCountryGameEvent, DISCORD_COLORS } from "@/lib/discordWebhooks";
 import { generateDiscordEventCard } from "@/lib/discord/eventCard";
 import { billChamberVoteSplits } from "@/lib/charts/voteSplitChart";
-import { calculateShiftImpacts } from "@/lib/archetypeAffinities";
+import { calculateShiftImpacts } from "@/lib/policyShiftImpacts";
+import { automationBucketImpacts, mergeBucketImpacts } from "@/lib/automationPolicy/rules";
 import { regionalDefaultLevel } from "@/lib/politicalLegislation/regionalDefaults";
 import { taxSliderRateLabel } from "@/lib/politicalLegislation/taxSlider";
-import {
-  calculateFederalRevenue,
-  calculateStateRevenue,
-  normalizeFederalTaxRates,
-  normalizeStateTaxRates,
-  loadLatestSourcedImportAggregates,
-} from "@/lib/budget/revenue";
-import { loadFxRatesByCurrency } from "@/lib/currency/corporationCapital";
-import { getCurrentTurn } from "@/lib/currentTurn";
-import type { GameConfig } from "@/lib/db/types/gameConfig";
+
 import { getSelectedPolicyOption } from "@/lib/budget/costs";
 import type { CountryId } from "@/lib/constants/countries";
-import { getCountryConfig } from "@/lib/constants/countries";
+import { COUNTRY_CONFIGS, getCountryConfig } from "@/lib/constants/countries";
 import {
   inferCountryIdFromStateId,
   resolveBillCountryId,
@@ -107,6 +89,18 @@ import {
   separationPolicyFromOptionId,
 } from "@/lib/banking/separationBill";
 import { applyResetLawBillEnactment } from "@/lib/resetLegislation/enactBill";
+
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+
+import { billsCollection } from "@/lib/db/repositories/bills";
+import type { Document } from "mongodb";
+import { legislationTypesCollection } from "@/lib/db/repositories/legislationTypes";
+
+import { statePoliciesCollection } from "@/lib/db/repositories/statePolicies";
+import { governorExecutiveOrdersCollection } from "@/lib/db/repositories/governorExecutiveOrders";
 
 type EnactableBill = Pick<
   Bill | StateBill,
@@ -126,6 +120,9 @@ type EnactableBill = Pick<
   // Votes from both chambers for federal bills
   votes?: Record<string, "for" | "against" | "abstain">;
   otherChamberVotes?: Record<string, "for" | "against" | "abstain">;
+  /** Final override ballots also determine v2 demographic reactions. */
+  vetoOverrideVotes?: Bill["vetoOverrideVotes"];
+  overrideVotes?: StateBill["overrideVotes"];
   // Chamber + tally fields read by the Discord card's vote-split chart. The
   // lifecycle engine hands us the full bill document, so these are present on
   // real enactments even though the Pick above doesn't declare them.
@@ -143,10 +140,10 @@ type EnactableBill = Pick<
   otherChamberVoteSnapshot?: Bill["otherChamberVoteSnapshot"];
   overrideDisplaySnapshot?: Bill["overrideDisplaySnapshot"];
   /**
-   * #3598: attribution tag threaded onto the resulting `EnactedLaw` row.
+   * Attribution tag threaded onto the resulting `EnactedLaw` row.
    * Omitted for ordinary bills; set to "scotus_ruling" by the SCOTUS docket
    * turn processor when synthesizing a diverged-case enactment, or
-   * "scotus_surprise_ruling" (#3607) by the surprise-case turn processor, or
+   * "scotus_surprise_ruling" by the surprise-case turn processor, or
    * "uk_judicial_review_surprise" by the UK JR surprise turn.
    */
   source?: EnactedLaw["source"];
@@ -162,211 +159,6 @@ interface ProvisionData {
   proposedRate?: number;
   policyOptionNameSnapshot?: string;
   currentPolicyOptionNameSnapshot?: string;
-}
-
-/**
- * Apply tax rate changes when a tax bill provision is enacted.
- * Federal scope writes to federalBudget; state scope writes to the bill's stateBudget.
- * Both paths recalculate revenue + surplus immediately so the fiscal impact is visible
- * on the next turn rather than waiting until fiscal-year processing.
- */
-async function applyTaxRateChange(
-  db: Db,
-  legislationType: LegislationType,
-  selectedOptionRate: number | undefined,
-  stateId: string,
-  retry = 0
-): Promise<void> {
-  // Slider tax laws (ruling #16) carry scope+taxType on `taxSlider`, not the discrete
-  // `taxRateChange` schema — the two are projected side by side, but only for freshly
-  // seeded types. A stored `legislationTypes` doc written before that projection landed
-  // has `taxSlider` alone, and the slider enactment path (see the call site) hands us such
-  // a type. Requiring `taxRateChange` here is what made ticket 1102's Poon Choi Economic
-  // Act enact its VAT/customs sliders without ever writing federalBudget.taxRates. Resolve
-  // from whichever field the type carries so a slider provision always applies.
-  const change = legislationType.taxRateChange ?? legislationType.taxSlider;
-  if (!change || selectedOptionRate === undefined) {
-    return;
-  }
-
-  const { scope, taxType } = change;
-
-  if (scope === "federal") {
-    const countryId = (
-      legislationType.countryScope ?? "us"
-    ).toUpperCase() as import("@/lib/constants/countries").CountryId;
-    const budgetId = getNationalBudgetId(countryId);
-    const budget = await db.collection<FederalBudget>("federalBudget").findOne({ _id: budgetId });
-    if (!budget) return;
-    const normalizedTaxRates = normalizeFederalTaxRates(budget.taxRates);
-    if (!normalizedTaxRates) return;
-
-    // Ticket #1102: a big move ramps instead of landing whole. The rate starts
-    // moving this turn and the legislature's figure is still exactly the
-    // destination; only the speed changes. Anything within one step applies
-    // outright, so ordinary budget tweaks behave as before.
-    const currentRate = normalizedTaxRates[taxType as keyof FederalTaxRates];
-    const rampedRate = stepTaxRate(currentRate, selectedOptionRate);
-    const rampPending = needsPhaseIn(currentRate, selectedOptionRate);
-    const newTaxRates: FederalTaxRates = {
-      ...normalizedTaxRates,
-      [taxType as keyof FederalTaxRates]: rampedRate,
-    };
-
-    if (taxType === "incomeTax")
-      for (const tier of INCOME_TIERS)
-        newTaxRates[INCOME_TAX_KEYS[tier]] = stepTaxRate(
-          incomeTaxRate(normalizedTaxRates, tier),
-          selectedOptionRate
-        );
-    const legacyPendingSet = Object.fromEntries(
-      INCOME_TIERS.filter((tier) =>
-        needsPhaseIn(incomeTaxRate(normalizedTaxRates, tier), selectedOptionRate)
-      ).map((tier) => ["taxRatePhaseIn." + INCOME_TAX_KEYS[tier], selectedOptionRate])
-    );
-    const legacyPendingUnset = Object.fromEntries(
-      INCOME_TIERS.filter(
-        (tier) => !needsPhaseIn(incomeTaxRate(normalizedTaxRates, tier), selectedOptionRate)
-      ).map((tier) => ["taxRatePhaseIn." + INCOME_TAX_KEYS[tier], ""])
-    );
-    if (!capitalGainsTierForTaxKey(taxType))
-      newTaxRates.incomeTax = aggregateIncomeTaxRate(newTaxRates, budget.incomeTaxShares);
-
-    // Money wiring (interstate-logistics plan step 5, phase B): a tax-rate
-    // change bill is a rare event, not a per-turn hot loop, so a direct read
-    // here is cheap. Only the tariffs base has a sourced-flow counterpart -
-    // netting is a no-op (sourcedImports stays undefined) for every other tax.
-    let sourcedImports: { tariffPaidAnchor: number; importValueAnchor: number } | undefined;
-    if (taxType === "tariffs") {
-      const moneyWiringConfig = await db
-        .collection<GameConfig>("gameConfig")
-        .findOne({ _id: "default" }, { projection: { interstateMoneyWiringEnabled: 1 } });
-      if (moneyWiringConfig?.interstateMoneyWiringEnabled === true) {
-        const sourcedByCountry = await loadLatestSourcedImportAggregates(
-          db,
-          await getCurrentTurn(db)
-        );
-        const agg = sourcedByCountry.get(countryId);
-        if (agg) {
-          sourcedImports = { tariffPaidAnchor: agg.tariffPaid, importValueAnchor: agg.importValue };
-        }
-      }
-    }
-    const fxByCurrency = sourcedImports ? await loadFxRatesByCurrency(db) : undefined;
-    const newRevenue = await calculateFederalRevenue(
-      db,
-      newTaxRates,
-      budgetId,
-      undefined,
-      undefined,
-      undefined,
-      fxByCurrency,
-      sourcedImports
-    );
-    const newSurplus = newRevenue.total - budget.spending.total;
-
-    const written = await db.collection<FederalBudget>("federalBudget").updateOne(
-      { _id: budgetId, taxRates: budget.taxRates },
-      {
-        $set: {
-          taxRates: newTaxRates,
-          revenue: newRevenue,
-          surplus: newSurplus,
-          updatedAt: new Date(),
-          ...(taxType === "incomeTax"
-            ? legacyPendingSet
-            : rampPending
-              ? { [`taxRatePhaseIn.${taxType}`]: selectedOptionRate }
-              : {}),
-        },
-        // A fresh enactment on the same tax replaces any ramp still running,
-        // rather than leaving a stale target to drag the rate back later.
-        ...(taxType === "incomeTax"
-          ? { $unset: { "taxRatePhaseIn.incomeTax": "", ...legacyPendingUnset } }
-          : rampPending
-            ? {}
-            : { $unset: { [`taxRatePhaseIn.${taxType}`]: "" } }),
-      }
-    );
-    if (written.matchedCount === 0) {
-      if (retry >= 3) throw new Error("Income-tax budget changed repeatedly during enactment");
-      return applyTaxRateChange(db, legislationType, selectedOptionRate, stateId, retry + 1);
-    }
-    return;
-  }
-
-  if (scope === "state") {
-    // National pseudo-stateIds (federal, uk_national, jp_national) are not real state budgets.
-    // Legitimate state-scope tax bills always carry an actual regional stateId (e.g. "US_CA", "UK_ENG").
-    if (inferCountryIdFromStateId(stateId) != null) return;
-
-    // DE Land budgets live in `regionalBudgets`, not `stateBudgets`. The current
-    // per-Land statePolicy update (performed elsewhere in the enactment pipeline)
-    // is enough on its own — `processDERegionalBudgets` runs each turn and
-    // re-derives Gewerbesteuer revenue from the live `de_trade_tax` policy. No
-    // direct budget write is needed (and would target a non-existent stateBudgets
-    // doc anyway). See `deRegionalBudget.ts` for the per-turn recompute.
-    if (legislationType.countryScope === "de") {
-      return;
-    }
-    // CN provincial budgets live in `regionalBudgets` per the same pattern as DE.
-    // statePolicy gets updated upstream; the per-turn `cnRegionalBudget.ts` recompute
-    // will pick up the new resource-tax rate (recompute wiring lands in a follow-up
-    // alongside the DE-style tradeTaxRevenue flow — see spec §13 deferred items).
-    if (legislationType.countryScope === "cn") {
-      return;
-    }
-
-    const stateBudgetCountryId = (
-      legislationType.countryScope ?? "us"
-    ).toUpperCase() as import("@/lib/constants/countries").CountryId;
-    const budget = await db
-      .collection<StateBudget>("stateBudgets")
-      .findOne({ _id: stateId, countryId: stateBudgetCountryId });
-    if (!budget) return;
-    const normalizedTaxRates = normalizeStateTaxRates(budget.taxRates);
-    if (!normalizedTaxRates) return;
-
-    const newTaxRates: StateTaxRates = {
-      ...normalizedTaxRates,
-      [taxType as keyof StateTaxRates]: selectedOptionRate,
-    };
-
-    const federalGrants = budget.revenue?.federalGrants ?? 0;
-    if (taxType === "incomeTax")
-      for (const tier of INCOME_TIERS) newTaxRates[INCOME_TAX_KEYS[tier]] = selectedOptionRate;
-    if (!capitalGainsTierForTaxKey(taxType))
-      newTaxRates.incomeTax = aggregateIncomeTaxRate(newTaxRates, budget.incomeTaxShares);
-    const newRevenue = await calculateStateRevenue(
-      db,
-      stateId,
-      stateBudgetCountryId,
-      newTaxRates,
-      federalGrants
-    );
-    const newSurplus = newRevenue.total - (budget.spending?.total ?? 0);
-
-    const written = await db.collection<StateBudget>("stateBudgets").updateOne(
-      {
-        _id: stateId,
-        countryId: stateBudgetCountryId,
-        taxRates: budget.taxRates,
-      },
-      {
-        $set: {
-          taxRates: newTaxRates,
-          revenue: newRevenue,
-          surplus: newSurplus,
-          updatedAt: new Date(),
-        },
-      }
-    );
-    if (written.matchedCount === 0) {
-      if (retry >= 3)
-        throw new Error("Regional income-tax budget changed repeatedly during enactment");
-      return applyTaxRateChange(db, legislationType, selectedOptionRate, stateId, retry + 1);
-    }
-  }
 }
 
 /** Record a signed national authorization and reconcile its monetary settlement. */
@@ -397,21 +189,21 @@ export async function applyCentralBankIndependenceProvision(
   // A proposal may predate accession. Its later enactment cannot reclaim
   // monetary authority or create a competing national policy committee.
   if ((await loadEuroMonetaryUnion(db))?.members[countryId]) {
-    await createSystemNewsPost(
-      `${getCountryConfig(countryId)?.name ?? countryId} enacted a central-bank independence law, but rate-setting remains with the common euro authority.`,
-      "legislation"
+    await afterCommit(db, () =>
+      createSystemNewsPost(
+        `${getCountryConfig(countryId)?.name ?? countryId} enacted a central-bank independence law, but rate-setting remains with the common euro authority.`,
+        "legislation"
+      )
     ).catch(() => {});
     return;
   }
   const governmentControlled = provision.action === "revoke";
-  const banks = db.collection<CentralBank>("centralBanks");
+  const banks = centralBanksCollection(db);
   const bankId = getBankId(countryId);
 
-  // B5: revoking independence costs the INSTITUTION credibility. Taking the
-  // bank by statute was previously free — the government got a bank that does
-  // what it says at no cost to what that bank's word is worth, which is the
-  // one thing that should have moved. Granting independence deliberately
-  // refunds nothing: if it did, grant-revoke cycling would launder scrutiny.
+  // Revoking independence costs the institution credibility; otherwise
+  // statute-taking is free. Granting refunds nothing, else grant-revoke
+  // cycling would launder scrutiny.
   let revocationScrutiny: number | undefined;
   if (governmentControlled) {
     const bank = await banks.findOne({ _id: bankId }, { projection: { chairInfamy: 1 } });
@@ -442,7 +234,7 @@ export async function applyCentralBankIndependenceProvision(
     provision.action === "grant"
       ? `The ${bankName} has been granted operational independence: rate-setting passes from the government to the bank${FOMC_COMMITTEE_COUNTRY_IDS.has(countryId) ? " and its policy committee" : "'s governor"}.`
       : `The ${bankName}'s operational independence has been revoked by law: rate-setting returns to the government, and markets have marked down what the bank's word is worth.`;
-  await createSystemNewsPost(newsContent, "legislation").catch(() => {});
+  await afterCommit(db, () => createSystemNewsPost(newsContent, "legislation")).catch(() => {});
 }
 
 /**
@@ -480,7 +272,7 @@ export async function onBillEnacted(
         bill,
         getNationalBudgetId(budgetCountryId)
       );
-      await db.collection("bills").updateOne(
+      await billsCollection<Document>(db).updateOne(
         { _id: bill._id as unknown as ObjectId },
         {
           $set: {
@@ -495,9 +287,7 @@ export async function onBillEnacted(
         }
       );
       if (validation.warning === "DEBT_CEILING_EXCEEDED") {
-        const budgetGateGameState = await db
-          .collection<GameState>("gameState")
-          .findOne({ _id: "current" });
+        const budgetGateGameState = await gameStateCollection(db).findOne({ _id: "current" });
         await triggerDebtCeilingCrisis(
           db,
           budgetGateGameState?.currentYear ?? new Date().getFullYear()
@@ -535,18 +325,20 @@ export async function onBillEnacted(
   // `presidentialBillAction.ts`, auto pocket-sign or veto-override enactment
   // in `billLifecycle.ts`). Fires for every enactment, including
   // provision-less/flavor bills, mirroring the country-history event above.
-  recordAudit({
-    // Runs for both API-triggered (direct presidential sign) and turn-phase
-    // (pocket-sign, veto-override) enactments — mirrors `emitTx`'s
-    // `buildAuditEnvelope` convention (financialTxLog/emit.ts) of "system"
-    // when the same hook serves multiple origins.
-    source: "system",
-    action: "bill.enact",
-    category: "governance",
-    subject: { type: "bill", id: bill._id, name: bill.title },
-    refs: { billId: bill._id },
-    meta: { stateId, isNationalBill },
-    outcome: "ok",
+  await afterCommit(db, async () => {
+    recordAudit({
+      // Runs for both API-triggered (direct presidential sign) and turn-phase
+      // (pocket-sign, veto-override) enactments — mirrors `emitTx`'s
+      // `buildAuditEnvelope` convention (financialTxLog/emit.ts) of "system"
+      // when the same hook serves multiple origins.
+      source: "system",
+      action: "bill.enact",
+      category: "governance",
+      subject: { type: "bill", id: bill._id, name: bill.title },
+      refs: { billId: bill._id },
+      meta: { stateId, isNationalBill },
+      outcome: "ok",
+    });
   });
 
   const stateCountryPrefix = stateId.includes("_") ? stateId.split("_", 1)[0] : undefined;
@@ -636,13 +428,10 @@ export async function onBillEnacted(
         effectDirection: p.effectDirection,
         economic: p.economic,
         social: p.social,
-        // Tax-slider laws (ruling #16): the chosen rate lives ONLY on the
-        // provision — there is no options ladder to recover it from. Dropping
-        // it here made every slider tax law inert: the statePolicy and
-        // enactedLaw rows were written, but `processProvisionEnactment`'s
-        // `provision.proposedRate !== undefined` guard never fired, so
-        // federalBudget.taxRates never moved and the duties/VAT the bill
-        // levied were never collected (ticket #1102).
+        // Tax-slider laws: the chosen rate lives ONLY on the provision, with
+        // no options ladder to recover it from. Dropping it makes the law inert:
+        // the `provision.proposedRate !== undefined` guard in
+        // `processProvisionEnactment` never fires and taxRates never move.
         proposedRate: p.proposedRate,
         policyOptionNameSnapshot: p.policyOptionNameSnapshot,
         currentPolicyOptionNameSnapshot: p.currentPolicyOptionNameSnapshot,
@@ -670,8 +459,7 @@ export async function onBillEnacted(
   const legTypes = knownTypesAreComplete
     ? uniqueLegTypeIds.map((id) => knownLegislationTypes.get(id) as LegislationType)
     : uniqueLegTypeIds.length
-      ? await db
-          .collection<LegislationType>("legislationTypes")
+      ? await legislationTypesCollection(db)
           .find({ _id: { $in: uniqueLegTypeIds } })
           .toArray()
       : [];
@@ -680,7 +468,7 @@ export async function onBillEnacted(
   );
 
   // Fetch fiscal year from game state
-  const gameState = await db.collection<GameState>("gameState").findOne({ _id: "current" });
+  const gameState = await gameStateCollection(db).findOne({ _id: "current" });
   const fiscalYear = gameState?.currentYear ?? new Date().getFullYear();
 
   // Collect all "for" voters from both chambers
@@ -697,7 +485,7 @@ export async function onBillEnacted(
   }
 
   const resolvedCountry = await getResolvedCountry();
-  // UK-only archetype routing hook (unchanged behavior for non-UK)
+  // UK-only bucket routing hook (unchanged behavior for non-UK)
   const billCountryId = resolvedCountry ?? undefined;
 
   const nationalScopeCountry = inferCountryIdFromStateId(stateId);
@@ -717,7 +505,8 @@ export async function onBillEnacted(
       legTypeMap,
       currentTurn,
       forVoters,
-      billCountryId
+      billCountryId,
+      bill
     );
 
     // Record enacted law with dynamic cost metadata from the selected policy option.
@@ -768,47 +557,46 @@ export async function onBillEnacted(
   const proposalPayerId =
     bill.proposalPayerId ?? bill.proposedByGovernor?.characterId ?? bill.sponsorId;
   if (proposalPayerId && (bill.proposalNpiCost || bill.proposalActionCost)) {
-    const sponsor = await db
-      .collection<Character>("characters")
-      .findOne(
-        { _id: proposalPayerId },
-        { projection: { actions: 1, nationalInfluence: 1, stats: 1 } }
-      );
+    const sponsor = await charactersCollection(db).findOne(
+      { _id: proposalPayerId },
+      { projection: { actions: 1, nationalInfluence: 1, stats: 1 } }
+    );
     if (sponsor) {
       const refundNpi = bill.proposalNpiCost ?? 0;
       const refundActions = bill.proposalActionCost ?? 0;
-      // Cap the refund at the sponsor's Energy-scaled action cap (matches actionRefresh).
-      const energyCap = energyActionLimits(sponsor.stats?.energy ?? STAT_MIN).cap;
-      const newActions = Math.min(energyCap, (sponsor.actions ?? 0) + refundActions);
+      const updatedFields: { updatedAt: Date; actions?: number } = { updatedAt: new Date() };
+      if (refundActions > 0) {
+        const energyCap = energyActionLimits(sponsor.stats?.energy ?? STAT_MIN).cap;
+        updatedFields.actions = Math.min(energyCap, (sponsor.actions ?? 0) + refundActions);
+      }
       const updateOp: Record<string, unknown> = {
-        $set: { actions: newActions, updatedAt: new Date() },
+        $set: updatedFields,
       };
       if (refundNpi > 0) {
         updateOp.$inc = { nationalInfluence: refundNpi };
       }
-      await db.collection<Character>("characters").updateOne({ _id: proposalPayerId }, updateOp);
+      await charactersCollection(db).updateOne({ _id: proposalPayerId }, updateOp);
     }
   }
 
   // Discord notification (fire-and-forget)
   const locationLabel = (() => {
-    if (nationalScopeCountry && resolvedCountry === "UK") return "Westminster";
-    if (nationalScopeCountry && resolvedCountry === "US") return "Federal";
-    if (nationalScopeCountry && resolvedCountry === "DE") return "Bundestag";
-    if (nationalScopeCountry && resolvedCountry === "JP") return "Kokkai";
+    if (nationalScopeCountry && countryHasFeature("ukLib", resolvedCountry)) return "Westminster";
+    if (nationalScopeCountry && countryHasFeature("usLib", resolvedCountry)) return "Federal";
+    if (nationalScopeCountry && countryHasFeature("deLib", resolvedCountry)) return "Bundestag";
+    if (nationalScopeCountry && countryHasFeature("jpLib", resolvedCountry)) return "Kokkai";
     if (nationalScopeCountry) return getCountryConfig(resolvedCountry).name;
     return bill.stateId || "Federal";
   })();
-  const countryLabel =
-    resolvedCountry === "US"
-      ? "USA"
-      : resolvedCountry === "UK"
-        ? "UK"
-        : resolvedCountry === "DE"
-          ? "Germany"
-          : resolvedCountry === "JP"
-            ? "Japan"
-            : getCountryConfig(resolvedCountry).name;
+  const countryLabel = countryHasFeature("usLib", resolvedCountry)
+    ? "USA"
+    : countryHasFeature("ukLib", resolvedCountry)
+      ? "UK"
+      : countryHasFeature("deLib", resolvedCountry)
+        ? "Germany"
+        : countryHasFeature("jpLib", resolvedCountry)
+          ? "Japan"
+          : getCountryConfig(resolvedCountry).name;
 
   // Build policy domain label from the first provision's legislation type
   const firstLegType =
@@ -840,46 +628,50 @@ export async function onBillEnacted(
   // (see referendumWebhooks); skip the generic "Bill Enacted" notice to avoid a
   // duplicate post for the same event.
   if (bill.category !== "reunification") {
-    const enactmentScopeLabel = isNationalBill ? "Federal" : "Regional";
-    const voteSplit = billChamberVoteSplits(
-      bill,
-      resolvedCountry ?? "US",
-      isNationalBill ? "national" : "regional"
-    );
-    const cardMetadata = [
-      "Bill enacted",
-      ...(policyLabel ? [policyLabel] : []),
-      ...(bill.sponsorName ? [`Sponsor: ${bill.sponsorName}`] : []),
-    ];
-    const cardUrl = await generateDiscordEventCard(
-      {
-        eyebrow: `${countryLabel} · ${locationLabel}`,
-        title: bill.title,
-        summary: "Signed into law",
-        metadata: cardMetadata,
-        voteSplit,
-        tone: "positive",
-      },
-      `bill-enacted-${bill._id.toString()}`
-    );
-    sendCountryGameEvent(resolvedCountry ?? "US", {
-      title: `${enactmentScopeLabel} bill enacted: ${bill.title}`,
-      description: cardUrl
-        ? `[View the enacted bill](${billUrl})`
-        : `**${bill.title}** was signed into law.`,
-      color: DISCORD_COLORS.billEnacted,
-      fields: cardUrl ? undefined : embedFields,
-      image: cardUrl ? { url: cardUrl } : undefined,
-      url: billUrl,
-      footer: { text: `${countryLabel} · ${locationLabel}` },
-      timestamp: new Date().toISOString(),
-    }).catch(() => {});
+    await afterCommit(db, async () => {
+      const enactmentScopeLabel = isNationalBill ? "Federal" : "Regional";
+      const voteSplit = billChamberVoteSplits(
+        bill,
+        resolvedCountry ?? "US",
+        isNationalBill ? "national" : "regional"
+      );
+      const cardMetadata = [
+        "Bill enacted",
+        ...(policyLabel ? [policyLabel] : []),
+        ...(bill.sponsorName ? [`Sponsor: ${bill.sponsorName}`] : []),
+      ];
+      const cardUrl = await generateDiscordEventCard(
+        {
+          eyebrow: `${countryLabel} · ${locationLabel}`,
+          title: bill.title,
+          summary: "Signed into law",
+          metadata: cardMetadata,
+          voteSplit,
+          tone: "positive",
+        },
+        `bill-enacted-${bill._id.toString()}`
+      );
+      afterCommit(db, () =>
+        sendCountryGameEvent(resolvedCountry ?? "US", {
+          title: `${enactmentScopeLabel} bill enacted: ${bill.title}`,
+          description: cardUrl
+            ? `[View the enacted bill](${billUrl})`
+            : `**${bill.title}** was signed into law.`,
+          color: DISCORD_COLORS.billEnacted,
+          fields: cardUrl ? undefined : embedFields,
+          image: cardUrl ? { url: cardUrl } : undefined,
+          url: billUrl,
+          footer: { text: `${countryLabel} · ${locationLabel}` },
+          timestamp: new Date().toISOString(),
+        })
+      ).catch(() => {});
+    });
   }
 }
 
 /**
  * Process a single provision and create/update the StatePolicy record.
- * Also applies archetype approval impacts to legislators who voted FOR the bill.
+ * Also applies bucket approval impacts to legislators who voted FOR the bill.
  */
 async function processProvisionEnactment(
   db: Db,
@@ -890,7 +682,8 @@ async function processProvisionEnactment(
   legTypeMap: Map<string, LegislationType>,
   currentTurn: number,
   forVoters: string[],
-  countryId?: string
+  countryId?: string,
+  ballots: V2BillBallots = {}
 ): Promise<void> {
   const lt = legTypeMap.get(provision.legislationTypeId);
 
@@ -943,15 +736,16 @@ async function processProvisionEnactment(
   }
 
   // Get old policy index before updating
-  const oldPolicy = await db
-    .collection<StatePolicy>("statePolicies")
-    .findOne({ stateId, legislationTypeId: provision.legislationTypeId });
+  const oldPolicy = await statePoliciesCollection(db).findOne({
+    stateId,
+    legislationTypeId: provision.legislationTypeId,
+  });
   // Default a missing prior policy to the CENTER OF THIS TYPE'S OPTIONS (not the
   // hardcoded 3, which is out of bounds for any type with <4 options). An
   // out-of-bounds index makes optionScores[oldIndex] undefined, which drops
   // calculateShiftImpacts onto the legacy bare-index path that inverts every
-  // archetype-approval sign for right→left-ordered option sets. Clamping keeps
-  // it on the curated-score path so signs stay correct. (#2899 — ticket 921.)
+  // bucket-approval sign for right→left-ordered option sets. Clamping keeps
+  // it on the curated-score path so signs stay correct.
   const optionCount = lt?.policyOptions?.length ?? 0;
   const centerIndex = optionCount ? Math.floor(optionCount / 2) : 3;
   // A region with no row for a new-generation `both` law sits at level 0 — what
@@ -1000,11 +794,12 @@ async function processProvisionEnactment(
 
   // If a prior executive order set this same policy, mark it superseded so
   // the order's turn-phase doesn't try to revert the bill's effect.
-  const priorPolicy = await db
-    .collection<StatePolicy>("statePolicies")
-    .findOne({ stateId, legislationTypeId: provision.legislationTypeId });
+  const priorPolicy = await statePoliciesCollection(db).findOne({
+    stateId,
+    legislationTypeId: provision.legislationTypeId,
+  });
   if (priorPolicy?.enactedBy?.kind === "order") {
-    await db.collection("governorExecutiveOrders").updateOne(
+    await governorExecutiveOrdersCollection<Document>(db).updateOne(
       { _id: priorPolicy.enactedBy.id, status: "active" },
       {
         $set: {
@@ -1017,31 +812,51 @@ async function processProvisionEnactment(
   }
 
   // Upsert into statePolicies collection keyed by (stateId, legislationTypeId)
-  await db
-    .collection<StatePolicy>("statePolicies")
-    .updateOne(
-      { stateId, legislationTypeId: provision.legislationTypeId },
-      { $set: statePolicy },
-      { upsert: true }
-    );
+  await statePoliciesCollection(db).updateOne(
+    { stateId, legislationTypeId: provision.legislationTypeId },
+    { $set: statePolicy },
+    { upsert: true }
+  );
   if (stateId === "uk_national" && provision.legislationTypeId === "uk_devolution_local_powers") {
     await reconcileEnactedUKDevolution(db, new Date());
   }
 
-  // Apply tax rate changes if this is tax legislation
-  if (!exactRateValidated && lt?.taxRateChange && policyOption?.rate !== undefined) {
-    await applyTaxRateChange(db, lt, policyOption.rate, stateId);
-  }
-
-  // Exact-rate laws carry the chosen rate on the provision. New-generation
-  // types expose `taxSlider`; reviewed JP/IE v2 taxes retain their established
-  // `taxRateChange` types and use the same rate-encoded provision shape.
+  const taxChange = lt?.taxRateChange ?? lt?.taxSlider;
+  const selectedRate = exactRateValidated ? provision.proposedRate : policyOption?.rate;
+  const corporateTaxType =
+    taxChange?.taxType === "domesticCorporateTax"
+      ? "domesticCorporateTax"
+      : taxChange?.taxType === "foreignCorporateTax"
+        ? "foreignCorporateTax"
+        : null;
+  const corporateRateHandled = corporateTaxType !== null && selectedRate !== undefined;
   if (
-    exactRateValidated &&
-    (lt?.taxSlider || lt?.taxRateChange) &&
-    provision.proposedRate !== undefined
+    corporateRateHandled &&
+    taxChange &&
+    lt &&
+    !(taxChange.scope === "state" && inferCountryIdFromStateId(stateId) != null)
   ) {
-    await applyTaxRateChange(db, lt, provision.proposedRate, stateId);
+    const corporateCountry = (countryId ??
+      lt.countryScope?.toUpperCase() ??
+      COUNTRY_CONFIGS.US.id) as CountryId;
+    await applyCorporateTaxBillChange(
+      db,
+      {
+        billId: billId.toString(),
+        legislationTypeId: lt._id,
+        countryId: corporateCountry,
+        scope: taxChange.scope,
+        stateId,
+        taxType: corporateTaxType,
+        proposedRate: selectedRate,
+        turn: currentTurn,
+        ballots,
+      },
+      (transactionDb) =>
+        applyTaxRateChange(transactionDb, lt, selectedRate, stateId, 0, corporateCountry)
+    );
+  } else if (taxChange && selectedRate !== undefined && lt) {
+    await applyTaxRateChange(db, lt, selectedRate, stateId);
   }
 
   // Banking separation: write bankingLaws.<countryId>.separation (reusable law).
@@ -1058,118 +873,25 @@ async function processProvisionEnactment(
     }
   }
 
-  // Calculate and apply archetype approval impacts based on policy shift
-  if (lt?.policyDomain && forVoters.length > 0) {
-    const impacts = calculateShiftImpacts(
-      lt.policyDomain,
-      oldPolicyIndex,
-      newPolicyIndex,
-      countryId,
-      // Curated position scores → correct shift direction even for right→left-ordered
-      // option sets (all tax brackets, some CN/DE/JP types). Without these the bare
-      // index flips every approval sign (e.g. libertarians "approve" a 50% income tax).
-      lt.policyOptions?.map((o) => (o.economic ?? 0) + (o.social ?? 0))
+  // Calculate and apply bucket approval impacts based on policy shift
+  if (!corporateRateHandled && lt?.policyDomain && forVoters.length > 0) {
+    const impacts = mergeBucketImpacts(
+      calculateShiftImpacts(
+        lt.policyDomain,
+        oldPolicyIndex,
+        newPolicyIndex,
+        countryId,
+        // Curated position scores → correct shift direction even for right→left-ordered
+        // option sets (all tax brackets, some CN/DE/JP types). Without these the bare
+        // index flips every approval sign (e.g. libertarians "approve" a 50% income tax).
+        lt.policyOptions?.map((o) => (o.economic ?? 0) + (o.social ?? 0))
+      ),
+      // The automation laws also move the buckets they help or tax.
+      automationBucketImpacts(lt._id, oldPolicyIndex, newPolicyIndex)
     );
 
     if (Object.keys(impacts).length > 0) {
-      await applyArchetypeImpactsToVoters(db, forVoters, impacts);
+      await applyBucketImpactsToVoters(db, forVoters, impacts);
     }
-  }
-}
-
-/**
- * Apply archetype approval impacts to a list of character IDs.
- * Handles both player characters and NPPs.
- */
-async function applyArchetypeImpactsToVoters(
-  db: Db,
-  voterIds: string[],
-  impacts: Record<string, number>
-): Promise<void> {
-  if (voterIds.length === 0 || Object.keys(impacts).length === 0) return;
-
-  // Build the $inc updates
-  const incUpdates: Record<string, number> = {};
-  for (const [archetypeId, impact] of Object.entries(impacts)) {
-    incUpdates[`archetypeApprovals.${archetypeId}`] = impact;
-  }
-
-  // Convert string IDs to ObjectIds, filtering invalid ones
-  const validObjectIds = voterIds
-    .filter((id) => MongoObjectId.isValid(id))
-    .map((id) => new MongoObjectId(id));
-
-  if (validObjectIds.length === 0) return;
-
-  // Update characters
-  await db
-    .collection<Character>("characters")
-    .updateMany({ _id: { $in: validObjectIds } }, { $inc: incUpdates });
-
-  // Update NPPs (some voter IDs might be NPPs)
-  await db
-    .collection<NPP>("npps")
-    .updateMany({ _id: { $in: validObjectIds } }, { $inc: incUpdates });
-
-  // Clamp values for characters
-  const characters = await db
-    .collection<Character>("characters")
-    .find({ _id: { $in: validObjectIds }, archetypeApprovals: { $exists: true } })
-    .toArray();
-
-  const charBulkOps: AnyBulkWriteOperation<Character>[] = [];
-  for (const char of characters) {
-    if (!char.archetypeApprovals) continue;
-    let needsUpdate = false;
-    const clamped: Record<string, number> = {};
-
-    for (const [id, val] of Object.entries(char.archetypeApprovals)) {
-      const clampedVal = Math.max(-100, Math.min(100, val));
-      clamped[id] = clampedVal;
-      if (clampedVal !== val) needsUpdate = true;
-    }
-
-    if (needsUpdate) {
-      charBulkOps.push({
-        updateOne: {
-          filter: { _id: char._id },
-          update: { $set: { archetypeApprovals: clamped } },
-        },
-      });
-    }
-  }
-  if (charBulkOps.length > 0) {
-    await db.collection<Character>("characters").bulkWrite(charBulkOps);
-  }
-
-  // Clamp values for NPPs
-  const npps = await db
-    .collection<NPP>("npps")
-    .find({ _id: { $in: validObjectIds }, archetypeApprovals: { $exists: true } })
-    .toArray();
-
-  const nppBulkOps: AnyBulkWriteOperation<NPP>[] = [];
-  for (const npp of npps) {
-    if (!npp.archetypeApprovals) continue;
-    let needsUpdate = false;
-    const clamped: Record<string, number> = {};
-
-    for (const [id, val] of Object.entries(npp.archetypeApprovals)) {
-      const clampedVal = Math.max(-100, Math.min(100, val));
-      clamped[id] = clampedVal;
-      if (clampedVal !== val) needsUpdate = true;
-    }
-
-    if (needsUpdate) {
-      nppBulkOps.push({
-        updateOne: {
-          filter: { _id: npp._id },
-          update: { $set: { archetypeApprovals: clamped } },
-        },
-      });
-    }
-  }
-  if (nppBulkOps.length > 0) {
-    await db.collection<NPP>("npps").bulkWrite(nppBulkOps);
   }
 }

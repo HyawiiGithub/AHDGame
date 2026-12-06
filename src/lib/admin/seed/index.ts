@@ -23,7 +23,6 @@ export { seedJpBudgets } from "./seedJpBudgets";
 export { seedSovereignBondInstruments } from "./seedSovereignBondInstruments";
 export { seedSeats } from "./seedSeats";
 export { seedPartyBudgets } from "./seedPartyBudgets";
-export { seedUnownedSectors } from "./seedUnownedSectors";
 export { seedUnions } from "./seedUnions";
 export { seedScotus } from "@/lib/scotus/seedScotus";
 export { seedStateResourceCapacity } from "./seedStateResourceCapacity";
@@ -85,7 +84,6 @@ export {
   seedDEStateMetrics,
   seedDEBaselines,
   seedDEGovernmentFormation,
-  seedDELegislation,
   seedDEElections,
   seedDEBundestag2021,
   seedDEMinisterPresidents2020,
@@ -136,6 +134,7 @@ export { seedGrBudgets } from "./seedGrBudgets";
 export { seedAtBudgets } from "./seedAtBudgets";
 export { seedFiBudgets } from "./seedFiBudgets";
 export { seedDdBudgets } from "./seedDdBudgets";
+export { seedCaBudgets } from "./seedCaBudgets";
 export { seedCNWiki } from "./seedCNWiki";
 export { seedNGWiki } from "./seedNGWiki";
 

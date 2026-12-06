@@ -1,4 +1,5 @@
 "use client";
+import { regionUrl } from "@/lib/urls";
 
 import { InlineError } from "@/components/ui/InlineError";
 import { use, useEffect, useState } from "react";
@@ -44,23 +45,23 @@ export default function RedistrictPage({
       <div className="mx-auto max-w-7xl space-y-5">
         <div>
           <Link
-            href={`/country/${code.toLowerCase()}/region/${id.toLowerCase()}`}
-            className="text-sm text-primary hover:underline"
+            href={`${regionUrl(code.toLowerCase(), id.toLowerCase())}`}
+            className="text-body text-primary hover:underline"
           >
             ← Back to {id.toUpperCase()}
           </Link>
-          <h1 className="text-3xl font-bold mt-2">Redistrict {id.toUpperCase()}</h1>
+          <h1 className="text-display font-bold mt-2">Redistrict {id.toUpperCase()}</h1>
         </div>
         <RedistrictingGuide />
         <InlineError error={error} className="text-error" />
         {data?.isAdminOverride ? (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-400">
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-body text-red-400">
             Admin override — normal redistricting gates are bypassed for this session.
           </div>
         ) : null}
         {data && !data.canRedraw && (
           <>
-            <div className="rounded-lg border border-card-border bg-card px-4 py-3 text-sm text-muted">
+            <div className="rounded-lg border border-card-border bg-card px-4 py-3 text-body text-muted">
               {data.reason ?? "You cannot redraw this map right now."}
             </div>
             {data.districts.length > 0 && (

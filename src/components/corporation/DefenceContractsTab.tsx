@@ -4,10 +4,16 @@ import { ContractBoardLink } from "@/components/governmentContracts/ContractBoar
 import { apiErrorText } from "@/lib/errors/catalog";
 import { Fragment, useState } from "react";
 import { useCurrency } from "@/contexts/CurrencyContext";
-import type { CorporationDefenceView } from "./CorporationPageTypes";
+import type { CorporationBoardOfferView, CorporationDefenceView } from "./CorporationPageTypes";
 import { DenseSection, InlineStatus, SmallButton, TableScroll, Td, Th } from "./dense/DenseKit";
+import { PILL_TRACK, pillClass } from "@/components/ui/selectedState";
+import { BOARD_OFFER_LIFETIME_TURNS } from "@/lib/military/procurementBoard/rules";
+import { OrderBookCard } from "./OrderBookCard";
 
 const GRADE_LABEL = ["None", "Legacy", "Modernised", "Cutting-edge"];
+
+/** The two ways a CEO reads the board: everything posted, or only what they can sign. */
+const BOARD_FILTERS = [false, true] as const;
 
 /**
  * A delivery rate can be well under one lot per turn for a small plant; it still delivers, just
@@ -20,22 +26,6 @@ function formatRate(n: number): string {
   if (n >= 1) return n.toFixed(1);
   return n.toFixed(2);
 }
-
-const STATUS_TONE: Record<string, string> = {
-  pending: "text-warning",
-  active: "text-success",
-  complete: "text-muted",
-  cancelled: "text-error",
-  declined: "text-muted",
-};
-
-const STATUS_LABEL: Record<string, string> = {
-  pending: "Offered",
-  active: "Active",
-  complete: "Complete",
-  cancelled: "Terminated",
-  declined: "Declined",
-};
 
 /**
  * The supplying CEO's side of defence procurement: offers awaiting an answer, the live order
@@ -63,15 +53,39 @@ export default function DefenceContractsTab({
   const { formatAmount } = useCurrency();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [sectorId, setSectorId] = useState("");
 
+  const [onlySignable, setOnlySignable] = useState(false);
+  const board = defence?.board ?? [];
+  const boardPlants = defence?.boardPlants ?? [];
+  // Default to the first certified plant so a CEO can sign without picking one twice.
+  const chosenPlant = sectorId || boardPlants[0]?._id || "";
   const contracts = defence?.contracts ?? [];
   const pending = contracts.filter((c) => c.status === "pending");
+  // The CEO acts on outstanding offers in their own section; the book below is the ledger of
+  // everything already agreed. Other viewers see pending orders in place, since it is the
+  // only place they are shown.
+  const bookOrders = isCeo ? contracts.filter((c) => c.status !== "pending") : contracts;
   const active = contracts.filter((c) => c.status === "active");
   // Throughput is the number a CEO can act on: it is what re-tooling or expanding a plant
   // changes, and it counts only lines already committed, not offers still unanswered.
   const perTurn = active.reduce((s, c) => s + c.projectedLotsPerTurn, 0);
   const outstanding = active.reduce((s, c) => s + Math.max(0, c.lotsOrdered - c.lotsDelivered), 0);
   const grade = Math.max(0, Math.min(3, Math.round(defence?.gradeCeiling ?? 0)));
+  // What the ministry is asking for right now, and how much of it this corporation could
+  // actually sign. The board is long, so the totals above it are what make it legible.
+  const boardValue = board.reduce((s, o) => s + o.value, 0);
+  const signable = board.filter((o) => o.eligible).length;
+  const shown = onlySignable ? board.filter((o) => o.eligible) : board;
+  // Read top to bottom this is a work list: what the corporation qualifies for leads, largest
+  // first, and what is out of reach follows with its reason, because that is the pipeline a
+  // supplier grows a plant and a delivery record to reach.
+  const available = shown.filter((o) => o.eligible).sort((a, b) => b.value - a.value);
+  const outOfReach = shown.filter((o) => !o.eligible).sort((a, b) => b.value - a.value);
+  const groups = [
+    { label: "Can sign now", rows: available },
+    { label: "Out of reach for now", rows: outOfReach },
+  ].filter((group) => group.rows.length > 0);
   async function setFactories(contractId: string, assignedFactories: number) {
     setBusyId(contractId);
     setError(null);
@@ -87,6 +101,34 @@ export default function DefenceContractsTab({
       if (!res.ok) {
         const payload = (await res.json().catch(() => null)) as { error?: string } | null;
         setError(apiErrorText(payload, "Those production lines could not be assigned."));
+        return;
+      }
+      onUpdate?.();
+    } catch {
+      setError("That request could not be sent.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function signOffer(offerId: string) {
+    if (!chosenPlant) {
+      setError("Choose a plant to build this order first.");
+      return;
+    }
+    setBusyId(offerId);
+    setError(null);
+    try {
+      const res = await fetch(`/api/corporations/${corpId}/defence-contracts/board`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ offerId, sectorId: chosenPlant }),
+      });
+      if (!res.ok) {
+        // Another company may have signed it between render and click, or the plant may have
+        // been re-tooled; the route's message says which.
+        const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+        setError(apiErrorText(payload, "That requirement could not be signed."));
         return;
       }
       onUpdate?.();
@@ -121,10 +163,100 @@ export default function DefenceContractsTab({
     }
   }
 
+  const boardRow = (o: CorporationBoardOfferView) => (
+    <Fragment key={o._id}>
+      <tr>
+        <Td className={o.eligible ? "text-foreground" : "text-muted"}>
+          {o.name}
+          <span className="ml-1.5 text-body-sm text-muted">{o.note}</span>
+        </Td>
+        <Td className="text-muted">
+          {o.urgency === "urgent" ? (
+            <span className="font-semibold text-warning">Rush · </span>
+          ) : null}
+          {o.basisText} · {o.component} grade {o.grade}
+        </Td>
+        <Td align="right">{o.lots.toLocaleString("en-US")}</Td>
+        <Td align="right">{formatAmount(o.pricePerLot)}</Td>
+        <Td
+          align="right"
+          className={o.eligible ? "font-medium text-foreground" : "text-muted"}
+          title={
+            o.estimatedCostPerLot != null
+              ? `Estimated build cost: ${formatAmount(o.estimatedCostPerLot * o.lots)} (${formatAmount(o.estimatedCostPerLot)}/lot). Bond deposit (15%): ${formatAmount(Math.round(o.estimatedCostPerLot * o.lots * 0.15))}. Expected margin: ${formatAmount(o.value - o.estimatedCostPerLot * o.lots)} (${Math.round(((o.value - o.estimatedCostPerLot * o.lots) / o.value) * 100)}%).`
+              : undefined
+          }
+        >
+          {formatAmount(o.value)}
+          {o.estimatedCostPerLot != null && (
+            <span className="block text-body-sm text-muted">
+              est. build cost {formatAmount(o.estimatedCostPerLot * o.lots)} · bond{" "}
+              {formatAmount(Math.round(o.estimatedCostPerLot * o.lots * 0.15))} · est. margin{" "}
+              {formatAmount(o.value - o.estimatedCostPerLot * o.lots)}
+            </span>
+          )}
+        </Td>
+        <Td align="right" className="text-muted">
+          {o.windowTurns} turns
+        </Td>
+        <Td
+          align="right"
+          className={o.standing >= o.minStanding ? "text-muted" : "text-warning"}
+          title={
+            o.minStanding > 0
+              ? `This programme needs a standing of ${o.minStanding}`
+              : "This programme asks for no delivery record"
+          }
+        >
+          {o.standing}
+          {o.minStanding > 0 ? ` / ${o.minStanding}` : ""}
+        </Td>
+        <Td
+          align="right"
+          className="text-muted"
+          title="Turns before the ministry withdraws this posting"
+        >
+          {o.turnsLeft}
+        </Td>
+        {isCeo && (
+          <Td align="right" numeric={false}>
+            {o.eligible ? (
+              <SmallButton
+                tone="primary"
+                disabled={busyId === o._id || !chosenPlant}
+                onClick={() => void signOffer(o._id)}
+              >
+                Sign
+              </SmallButton>
+            ) : (
+              <span className="text-body-sm text-muted">Locked</span>
+            )}
+          </Td>
+        )}
+      </tr>
+      {!o.eligible && o.ineligibleReason && (
+        <tr>
+          <td colSpan={isCeo ? 9 : 8} className="pb-1.5 pl-2 text-body-sm text-muted">
+            Cannot sign: {o.ineligibleReason}.
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+
+  const groupRow = (label: string, count: number) => (
+    <tr>
+      <td colSpan={isCeo ? 9 : 8} className="pb-1 pt-3 text-body-sm font-medium text-foreground">
+        {label}
+        <span className="ml-1.5 font-mono tabular-nums text-muted">{count}</span>
+      </td>
+    </tr>
+  );
+
   const figure = (label: string, value: string, title?: string) => (
     <div className="min-w-0" title={title}>
-      <dt className="truncate text-[11px] text-muted">{label}</dt>
-      <dd className="mt-0.5 truncate font-mono text-sm font-medium tabular-nums text-foreground">
+      <dt className="truncate text-body-sm text-muted">{label}</dt>
+      <dd className="mt-0.5 truncate font-mono text-body font-medium tabular-nums text-foreground">
         {value}
       </dd>
     </div>
@@ -145,7 +277,7 @@ export default function DefenceContractsTab({
           {figure("Margin after build cost", formatAmount(defence?.totalNetMargin ?? 0))}
           {figure("Committed by buyers", formatAmount(defence?.totalEncumbered ?? 0))}
         </dl>
-        <p className="border-t border-card-border/60 py-1.5 text-xs text-muted">
+        <p className="border-t border-card-border/60 py-1.5 text-body-sm text-muted">
           <span className="font-medium text-foreground">Delivery grade </span>
           <span className="font-medium text-foreground">{GRADE_LABEL[grade]}</span>
           <span className="font-mono tabular-nums"> ({grade} of 3)</span>. The best quality this
@@ -157,96 +289,167 @@ export default function DefenceContractsTab({
 
       <InlineStatus message={error} tone="error" />
 
+      <DenseSection
+        title="DOD requirements board"
+        meta={board.length > 0 ? `${board.length} posted` : undefined}
+        actions={
+          board.length > 0 ? (
+            <div className={PILL_TRACK} role="group" aria-label="Filter requirements">
+              {BOARD_FILTERS.map((signableOnly) => (
+                <button
+                  key={String(signableOnly)}
+                  type="button"
+                  aria-pressed={onlySignable === signableOnly}
+                  onClick={() => setOnlySignable(signableOnly)}
+                  className={`px-2 py-0.5 text-body-sm ${pillClass(onlySignable === signableOnly)}`}
+                >
+                  {signableOnly ? `Can sign ${signable}` : `All ${board.length}`}
+                </button>
+              ))}
+            </div>
+          ) : undefined
+        }
+      >
+        <p className="py-1 text-body-sm text-muted">
+          What the army is short of, posted every turn. A posting stands for
+          {BOARD_OFFER_LIFETIME_TURNS} turns. Sign one and it becomes an order with a delivery
+          deadline; finish late and you pay a share of it and lose standing.
+        </p>
+        {board.length === 0 ? (
+          <p className="py-2 text-body-sm text-muted">
+            Nothing posted right now. The ministry checks the arsenal every turn and posts only
+            where it is short, so a country at target stays empty until something is spent.
+          </p>
+        ) : (
+          <>
+            <dl
+              aria-label="Requirements summary"
+              className="grid grid-cols-3 gap-x-6 gap-y-3 border-y border-card-border/60 py-2"
+            >
+              {figure("Posted requirements", board.length.toLocaleString("en-US"))}
+              {figure(
+                "You can sign now",
+                `${signable} of ${board.length}`,
+                "Counts only postings this corporation's plants, research and standing already qualify for"
+              )}
+              {figure("Posted value", formatAmount(boardValue))}
+              {figure(
+                "Board orders held",
+                `${(defence?.liveBoardOrders ?? 0).toLocaleString("en-US")} of ${(
+                  defence?.boardOrderCap ?? 0
+                ).toLocaleString("en-US")}`,
+                "Posted requirements this corporation is building. One supplier cannot hold more than the cap, so the board stays open to everyone."
+              )}
+            </dl>
+            {isCeo && boardPlants.length > 0 && (
+              <label className="flex flex-wrap items-center gap-2 py-1 text-body-sm text-muted">
+                <span>Build at</span>
+                <select
+                  value={chosenPlant}
+                  onChange={(e) => setSectorId(e.target.value)}
+                  className="rounded border border-card-border bg-background px-2 py-1 text-body-sm text-foreground"
+                >
+                  {boardPlants.map((plant) => (
+                    <option key={plant._id} value={plant._id}>
+                      {plant.label} ({plant.components.join(", ")})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <TableScroll>
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr>
+                    <Th>Programme</Th>
+                    <Th>Asking for</Th>
+                    <Th align="right">Lots</Th>
+                    <Th align="right">Per lot</Th>
+                    <Th align="right">Value</Th>
+                    <Th align="right" title="Turns from signing to the delivery deadline">
+                      Deadline
+                    </Th>
+                    <Th
+                      align="right"
+                      title="Your delivery record against the record this programme requires"
+                    >
+                      Standing
+                    </Th>
+                    <Th align="right" title="Turns before the ministry withdraws this posting">
+                      Turns left
+                    </Th>
+                    {isCeo && (
+                      <Th align="right">
+                        <span className="sr-only">Sign</span>
+                      </Th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {groups.map((group) => (
+                    <Fragment key={group.label}>
+                      {groups.length > 1 && groupRow(group.label, group.rows.length)}
+                      {group.rows.map((o) => boardRow(o))}
+                    </Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </TableScroll>
+            {shown.length === 0 && (
+              <p className="py-2 text-body-sm text-muted">
+                Nothing on the board is yours to sign yet. Switch to All to see what the ministry is
+                asking for and what stands in the way.
+              </p>
+            )}
+          </>
+        )}
+      </DenseSection>
+
       {isCeo && pending.length > 0 && (
-        <DenseSection title="Offers awaiting your answer" meta={`${pending.length}`}>
-          <p className="py-1 text-xs text-muted">
+        <section aria-labelledby="offers-awaiting">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-4 border-b border-card-border pb-1.5">
+            <h2 id="offers-awaiting" className="text-body font-semibold text-foreground">
+              Offers awaiting your answer
+            </h2>
+            <span className="text-body-sm text-muted">{pending.length}</span>
+          </div>
+          <p className="py-1 text-body-sm text-muted">
             A government has offered these orders. Nothing is built and nothing is paid until you
             accept. Once you do, the plant&apos;s output goes to the arsenal instead of the open
             market.
           </p>
-          <TableScroll>
-            <table className="w-full border-collapse">
-              <thead>
-                <tr>
-                  <Th>Order</Th>
-                  <Th>Plant</Th>
-                  <Th align="right">Per lot</Th>
-                  <Th align="right">Worth</Th>
-                  <Th
-                    align="right"
-                    title="Turns to deliver the order at the plant's current output"
-                  >
-                    Time
-                  </Th>
-                  {isCeo && (
-                    <Th align="right">
-                      <span className="sr-only">Answer</span>
-                    </Th>
-                  )}
-                </tr>
-              </thead>
-              <tbody>
-                {pending.map((c) => (
-                  <Fragment key={c._id}>
-                    <tr>
-                      <Td className="text-foreground">
-                        {c.countryId} · {c.lotsOrdered.toLocaleString("en-US")} lots of{" "}
-                        {c.component}
-                      </Td>
-                      <Td className="text-muted">{c.plantLabel}</Td>
-                      <Td align="right">{formatAmount(c.pricePerLot)}</Td>
-                      <Td align="right">{formatAmount(c.pricePerLot * c.lotsOrdered)}</Td>
-                      <Td align="right" className="text-muted">
-                        {c.projectedLotsPerTurn > 0
-                          ? `${Math.ceil(c.lotsOrdered / c.projectedLotsPerTurn).toLocaleString("en-US")} turns`
-                          : ""}
-                      </Td>
-                      {isCeo && (
-                        <Td align="right" numeric={false}>
-                          <span className="inline-flex gap-1.5">
-                            <SmallButton
-                              tone="primary"
-                              disabled={busyId === c._id}
-                              onClick={() => void respond(c._id, "accept")}
-                            >
-                              Accept
-                            </SmallButton>
-                            <SmallButton
-                              disabled={busyId === c._id}
-                              onClick={() => void respond(c._id, "decline")}
-                            >
-                              Decline
-                            </SmallButton>
-                          </span>
-                        </Td>
-                      )}
-                    </tr>
-                    {c.projectedLotsPerTurn === 0 && (
-                      <tr>
-                        <td colSpan={isCeo ? 6 : 5} className="pb-1.5 pl-2 text-xs text-error">
-                          This plant is currently producing nothing, so accepting would not start
-                          deliveries until its output recovers.
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                ))}
-              </tbody>
-            </table>
-          </TableScroll>
-        </DenseSection>
+          <div className="space-y-2 py-1">
+            {pending.map((c) => (
+              <OrderBookCard
+                key={c._id}
+                order={c}
+                isCeo={isCeo}
+                busy={busyId === c._id}
+                currentTurn={defence?.currentTurn}
+                onAccept={() => void respond(c._id, "accept")}
+                onDecline={() => void respond(c._id, "decline")}
+              />
+            ))}
+          </div>
+        </section>
       )}
 
-      <DenseSection title="Order book" meta={contracts.length ? `${contracts.length}` : undefined}>
-        <p className="py-1 text-xs text-muted">
-          Every order this corporation has been offered. Each pays per lot on delivery. Nothing is
-          paid up front, and a plant re-tooled off its contracted component stops earning.
+      <section aria-labelledby="earnings-ledger">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 border-b border-card-border pb-1.5">
+          <h2 id="earnings-ledger" className="text-body font-semibold text-foreground">
+            Earnings ledger
+          </h2>
+          {contracts.length > 0 && (
+            <span className="text-body-sm text-muted">{contracts.length}</span>
+          )}
+        </div>
+        <p className="py-1 text-body-sm text-muted">
+          What each contract has earned against what it cost to build. Earned is cash received times
+          the struck price; paid is the cash actually received; net is paid less build cost.
         </p>
         {contracts.length === 0 ? (
-          <p className="py-2 text-xs text-muted">
-            {isCeo
-              ? "No government has offered this corporation a contract. Defence ministers award them from their own cabinet office; a plant running a line that builds materiel is what makes you eligible."
-              : "This corporation holds no government procurement contracts."}
+          <p className="py-2 text-body-sm text-muted">
+            No contracts on the books yet, so there is nothing to earn against.
           </p>
         ) : (
           <TableScroll>
@@ -256,171 +459,79 @@ export default function DefenceContractsTab({
                   <Th>Contract</Th>
                   <Th>Status</Th>
                   <Th align="right">Delivered</Th>
-                  <Th>Progress</Th>
-                  <Th align="right">Per lot</Th>
-                  <Th align="right" title="Margin per lot after the cost to build it">
-                    Margin
-                  </Th>
+                  <Th align="right">Earned</Th>
                   <Th align="right">Paid</Th>
                   <Th align="right">Build cost</Th>
+                  <Th align="right">Net</Th>
                 </tr>
               </thead>
               <tbody>
                 {contracts.map((c) => {
-                  const pct = c.lotsOrdered > 0 ? (c.lotsDelivered / c.lotsOrdered) * 100 : 0;
-                  const remaining = Math.max(0, c.lotsOrdered - c.lotsDelivered);
-                  // A live contract with no output is the one actionable failure here: the
-                  // plant has been re-tooled off the component, or its production has collapsed.
-                  const stalled = c.status === "active" && c.projectedLotsPerTurn === 0;
-                  const margin =
-                    c.unitProductionCost != null ? c.pricePerLot - c.unitProductionCost : null;
-                  const notes: { text: string; tone: string }[] = [];
-                  if (c.lotsBuiltNotDelivered > 0 || c.partialLot > 0) {
-                    notes.push({
-                      text: `${c.lotsBuiltNotDelivered.toLocaleString("en-US")} built and waiting${
-                        c.partialLot > 0 ? `, ${(c.partialLot * 100).toFixed(0)}% of another` : ""
-                      }.`,
-                      tone: "text-warning",
-                    });
-                  }
-                  if (c.unitProductionCost == null) {
-                    notes.push({
-                      text: "Build cost unknown: the certified plant is gone.",
-                      tone: "text-muted",
-                    });
-                  }
-                  if (c.encumberedAmount > 0) {
-                    notes.push({
-                      text: `${formatAmount(c.encumberedAmount)} committed by the buyer.`,
-                      tone: "text-muted",
-                    });
-                  }
-                  if (c.carryReasonText)
-                    notes.push({ text: c.carryReasonText, tone: "text-warning" });
-                  if (c.selfDealing) {
-                    notes.push({
-                      text: `Declared interest: ${c.selfDealing.ministerName ?? "the awarding minister"} ${
-                        c.selfDealing.basis === "owner"
-                          ? "owns this corporation"
-                          : `holds ${(c.selfDealing.stakeShare * 100).toFixed(1)}% of it`
-                      }. This award is on the public record.`,
-                      tone: "text-error",
-                    });
-                  }
-                  if (c.termination) {
-                    notes.push({
-                      text:
-                        c.termination.basis === "withdrawal"
-                          ? `Offer withdrawn by ${c.termination.ministerName ?? "the minister"} before you answered it.`
-                          : c.termination.basis === "cause"
-                            ? `Terminated for cause on ${c.termination.lotsCancelled.toLocaleString("en-US")} undelivered lots. The plant had stopped delivering, so no break fee was owed.`
-                            : `Terminated by ${c.termination.ministerName ?? "the minister"} on ${c.termination.lotsCancelled.toLocaleString("en-US")} undelivered lots. You were paid ${formatAmount(c.termination.fee)} in break fees.`,
-                      tone: "text-warning",
-                    });
-                  }
-                  if (stalled) {
-                    notes.push({
-                      text: `Delivering nothing. This plant is either re-tooled off ${c.component} or producing no output, and the order will not advance until that changes.`,
-                      tone: "text-error",
-                    });
-                  }
-                  const showLines = isCeo && (c.status === "active" || c.status === "pending");
+                  const net = c.amountPaid - c.productionCostPaid;
                   return (
-                    <Fragment key={c._id}>
-                      <tr>
-                        <Td className="text-foreground">
-                          {c.countryId} · {c.component}
-                          {c.plantLabel ? ` · ${c.plantLabel}` : ""}
-                        </Td>
-                        <Td className={STATUS_TONE[c.status] ?? "text-muted"}>
-                          {STATUS_LABEL[c.status] ?? c.status}
-                        </Td>
-                        <Td align="right">
-                          {c.lotsDelivered.toLocaleString("en-US")} /{" "}
-                          {c.lotsOrdered.toLocaleString("en-US")}
-                        </Td>
-                        <Td className="text-xs text-muted">
-                          {c.status === "active"
-                            ? `${remaining.toLocaleString("en-US")} outstanding, ${formatRate(c.projectedLotsPerTurn)}/turn`
-                            : c.status === "pending"
-                              ? isCeo
-                                ? "awaiting your answer"
-                                : "awaiting the CEO's answer"
-                              : `${Math.round(pct)}% delivered`}
-                        </Td>
-                        <Td align="right">{formatAmount(c.pricePerLot)}</Td>
-                        <Td
-                          align="right"
-                          className={
-                            margin == null
-                              ? "text-muted"
-                              : margin >= 0
-                                ? "text-success"
-                                : "text-error"
-                          }
-                          title={
-                            c.unitProductionCost != null
-                              ? `Costs ${formatAmount(c.unitProductionCost)} per lot to build`
-                              : undefined
-                          }
-                        >
-                          {margin == null ? "n/a" : formatAmount(margin)}
-                        </Td>
-                        <Td align="right">{formatAmount(c.amountPaid)}</Td>
-                        <Td align="right" className="text-muted">
-                          {formatAmount(c.productionCostPaid)}
-                        </Td>
-                      </tr>
-                      {(notes.length > 0 || showLines) && (
-                        <tr>
-                          <td
-                            colSpan={8}
-                            className="space-y-1 border-b border-card-border/60 pb-2 pl-4 pr-2 text-xs"
-                          >
-                            {notes.map((n) => (
-                              <p key={n.text} className={n.tone}>
-                                {n.text}
-                              </p>
-                            ))}
-                            {showLines && (
-                              <div className="flex flex-wrap items-center gap-1.5 text-muted">
-                                <span>Production lines</span>
-                                {Array.from({ length: c.totalFactories }, (_, i) => i + 1).map(
-                                  (n) => (
-                                    <button
-                                      key={n}
-                                      type="button"
-                                      disabled={busyId === c._id || n === c.assignedFactories}
-                                      onClick={() => void setFactories(c._id, n)}
-                                      aria-pressed={n === c.assignedFactories}
-                                      className={`inline-flex h-6 min-w-6 items-center justify-center rounded border px-1.5 font-mono text-[11px] ${
-                                        n === c.assignedFactories
-                                          ? "border-foreground bg-foreground font-medium text-background"
-                                          : "border-card-border text-foreground hover:bg-card-elevated disabled:opacity-60"
-                                      }`}
-                                    >
-                                      {n}
-                                    </button>
-                                  )
-                                )}
-                                <span>
-                                  of {c.totalFactories} lines at {c.plantLabel}. More lines use more
-                                  of this plant; they do not add plants, and the price per lot does
-                                  not change.
-                                </span>
-                              </div>
-                            )}
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
+                    <tr key={c._id}>
+                      <Td className="text-foreground">
+                        {c.component}
+                        <span className="ml-1.5 text-body-sm text-muted">{c.plantLabel}</span>
+                      </Td>
+                      <Td className="text-muted">{c.status}</Td>
+                      <Td align="right">
+                        {c.lotsDelivered.toLocaleString("en-US")} /{" "}
+                        {c.lotsOrdered.toLocaleString("en-US")}
+                      </Td>
+                      <Td align="right">{formatAmount(c.earned)}</Td>
+                      <Td align="right">{formatAmount(c.amountPaid)}</Td>
+                      <Td align="right">{formatAmount(c.productionCostPaid)}</Td>
+                      <Td align="right" className={net >= 0 ? "text-success" : "text-error"}>
+                        {formatAmount(net)}
+                      </Td>
+                    </tr>
                   );
                 })}
               </tbody>
             </table>
           </TableScroll>
         )}
-      </DenseSection>
+      </section>
+
+      <section aria-labelledby="order-book">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 border-b border-card-border pb-1.5">
+          <h2 id="order-book" className="text-body font-semibold text-foreground">
+            Order book
+          </h2>
+          {bookOrders.length > 0 && (
+            <span className="text-body-sm text-muted">{bookOrders.length}</span>
+          )}
+        </div>
+        <p className="py-1 text-body-sm text-muted">
+          Every order this corporation has been offered. Each pays per lot on delivery. Nothing is
+          paid up front, and a plant re-tooled off its contracted component stops earning.
+        </p>
+        {contracts.length === 0 ? (
+          <p className="py-2 text-body-sm text-muted">
+            {isCeo
+              ? "No government has offered this corporation a contract. Defence ministers award them from their own cabinet office; a plant running a line that builds materiel is what makes you eligible."
+              : "This corporation holds no government procurement contracts."}
+          </p>
+        ) : bookOrders.length === 0 ? (
+          <p className="py-2 text-body-sm text-muted">
+            Every order on the books is still an offer. Answer the offers above to start building.
+          </p>
+        ) : (
+          <div className="space-y-2 py-1">
+            {bookOrders.map((c) => (
+              <OrderBookCard
+                key={c._id}
+                order={c}
+                isCeo={isCeo}
+                busy={busyId === c._id}
+                currentTurn={defence?.currentTurn}
+                onFactories={(n) => void setFactories(c._id, n)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

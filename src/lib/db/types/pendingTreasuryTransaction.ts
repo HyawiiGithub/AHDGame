@@ -13,8 +13,6 @@ import type { CountryId } from "../../constants/countries";
  * (`leadershipApproval`) must be the Chair OR Vice-Chair (the latter via
  * the acting-chair helper). The proposer auto-fills whichever slot
  * matches their role.
- *
- * See `docs/plans/archive/2026-05/2026-05-22-treasury-two-person-approval.md`.
  */
 export interface PendingTreasuryTransaction {
   _id: ObjectId;
@@ -56,8 +54,7 @@ export interface PendingTreasuryTransaction {
   /**
    * Treasurer slot. Filled when proposer is treasurer OR when treasurer
    * clicks Approve. For type === "request" the requester NEVER fills
-   * this slot, even if they hold the Treasurer seat (user-confirmed
-   * 2026-05-23: no auto-approvals for Request Funds).
+   * this slot, even if they hold the Treasurer seat (no auto-approvals).
    */
   treasurerApproval?: { characterId: ObjectId; approvedAt: Date };
   /**
@@ -68,8 +65,8 @@ export interface PendingTreasuryTransaction {
    */
   leadershipApproval?: { characterId: ObjectId; approvedAt: Date };
   /**
-   * "executing" is the brief state between "this row has enough
-   * signatures" and "the money has moved". The approve route flips
+   * Policy-backed settlements claim, pay, and stamp in one transaction.
+   * Legacy rows can remain "executing" after an uncertain interruption. The approve route flips
    * open -> executing under a `status: "open"` guard, so exactly one
    * request wins it: two approvers filling the two DIFFERENT slots can
    * both see a complete row, and the slot guards cannot separate them.
@@ -81,6 +78,21 @@ export interface PendingTreasuryTransaction {
    * to confirm the transfer landed and stamp it; it is not swept by
    * `expirePendingTransactions`, which only touches open rows.
    */
+  fundsApprovalThreshold?: number;
+  fundsApprovalMethod?:
+    "committee_vote" | "leadership" | "leadership_or_committee" | "leadership_or_vote";
+  fundsPolicyApproval?: { characterId: ObjectId; approvedAt: Date };
+  fundsVoteProposalId?: ObjectId;
+  fundsVoteApproved?: boolean;
+  fundsVoteActor?: {
+    characterId: ObjectId;
+    userId: string;
+    username: string;
+    characterName: string;
+  };
+  fundsVoteNeedsSettlement?: boolean;
+  fundsVoteCheckedAt?: Date;
+  fundsVoteExpiresAt?: Date;
   status: "open" | "executing" | "approved" | "cancelled" | "expired";
   /** Set when the row flips to "executing"; cleared if execution is refused. */
   executingAt?: Date;

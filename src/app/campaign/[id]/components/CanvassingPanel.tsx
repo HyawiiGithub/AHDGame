@@ -3,14 +3,15 @@
 import { useTranslations } from "next-intl";
 import { useState, useEffect, useCallback } from "react";
 import { Skeleton } from "@/components/ui";
-import { useCurrency } from "@/contexts/CurrencyContext";
-import { getDemographicCategoriesForCountry } from "@/lib/demographics/countryDemographics";
-import { DE_GROUP_EN_LABELS } from "@/lib/seeds/de/deDemographicCategories";
+import { formatCurrencyFaceAmount } from "@/lib/currency/formatCurrencyFaceAmount";
+import type { CurrencyCode } from "@/lib/constants/currencyCodes";
+import type { CountryId } from "@/lib/constants/countriesCore";
+import { formatRaceRegion } from "@/lib/utils/raceLocationLabel";
+import { bucketLabel, dimensionLabelFor } from "@/lib/demographics/bucketLabels";
 import { BLEND, FONT, BLEND_LABEL } from "@/components/blend/tokens";
 import { blendButtonStyle, BlendLabel, BlendSelect } from "@/components/blend/BlendControls";
 import { apiErrorText } from "@/lib/errors/catalog";
 
-const COST_FUNDS = 100;
 const COST_ACTIONS = 1;
 
 interface CanvassingPanelProps {
@@ -40,19 +41,22 @@ const ELIGIBILITY_MESSAGE: Record<"needs_travel" | "needs_primary_campaign", str
   needs_primary_campaign: "Set your primary campaign state to canvass voters there",
 };
 
-const SOURCE_DESCRIPTION: Record<CanvassSource, (isRegionBased: boolean) => string> = {
-  home: (isRegionBased) =>
-    `Boost turnout for specific demographics in your home ${isRegionBased ? "region" : "state"}.`,
-  travel: () => "Boost turnout for specific demographics in your travel state.",
-  primaryCampaign: () => "Boost turnout for specific demographics in your primary campaign state.",
-  runningMateSurrogate: () =>
+const SOURCE_DESCRIPTION: Record<CanvassSource, string> = {
+  home: "Boost turnout for specific demographics in your home state or region.",
+  travel: "Boost turnout for specific demographics in your travel state.",
+  primaryCampaign: "Boost turnout for specific demographics in your primary campaign state.",
+  runningMateSurrogate:
     "Boost turnout for the ticket in the state you are campaigning in as running mate. Spends a shared surrogate action.",
 };
 
-function calculateMaxCanvasses(actions: number, funds: number, cost = COST_FUNDS): number {
+function calculateMaxCanvasses(actions: number, funds: number, cost: number): number {
   const maxByActions = Math.floor(actions / COST_ACTIONS);
   const maxByFunds = Math.floor(funds / cost);
   return Math.min(maxByActions, maxByFunds, 50);
+}
+
+function signedPoints(delta: number): string {
+  return `${delta >= 0 ? "+" : "-"}${Math.abs(delta).toFixed(2)}`;
 }
 
 export function CanvassingPanel({
@@ -63,9 +67,12 @@ export function CanvassingPanel({
   onResourcesSpent,
   variant = "default",
 }: CanvassingPanelProps) {
-  const { formatFull } = useCurrency();
   const t = useTranslations("elections.campaignTargeting");
-  const [fundsCost, setFundsCost] = useState(COST_FUNDS);
+  const [quote, setQuote] = useState<{
+    stateId: string;
+    fundsCost: number;
+    currency: CurrencyCode;
+  } | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [previewRevision, setPreviewRevision] = useState(0);
   const [nativeTargets, setNativeTargets] = useState<Array<{ dimension: string; bucket: string }>>(
@@ -78,35 +85,30 @@ export function CanvassingPanel({
   } | null>(null);
   const blend = variant === "blend";
 
-  // Country-aware demographic categories (SSOT). US returns multiple categories
-  // (race/age/…); voter-group countries (UK/JP/DE/IE/CN/BR) return a single category.
-  const originalCategories = getDemographicCategoriesForCountry(countryId);
+  // Targets are the census buckets of the player's active campaign state.
   const categories: Array<{
     key: string;
     label: string;
     groups: Array<{ id: string; name: string }>;
-  }> = originalCategories.map((category) => ({
-    ...category,
-    groups: [...category.groups],
-  }));
+  }> = [];
   for (const target of nativeTargets) {
     let category = categories.find((item) => item.key === target.dimension);
     if (!category) {
       category = {
         key: target.dimension,
-        label: target.dimension.replaceAll("_", " "),
+        label: dimensionLabelFor(target.dimension, countryId),
         groups: [],
       };
       categories.push(category);
     }
     if (!category.groups.some((group) => group.id === target.bucket))
-      category.groups.push({ id: target.bucket, name: target.bucket.replaceAll("_", " ") });
+      category.groups.push({
+        id: target.bucket,
+        name: bucketLabel(`${target.dimension}:${target.bucket}`, countryId),
+      });
   }
-  const isSingleCategory = categories.length === 1;
 
-  const [selectedCategory, setSelectedCategory] = useState<string>(
-    isSingleCategory ? categories[0].key : ""
-  );
+  const [selectedCategory, setSelectedCategory] = useState<string>("");
   const [selectedGroup, setSelectedGroup] = useState<string>("");
   const [count, setCount] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -167,7 +169,9 @@ export function CanvassingPanel({
         const data = await response.json();
         if (controller.signal.aborted || data.stateId !== eligibleStateId) return;
         setNativeTargets(data.targets ?? []);
-        if (typeof data.fundsCost === "number") setFundsCost(data.fundsCost);
+        if (typeof data.fundsCost === "number" && data.currency) {
+          setQuote({ stateId: data.stateId, fundsCost: data.fundsCost, currency: data.currency });
+        }
         setPreview(data.preview ?? null);
       })
       .catch((error) => {
@@ -180,19 +184,25 @@ export function CanvassingPanel({
 
   const activeCategory = categories.find((c) => c.key === selectedCategory) ?? null;
 
+  const activeQuote = quote?.stateId === eligibleStateId ? quote : null;
+  const fundsCost = activeQuote?.fundsCost;
   const hasResources = characterActions != null && characterFunds != null;
-  const maxCanvasses = hasResources
-    ? calculateMaxCanvasses(characterActions, characterFunds, fundsCost)
-    : 50;
+  const maxCanvasses =
+    fundsCost == null
+      ? 0
+      : hasResources
+        ? calculateMaxCanvasses(characterActions, characterFunds, fundsCost)
+        : 50;
 
-  const totalFundsCost = fundsCost * count;
+  const totalFundsCost = fundsCost == null ? null : fundsCost * count;
   const totalActionsCost = COST_ACTIONS * count;
   const canAfford =
-    !hasResources || (characterActions >= totalActionsCost && characterFunds >= totalFundsCost);
+    totalFundsCost !== null &&
+    (!hasResources || (characterActions >= totalActionsCost && characterFunds >= totalFundsCost));
 
   async function handleCanvass() {
     if (eligibility.status !== "eligible") return;
-    if (!selectedCategory || !selectedGroup) return;
+    if (!selectedCategory || !selectedGroup || !canAfford) return;
 
     setLoading(true);
     setMessage("");
@@ -225,16 +235,21 @@ export function CanvassingPanel({
                       modifier: data.effect.newModifier,
                       before: data.effect.turnoutBefore.toFixed(2),
                       after: data.effect.turnoutAfter.toFixed(2),
+                      change: signedPoints(data.effect.turnoutAfter - data.effect.turnoutBefore),
                     })
                   : t("canvassInput", {
                       boost: data.effect.boost,
                       modifier: data.effect.newModifier,
                     })
-              }\n${t("canvassLegacy", { boost: data.effect.legacyBoost })}`
+              }${
+                data.effect.legacyBoost !== data.effect.boost
+                  ? `\n${t("canvassLegacy", { boost: data.effect.legacyBoost })}`
+                  : ""
+              }`
           );
         }
         setSelectedGroup("");
-        if (!isSingleCategory) setSelectedCategory("");
+        setSelectedCategory("");
         setCount(1);
         onResourcesSpent?.();
       } else {
@@ -257,18 +272,19 @@ export function CanvassingPanel({
 
   const QUANTITY_OPTIONS = [1, 5, 10];
   const previewCopy = previewError ? (
-    <p role="status" className="text-sm my-3">
+    <p role="status" className="text-body my-3">
       {previewError}{" "}
       <button type="button" onClick={() => setPreviewRevision((value) => value + 1)}>
         {t("refresh")}
       </button>
     </p>
   ) : preview ? (
-    <p className="text-sm my-3" aria-live="polite">
+    <p className="text-body my-3" aria-live="polite">
       {t("canvassPreview", {
         boost: preview.bucketBoost.toFixed(2),
         before: preview.turnoutBefore.toFixed(2),
         after: preview.turnoutAfter.toFixed(2),
+        change: signedPoints(preview.turnoutAfter - preview.turnoutBefore),
       })}
     </p>
   ) : null;
@@ -278,11 +294,11 @@ export function CanvassingPanel({
   const shellClass = blend ? "" : "rounded-lg border border-card-border bg-card p-6";
 
   const heading = blend ? (
-    <h3 style={{ margin: "0 0 8px", fontFamily: FONT.sans, fontSize: 17, fontWeight: 600 }}>
+    <h3 style={{ margin: "0 0 8px", fontFamily: FONT.sans, fontSize: 16, fontWeight: 600 }}>
       Voter canvassing
     </h3>
   ) : (
-    <h3 className="text-xl font-bold text-foreground mb-4">Voter canvassing</h3>
+    <h3 className="text-body-lg font-bold text-foreground mb-4">Voter canvassing</h3>
   );
 
   if (eligibility.status === "loading") {
@@ -308,19 +324,25 @@ export function CanvassingPanel({
       <div className={shellClass} style={shellStyle}>
         {heading}
         {blend ? (
-          <p style={{ margin: 0, fontFamily: FONT.sans, fontSize: 13.5, color: BLEND.muted }}>
+          <p style={{ margin: 0, fontFamily: FONT.sans, fontSize: 14, color: BLEND.muted }}>
             {eligibility.message}
           </p>
         ) : (
-          <p className="text-sm text-muted">{eligibility.message}</p>
+          <p className="text-body text-muted">{eligibility.message}</p>
         )}
       </div>
     );
   }
 
   const activeStateId = eligibility.stateId;
-  const description = SOURCE_DESCRIPTION[eligibility.source](isSingleCategory);
-  const costSuffix = `${totalActionsCost} action${totalActionsCost !== 1 ? "s" : ""}, ${formatFull(totalFundsCost)}`;
+  const activeStateName = formatRaceRegion(activeStateId, (countryId ?? "US") as CountryId);
+  const description = SOURCE_DESCRIPTION[eligibility.source];
+  const costSuffix =
+    totalFundsCost !== null && activeQuote
+      ? `${totalActionsCost} personal action${totalActionsCost !== 1 ? "s" : ""}, ${formatCurrencyFaceAmount(totalFundsCost, activeQuote.currency)}`
+      : previewError
+        ? "Price unavailable"
+        : "Loading price…";
 
   function quantityStyle(active: boolean, enabled: boolean): React.CSSProperties {
     return {
@@ -344,42 +366,40 @@ export function CanvassingPanel({
           style={{
             margin: "0 0 14px",
             fontFamily: FONT.sans,
-            fontSize: 13.5,
+            fontSize: 14,
             lineHeight: 1.55,
             color: BLEND.muted,
           }}
         >
-          Canvassing in <span style={{ color: BLEND.ink, fontWeight: 600 }}>{activeStateId}</span>.{" "}
-          {description}
+          Canvassing in <span style={{ color: BLEND.ink, fontWeight: 600 }}>{activeStateName}</span>
+          . {description}
         </p>
 
         {previewCopy}
         <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 460 }}>
-          {!isSingleCategory && (
-            <div>
-              <BlendLabel>Demographic category</BlendLabel>
-              <div style={{ marginTop: 6 }}>
-                <BlendSelect
-                  value={selectedCategory}
-                  onChange={(e) => {
-                    setSelectedCategory(e.target.value);
-                    setSelectedGroup("");
-                  }}
-                >
-                  <option value="">Select category…</option>
-                  {categories.map((cat) => (
-                    <option key={cat.key} value={cat.key}>
-                      {cat.label}
-                    </option>
-                  ))}
-                </BlendSelect>
-              </div>
+          <div>
+            <BlendLabel>Demographic category</BlendLabel>
+            <div style={{ marginTop: 6 }}>
+              <BlendSelect
+                value={selectedCategory}
+                onChange={(e) => {
+                  setSelectedCategory(e.target.value);
+                  setSelectedGroup("");
+                }}
+              >
+                <option value="">Select category…</option>
+                {categories.map((cat) => (
+                  <option key={cat.key} value={cat.key}>
+                    {cat.label}
+                  </option>
+                ))}
+              </BlendSelect>
             </div>
-          )}
+          </div>
 
           {activeCategory && (
             <div>
-              <BlendLabel>{isSingleCategory ? "Voter group" : "Specific group"}</BlendLabel>
+              <BlendLabel>Specific group</BlendLabel>
               <div style={{ marginTop: 6 }}>
                 <BlendSelect
                   value={selectedGroup}
@@ -389,7 +409,6 @@ export function CanvassingPanel({
                   {activeCategory.groups.map((group) => (
                     <option key={group.id} value={group.id}>
                       {group.name}
-                      {DE_GROUP_EN_LABELS[group.id] ? ` (${DE_GROUP_EN_LABELS[group.id]})` : ""}
                     </option>
                   ))}
                 </BlendSelect>
@@ -427,7 +446,7 @@ export function CanvassingPanel({
               style={{
                 marginTop: 8,
                 fontFamily: FONT.mono,
-                fontSize: 10.5,
+                fontSize: 12,
                 color: BLEND.mutedDim,
               }}
             >
@@ -453,7 +472,7 @@ export function CanvassingPanel({
                 borderLeft: `2px solid ${BLEND.hairlineStrong}`,
                 background: "rgba(255,255,255,.02)",
                 fontFamily: FONT.sans,
-                fontSize: 13,
+                fontSize: 12,
                 lineHeight: 1.55,
                 color: BLEND.ink,
                 whiteSpace: "pre-line",
@@ -477,7 +496,7 @@ export function CanvassingPanel({
               margin: "8px 0 0",
               paddingLeft: 18,
               fontFamily: FONT.sans,
-              fontSize: 13,
+              fontSize: 12,
               lineHeight: 1.6,
               color: BLEND.muted,
             }}
@@ -486,7 +505,7 @@ export function CanvassingPanel({
             <li>
               Twice as effective during active campaign season, the 4 turns before an election
             </li>
-            <li>Boosts turnout for this demographic in {activeStateId}</li>
+            <li>Boosts turnout for this demographic in {activeStateName}</li>
             <li>{t("canvassRules")}</li>
             <li>
               Diminishing returns apply, so each successive canvass is slightly less effective
@@ -500,42 +519,39 @@ export function CanvassingPanel({
   return (
     <div className={shellClass}>
       {heading}
-      <p className="text-sm text-muted mb-4">
-        Canvassing in <span className="font-semibold text-foreground">{activeStateId}</span>.{" "}
+      <p className="text-body text-muted mb-4">
+        Canvassing in <span className="font-semibold text-foreground">{activeStateName}</span>.{" "}
         {description}
       </p>
 
       {previewCopy}
       <div className="space-y-4">
-        {/* Category selector — only for multi-category countries (US). */}
-        {!isSingleCategory && (
-          <div>
-            <label className="block text-sm font-medium text-foreground mb-2">
-              Demographic category
-            </label>
-            <select
-              value={selectedCategory}
-              onChange={(e) => {
-                setSelectedCategory(e.target.value);
-                setSelectedGroup("");
-              }}
-              className="w-full rounded-md border border-card-border bg-card px-3 py-2 text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
-            >
-              <option value="">Select category...</option>
-              {categories.map((cat) => (
-                <option key={cat.key} value={cat.key}>
-                  {cat.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <div>
+          <label className="block text-body font-medium text-foreground mb-2">
+            Demographic category
+          </label>
+          <select
+            value={selectedCategory}
+            onChange={(e) => {
+              setSelectedCategory(e.target.value);
+              setSelectedGroup("");
+            }}
+            className="w-full rounded-md border border-card-border bg-card px-3 py-2 text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+          >
+            <option value="">Select category...</option>
+            {categories.map((cat) => (
+              <option key={cat.key} value={cat.key}>
+                {cat.label}
+              </option>
+            ))}
+          </select>
+        </div>
 
         {/* Group selector. */}
         {activeCategory && (
           <div>
-            <label className="block text-sm font-medium text-foreground mb-2">
-              {isSingleCategory ? "Voter group" : "Specific group"}
+            <label className="block text-body font-medium text-foreground mb-2">
+              Specific group
             </label>
             <select
               value={selectedGroup}
@@ -546,7 +562,6 @@ export function CanvassingPanel({
               {activeCategory.groups.map((group) => (
                 <option key={group.id} value={group.id}>
                   {group.name}
-                  {DE_GROUP_EN_LABELS[group.id] ? ` (${DE_GROUP_EN_LABELS[group.id]})` : ""}
                 </option>
               ))}
             </select>
@@ -555,16 +570,16 @@ export function CanvassingPanel({
 
         {/* Quantity selector */}
         <div>
-          <label className="block text-sm font-medium text-foreground mb-2">Quantity</label>
+          <label className="block text-body font-medium text-foreground mb-2">Quantity</label>
           <div className="flex gap-2">
             {QUANTITY_OPTIONS.map((n) => (
               <button
                 key={n}
                 onClick={() => setCount(n)}
                 disabled={n > maxCanvasses}
-                className={`rounded-md px-4 py-2 text-sm font-medium transition-colors ${
+                className={`rounded-md px-4 py-2 text-body font-medium transition-colors ${
                   count === n
-                    ? "bg-primary text-white"
+                    ? "bg-primary text-primary-foreground"
                     : n > maxCanvasses
                       ? "bg-muted/20 text-muted cursor-not-allowed"
                       : "bg-card-muted text-foreground hover:bg-primary/20"
@@ -576,9 +591,9 @@ export function CanvassingPanel({
             <button
               onClick={() => setCount(maxCanvasses)}
               disabled={maxCanvasses < 1}
-              className={`rounded-md px-4 py-2 text-sm font-medium transition-colors ${
+              className={`rounded-md px-4 py-2 text-body font-medium transition-colors ${
                 count === maxCanvasses && !QUANTITY_OPTIONS.includes(maxCanvasses)
-                  ? "bg-primary text-white"
+                  ? "bg-primary text-primary-foreground"
                   : maxCanvasses < 1
                     ? "bg-muted/20 text-muted cursor-not-allowed"
                     : "bg-card-muted text-foreground hover:bg-primary/20"
@@ -587,14 +602,14 @@ export function CanvassingPanel({
               Max ({maxCanvasses})
             </button>
           </div>
-          <div className="mt-2 text-xs text-muted">Total cost: {costSuffix}</div>
+          <div className="mt-2 text-body-sm text-muted">Total cost: {costSuffix}</div>
         </div>
 
         {/* Canvass button */}
         <button
           onClick={handleCanvass}
           disabled={!selectedGroup || loading || !canAfford}
-          className="w-full bg-primary hover:bg-primary-dark disabled:bg-muted/50 text-white font-medium py-3 px-4 rounded-md transition-colors disabled:cursor-not-allowed"
+          className="w-full bg-primary hover:bg-primary-dark disabled:bg-muted/50 text-primary-foreground font-medium py-3 px-4 rounded-md transition-colors disabled:cursor-not-allowed"
         >
           {loading
             ? "Canvassing..."
@@ -603,20 +618,20 @@ export function CanvassingPanel({
 
         {/* Message */}
         {message && (
-          <div className="rounded-md bg-card-muted p-3 text-sm text-foreground whitespace-pre-line">
+          <div className="rounded-md bg-card-muted p-3 text-body text-foreground whitespace-pre-line">
             {message}
           </div>
         )}
       </div>
 
       <div className="mt-6 rounded-md bg-info/10 p-4">
-        <p className="text-sm text-foreground">
+        <p className="text-body text-foreground">
           <strong>How canvassing works:</strong>
         </p>
-        <ul className="mt-2 list-inside list-disc space-y-1 text-sm text-muted">
+        <ul className="mt-2 list-inside list-disc space-y-1 text-body text-muted">
           <li>Effectiveness scales with your alignment to the demographic</li>
           <li>2x more effective during active campaign season (4 turns before election)</li>
-          <li>Boosts turnout for this demographic in {activeStateId}</li>
+          <li>Boosts turnout for this demographic in {activeStateName}</li>
           <li>{t("canvassRules")}</li>
           <li>Diminishing returns apply, so each successive canvass is slightly less effective</li>
         </ul>

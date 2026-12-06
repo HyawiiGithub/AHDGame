@@ -1,7 +1,17 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render as rtlRender } from "@testing-library/react";
+import { NextIntlClientProvider } from "next-intl";
+import type { ReactElement } from "react";
+import messages from "../../../../../../../messages/en/corporations.json";
 import RunMeter from "./RunMeter";
+
+const render = (ui: ReactElement) =>
+  rtlRender(
+    <NextIntlClientProvider locale="en" timeZone="UTC" messages={messages}>
+      {ui}
+    </NextIntlClientProvider>
+  );
 
 afterEach(cleanup);
 
@@ -12,6 +22,30 @@ afterEach(cleanup);
  * to their segments.
  */
 describe("run meter idle causes", () => {
+  it("caps internal deliveries at production left after sales", () => {
+    const { container } = render(
+      <RunMeter
+        capacityUnits={100}
+        producedUnits={80}
+        soldUnits={30}
+        ownSiteUnits={60}
+        idleCauses={[{ cause: "inputs", units: 20 }]}
+        sectorType="manufacturing"
+      />
+    );
+    expect(container.textContent).not.toContain("Made, not sold");
+    const rows = Array.from(container.querySelectorAll("li"));
+    expect(
+      rows.find((row) => row.textContent?.includes("Sent to your sites"))?.textContent
+    ).toContain("50 50%");
+    const bar = container.querySelector('[role="img"]');
+    expect(Array.from(bar?.children ?? []).map((el) => (el as HTMLElement).style.width)).toEqual([
+      "30%",
+      "50%",
+      "20%",
+    ]);
+  });
+
   it("draws a different colour for each idle cause and reuses it for that cause's legend dot", () => {
     const { container } = render(
       <RunMeter
@@ -45,5 +79,79 @@ describe("run meter idle causes", () => {
     );
     expect(dots).toEqual(segments);
     expect(new Set(dots).size).toBe(dots.length);
+  });
+
+  it("names what holds a sold-out run instead of calling it ramping (ticket 1765)", () => {
+    const meter = (heldInput?: string) =>
+      render(
+        <RunMeter
+          capacityUnits={100}
+          producedUnits={40}
+          soldUnits={40}
+          idleCauses={[{ cause: "held", units: 60, ...(heldInput ? { heldInput } : {}) }]}
+          sectorType="extraction"
+        />
+      ).container.textContent;
+    expect(meter("Iron Ore")).toContain("Kept low after Iron Ore ran short");
+    expect(meter("Iron Ore")).not.toContain("Stepping back up");
+    cleanup();
+    expect(meter()).toContain("Kept low after a cash cut");
+  });
+});
+
+describe("RunMeter over capacity", () => {
+  it("explains output above capacity from a production push and keeps the bar in its track", () => {
+    const { container, getByTestId } = render(
+      <RunMeter
+        capacityUnits={340}
+        producedUnits={391}
+        soldUnits={391}
+        idleCauses={[]}
+        sectorType="technology"
+        productionPolicyLevel={25}
+      />
+    );
+    expect(getByTestId("run-over-capacity").textContent).toContain(
+      "Made 115% of installed capacity"
+    );
+    expect(getByTestId("run-over-capacity").textContent).toContain("+25%");
+    const widths = Array.from(container.querySelectorAll<HTMLElement>("[style]")).map((el) =>
+      parseFloat(el.style.width)
+    );
+    expect(widths.every((w) => w <= 100.0001)).toBe(true);
+  });
+});
+
+describe("RunMeter past the production push limit", () => {
+  it("says capacity changed when made output exceeds the push limit", () => {
+    const { getByTestId } = render(
+      <RunMeter
+        capacityUnits={340}
+        producedUnits={401}
+        soldUnits={401}
+        idleCauses={[]}
+        sectorType="technology"
+        productionPolicyLevel={25}
+      />
+    );
+    const text = getByTestId("run-over-capacity").textContent ?? "";
+    expect(text).toContain("Made 118% of installed capacity");
+    expect(text).toContain("up to 115%");
+    expect(text).toContain("Installed capacity is lower now");
+  });
+});
+
+describe("run meter input shortage", () => {
+  it("names the missing input in the legend", () => {
+    const { container } = render(
+      <RunMeter
+        capacityUnits={100}
+        producedUnits={60}
+        soldUnits={60}
+        idleCauses={[{ cause: "inputs", units: 40, heldInput: "Steel" }]}
+        sectorType="manufacturing"
+      />
+    );
+    expect(container.textContent).toContain("Stopped: short of Steel");
   });
 });

@@ -18,6 +18,15 @@ export interface SectorTurnEnv {
   commandEconomyEnabled?: boolean;
   labour: LabourContext;
   market: MarketContext;
+  isFunded?: boolean;
+  fundedReceiptsBySectorId?: ReadonlyMap<
+    string,
+    import("@/lib/market/producerMarket/fundedSectorRules").FundedReceipt
+  >;
+  fundedValuationBySectorId?: Map<
+    string,
+    ReturnType<typeof import("@/lib/turn/corporation/fundedSectorValuation").fundedSectorValuation>
+  >;
   wageIndexByState: Map<string, WageIndexAccumulator>;
   automationIndexByState: Map<string, AutomationIndexAccumulator>;
   /**
@@ -36,6 +45,11 @@ export interface SectorTurnEnv {
    * employs no one. Undefined = revenue-implied staffing, as before.
    */
   fundedHeadcountBySectorId?: ReadonlyMap<string, { desiredWorkers: number; workers: number }>;
+  /**
+   * 2027 world only: per-state workers automation methods no longer employ.
+   * Presence enables automation crew factors.
+   */
+  automationDisplacedByState?: Map<string, number>;
   pendingStrikeEvents: SectorCalculationsResult["strikeEvents"];
   pendingCapacityBindingEvents: SectorCalculationsResult["capacityBindingEvents"];
   sectorOps: SectorUpdateOp[];
@@ -45,6 +59,8 @@ export interface SectorTurnEnv {
 
 /** Per-sector contributions accumulated by processSectors. */
 export interface SectorTurnResult {
+  /** Stores only, ₳ per turn: goods resold, reported beside revenue, never inside it. */
+  storeGoodsResold?: number;
   /** Size costs the margin stack carried, in points of revenue, for the funded path to charge. */
   fundedSizeCostPp?: number;
   /**
@@ -54,6 +70,18 @@ export interface SectorTurnResult {
   fundedRegulatoryBurdenRate?: number;
   /** Dominance margin penalty (pp) a funded turn applies; recorded instead of the legacy one. */
   fundedDominancePenaltyPp?: number;
+  /** Percent state dominance adds to the funded site's operating costs. */
+  fundedDominanceCostPct?: number;
+  /** Fit, policy, event and monopoly legs a funded turn applies as revenue effects (points of sold revenue). */
+  fundedRevenueLegs?: import("@/lib/corporations/rules/revenueEffects").RevenueEffectLegs;
+  /** Subsidy points a funded turn pays as its own government credit. */
+  fundedSubsidyPp?: number;
+  /** Revenue the funded plant sold before effects, anchor per turn. */
+  fundedSalesRevenue?: number;
+  /** Revenue effects that applied on the funded turn, anchor per turn. */
+  fundedRevenueEffects?: import("@/lib/corporations/rules/revenueEffects").RevenueEffectLine[];
+  /** Government subsidy credited to the company on the funded turn, anchor per turn. */
+  fundedSubsidyReceived?: number;
   /** Hourly growth cost at full realization, rescaled onto funded revenue. */
   nameplateHourlyGrowthCost?: number;
   /** Hourly nameplate revenue the growth cost is realized against. */
@@ -75,6 +103,10 @@ export interface SectorTurnResult {
   costs: number;
   /** Idle-capacity or mothball upkeep already included in costs. */
   plantsUpkeepCost: number;
+  /** Workers on the payroll this turn, as written to the sector. */
+  workers?: number;
+  /** The named legs of `costs`, per turn, for the company's cost record. */
+  costParts?: import("@/lib/corporations/rules/costBreakdown").SiteCostParts;
   /** Paid construction value still in the outstanding build queue. */
   constructionInProgressAnchor: number;
   /** Capital book value in capital mode, otherwise sector NPV. */

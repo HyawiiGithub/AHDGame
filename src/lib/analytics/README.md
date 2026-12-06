@@ -13,8 +13,18 @@ qualify for activation.
   entity_id, resource_type, resource_amount. Resource fields describe reported
   spending, never returned account balances.
 - `player_action_rejected`: the same action/entity fields and a controlled
-  failure_code instead of resource fields. Raw errors and request content are
-  never captured.
+  failure_code instead of resource fields, plus `failure_reason`: the response's
+  machine `code` from the shared error envelope, lowercased, or `unknown` when it
+  is missing or not a plain identifier. Raw errors and request content are never
+  captured. Routes without a specific code send the status-class code (for
+  example `validation_failed`). Specific codes so far: `turn_processing` and
+  `maintenance_in_progress` (turn lock), and on `/api/actions/execute`
+  `not_enough_action_points`, `not_enough_funds`, `state_required`,
+  `quote_rejected`, `game_paused`, `resources_changed`, `no_cash_to_convert`,
+  `convert_amount_missing`, `convert_exceeds_cash`, `invalid_action_type`,
+  `invalid_state`, `character_not_found`, `nothing_executed`,
+  `action_not_allowed`. To make a new rejection countable, pass `code` to
+  `errorResponse`.
 - `first_meaningful_action`: action_domain, action_type,
   turns_since_character_creation, starting_nation_id, creation_path,
   character_count. Consent-approved creation anchors live in analyticsRecords;
@@ -77,7 +87,7 @@ previous area names. The server contracts are documented in
 
 ### Observed account cohorts
 
-Browser product events carry the same account metadata in PostHog and Amplitude,
+Browser product events carry account metadata in PostHog,
 using the authenticated `client-nav` response already loaded by the application:
 
 | Event property         | Meaning                                                      |
@@ -100,11 +110,7 @@ metadata without fabricating `account_created` events. Registration events still
 cover only the consented password-registration path. Its pending marker is bound
 to the returned account ID; legacy unowned markers are discarded.
 
-Both destinations use the opaque authenticated account ID. Amplitude now resets
-its device ID before assigning an account, on account switching, and on logout;
-consent withdrawal opts out and resets both SDKs. Historical anonymous Amplitude
-identities are not backfilled or linked to these accounts. Compare account uniques
-only after rollout, and check actual destination delivery before interpreting
+PostHog uses the opaque authenticated account ID. Consent withdrawal opts out and resets the SDK. Check delivery before interpreting
 counts. PostHog resets before a different account is identified, including initial
 SDK hydration, so a persisted previous account cannot absorb the next account.
 
@@ -121,8 +127,8 @@ separately. Exclude `account_role` admin/moderator where a player-only populatio
 is needed; require `account_role = player` for a strict known non-staff population
 and show excluded unknowns. Test traffic remains unexcluded unless independently
 identified by an existing documented project filter. Never sum generic successful
-actions with their overlapping domain-specific events. Rejection codes remain
-HTTP response classes, not detailed rule or reliability diagnoses.
+actions with their overlapping domain-specific events. `failure_code` remains an HTTP response class; use `failure_reason` for the
+specific rule where a route supplies one.
 
 ### Operation diagnostics
 

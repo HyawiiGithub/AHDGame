@@ -1,3 +1,4 @@
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 import Link from "next/link";
 import { Avatar } from "@/components/Avatar";
 import { notFound } from "next/navigation";
@@ -28,8 +29,8 @@ export default async function WikiLeadershipPage({ params }: PageProps) {
   const flavor = LEADERSHIP_FLAVOR[data.role as LeadershipRole];
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
-      <nav className="mb-6 flex items-center gap-2 text-sm text-muted">
+    <div className="mx-auto max-w-[860px] px-4 py-7 sm:px-8">
+      <nav className="mb-6 flex items-center gap-2 text-body text-muted">
         <Link href="/wiki" className="hover:text-foreground">
           Wiki
         </Link>
@@ -42,18 +43,22 @@ export default async function WikiLeadershipPage({ params }: PageProps) {
       </nav>
 
       <header className="mb-8">
-        <h1 className="text-3xl font-bold tracking-tight text-foreground">{data.label}</h1>
+        <h1 className="text-display font-extrabold leading-[1.15] tracking-[-0.03em] text-foreground">
+          {data.label}
+        </h1>
         <p className="mt-2 text-muted">
           {data.chamber === "house" ? "House of Representatives" : "Senate"} leadership position
         </p>
       </header>
 
       {flavor && (
-        <section className="mb-8 rounded-xl border border-card-border bg-card/60 p-6">
-          <h2 className="mb-3 text-lg font-semibold text-foreground">About this role</h2>
+        <section className="mb-8 ">
+          <h2 className="mb-3 text-heading font-semibold text-foreground">About this role</h2>
           <p className="text-muted leading-relaxed">{flavor.blurb}</p>
-          <h3 className="mt-4 mb-2 text-sm font-medium text-foreground">Key responsibilities</h3>
-          <ul className="list-inside list-disc space-y-1 text-sm text-muted">
+          <h3 className="mt-4 mb-2 text-body-lg font-medium text-foreground">
+            Key responsibilities
+          </h3>
+          <ul className="list-inside list-disc space-y-1 text-body text-muted">
             {flavor.responsibilities.map((r, i) => (
               <li key={i}>{r}</li>
             ))}
@@ -61,9 +66,11 @@ export default async function WikiLeadershipPage({ params }: PageProps) {
         </section>
       )}
 
-      <section className="rounded-xl border border-card-border bg-card/60 p-6">
-        <h2 className="mb-4 text-xl font-semibold text-foreground">Current holder</h2>
-        <div className="flex items-center gap-4 rounded-lg border border-card-border bg-card/40 p-4">
+      <section className="">
+        <h2 className="mb-4 text-heading font-extrabold tracking-[-0.03em] text-foreground">
+          Current holder
+        </h2>
+        <div className="flex items-center gap-4 border-b border-card-border/60 py-2.5">
           <Avatar
             url={holder.avatarUrl}
             name={holder.name}
@@ -83,9 +90,9 @@ export default async function WikiLeadershipPage({ params }: PageProps) {
               ) : (
                 <span className="font-semibold text-foreground">{holder.name}</span>
               )}
-              {holder.partyName && holder.partyName !== "—" && (
+              {holder.partyName && holder.partyName !== "-" && (
                 <span
-                  className="rounded px-1.5 py-0.5 text-xs font-medium"
+                  className="rounded px-1.5 py-0.5 text-body-sm font-medium"
                   style={{
                     backgroundColor: holder.partyColor + "30",
                     color: holder.partyColor,
@@ -94,14 +101,18 @@ export default async function WikiLeadershipPage({ params }: PageProps) {
                   {holder.partyName}
                 </span>
               )}
-              {holder.state && <span className="text-sm text-muted">({holder.state})</span>}
+              {holder.state && (
+                <span className="text-body text-muted">
+                  ({displayCanadianRegionCode(holder.state)})
+                </span>
+              )}
             </div>
           </div>
         </div>
       </section>
 
       <footer className="mt-12 border-t border-card-border pt-6">
-        <Link href="/wiki/congress" className="text-sm text-muted hover:text-primary">
+        <Link href="/wiki/congress" className="text-body text-muted hover:text-primary">
           ← View Congress & leadership
         </Link>
       </footer>

@@ -1,27 +1,22 @@
 /**
- * The pass-wide half of the funded sovereign coupon settlement.
- *
- * One Treasury turn used to repeat the same queue probes inside every
- * country's lane: the settleable claim load, the payee existence reads, the
- * frozen-claim install probe and the payee pool upsert. Each of them is keyed
- * by budget id, so they answer for every country in one read instead of one
- * read per country, and the lane is then left with the money moves it alone
- * can order.
- *
- * The decisions are the same ones the per-budget path takes, taken from the
- * same prefetch. A claim is loaded when it is worth no more than the cash its
- * budget holds, or when a receipt already owns it; it is ready when every
- * payee document exists under the frozen quote it would be paid at; a budget
- * that can cover none of its queue is skipped exactly as before.
+ * Pass-wide prefetch for funded sovereign coupon settlement: one read per
+ * budget-keyed concern instead of one per country lane. Decisions mirror the
+ * per-budget path taken against the same prefetch: a claim loads when worth no
+ * more than its budget's cash or already owned by a receipt; ready when every
+ * payee doc exists under the frozen quote; a budget covering none of its queue
+ * is skipped.
  */
 
 import type { Bond } from "@/lib/db/types/bond";
 import type { FederalBudget, FundedSovereignCouponClaim } from "@/lib/db/types/budget";
 import type { Db } from "mongodb";
 import {
+  FROZEN_CLAIM_PROBE_PROJECTION,
   SOVEREIGN_COUPON_CLAIM_PROJECTION,
-  freezeDueSovereignCouponClaims,
+  freezeDueSovereignCouponClaimSet,
   insertClaimRecords,
+  installGroupedReplaySupplements,
+  loadCappedSettleableOpenSovereignCouponClaims,
   loadCouponTargetReadiness,
   skipsSovereignCouponSettlement,
   sovereignCouponBudgetPriors,
@@ -34,6 +29,7 @@ import {
   type SovereignCouponSettlementPrefetch,
 } from "@/lib/banking/fundedSovereignCoupons";
 import type { SovereignCouponCorporationQuote } from "@/lib/banking/rules/sovereignCoupons";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
 
 /**
  * Receipt-owned claim ids one settleable-queue read may inline. A healthy pass
@@ -67,6 +63,14 @@ export interface SovereignCouponPassInput {
   /** Cash bounds the phase took its payee locks from, by budget id. */
   cashBounds: ReadonlyMap<string, number>;
   budgets: readonly SovereignCouponPassBudget[];
+  /**
+   * Oldest claims each budget loads this pass, on top of the claims owed to a
+   * player and the ones a receipt owns (fiscal scale debt service split).
+   * Omitted, every claim within the cash bound is loaded.
+   */
+  claimLoadLimit?: number;
+  /** `gameConfig.sovereignCouponGroupedAccrualEnabled`; see `settleFundedSovereignCoupons`. */
+  groupedAccrual?: boolean;
 }
 
 /**
@@ -83,9 +87,8 @@ export async function flushSovereignCouponBatchClose(
 }
 
 /**
- * Drop the settled claim history every completed budget no longer needs. The
- * per-budget pass issues this for its own budget; a prepared pass collects the
- * budgets that completed and issues it once.
+ * Drops settled claim history for completed budgets: the per-budget pass
+ * prunes its own budget, a prepared pass prunes all completed budgets.
  */
 export async function pruneSovereignCouponClaims(
   db: Db,
@@ -121,6 +124,8 @@ export async function loadSovereignCouponPass(
       batches: CouponBatchRecord[];
       queuedClaimIds: Set<string>;
       fresh: SovereignCouponClaimRecord[];
+      marks: Record<string, number>;
+      parts: Map<string, FundedSovereignCouponClaim[]>;
       skipped: boolean;
     }
   >();
@@ -137,9 +142,14 @@ export async function loadSovereignCouponPass(
     const priorMoves = sovereignCouponBudgetPriors(input.priorPayouts ?? [], {
       bonds: entry.bonds,
       frozenThrough: entry.budget.sovereignCouponFrozenThrough,
+      budgetId,
     });
     const batches = [...(input.prefetch.batchesByBudget.get(budgetId) ?? [])];
-    const fresh = freezeDueSovereignCouponClaims({
+    const {
+      records: fresh,
+      marks,
+      parts,
+    } = freezeDueSovereignCouponClaimSet({
       budgetId,
       bonds: entry.bonds,
       turn: input.turn,
@@ -148,6 +158,7 @@ export async function loadSovereignCouponPass(
       corporateQuotes: input.corporateQuotes,
       frozenThrough: entry.budget.sovereignCouponFrozenThrough,
       knownClaims: new Map<string, FundedSovereignCouponClaim>(),
+      grouped: input.groupedAccrual === true,
     });
     const skipped = skipsSovereignCouponSettlement({
       prefetchedCashLocal: prefetchedCash,
@@ -168,6 +179,8 @@ export async function loadSovereignCouponPass(
       batches,
       queuedClaimIds: sovereignCouponQueuedClaimIds(priorMoves, batches),
       fresh,
+      marks,
+      parts,
       skipped,
     });
   }
@@ -181,7 +194,11 @@ export async function loadSovereignCouponPass(
     const existing = await claims
       .find(
         { _id: { $in: frozen.map((row) => row._id) } },
-        { projection: SOVEREIGN_COUPON_CLAIM_PROJECTION }
+        {
+          projection: input.groupedAccrual
+            ? FROZEN_CLAIM_PROBE_PROJECTION
+            : SOVEREIGN_COUPON_CLAIM_PROJECTION,
+        }
       )
       .toArray();
     for (const row of existing) savedById.set(row._id, row);
@@ -189,26 +206,26 @@ export async function loadSovereignCouponPass(
       db,
       frozen.filter((row) => !savedById.has(row._id))
     );
+    // A grouped id a replay already wrote keeps its claim; any bond it lacks
+    // gets a supplementary claim before the marks land.
+    for (const plan of prepared.values())
+      if (plan.parts.size > 0)
+        plan.fresh.push(
+          ...(await installGroupedReplaySupplements(db, plan.fresh, savedById, plan.parts))
+        );
     const marks = [...prepared.values()].flatMap((plan) =>
       plan.fresh.length
         ? [
             {
               updateOne: {
                 filter: { _id: plan.budgetId },
-                update: {
-                  $max: Object.fromEntries(
-                    plan.fresh.map((row) => [
-                      `sovereignCouponFrozenThrough.b${row.claim.bondId}`,
-                      row.claim.dueTurn,
-                    ])
-                  ),
-                },
+                update: { $max: plan.marks },
               },
             },
           ]
         : []
     );
-    if (marks.length) await db.collection<FederalBudget>("federalBudget").bulkWrite(marks);
+    if (marks.length) await federalBudgetCollection(db).bulkWrite(marks);
   }
 
   // One keyed read for every budget's settleable queue. Each branch is the
@@ -235,7 +252,24 @@ export async function loadSovereignCouponPass(
   if (group.length > 0) groups.push(group);
 
   const loadedByBudget = new Map<string, FundedSovereignCouponClaim[]>();
-  for (const plans of groups) {
+  if (input.claimLoadLimit !== undefined) {
+    // Capped: two keyed reads per budget, run together, instead of one read
+    // whose scaled bounds would pull every budget's whole backlog.
+    const limit = input.claimLoadLimit;
+    const loaded = await Promise.all(
+      requests.map((plan) =>
+        loadCappedSettleableOpenSovereignCouponClaims(
+          db,
+          plan.budgetId,
+          plan.cashBound,
+          plan.queuedClaimIds,
+          limit
+        )
+      )
+    );
+    requests.forEach((plan, index) => loadedByBudget.set(plan.budgetId, loaded[index]));
+  }
+  for (const plans of input.claimLoadLimit === undefined ? groups : []) {
     const branches = plans.map((plan) => {
       const base = { budgetId: plan.budgetId, settledTurn: { $exists: false } };
       if (plan.queuedClaimIds.size === 0)

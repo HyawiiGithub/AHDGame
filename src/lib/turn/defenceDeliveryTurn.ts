@@ -1,5 +1,7 @@
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
+import { loadDefencePaymentCurrency } from "@/lib/military/defencePaymentCurrency";
 import type { Db, ObjectId } from "mongodb";
-import type { CorporateSector, Corporation } from "@/lib/db/types/corporation";
+import type { CorporateSector } from "@/lib/db/types/corporation";
 import { resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
 import { rawLotsFromSector, militaryDivertedShare } from "@/lib/military/arsenal";
 import {
@@ -18,7 +20,7 @@ import {
 import {
   listActiveContracts,
   advanceContract,
-  reverseContractDelivery,
+  cancelContract,
   stampDeliveryCarry,
   recordContractPayment,
   releaseContractEncumbrance,
@@ -28,7 +30,7 @@ import {
   drawDownEncumbrance,
   getDefenseAppropriation,
 } from "@/lib/db/collections/defenseAppropriation";
-import { applyMoneyMove, MONEY_MOVE_COLLECTION, type MoneyMoveLeg } from "@/lib/banking/moneyMove";
+import { applyMoneyMove, type MoneyMoveLeg } from "@/lib/banking/moneyMove";
 import { SETTLEMENT_HISTORY_EXCLUDED } from "@/lib/banking/settlementHistory";
 import { loadDefencePriceRatios } from "@/lib/military/defencePriceRatios";
 import {
@@ -39,6 +41,12 @@ import {
 import { isStateOwned } from "@/lib/nationalization/nationalCorporation";
 import { resolveDefenseLine } from "@/lib/turn/defenseEnvelope";
 import { emitTx } from "@/lib/financialTxLog/emit";
+import { getCorporateSectorsCollection } from "@/lib/db/collections/corporateSectors";
+import { getCorporationsCollection } from "@/lib/db/collections/corporations";
+import { defenceContractsCollection } from "@/lib/db/repositories/defenceContracts";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 /**
  * Idempotency key for one contract's settlement in one turn.
@@ -60,40 +68,28 @@ export { canSupply };
 export interface DeliveryResult {
   lots: number;
   paid: number;
-  /** Contracts that could not deliver — retooled plant, foreign supplier, currency mismatch. */
+  /** Contracts that could not deliver â€” retooled plant, foreign supplier, currency mismatch. */
   stalled: number;
   /** Production cost the suppliers bore on what they delivered. */
   productionCost: number;
 }
 
 /**
- * Per-turn: every active contract delivers what its plant produced into the arsenal, paid for
- * out of the defence appropriation.
+ * Per-turn: every active contract delivers what its plant produced into the
+ * arsenal, paid for out of the defence appropriation.
  *
- * Four caps apply, in this order:
- *   1. what the plant produced       — you cannot deliver what you did not build
- *   2. what remains on the order     — a contract never over-delivers what it was billed for
- *   3. what the appropriation covers — procurement has NO overdraft
- *   4. what the appropriation may pay THIS TURN: procurement has no overdraft and no
- *      floodgate either, so a whole contracting window cannot settle in one tick
+ * Four caps, in order: plant production; the remaining order; what the
+ * appropriation covers (procurement has no overdraft); and what it may pay
+ * this turn (no floodgate either). Cap 3 stalls rather than borrowing, since
+ * the overdraft exists for upkeep, never new purchases.
  *
- * Cap 3 stalls rather than borrowing: C1 established the overdraft is for upkeep, an
- * obligation already incurred, never for new purchases. A country that cannot pay this turn
- * takes fewer lots and the contract waits.
+ * Recording must precede payment: `applyMoneyMove` claims its key, guards the
+ * debit in the write, and reports a refused move having touched nothing, so
+ * only the lot record needs unwinding via `reverseContractDelivery`.
  *
- * **Recording precedes payment, and that is a REVERSAL of the old order.** It used to pay
- * first, because `advanceContract` clamps and a rollback after a failed debit would have been a
- * silent no-op leaving the buyer credited with materiel they never paid for. That reasoning
- * held only while the debit was a bare guarded `$inc` that could half-land. The money now goes
- * through `applyMoneyMove`, which claims its key before anything moves, guards the debit inside
- * the write, and reports a refused move having touched NOTHING - so a payment that does not
- * land leaves exactly one thing to unwind, the lot record, and `reverseContractDelivery` undoes
- * it exactly. One unwind beats the old three-step ladder of refund, reclaim and re-bank.
- *
- * @param currentYear the world's game YEAR (not turn), which gates the tech decades a
+ * @param currentYear the world's game YEAR, which gates the tech decades a
  *   corporation may count toward its grade ceiling.
- * @param maxGrade era ceiling on delivered grade, mirroring the seeder's `MAX_TECH_TIER_BY_ERA`
- *   so a 1953 world cannot be handed modern kit through a contract either.
+ * @param maxGrade era ceiling on delivered grade, mirroring `MAX_TECH_TIER_BY_ERA`.
  */
 export async function applyDefenceDeliveries(
   db: Db,
@@ -105,6 +101,23 @@ export async function applyDefenceDeliveries(
   const contracts = await listActiveContracts(db, countryId);
   if (contracts.length === 0) return { lots: 0, paid: 0, stalled: 0, productionCost: 0 };
 
+  return withTurnValueSettlement(
+    db,
+    "defence-deliveries",
+    currentTurn,
+    (db) => applyDefenceDeliveriesInner(db, countryId, currentYear, maxGrade, currentTurn),
+    { sourceKey: `${countryId}:${currentTurn}` }
+  );
+}
+
+async function applyDefenceDeliveriesInner(
+  db: Db,
+  countryId: string,
+  currentYear: number,
+  maxGrade: number,
+  currentTurn: number
+): Promise<DeliveryResult> {
+  const contracts = await listActiveContracts(db, countryId);
   // ONE read of each per country per turn, replacing a read inside the per-contract loop.
   //
   // Safe precisely because the read is only used to PLAN. Every debit is guarded inside its own
@@ -112,6 +125,7 @@ export async function applyDefenceDeliveries(
   // asked at the moment of payment; the projection below just keeps the plan honest as the
   // sweep spends, so a country with ten contracts does not plan all ten against the same
   // opening balance and then have nine of them refused into the repair queue.
+  const paymentCurrency = await loadDefencePaymentCurrency(db, countryId);
   const opening = await getDefenseAppropriation(db, countryId);
   const priceRatios = await loadDefencePriceRatios(db);
   // The payout speed limit. ONE read of the defence line per country per turn, alongside the
@@ -125,7 +139,34 @@ export async function applyDefenceDeliveries(
   const supplierPaidThisTurn = new Map<string, number>();
   let projectedBalance = opening.balance;
   let projectedEncumbered = opening.encumbered ?? 0;
-  const moveRecords = db.collection<{ _id: string }>(MONEY_MOVE_COLLECTION);
+  const moveRecords = bankMoneyMovesCollection<{ _id: string }>(db);
+  const [sectors, corporations, previousMoves] = await Promise.all([
+    // full-read(corporateSectors): Eligibility, production cost and diversion preserve the complete operating plant.
+    corporateSectorsCollection(db)
+      .find({ _id: { $in: contracts.map((contract) => contract.sectorId) } })
+      .toArray(),
+    corporationsCollection(db)
+      .find(
+        { _id: { $in: contracts.map((contract) => contract.corporationId) } },
+        { projection: SETTLEMENT_HISTORY_EXCLUDED }
+      )
+      .toArray(),
+    moveRecords
+      .find(
+        {
+          _id: {
+            $in: contracts.map((contract) =>
+              defenceDeliveryMoveKey(contract._id.toString(), currentTurn)
+            ),
+          },
+        },
+        { projection: { _id: 1 } }
+      )
+      .toArray(),
+  ]);
+  const sectorsById = new Map(sectors.map((sector) => [sector._id.toString(), sector]));
+  const corporationsById = new Map(corporations.map((corp) => [corp._id.toString(), corp]));
+  const previousMoveIds = new Set(previousMoves.map((move) => move._id));
 
   let lots = 0;
   let paid = 0;
@@ -135,15 +176,21 @@ export async function applyDefenceDeliveries(
   const divertedBySector = new Map<string, { sector: CorporateSector; lots: number }>();
 
   for (const contract of contracts) {
-    const [sector, corp] = await Promise.all([
-      db.collection<CorporateSector>("corporateSectors").findOne({ _id: contract.sectorId }),
-      // Eligibility and payment read the corp's country, currency and cash; its
-      // settlement stamps are never read on this path and are most of the doc.
-      db
-        .collection<Corporation>("corporations")
-        .findOne({ _id: contract.corporationId }, { projection: SETTLEMENT_HISTORY_EXCLUDED }),
-    ]);
+    const sector = sectorsById.get(contract.sectorId.toString());
+    const corp = corporationsById.get(contract.corporationId.toString());
     if (!sector || !corp) {
+      // The supplier plant or corp is gone, so the order can never deliver and
+      // would hold its encumbrance and window quota forever. Tear it up for
+      // cause: the supplier side vanished, so no minister break fee is owed.
+      await cancelContract(db, contract._id, {
+        termination: {
+          basis: "cause",
+          fee: 0,
+          lotsCancelled: Math.max(0, (contract.allocatedLots ?? 0) - (contract.lotsDelivered ?? 0)),
+          favorabilityPenalty: 0,
+          turn: currentTurn,
+        },
+      });
       stalled++;
       continue;
     }
@@ -152,10 +199,19 @@ export async function applyDefenceDeliveries(
     // The component check inside it is the frozen-component rule: a CEO who re-tools mid
     // contract makes the order undeliverable rather than silently shipping tanks against an
     // order for submarines.
+    // Producing a contract bumps the plant to full capacity so it delivers as fast as possible.
+    // This raises demand for inputs and ensures the contract is fulfilled quickly.
+    if (sector && (sector.activeCapacityPercent ?? 100) < 100) {
+      // Bump the plant to full capacity so it delivers as fast as possible.
+      // The in-memory change is persisted by the normal sector save flow.
+      sector.activeCapacityPercent = 100;
+    }
+
     const fill = resolveFillEligibility({
       corp,
       sector,
       countryId,
+      paymentCurrency,
       currentYear,
       component: contract.component,
       assignedFactories: contract.assignedFactories,
@@ -173,10 +229,9 @@ export async function applyDefenceDeliveries(
       continue;
     }
 
-    // Throughput is the plant's output scaled by the production lines the CONTRACTOR assigned
-    // to this order (suggestion #281), not an even split across every contract it holds. The
-    // old even split let two contracts on one plant each take its FULL per-component share, so
-    // the plant was paid twice for materiel it built once.
+    // Throughput is the plant's output scaled by the production lines the CONTRACTOR
+    // assigned to this order, not an even split across every contract it holds;
+    // an even split would pay the plant twice for materiel it built once.
     const assigned =
       contract.assignedFactories ??
       defaultFactoryAllocation(components.length, DEFENCE_FACTORY_SLOTS_PER_PLANT);
@@ -243,19 +298,9 @@ export async function applyDefenceDeliveries(
     }
 
     const moveKey = defenceDeliveryMoveKey(contract._id.toString(), currentTurn);
-    // Cheap pre-check on the claim record. `applyMoneyMove` is authoritative and will replay a
-    // known key without moving a penny, but it claims the key INSIDE itself, and by then the
-    // lot record has already been written. Reading first catches the ordinary re-run turn
-    // before any work is done; a genuine race still loses the insert below and unwinds.
-    if (await moveRecords.findOne({ _id: moveKey }, { projection: { _id: 1 } })) {
-      await stampDeliveryCarry(
-        db,
-        contract._id as ObjectId,
-        carried,
-        "already_settled_this_turn",
-        currentTurn
-      );
-      continue;
+    // Cash-only receipts do not establish whether legacy physical fulfilment landed.
+    if (previousMoveIds.has(moveKey)) {
+      throw new Error("Legacy defence delivery receipt requires physical reconciliation");
     }
 
     await stampDeliveryCarry(
@@ -271,7 +316,9 @@ export async function applyDefenceDeliveries(
     // Paying for `deliverable` and discovering the contract only accepted `recorded` was the
     // source of the old refund-and-re-bank ladder; there is nothing to refund if nothing has
     // been paid yet.
-    const recorded = await advanceContract(db, contract._id as ObjectId, deliverable);
+    // The completion turn rides the same write that closes the order, so a posted
+    // deadline is judged against when it actually finished rather than a later guess.
+    const recorded = await advanceContract(db, contract._id as ObjectId, deliverable, currentTurn);
     if (recorded < deliverable) {
       // A concurrent delivery took part of the remainder. Those lots were built but not
       // shipped, so they go back into the bank rather than being written off.
@@ -291,20 +338,11 @@ export async function applyDefenceDeliveries(
       eraMaxGrade: maxGrade,
     });
     const actualCost = recorded * contract.pricePerLot;
-    // What the lots COST the supplier to build, at LIVE input prices. Without this leg the
-    // whole contract price was free cash: liquid capital rose one-for-one with the
-    // appropriation drained, which is both an economy-wide money mint and a direct contaminant
-    // of the market-cap series. Payment is margin, and a plant that took a bad price genuinely
-    // loses money on the order - which is now a thing the commodity market can cause.
-    // Build cost scales with the DELIVERED grade, mirroring the band the contract was priced
-    // in (lotPriceBand grades productionCost by GRADE_PRICE_SCALE). Charging ungraded cost
-    // here made every grade-0 contract underwater from turn one even at the band floor
-    // (floor 0.784x cost vs cost 1.0x), and over-credited grade-3 deliveries by the 1.25x
-    // the band charged but the build never paid.
-    // Settled on the economics THIS contract was signed under. A post-#1134 order costs a
-    // share of its own stored `pricePerLot`, so it keeps the margin it was struck at even if
-    // the country's GDP has moved since. A pre-#1134 order keeps the old model outright: those
-    // players agreed to those terms, and a repair never takes away what a player already holds.
+    // Build cost at LIVE input prices, scaled by DELIVERED grade to mirror
+    // contract pricing (lotPriceBand grades productionCost by GRADE_PRICE_SCALE).
+    // Payment is margin; a plant that took a bad price genuinely loses money.
+    // Settled on the economics this contract was signed under, so margin is
+    // preserved even as input prices move.
     const unitCost = contractLotProductionCost(contract, sector.strategyId, priceRatios) ?? 0;
     const gradedUnitCost = unitCost * GRADE_PRICE_SCALE[normalizeGrade(grade)];
     const buildCost = Math.max(0, Math.round(gradedUnitCost * recorded));
@@ -312,21 +350,11 @@ export async function applyDefenceDeliveries(
 
     // Live input prices mean a contract CAN go underwater after it was signed: the band's floor
     // held on the day it was struck, and steel moved. That is a real outcome, not an error, so
-    // it is modelled rather than clamped away - but a supplier that cannot fund the loss must
-    // not deliver into a debit that would strand the move half-applied. Checked here, before
-    // anything moves, so the refusal is a clean stall with a reason the CEO can act on.
-    if (margin < 0 && (corp.liquidCapital ?? 0) < -margin) {
-      await reverseContractDelivery(db, contract._id as ObjectId, recorded);
-      await stampDeliveryCarry(
-        db,
-        contract._id as ObjectId,
-        bankFor(0),
-        "supplier_cannot_fund_loss",
-        currentTurn
-      );
-      stalled++;
-      continue;
-    }
+    // it is modelled rather than clamped away. Even an unprofitable delivery still awards
+    // supplier standing and deposits materiel in the arsenal, so the corporation takes the loss
+    // (which may put it into debt) rather than stalling the order.
+    // The money move's own $gte guard still prevents a debit the corporation cannot cover, so
+    // a corporation with no capital at all simply stalls on the move itself.
 
     // A contract that reserved money draws its OWN commitment down; one awarded before
     // encumbrance existed spends from the uncommitted appropriation the way it always did.
@@ -374,14 +402,22 @@ export async function applyDefenceDeliveries(
             path: "liquidCapital",
             note: "supplier receives the margin on the delivery",
           }
-        : {
-            kind: "debit" as const,
-            amount: -margin,
-            collection: "corporations",
-            filter: { _id: corp._id },
-            path: "liquidCapital",
-            note: "supplier funds the loss on a contract input prices have overtaken",
-          },
+        : (corp.liquidCapital ?? 0) >= -margin
+          ? {
+              kind: "debit" as const,
+              amount: -margin,
+              collection: "corporations",
+              filter: { _id: corp._id },
+              path: "liquidCapital",
+              note: "supplier funds the loss on a contract input prices have overtaken",
+            }
+          : {
+              // Corporation cannot afford the loss: mint to balance the money move, then
+              // take the loss from the corporation via a separate $inc that allows debt.
+              kind: "mint" as const,
+              amount: -margin,
+              note: "loss taken on as debt so the contract still delivers and awards standing",
+            },
       {
         // The materiel genuinely consumed inputs. Burning the build cost is what makes the
         // legs net to zero honestly instead of the supplier pocketing the gross price, and it
@@ -392,45 +428,37 @@ export async function applyDefenceDeliveries(
       },
     ];
 
-    // A throwing collection must stall ONE contract, not the country. `applyMoneyMove` leaves
-    // its record at `partial` when a leg throws mid-move, which is exactly the visible,
-    // finishable state the repair queue exists for, so the throw is caught rather than allowed
-    // to abort every remaining contract in the sweep.
+    // Cash, counters, arsenal stock and production diversion share the country transaction.
     const move = await applyMoneyMove(db, {
       key: moveKey,
       kind: "defence_contract_delivery",
       turn: currentTurn,
       legs,
-    }).catch(
-      () =>
-        ({
-          status: "partial",
-          applied: [],
-          error: "a leg threw mid-move",
-        }) as Awaited<ReturnType<typeof applyMoneyMove>>
-    );
+    });
+    if (move.status !== "applied")
+      throw new Error("Defence delivery could not settle all cash legs");
 
-    if (move.status !== "applied") {
-      // Nothing to reclaim from the arsenal: the lots have not been deposited yet. The one
-      // thing written is the lot record, and it comes straight back off.
-      //
-      // A `partial` means the appropriation leg landed and the supplier's did not. That is
-      // recorded in the repair queue with the legs that applied, which is the whole reason the
-      // shared primitive exists - a half-applied move is visible and finishable rather than
-      // silent money loss. The lot record still reverses either way: the country has not
-      // received the materiel.
-      await reverseContractDelivery(db, contract._id as ObjectId, recorded);
+    // The loss is real: the corporation's cash moves by the margin. When the corporation
+    // cannot afford the loss (mint case), a separate $inc takes it into debt.
+    if (margin < 0 && (corp.liquidCapital ?? 0) < -margin) {
+      // Corporation cannot afford: separate $inc allowing debt.
+      const coll = await getCorporationsCollection(db);
+      if (typeof coll.updateOne === "function") {
+        await coll.updateOne({ _id: corp._id }, { $inc: { liquidCapital: margin } });
+      }
+      corp.liquidCapital = (corp.liquidCapital ?? 0) + margin;
+
+      // Warn about the debt.
       await stampDeliveryCarry(
         db,
         contract._id as ObjectId,
-        bankFor(0),
-        move.status === "replayed" ? "already_settled_this_turn" : "appropriation_short",
+        newCarry,
+        "supplier_cannot_fund_loss",
         currentTurn
       );
-      if (move.status === "partial") stalled++;
-      continue;
+    } else {
+      corp.liquidCapital = (corp.liquidCapital ?? 0) + margin;
     }
-
     projectedBalance -= actualCost;
     countryPaidThisTurn += actualCost;
     supplierPaidThisTurn.set(
@@ -449,6 +477,25 @@ export async function applyDefenceDeliveries(
       projectedEncumbered = Math.max(0, projectedEncumbered - actualCost);
     }
     await recordContractPayment(db, contract._id as ObjectId, actualCost, buildCost);
+
+    // Refund the bond proportionally as lots are delivered.
+    const bondAmount = contract.bondAmount ?? 0;
+    const bondRefunded = contract.bondRefunded ?? 0;
+    if (bondAmount > 0 && recorded > 0 && contract.lotsOrdered > 0) {
+      const totalBondToRefund = Math.round(
+        bondAmount *
+          (Math.min(contract.lotsDelivered + recorded, contract.lotsOrdered) / contract.lotsOrdered)
+      );
+      const refundThisTurn = totalBondToRefund - bondRefunded;
+      if (refundThisTurn > 0) {
+        const coll = await getCorporationsCollection(db);
+        await coll.updateOne({ _id: corp._id }, { $inc: { liquidCapital: refundThisTurn } });
+        await defenceContractsCollection(db).updateOne(
+          { _id: contract._id },
+          { $set: { bondRefunded: totalBondToRefund } }
+        );
+      }
+    }
     // Only NOW is the remaining commitment known. A finished order stops holding budget; the
     // residue is rounding (the encumbrance is struck in whole lots at a rounded price) but a
     // country running a hundred contracts would otherwise carry a hundred small permanent
@@ -458,70 +505,7 @@ export async function applyDefenceDeliveries(
       projectedEncumbered = Math.max(0, projectedEncumbered - released);
     }
 
-    // The money is settled and the lots are recorded; the arsenal deposit is the last step and
-    // the only one left that can fail. It is retried by nothing, so a failure reverses the lot
-    // record and refunds through a paired money move rather than being swallowed.
-    try {
-      await depositLots(db, countryId, contract.component, recorded, grade);
-    } catch {
-      // depositLots is a single atomic $inc, so a throw means nothing landed. Drawing lots
-      // back out here reclaimed from whatever the arsenal ALREADY held of this component:
-      // a country with pre-existing stock lost `recorded` lots of it and was refunded the
-      // contract on top. Nothing was deposited, so nothing is drawn; the reversal and the
-      // paired refund below fully unwind the delivery.
-      await reverseContractDelivery(db, contract._id as ObjectId, recorded);
-      await recordContractPayment(db, contract._id as ObjectId, -actualCost, -buildCost);
-      await applyMoneyMove(db, {
-        key: `${moveKey}:refund`,
-        kind: "defence_contract_delivery_refund",
-        turn: currentTurn,
-        legs: [
-          // The exact mirror of the forward move's supplier leg, whichever way it ran. A refund
-          // that always debited would credit a loss-making supplier twice.
-          margin >= 0
-            ? {
-                kind: "debit" as const,
-                amount: margin,
-                collection: "corporations",
-                filter: { _id: corp._id },
-                path: "liquidCapital",
-                note: "supplier returns the margin on materiel that never landed",
-              }
-            : {
-                kind: "credit" as const,
-                amount: -margin,
-                collection: "corporations",
-                filter: { _id: corp._id },
-                path: "liquidCapital",
-                note: "supplier is made whole for a loss on materiel that never landed",
-              },
-          {
-            kind: "credit",
-            amount: actualCost,
-            collection: "federalBudget",
-            filter: { countryId },
-            path: "defenseAppropriation.balance",
-            note: `${countryId} defence appropriation refunded`,
-          },
-          {
-            kind: "mint",
-            amount: buildCost,
-            note: "inputs the supplier is no longer out of pocket for",
-          },
-        ],
-      });
-      projectedBalance += actualCost;
-      // The refund gives the turn allowance back too, or a delivery that never landed would
-      // still count against every later contract in the same sweep.
-      countryPaidThisTurn = Math.max(0, countryPaidThisTurn - actualCost);
-      supplierPaidThisTurn.set(
-        supplierKey,
-        Math.max(0, (supplierPaidThisTurn.get(supplierKey) ?? 0) - actualCost)
-      );
-      // One broken contract must not take down the sweep for every other country.
-      stalled++;
-      continue;
-    }
+    await depositLots(db, countryId, contract.component, recorded, grade);
 
     const currencyCode = resolveCorpLiquidCurrencyCode(corp);
     if (currencyCode) {
@@ -565,9 +549,11 @@ export async function applyDefenceDeliveries(
   // Stamp what left the market. Output shipped to an arsenal must not also be sold to the
   // world, so this share is deducted from both the plant's revenue and its supply
   // contribution next turn. The turn stamp is what makes it expire on its own when a
-  // contract completes or is cancelled — no sweep has to go and clear it.
+  // contract completes or is cancelled â€” no sweep has to go and clear it.
   if (divertedBySector.size > 0) {
-    await db.collection<CorporateSector>("corporateSectors").bulkWrite(
+    await (
+      await getCorporateSectorsCollection(db)
+    ).bulkWrite(
       [...divertedBySector.values()].map(({ sector, lots: delivered }) => ({
         updateOne: {
           filter: { _id: sector._id },

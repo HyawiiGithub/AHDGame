@@ -4,6 +4,7 @@ import { useTranslations } from "next-intl";
 import type { MyRaceWidgetData } from "@/lib/sidebarWidgets/data/myRace";
 import { Meter } from "../MiniCharts";
 import { percent, Empty, WidgetLinks } from "./shared";
+import { campaignManagerHref, campaignPageHref } from "@/lib/campaignManager/links";
 
 export function MyRaceBody({
   data,
@@ -22,21 +23,33 @@ export function MyRaceBody({
   // A tick at half the vote, where one seat is at stake.
   const majorityMark = data.mySeats === null ? 50 : undefined;
   const links = [
-    { href: `/elections/${data.electionId}`, label: t("election") },
-    ...(data.campaignId ? [{ href: `/campaign/${data.campaignId}`, label: t("campaign") }] : []),
+    { href: campaignManagerHref({ race: data.electionId }), label: t("election") },
+    ...(data.campaignId
+      ? [
+          {
+            href: campaignPageHref({
+              campaignId: data.campaignId,
+              // A race that has not opened has no Blend screen to host the campaign.
+              electionId: data.status === "upcoming" ? null : data.electionId,
+              countryId: data.countryId,
+            }),
+            label: t("campaign"),
+          },
+        ]
+      : []),
   ];
   return (
     <div className="space-y-2">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="truncate text-sm font-semibold text-foreground">
+        <span className="truncate text-body font-semibold text-foreground">
           {data.region ? `${data.office} · ${data.region}` : data.office}
         </span>
-        {timing && <span className="shrink-0 text-xs text-muted">{timing}</span>}
+        {timing && <span className="shrink-0 text-body-sm text-muted">{timing}</span>}
       </div>
       {data.myPct === null ? (
         <Empty>{t("noVotes")}</Empty>
       ) : (
-        <div className="space-y-2 text-xs">
+        <div className="space-y-2 text-body-sm">
           <ShareRow
             label={t("you")}
             pct={data.myPct}

@@ -5,6 +5,8 @@ import { useCallback, useEffect, useState } from "react";
 import { useGameTurnStatus } from "@/hooks/useGameEvents";
 import { Skeleton } from "@/components/ui";
 
+import { ElectricityNetworkCard } from "./ElectricityNetworkCard";
+
 type MaintenanceMode = "off" | "partial" | "full";
 
 /** Switches whose state is a simple `{ enabled }` GET + PATCH on one URL. */
@@ -42,6 +44,27 @@ interface TurnSwitchDef {
 type SwitchDef = PatchSwitchDef | TurnSwitchDef;
 
 const SWITCHES: SwitchDef[] = [
+  {
+    key: "party-adjacency",
+    kind: "patch",
+    url: "/api/admin/party/adjacency",
+    label: "Party adjacency requirement",
+    desc: "Enabled: joining, recruitment and party relocation follow adjacent territory rules. Disabled: players and NPPs may join, be recruited or relocate anywhere within the same country. Costs, cooldowns and other eligibility checks still apply. Default enabled.",
+    onLabel: "Enabled",
+    offLabel: "Disabled",
+  },
+  {
+    key: "government-confidence",
+    kind: "patch",
+    url: "/api/admin/government-confidence",
+    label: "Government confidence",
+    desc: "Freeze the confidence gauge at its current value in every country. Drift, event changes and gauge-triggered dissolution pause. Normal no-confidence votes continue. Default frozen.",
+    confirmWhen: true,
+    confirmText:
+      "Resume Government Confidence changes in every country? Existing values and history will be retained.",
+    onLabel: "Active",
+    offLabel: "Frozen",
+  },
   {
     key: "government-contracts",
     kind: "patch",
@@ -349,6 +372,7 @@ export function KillSwitchBoard() {
       <div className="grid grid-cols-1 gap-2 p-3 sm:grid-cols-2 xl:grid-cols-3">
         {/* Maintenance is 3-state, rendered first as the most drastic switch.
             Direct mode picker instead of a click-to-cycle card. */}
+        <ElectricityNetworkCard />
         <MaintenanceCard
           mode={maintenance}
           busy={busyKey === "maintenance"}
@@ -417,14 +441,14 @@ function MaintenanceCard({
       <span className="flex items-center justify-between gap-2">
         <span className="text-body-sm font-semibold text-foreground">Maintenance mode</span>
         <span
-          className={`shrink-0 rounded-full px-2 py-px text-body-xs font-bold tracking-wider uppercase ${
+          className={`shrink-0 rounded-full px-2 py-px text-body-sm font-bold tracking-wider uppercase ${
             mode ? MAINTENANCE_META[mode].cls : "bg-muted/15 text-muted"
           }`}
         >
           {busy ? "…" : mode ? MAINTENANCE_META[mode].pill : "—"}
         </span>
       </span>
-      <span className="text-body-xs leading-relaxed text-muted">
+      <span className="text-body-sm leading-relaxed text-muted">
         Off = normal · partial blocks registration · full locks the site.
       </span>
       <div className="mt-0.5 flex gap-1.5" role="group" aria-label="Set maintenance mode">
@@ -435,7 +459,7 @@ function MaintenanceCard({
             onClick={() => onSelect(m)}
             disabled={busy || mode === null}
             aria-pressed={mode === m}
-            className={`flex-1 cursor-pointer rounded-md border px-2 py-1 text-body-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+            className={`flex-1 cursor-pointer rounded-md border px-2 py-1 text-body-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
               mode === m
                 ? activeCls
                 : "border-card-border text-muted hover:border-foreground/30 hover:text-foreground"
@@ -496,14 +520,14 @@ function SwitchCard({
       <span className="flex items-center justify-between gap-2">
         <span className="text-body-sm font-semibold text-foreground">{label}</span>
         <span
-          className={`shrink-0 rounded-full px-2 py-px text-body-xs font-bold tracking-wider uppercase ${
+          className={`shrink-0 rounded-full px-2 py-px text-body-sm font-bold tracking-wider uppercase ${
             unknown ? "bg-muted/15 text-muted" : pillCls
           }`}
         >
           {busy ? "…" : unknown ? "—" : pill}
         </span>
       </span>
-      <span className="text-body-xs leading-relaxed text-muted">{desc}</span>
+      <span className="text-body-sm leading-relaxed text-muted">{desc}</span>
     </button>
   );
 }

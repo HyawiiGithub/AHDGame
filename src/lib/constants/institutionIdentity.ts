@@ -32,6 +32,12 @@ import { WAL_IDENTITY } from "@/lib/countries/wal/identity";
 import { BLR_IDENTITY } from "@/lib/countries/blr/identity";
 import { UKR_IDENTITY } from "@/lib/countries/ukr/identity";
 import { BAL_IDENTITY } from "@/lib/countries/bal/identity";
+import { CA_IDENTITY } from "@/lib/countries/ca/identity";
+import { QC_IDENTITY } from "@/lib/countries/qc/identity";
+import { AB_IDENTITY } from "@/lib/countries/ab/identity";
+import { RTX_IDENTITY } from "@/lib/countries/rtx/identity";
+import { NEN_IDENTITY } from "@/lib/countries/nen/identity";
+import { RCA_IDENTITY } from "@/lib/countries/rca/identity";
 
 /**
  * Institution identity overlays for the country-pages masthead family
@@ -107,6 +113,12 @@ export const EXECUTIVE_TEXT: Record<CountryId, IdentityText> = {
   DD: DD_IDENTITY.executiveText,
   SCO: SCO_IDENTITY.executiveText,
   WAL: WAL_IDENTITY.executiveText,
+  CA: CA_IDENTITY.executiveText,
+  QC: QC_IDENTITY.executiveText,
+  AB: AB_IDENTITY.executiveText,
+  RTX: RTX_IDENTITY.executiveText,
+  NEN: NEN_IDENTITY.executiveText,
+  RCA: RCA_IDENTITY.executiveText,
 };
 
 export function getExecutiveIdentity(countryId: CountryId): InstitutionIdentity {
@@ -145,6 +157,12 @@ export const POLICY_TEXT: Record<CountryId, IdentityText> = {
   DD: DD_IDENTITY.policyText,
   SCO: SCO_IDENTITY.policyText,
   WAL: WAL_IDENTITY.policyText,
+  CA: CA_IDENTITY.policyText,
+  QC: QC_IDENTITY.policyText,
+  AB: AB_IDENTITY.policyText,
+  RTX: RTX_IDENTITY.policyText,
+  NEN: NEN_IDENTITY.policyText,
+  RCA: RCA_IDENTITY.policyText,
 };
 
 export function getPolicyIdentity(countryId: CountryId): InstitutionIdentity {

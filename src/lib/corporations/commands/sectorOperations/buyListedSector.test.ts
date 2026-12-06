@@ -1,3 +1,6 @@
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: Db, work: (db: Db) => Promise<Response>) => work(db),
+}));
 import { buyListedSector } from "./buyListedSector";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId } from "mongodb";
@@ -156,6 +159,23 @@ describe("buyListedSector — transaction log types", () => {
 
     expect(buyerTx?.type).toBe("corp_sector_purchase");
     expect(sellerTx?.type).toBe("corp_sector_sale");
+  });
+
+  it("returns 409 while a turn is processing and writes nothing", async () => {
+    await wireCommonMocks();
+    db.collection("gameState");
+    db.collectionMocks.gameState.findOne.mockResolvedValue({
+      _id: "current",
+      currentTurn: 5,
+      isProcessing: true,
+      processingStartedAt: new Date(),
+      processingHeartbeatAt: new Date(),
+    });
+
+    const res = await buyListedSector(makeRequest(), { params });
+    expect(res.status).toBe(409);
+    expect(db.collectionMocks.corporateSectors.updateOne).not.toHaveBeenCalled();
+    expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
   });
 });
 

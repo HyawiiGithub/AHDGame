@@ -62,8 +62,11 @@ it.each(["summary", "full"] as const)(
     expect(db.collection("states").find).toHaveBeenCalledTimes(2);
     const audienceReads = db
       .collection("states")
-      .find.mock.calls.filter(([query]: [{ countryId?: { $in?: string[] } }]) =>
-        Array.isArray(query.countryId?.$in)
+      .find.mock.calls.filter(
+        ([query, options]: [
+          { countryId?: { $in?: string[] } },
+          { projection?: Record<string, number> }?,
+        ]) => Array.isArray(query.countryId?.$in) && options?.projection?.houseDistricts == null
       );
     expect(audienceReads).toHaveLength(1);
     expect(_enrichElection).toHaveBeenCalledTimes(3);
@@ -77,4 +80,18 @@ it("adds no campaign reads for a list of legacy or unadvertised races", async ()
   await resolveElections(db as unknown as Db, [makeElection()], { view: "summary", userId: null });
   expect(loadRegionalCampaignCells).not.toHaveBeenCalled();
   expect(vi.mocked(_enrichElection).mock.calls[0][1].campaignCells).toBeNull();
+});
+
+it("passes the viewer's active character to summary rows so their own candidacy reads as theirs", async () => {
+  const db = createMockDb();
+  await resolveElections(db as unknown as Db, [makeElection()], {
+    view: "summary",
+    userId: "u1",
+    activeCharacterId: "c1",
+  });
+  expect(vi.mocked(_enrichElection).mock.calls[0][2]).toMatchObject({
+    view: "summary",
+    userId: "u1",
+    activeCharacterId: "c1",
+  });
 });

@@ -20,6 +20,7 @@ vi.mock("@/lib/time/gameTime", async (importActual) => ({
 }));
 
 import { getCampaignDetail, getViewerCampaigns } from "./campaignQueries";
+import { ERA_PRICE_LEVEL } from "../rules/priceLevel";
 
 let db: MockDb;
 
@@ -315,6 +316,45 @@ async function setUpOwnedCampaign() {
 }
 
 describe("getCampaignDetail", () => {
+  it("shows the latest settled media order in treasury currency to the campaign owner", async () => {
+    const { db, campaignId, user } = await setUpOwnedCampaign();
+    db.collection("bankMoneyMoves");
+    const readReceipt = db.collectionMocks["bankMoneyMoves"]!.findOne;
+    readReceipt.mockResolvedValue({
+      politicalMediaOrder: {
+        identity: {
+          createdTurn: 3,
+          requestedAnchor: 100,
+          payer: { amountLocal: 125, localPerAnchor: 1.25, currencyCode: "CAD" },
+          details: { effect: { kind: "favorability", amount: 2 } },
+        },
+        settlementPlan: { deliveredAnchor: 30, sellers: [{ amountAnchor: 30 }] },
+        effectApplied: true,
+      },
+    });
+
+    const detail = await getCampaignDetail(db as never, campaignId, user);
+
+    expect(readReceipt).toHaveBeenCalledWith(
+      {
+        _id: { $regex: `^political-media-order:campaign-media-${campaignId.toHexString()}-` },
+        "politicalMediaOrder.status": "settled",
+        "politicalMediaOrder.identity.source": "campaign_maintenance",
+      },
+      { sort: { "politicalMediaOrder.identity.createdTurn": -1 } }
+    );
+    expect(detail.mediaSpendingReceipt).toEqual({
+      orderTurn: 3,
+      currencyCode: "CAD",
+      requested: 125,
+      paid: 37.5,
+      refunded: 87.5,
+      fillRatio: 0.3,
+      fallback: false,
+      favorabilityPoints: 0.6,
+    });
+  });
+
   it("returns owner access and exact values for a user who owns the inactive candidate profile", async () => {
     const userId = new ObjectId();
     const activeCharacterId = new ObjectId();
@@ -935,6 +975,7 @@ describe("getCampaignDetail", () => {
     expect(detail.accessLevel).not.toBe("owner");
     expect(detail.briefing).toBeUndefined();
     expect(detail.budget).toBeUndefined();
+    expect(detail.mediaSpendingReceipt).toBeUndefined();
   });
 });
 
@@ -993,14 +1034,12 @@ describe("campaign budget office upkeep", () => {
       const detail = await getCampaignDetail(db as never, campaignId, user);
       const regular = status !== "archived" && !suspended;
       const local = (n: number) => Math.round(n * 0.35808);
-      const income = regular ? local(calculateCampaignIncome(campaign, "president")) : 0;
-      const ops = regular ? local(calculateMaintenanceCosts(campaign, "president")) : 0;
+      const income = regular ? local(calculateCampaignIncome(campaign)) : 0;
+      const ops = regular ? local(calculateMaintenanceCosts(campaign)) : 0;
       const officeCost = charged * local(6_000);
       expect(detail.budget!.expenses.fieldOfficeMaintenance).toBe(officeCost);
       expect(detail.budget!.expenses.fundraisingMaintenance).toBe(
-        regular
-          ? local(getTreeMaintenanceCost("fundraising", campaign.fundraisingTree, "president"))
-          : 0
+        regular ? local(getTreeMaintenanceCost("fundraising", campaign.fundraisingTree)) : 0
       );
       expect(detail.budget!.expenses.total).toBe(ops + officeCost);
       expect(detail.budget!.netIncome).toBe(income - ops - officeCost);
@@ -1028,7 +1067,7 @@ it("uses the preset currency for detail income and excludes unsupported geograph
   });
   const detail = await getCampaignDetail(db as never, campaignId, user);
   expect(detail.currencyCode).toBe("EUR");
-  expect(detail.budget!.income.total).toBe(Math.round(60_000 * 1.28579 * 0.82));
+  expect(detail.budget!.income.total).toBe(Math.round(60_000 * ERA_PRICE_LEVEL["2027"] * 0.82));
   expect(detail.budget!.expenses.fieldOfficeMaintenance).toBe(0);
   expect(detail.funds).toBe(125_000);
 });

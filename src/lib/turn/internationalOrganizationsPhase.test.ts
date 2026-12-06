@@ -1,3 +1,13 @@
+vi.mock("@/lib/internationalOrganizations/resolvePendingResolution", () => ({
+  withPendingOrganizationResolution: async (
+    db: unknown,
+    item: unknown,
+    work: (db: unknown, item: unknown) => Promise<void>
+  ) => {
+    await work(db, item);
+    return true;
+  },
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId, type Db } from "mongodb";
 import { processInternationalOrganizationsTurn } from "./internationalOrganizationsPhase";
@@ -8,12 +18,12 @@ import { processInternationalOrganizationsTurn } from "./internationalOrganizati
  * (refs #3778). Everything else in this suite is mocked at the collections
  * layer, so the db stub only has to answer that one read.
  */
-const stubDb = () =>
+const stubDb = (preset = "2019-default") =>
   ({
     collection: () => ({
       findOne: async () => ({
         _id: "current",
-        preset: "2019-default",
+        preset,
         nppForeignPolicyMode: "shadow",
       }),
     }),
@@ -26,6 +36,17 @@ vi.mock("@/lib/db/collections", () => ({
   getOrganizationMembershipsCollection: vi.fn(),
   getOrganizationProposalsCollection: vi.fn(),
   getOrganizationFundsCollection: vi.fn(),
+}));
+
+// Background countries (#5702) vote through their own suite; these bare db
+// stubs model a world without any.
+vi.mock("@/lib/country/countryTier", () => ({
+  loadCountryTiers: vi.fn().mockResolvedValue({
+    tierOf: () => "npp",
+    registeredIds: [],
+    fullSimulationIds: [],
+    backgroundIds: [],
+  }),
 }));
 
 vi.mock("@/lib/internationalOrganizations/service", () => ({
@@ -268,6 +289,7 @@ describe("internationalOrganizationsPhase", () => {
       duesCharged: 0,
       tributeCharged: 0,
       autonomousVotesCast: 0,
+      backgroundVotesCast: 0,
     });
     expect(proposalUpdateOne).toHaveBeenCalledWith(
       expect.anything(),
@@ -799,7 +821,7 @@ describe("internationalOrganizationsPhase", () => {
       }),
     } as never);
 
-    await processInternationalOrganizationsTurn({} as Db, 10);
+    await processInternationalOrganizationsTurn(stubDb("1953-default"), 10);
 
     // Dues see only the enabled member — TR and JO are never in this list.
     expect(fund.chargeOrganizationDues).toHaveBeenCalledWith(
@@ -843,7 +865,7 @@ describe("internationalOrganizationsPhase", () => {
       }),
     } as never);
 
-    const result = await processInternationalOrganizationsTurn({} as Db, 10);
+    const result = await processInternationalOrganizationsTurn(stubDb("1953-default"), 10);
 
     expect(fund.chargeOrganizationDues).not.toHaveBeenCalled();
     expect(result.tributeCharged).toBe(1);
@@ -880,7 +902,7 @@ describe("internationalOrganizationsPhase", () => {
       }),
     } as never);
 
-    await processInternationalOrganizationsTurn({} as Db, 10);
+    await processInternationalOrganizationsTurn(stubDb("1953-default"), 10);
 
     // The UN levies no tribute, so BOTH members are assessed dues.
     expect(fund.chargeOrganizationDues).toHaveBeenCalledWith(

@@ -1,3 +1,4 @@
+import { resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
 /**
  * Named loan servicing: the per-loan path and the bank-level batch.
  *
@@ -8,7 +9,7 @@
  * locks.
  */
 import type { Db, ObjectId } from "mongodb";
-import type { Character, Corporation } from "@/lib/db/types";
+import type { Corporation } from "@/lib/db/types";
 import type { BankLoan } from "@/lib/db/types/bank";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import type { MoneyTarget } from "@/lib/banking/moneyMove";
@@ -23,6 +24,7 @@ import {
   releaseConstructionServiceLease,
 } from "@/lib/banking/constructionServiceLease";
 import { emitTx, emitTxBulk, loadTxThresholds, type TxInput } from "@/lib/financialTxLog/emit";
+import type { TxThresholds } from "@/lib/db/types/financialTxLog";
 import { emitBankingAuditEvent } from "@/lib/banking/auditEvents";
 import { loanCharterEpochFilter } from "@/lib/banking/loanEpoch";
 import {
@@ -31,6 +33,9 @@ import {
   recordLoanServiceBatch,
   type LoanServiceBatchRow,
 } from "@/lib/banking/loanServiceBatch";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { bankLoansCollection } from "@/lib/db/repositories/bankLoans";
 
 export type LoanServiceResult = {
   interestCollected: number;
@@ -77,7 +82,7 @@ export async function servicePlayerLoan(
    * caller keeps the running balance between that borrower's loans, which is
    * exactly what the per-loan read saw after each settled debit.
    */
-  preloadedBorrower?: { available: number; name: string }
+  preloadedBorrower?: { available: number; name: string; currencyMatches?: boolean }
 ): Promise<LoanServiceResult> {
   const empty: LoanServiceResult = {
     interestCollected: 0,
@@ -134,8 +139,12 @@ export async function servicePlayerLoan(
   // The journal lands all of it exactly once under the per-loan-per-turn key,
   // so a retried turn can neither charge the borrower twice nor advance the
   // loan twice, and a crash between money and record is a visible partial.
-  const { available, name: borrowerName } =
-    preloadedBorrower ?? (await readBorrowerAvailable(db, loan, currency));
+  const borrower = preloadedBorrower ?? (await readBorrowerAvailable(db, loan, currency));
+  if (borrower.currencyMatches === false) {
+    await releaseService();
+    return empty;
+  }
+  const { available, name: borrowerName } = borrower;
   const { decision, transition } = loanServiceTransition({
     loan,
     borrowerAvailable: available,
@@ -177,6 +186,8 @@ export async function servicePlayerLoan(
       bankName,
       borrowerName,
       payment: decision.payment,
+      interestPaid: decision.interestPaid,
+      principalPaid: decision.principalPaid,
       settlementId: transition.key,
     });
     if (txEntries) txEntries.push(entry);
@@ -215,15 +226,13 @@ async function readBorrowerAvailable(
   db: Db,
   loan: BankLoan,
   currency: CurrencyCode
-): Promise<{ available: number; name: string }> {
+): Promise<{ available: number; name: string; currencyMatches?: boolean }> {
   if (!loan.borrowerId) return { available: 0, name: "Borrower" };
   if (loan.borrowerType === "character") {
-    const ch = await db
-      .collection<Character>("characters")
-      .findOne(
-        { _id: loan.borrowerId },
-        { projection: { name: 1, [`currencyBalances.personal.${currency}`]: 1 } }
-      );
+    const ch = await charactersCollection(db).findOne(
+      { _id: loan.borrowerId },
+      { projection: { name: 1, [`currencyBalances.personal.${currency}`]: 1 } }
+    );
     return {
       available: Math.max(0, ch?.currencyBalances?.personal?.[currency] ?? 0),
       // The ledger leg needs the name; read it with the balance instead of
@@ -231,12 +240,17 @@ async function readBorrowerAvailable(
       name: ch?.name ?? "Borrower",
     };
   }
-  const corp = await db
-    .collection<Corporation>("corporations")
-    .findOne({ _id: loan.borrowerId }, { projection: { name: 1, liquidCapital: 1 } });
+  const corp = await corporationsCollection(db).findOne(
+    { _id: loan.borrowerId },
+    { projection: { name: 1, liquidCapital: 1, liquidCurrencyCode: 1, countryId: 1 } }
+  );
   return {
     available: Math.max(0, corp?.liquidCapital ?? 0),
     name: corp?.name ?? "Borrower",
+    currencyMatches:
+      !corp ||
+      !resolveCorpLiquidCurrencyCode(corp) ||
+      resolveCorpLiquidCurrencyCode(corp) === currency,
   };
 }
 
@@ -245,7 +259,9 @@ export async function serviceNamedLoanBook(
   turn: number,
   corp: Pick<Corporation, "_id" | "name">,
   currency: CurrencyCode,
-  charteredTurn: number
+  charteredTurn: number,
+  txThresholds?: TxThresholds,
+  preloadedLoans?: readonly BankLoan[]
 ): Promise<LoanServiceResult> {
   const total: LoanServiceResult = {
     interestCollected: 0,
@@ -257,16 +273,22 @@ export async function serviceNamedLoanBook(
     replayed: false,
     partial: false,
   };
-  const loans = await db
-    .collection<BankLoan>("bankLoans")
-    .find({
-      bankCorporationId: corp._id,
-      borrowerType: { $in: ["character", "corporation"] },
-      status: { $in: ["current", "arrears"] },
-      lastProcessedTurn: { $ne: turn },
-      ...loanCharterEpochFilter(charteredTurn),
-    })
-    .toArray();
+  const loans = preloadedLoans
+    ? preloadedLoans.filter(
+        (loan) =>
+          loan.charteredTurn === charteredTurn ||
+          (loan.charteredTurn === undefined && loan.originatedTurn >= charteredTurn)
+      )
+    : await bankLoansCollection(db)
+        .find({
+          bankCorporationId: corp._id,
+          borrowerType: { $in: ["character", "corporation"] },
+          status: { $in: ["current", "arrears"] },
+          lastProcessedTurn: { $ne: turn },
+          ...loanCharterEpochFilter(charteredTurn),
+        })
+        .toArray();
+  if (loans.length === 0) return total;
 
   const loansByBorrower = new Map<string, typeof loans>();
   for (const loan of loans) {
@@ -293,8 +315,7 @@ export async function serviceNamedLoanBook(
   }
   const [preloadChars, preloadCorps] = await Promise.all([
     characterIds.size
-      ? db
-          .collection<Character>("characters")
+      ? charactersCollection(db)
           .find(
             { _id: { $in: [...characterIds.values()] } },
             { projection: { name: 1, "currencyBalances.personal": 1 } }
@@ -302,18 +323,20 @@ export async function serviceNamedLoanBook(
           .toArray()
       : Promise.resolve([]),
     corporationIds.size
-      ? db
-          .collection<Corporation>("corporations")
+      ? corporationsCollection(db)
           .find(
             { _id: { $in: [...corporationIds.values()] } },
-            { projection: { name: 1, liquidCapital: 1 } }
+            { projection: { name: 1, liquidCapital: 1, liquidCurrencyCode: 1, countryId: 1 } }
           )
           .toArray()
       : Promise.resolve([]),
   ]);
   const charById = new Map(preloadChars.map((row) => [String(row._id), row]));
   const corpById = new Map(preloadCorps.map((row) => [String(row._id), row]));
-  const borrowerState = new Map<string, { available: number; name: string }>();
+  const borrowerState = new Map<
+    string,
+    { available: number; name: string; currencyMatches?: boolean }
+  >();
   for (const loan of loans) {
     if (!loan.borrowerId) continue;
     const key = borrowerKeyOf(loan);
@@ -334,6 +357,9 @@ export async function serviceNamedLoanBook(
       borrowerState.set(key, {
         available: Math.max(0, corporation.liquidCapital ?? 0),
         name: corporation.name ?? "Borrower",
+        currencyMatches:
+          !resolveCorpLiquidCurrencyCode(corporation) ||
+          resolveCorpLiquidCurrencyCode(corporation) === currency,
       });
     }
   }
@@ -394,8 +420,9 @@ export async function serviceNamedLoanBook(
     for (const loan of batchLoans) {
       const key = borrowerKeyOf(loan);
       const preloaded = borrowerState.get(key);
-      const available =
-        preloaded?.available ?? (await readBorrowerAvailable(db, loan, currency)).available;
+      const borrower = preloaded ?? (await readBorrowerAvailable(db, loan, currency));
+      if (borrower.currencyMatches === false) continue;
+      const available = borrower.available;
       const { decision, transition } = loanServiceTransition({
         loan,
         borrowerAvailable: available,
@@ -500,12 +527,13 @@ export async function serviceNamedLoanBook(
     leftoverGroups.set(key, [...(leftoverGroups.get(key) ?? []), loan]);
   }
   for (const group of leftoverGroups.values()) await serviceBorrower(group);
-  if (txEntries.length > 0) await emitTxBulk(db, txEntries, await loadTxThresholds(db));
+  if (txEntries.length > 0)
+    await emitTxBulk(db, txEntries, txThresholds ?? (await loadTxThresholds(db)));
   return total;
 
   async function serviceConstructionBatch(candidates: readonly BankLoan[]): Promise<BankLoan[]> {
     const key = `loan-service-construction-batch:${corp._id.toString()}:${turn}`;
-    const bankLoans = db.collection<BankLoan>("bankLoans");
+    const bankLoans = bankLoansCollection(db);
     // The lease is taken first and names every candidate, and the locks are
     // released before it. Recovery finds a batch only through its lease, so no
     // crash between the two can leave a batch-key lock nobody can clear.

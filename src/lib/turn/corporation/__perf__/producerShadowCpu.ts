@@ -1,20 +1,16 @@
 /**
- * CPU profile of the two corporation-turn hot spots goal 15 targets.
+ * CPU profile of the two corporation-turn hot spots.
  *
  *   npx tsx src/lib/turn/corporation/__perf__/producerShadowCpu.ts [corps] [sectorsPerCorp]
  *
- * Builds the seeded production-shape world (default 2,000 corporations and
- * 14,000 sectors with live document weight) and measures, in isolation:
+ * Builds a seeded production-shape world (default 2,000 corporations and
+ * 14,000 sectors) and measures in isolation `computeBlendedMarginModifiers`
+ * over every sector, and `isolatedShadowEnv` and `shadowOpeningSector`.
  *
- * - `computeBlendedMarginModifiers` over every sector, with the same fresh
- *   strategy-rate objects the margin stack hands it;
- * - `isolatedShadowEnv` and `shadowOpeningSector`, the producer shadow's
- *   isolation and per-sector opening.
- *
- * The pre-goal implementations are kept here as reference copies so the two
- * run in one process on one world: this host is shared, and a before/after
- * across separate runs mostly measures the neighbours. The reference copies
- * also assert that both produce the same number for every sector.
+ * Reference copies of the pre-change implementations run in the same process
+ * so both share one world: this host is shared, and a before/after across
+ * separate runs measures the neighbours. The copies also assert both produce
+ * the same number for every sector.
  */
 import { PerformanceObserver } from "node:perf_hooks";
 import { Session } from "node:inspector/promises";
@@ -33,10 +29,7 @@ import {
   type CommodityType,
 } from "@/lib/constants/commodities";
 import { EXTRACTABLE_RESOURCES } from "@/lib/constants/commoditiesCore";
-import {
-  getEffectiveStrategyRates,
-  getOperatingSectorType,
-} from "@/lib/constants/sectorStrategies";
+import { getEffectiveStrategyRates } from "@/lib/constants/sectorStrategies";
 import { getTariffBlendWeights } from "@/lib/tariffs/tariffEffects";
 import { NEUTRAL_TECH_EFFECTS } from "@/lib/constants/techTree";
 import { emptyProducerSectorOpening } from "@/lib/market/producerMarket/openingState";
@@ -256,11 +249,7 @@ async function main() {
   // What the margin stack passes per sector: the same global map, the sector's
   // national and state maps, the tariff weights, and fresh scaled rate objects.
   const marginInputs = world.sectors.map((sector) => {
-    const operatingSectorType = getOperatingSectorType(
-      sector.sectorType,
-      sector.industryModel,
-      sector.mediaDiscriminator
-    );
+    const operatingSectorType = sector.sectorType;
     const rates = getEffectiveStrategyRates(
       sector.sectorType,
       sector.strategyId ?? "standard",

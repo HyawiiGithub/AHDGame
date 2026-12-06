@@ -8,6 +8,7 @@ import { getCountryConfigForRuntime, type CountryId } from "@/lib/constants/coun
 import type { CountryGameState } from "@/lib/db/types/gameState";
 import { getGameStatePreset } from "@/lib/db/collections/gameState";
 import { resolveCountryOfficeLayout } from "./rules/officeLayout";
+import { countryGameStatesCollection } from "@/lib/db/repositories/countryGameStates";
 
 export async function loadRuntimeCountryOffices(
   db: Db,
@@ -17,13 +18,17 @@ export async function loadRuntimeCountryOffices(
 ) {
   const activePreset = preset ?? (await getGameStatePreset(db));
   const country =
-    (countryId === "RU" || countryId === "BG") && activePreset === "1991-default"
-      ? await db.collection<CountryGameState>("countryGameStates").findOne(
+    ((countryId === "RU" || countryId === "BG") && activePreset === "1991-default") ||
+    (countryId === "RU" && (activePreset === "1953-default" || activePreset === "1979-default"))
+      ? await countryGameStatesCollection<
+          CountryGameState & { ruColdWarRepublicRegions?: boolean }
+        >(db).findOne(
           { _id: countryId },
           {
             session,
             projection: {
               bgOrdinaryAssemblySinceTurn: 1,
+              ruColdWarRepublicRegions: 1,
               ruSovietSuccessionSinceTurn: 1,
               ruProvisionalCongressSeats: 1,
               ruPresidencySinceTurn: 1,

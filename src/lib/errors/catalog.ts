@@ -26,6 +26,12 @@ export const ERROR_CATALOG = {
     message: "Link your Discord account before creating a new character.",
     retryable: false,
   },
+  VPN_BLOCKED: {
+    status: 403,
+    message:
+      "You're connected through a VPN. Turn it off to play, or ask staff for VPN access in a Discord ticket.",
+    retryable: false,
+  },
   FORBIDDEN: {
     status: 403,
     message: "You do not have access to this.",
@@ -40,6 +46,12 @@ export const ERROR_CATALOG = {
     status: 409,
     message: "That conflicts with the current state. Refresh and try again.",
     retryable: true,
+  },
+  OPERATING_RESERVE_SHORT: {
+    status: 409,
+    message:
+      "This build would leave too little cash to run your plants. Build less, or confirm the override.",
+    retryable: false,
   },
   RATE_LIMITED: {
     status: 429,

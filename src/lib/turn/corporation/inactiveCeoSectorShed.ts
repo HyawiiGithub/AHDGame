@@ -4,16 +4,17 @@
  * shed market footprint at the same rate as fully vacant corps. CEO retains
  * full authority; shed stops automatically the next turn after the user returns.
  *
- * Runs immediately after `shedVacantCeoSectorsToUnowned` — vacant corps are
+ * Runs immediately after `shedVacantCeoSectors` — vacant corps are
  * excluded here so they don't double-shed in a single turn.
  */
 
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
-import type { Corporation, User } from "@/lib/db/types";
+import type { Corporation } from "@/lib/db/types";
 import type { CorporationLookups } from "./types";
 import { shedSectorsForCorps, type SectorShedResult } from "./corporationSectorShed";
 import { VACANT_CEO_SECTOR_SHED_RATE } from "./vacantCeoSectorShed";
+import { usersCollection } from "@/lib/db/repositories/users";
 
 /** Turns of inactivity before the inactive-CEO shed kicks in (= 72 real-time hours). */
 export const INACTIVE_CEO_TURN_THRESHOLD = 72;
@@ -43,16 +44,17 @@ export function isInactiveCeoPenaltyCandidate(
   return true;
 }
 
-export async function shedInactiveCeoSectorsToUnowned(
+export async function shedInactiveCeoSectors(
   db: Db,
   lookups: CorporationLookups,
   now: Date,
   /** `marketSystemMode >= "plants"` — sheds capacity units instead of revenue. */
-  plantsEnabled: boolean = false
+  plantsEnabled: boolean = false,
+  currentTurn?: number
 ): Promise<SectorShedResult> {
   const candidates = lookups.corporations.filter(isInactiveCeoPenaltyCandidate);
   if (candidates.length === 0) {
-    return { corporateSectorsUpdated: 0, unownedSectorsUpdated: 0, totalRevenueShed: 0 };
+    return { corporateSectorsUpdated: 0, totalRevenueShed: 0 };
   }
 
   const userIds = Array.from(
@@ -61,8 +63,7 @@ export async function shedInactiveCeoSectorsToUnowned(
     )
   ).map((s) => new ObjectId(s));
 
-  const users = await db
-    .collection<User>("users")
+  const users = await usersCollection(db)
     .find({ _id: { $in: userIds } })
     .project<{ _id: ObjectId; lastActivity?: Date; createdAt?: Date }>({
       _id: 1,
@@ -104,6 +105,7 @@ export async function shedInactiveCeoSectorsToUnowned(
     VACANT_CEO_SECTOR_SHED_RATE,
     now,
     "Inactive CEO",
-    plantsEnabled
+    plantsEnabled,
+    currentTurn
   );
 }

@@ -1,3 +1,7 @@
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => Promise<unknown>) => work(db),
+}));
 import { describe, it, expect, vi } from "vitest";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
@@ -41,7 +45,7 @@ vi.mock("@/lib/audit/recordAudit", () => ({
 
 function mockDb({ revenues = [24_000], modifiedCount = 1 } = {}) {
   const updateOne = vi.fn().mockResolvedValue({ modifiedCount });
-  // Ledger rows land here via the strict emit (ticket #1998).
+  // Ledger rows land here via the strict emit.
   const txInserts: Record<string, unknown>[] = [];
   const insertOne = vi.fn((doc: Record<string, unknown>) => {
     txInserts.push(doc);

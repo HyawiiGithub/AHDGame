@@ -1,11 +1,14 @@
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
 import type { Db } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
-import type { PartyStrengthPressure, StatePartyOrg, PoliticalParty } from "@/lib/db/types";
+import type { PoliticalParty } from "@/lib/db/types";
 import type { AuthUserWithCharacter } from "@/lib/auth";
 import { checkPartyPresence } from "@/lib/turn/partyOrg/presence";
 import {
   canSpendOnStateParty,
-  resolveSpenderScope,
+  resolveBuildOrgScope,
+  resolveBuildOrgScopeEligibility,
+  canProxyVacantStateBuildOrg,
   resolveSpenderScopeEligibility,
   type SpenderScopeEligibility,
 } from "@/lib/parties/access";
@@ -17,6 +20,8 @@ import { orgBuildCashPrice, resolveOrgBuildFunding } from "@/lib/politicalStreng
 import { resolveOrgBuildSizeMultiplier } from "@/lib/politicalStrength/orgBuildStateSize";
 import { applyOrganizationBuild } from "@/lib/parties/rules/organizationBucket";
 import { ORG_BUILD_UNITS_PER_CLICK } from "@/lib/constants/partyOrg";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
+import { partyStrengthPressureCollection } from "@/lib/db/repositories/partyStrengthPressure";
 
 /**
  * Canonical Build Org projection, shared by the
@@ -61,6 +66,8 @@ export type BuildOrgPreviewResult =
       dilutions: {
         partyId: string;
         loss: number;
+        partyName?: string;
+        abbreviation?: string;
       }[];
       scope: "state" | "national-targeted";
       eligibleScopes: SpenderScopeEligibility;
@@ -100,7 +107,7 @@ export async function computeBuildOrgPreview(
   // The spender row MAY be absent (seed deliberately omits e.g. CDU in Bayern).
   // Project from a virtual 0% row so the preview matches the POST's bootstrap —
   // read-only, no mutation. Presence (checked next) is the real gate.
-  const spenderRow = await db.collection<StatePartyOrg>("statePartyOrg").findOne({
+  const spenderRow = await statePartyOrgCollection(db).findOne({
     countryId,
     stateId: upperRegionId,
     partyId: String(spenderParty.sequentialId),
@@ -130,8 +137,7 @@ export async function computeBuildOrgPreview(
     };
   }
 
-  const allStateRows = await db
-    .collection<StatePartyOrg>("statePartyOrg")
+  const allStateRows = await statePartyOrgCollection(db)
     .find({ countryId, stateId: upperRegionId })
     .toArray();
   const previewRowId =
@@ -162,12 +168,34 @@ export async function computeBuildOrgPreview(
   if (!ownProjection) throw new Error("Build Org preview could not resolve spender bucket row");
   const partyIdByRow = new Map(previewRows.map((row) => [row._id, row.partyId]));
 
-  const scope = resolveSpenderScope(spenderParty, spenderRow, authUser, preferredScope);
-  const eligibleScopes = resolveSpenderScopeEligibility(spenderParty, spenderRow, authUser);
+  const eligibleScopes = resolveBuildOrgScopeEligibility(spenderParty, spenderRow, authUser);
+  const proxy =
+    canProxyVacantStateBuildOrg(spenderParty, spenderRow, authUser) &&
+    !resolveSpenderScopeEligibility(spenderParty, spenderRow, authUser).state;
+  if (
+    proxy &&
+    !(await checkPartyPresence(db, upperRegionId, String(spenderParty.sequentialId), countryId))
+  ) {
+    eligibleScopes.state = false;
+    if (preferredScope === "state")
+      return {
+        ok: false,
+        reason: "no-presence",
+        message: "This party has no presence in this region.",
+      };
+  }
+  if (preferredScope === "state" && !eligibleScopes.state) {
+    return {
+      ok: false,
+      reason: "auth",
+      message: "You cannot spend this state party's Political Strength.",
+    };
+  }
+  const scope = resolveBuildOrgScope(spenderParty, spenderRow, authUser, preferredScope);
 
-  const pressureRow = await db
-    .collection<PartyStrengthPressure>("partyStrengthPressure")
-    .findOne({ _id: `${countryId}_${spenderParty.sequentialId}_${upperRegionId}` });
+  const pressureRow = await partyStrengthPressureCollection(db).findOne({
+    _id: `${countryId}_${spenderParty.sequentialId}_${upperRegionId}`,
+  });
   const pressureValue = pressureRow?.value ?? 0;
   const effectiveCost = effectivePsCost(BUILD_ORG_BASE_PS_COST, pressureValue);
 
@@ -193,6 +221,23 @@ export async function computeBuildOrgPreview(
     };
   }
 
+  const dilutedRows = bucketResult.rows.filter((row) => row.id !== previewRowId && row.delta < 0);
+  const dilutedPartyIds = dilutedRows.map((row) => partyIdByRow.get(row.id) ?? row.id);
+  const dilutedSeqIds = dilutedPartyIds
+    .map((id) => Number(id))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const dilutedParties =
+    dilutedSeqIds.length > 0
+      ? await politicalPartiesCollection(db)
+          .find(
+            { countryId, sequentialId: { $in: dilutedSeqIds } },
+            { projection: { sequentialId: 1, name: 1, abbreviation: 1 } }
+          )
+          .toArray()
+          .catch(() => [])
+      : [];
+  const partyBySeqId = new Map(dilutedParties.map((p) => [String(p.sequentialId), p]));
+
   return {
     ok: true,
     effectiveCost,
@@ -204,12 +249,16 @@ export async function computeBuildOrgPreview(
     contributionUnits: ORG_BUILD_UNITS_PER_CLICK,
     projectedOrganizationUnits: ownProjection.organizationUnits,
     projectedGain: ownProjection.delta,
-    dilutions: bucketResult.rows
-      .filter((row) => row.id !== previewRowId && row.delta < 0)
-      .map((row) => ({
-        partyId: partyIdByRow.get(row.id) ?? row.id,
+    // Each diluted party carries its name, so the panel never shows "Party #1".
+    dilutions: dilutedRows.map((row, idx) => {
+      const partyId = dilutedPartyIds[idx];
+      const party = partyBySeqId.get(String(partyId));
+      return {
+        partyId,
         loss: Math.abs(row.delta),
-      })),
+        ...(party ? { partyName: party.name, abbreviation: party.abbreviation } : {}),
+      };
+    }),
     scope,
     eligibleScopes,
   };

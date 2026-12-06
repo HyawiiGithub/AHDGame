@@ -1,5 +1,8 @@
+import { withAtomicStatusResult } from "@/lib/api/withAtomicStatusResult";
 import type { Db, ObjectId } from "mongodb";
-import type { Character, GovernorQueuedBill } from "@/lib/db/types";
+import type { GovernorQueuedBill } from "@/lib/db/types";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { governorLegislationQueueCollection } from "@/lib/db/repositories/governorLegislationQueue";
 
 /**
  * Cancel a pending queued bill. Always refunds the governor's prepaid action
@@ -11,27 +14,22 @@ export async function cancelQueue(
   queueId: ObjectId,
   reason: NonNullable<GovernorQueuedBill["cancelReason"]> = "manual"
 ): Promise<{ status: number; body: { success?: boolean; error?: string } }> {
-  const doc = await db
-    .collection<GovernorQueuedBill>("governorLegislationQueue")
-    .findOne({ _id: queueId });
+  return withAtomicStatusResult(db, (db) => cancelQueueInTransaction(db, queueId, reason));
+}
+
+async function cancelQueueInTransaction(
+  db: Db,
+  queueId: ObjectId,
+  reason: NonNullable<GovernorQueuedBill["cancelReason"]> = "manual"
+): Promise<{ status: number; body: { success?: boolean; error?: string } }> {
+  const doc = await governorLegislationQueueCollection(db).findOne({ _id: queueId });
   if (!doc) return { status: 404, body: { error: "Queue entry not found." } };
   if (doc.status !== "pending") {
     return { status: 400, body: { error: `Queue entry already ${doc.status}.` } };
   }
 
-  await db.collection<Character>("characters").updateOne(
-    { _id: doc.governorCharacterId },
-    {
-      $inc: {
-        actions: doc.proposalActionCost,
-        ...(doc.proposalNpiCost > 0 ? { nationalInfluence: doc.proposalNpiCost } : {}),
-      },
-      $set: { updatedAt: new Date() },
-    }
-  );
-
   const newStatus = reason === "manual" ? "cancelled" : "auto_cancelled";
-  const updated = await db.collection<GovernorQueuedBill>("governorLegislationQueue").updateOne(
+  const updated = await governorLegislationQueueCollection(db).updateOne(
     { _id: queueId, status: "pending" },
     {
       $set: {
@@ -44,5 +42,17 @@ export async function cancelQueue(
   if (updated.modifiedCount === 0) {
     return { status: 409, body: { error: "Queue entry was modified concurrently." } };
   }
+  const refunded = await charactersCollection(db).updateOne(
+    { _id: doc.governorCharacterId },
+    {
+      $inc: {
+        actions: doc.proposalActionCost,
+        ...(doc.proposalNpiCost > 0 ? { nationalInfluence: doc.proposalNpiCost } : {}),
+      },
+      $set: { updatedAt: new Date() },
+    }
+  );
+  if (refunded.matchedCount !== 1)
+    throw new Error("Queued bill sponsor is missing; refund remains pending");
   return { status: 200, body: { success: true } };
 }

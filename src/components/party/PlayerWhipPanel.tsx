@@ -62,9 +62,7 @@ interface PlayerWhipPanelProps {
 
 /**
  * Player Whip panel (national-party only). One-shot whip per (target, chamber)
- * that force-overwrites seated characters' votes in that chamber to the whip
- * direction, preserves the pre-whip value in whippedFromVote, and sends mail +
- * notification to each affected character.
+ * that sends advisory notifications without casting or overwriting votes.
  */
 export function PlayerWhipPanel({
   partyId,
@@ -84,7 +82,7 @@ export function PlayerWhipPanel({
   const whipUrl = endpointConfig?.whipUrl ?? `${partyApiUrl(effectiveCountryId, partyId)}/whip`;
 
   const [whippingId, setWhippingId] = useState<string | null>(null);
-  const [whipMode, setWhipMode] = useState<PlayerWhipMode>("soft");
+  const whipMode = "soft" as const;
   const [refreshKey, setRefreshKey] = useState(0);
 
   const [billsByChamber, setBillsByChamber] = useState<Record<string, BillWhipItem[]>>({});
@@ -175,9 +173,9 @@ export function PlayerWhipPanel({
     direction: "for" | "against"
   ) => {
     postWhip(
-      { targetType: "bill", targetId: billId, chamber: chamberKey, direction, mode: whipMode },
+      { targetType: "bill", targetId: billId, chamber: chamberKey, direction, mode: "soft" },
       billId,
-      `${whipMode === "soft" ? "Soft" : "Hard"} Player Whip issued on "${billTitle}".`
+      `Soft Player Whip issued on "${billTitle}".`
     );
   };
 
@@ -188,11 +186,10 @@ export function PlayerWhipPanel({
       election.type === "speaker" ||
       election.type === "majority_leader" ||
       election.type === "minority_leader";
-    const chamber = isLower
-      ? config.legislature.lowerChamber.key
-      : config.upperElectionSystem
-        ? (config.legislature.upperChamber?.key ?? config.legislature.lowerChamber.key)
-        : config.legislature.lowerChamber.key;
+    const chamber =
+      isLower || !config.upperElectionSystem
+        ? config.legislature.lowerChamber.key
+        : (config.legislature.upperChamber?.key ?? config.legislature.lowerChamber.key);
     postWhip(
       {
         targetType,
@@ -283,7 +280,7 @@ export function PlayerWhipPanel({
       return (
         <div
           key={`${whip.attemptNumber}-${whip.createdAt}-${index}`}
-          className="text-xs text-muted"
+          className="text-body-sm text-muted"
         >
           <span className="text-primary font-medium">Player Whip issued</span>
           {summaryBits.length > 0 ? ` - ${summaryBits.join(" - ")}` : ""}
@@ -294,31 +291,7 @@ export function PlayerWhipPanel({
   return (
     <div className="space-y-4">
       <div className="rounded-lg border border-card-border bg-card px-4 py-3">
-        <p className="text-sm text-muted">
-          Soft Player Whips send an in-game suggestion only. Hard Player Whips immediately overwrite
-          eligible player votes until those players change their votes manually. Each bill or vote
-          target can receive one Soft Player Whip and one Hard Player Whip.
-        </p>
-      </div>
-      <div
-        role="tablist"
-        className="flex gap-1 p-1 rounded-lg bg-background border border-card-border w-fit"
-      >
-        {(["soft", "hard"] as const).map((mode) => (
-          <button
-            key={mode}
-            role="tab"
-            aria-selected={whipMode === mode}
-            onClick={() => setWhipMode(mode)}
-            className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${
-              whipMode === mode
-                ? "bg-card text-foreground shadow-sm"
-                : "text-muted hover:text-foreground"
-            }`}
-          >
-            {mode === "soft" ? "Soft" : "Hard"}
-          </button>
-        ))}
+        <p className="text-body text-muted">{t("playerWhipExplanation")}</p>
       </div>
       <WhipTabsLayout
         countryId={effectiveCountryId}
@@ -331,7 +304,7 @@ export function PlayerWhipPanel({
           return (
             <div className="space-y-3">
               {bills.length === 0 ? (
-                <p className="text-sm text-muted italic">
+                <p className="text-body text-muted italic">
                   No active bills to Player-Whip in this chamber.
                 </p>
               ) : (
@@ -349,7 +322,7 @@ export function PlayerWhipPanel({
                         <>
                           <div className="flex items-start justify-between gap-4">
                             <div>
-                              <h4 className="font-medium text-sm">
+                              <h4 className="font-medium text-body">
                                 <Link
                                   href={`${legislatureUrl(effectiveCountryId)}?highlight=${item.bill.id}`}
                                   className="hover:text-primary transition-colors"
@@ -358,7 +331,7 @@ export function PlayerWhipPanel({
                                 </Link>
                               </h4>
                               <div className="flex items-center gap-2 mt-1">
-                                <span className="text-xs text-muted capitalize">
+                                <span className="text-body-sm text-muted capitalize">
                                   {item.bill.status}
                                 </span>
                               </div>
@@ -372,7 +345,7 @@ export function PlayerWhipPanel({
                                 }
                                 disabled={modeAlreadyUsed || whippingId === item.bill.id}
                                 title={disabledTitle}
-                                className="px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                className="px-3 py-1.5 text-body-sm font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                 style={{
                                   backgroundColor: !modeAlreadyUsed ? `${partyColor}20` : undefined,
                                   color: !modeAlreadyUsed ? partyColor : undefined,
@@ -391,7 +364,7 @@ export function PlayerWhipPanel({
                                 }
                                 disabled={modeAlreadyUsed || whippingId === item.bill.id}
                                 title={disabledTitle}
-                                className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 {whippingId === item.bill.id ? "Issuing..." : "Whip AGAINST"}
                               </button>
@@ -408,7 +381,7 @@ export function PlayerWhipPanel({
         }}
         renderLeadership={() => {
           if (leadershipItems.length === 0) {
-            return <p className="text-sm text-muted italic">No active leadership elections.</p>;
+            return <p className="text-body text-muted italic">No active leadership elections.</p>;
           }
           return (
             <div className="space-y-3">
@@ -426,6 +399,31 @@ export function PlayerWhipPanel({
                   election.type === "PM Confidence Vote";
                 const isVacate = election.type === "speakerVacateMotion";
                 const isImpeachment = election.type === "impeachmentVote";
+                const govVote = isPM
+                  ? ({
+                      targetType: "pmAppointmentVote",
+                      forLabel: "Whip FOR",
+                      againstLabel: "Whip AGAINST",
+                    } as const)
+                  : isNC
+                    ? ({
+                        targetType: "noConfidenceVote",
+                        forLabel: "Whip FOR (remove PM)",
+                        againstLabel: "Whip AGAINST (keep PM)",
+                      } as const)
+                    : isVacate
+                      ? ({
+                          targetType: "speakerVacateMotion",
+                          forLabel: "Whip FOR (vacate)",
+                          againstLabel: "Whip AGAINST (keep speaker)",
+                        } as const)
+                      : isImpeachment
+                        ? ({
+                            targetType: "impeachmentVote",
+                            forLabel: "Whip FOR (remove)",
+                            againstLabel: "Whip AGAINST (acquit)",
+                          } as const)
+                        : null;
                 const nominee = election.candidacies[0];
                 const headerLabel = isPM
                   ? `PM Appointment — ${nominee?.nomineeName ?? "(unknown nominee)"}`
@@ -444,142 +442,49 @@ export function PlayerWhipPanel({
                     key={election.id}
                     className="rounded-lg border border-card-border bg-card p-4"
                   >
-                    <h4 className="font-medium text-sm mb-3">{headerLabel}</h4>
+                    <h4 className="font-medium text-body mb-3">{headerLabel}</h4>
                     {whip.existingWhips.length > 0 && (
                       <div className="mb-2">
                         {renderPlayerWhipMetadata(whip.existingWhips, election.candidacies)}
                       </div>
                     )}
-                    {isPM ? (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          onClick={() =>
-                            handleGovernmentVoteWhip(election.id, "for", "pmAppointmentVote")
-                          }
-                          disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_for`}
-                          title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                          style={{
-                            backgroundColor: !modeAlreadyUsed ? `${partyColor}20` : undefined,
-                            color: !modeAlreadyUsed ? partyColor : undefined,
-                          }}
-                        >
-                          {whippingId === `cv_${election.id}_for` ? "Issuing..." : "Whip FOR"}
-                        </button>
-                        <button
-                          onClick={() =>
-                            handleGovernmentVoteWhip(election.id, "against", "pmAppointmentVote")
-                          }
-                          disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_against`}
-                          title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          {whippingId === `cv_${election.id}_against`
-                            ? "Issuing..."
-                            : "Whip AGAINST"}
-                        </button>
-                      </div>
-                    ) : isNC ? (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          onClick={() =>
-                            handleGovernmentVoteWhip(election.id, "for", "noConfidenceVote")
-                          }
-                          disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_for`}
-                          title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                          style={{
-                            backgroundColor: !modeAlreadyUsed ? `${partyColor}20` : undefined,
-                            color: !modeAlreadyUsed ? partyColor : undefined,
-                          }}
-                        >
-                          {whippingId === `cv_${election.id}_for`
-                            ? "Issuing..."
-                            : "Whip FOR (remove PM)"}
-                        </button>
-                        <button
-                          onClick={() =>
-                            handleGovernmentVoteWhip(election.id, "against", "noConfidenceVote")
-                          }
-                          disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_against`}
-                          title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          {whippingId === `cv_${election.id}_against`
-                            ? "Issuing..."
-                            : "Whip AGAINST (keep PM)"}
-                        </button>
-                      </div>
-                    ) : isVacate ? (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          onClick={() =>
-                            handleGovernmentVoteWhip(election.id, "for", "speakerVacateMotion")
-                          }
-                          disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_for`}
-                          title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                          style={{
-                            backgroundColor: !modeAlreadyUsed ? `${partyColor}20` : undefined,
-                            color: !modeAlreadyUsed ? partyColor : undefined,
-                          }}
-                        >
-                          {whippingId === `cv_${election.id}_for`
-                            ? "Issuing..."
-                            : "Whip FOR (vacate)"}
-                        </button>
-                        <button
-                          onClick={() =>
-                            handleGovernmentVoteWhip(election.id, "against", "speakerVacateMotion")
-                          }
-                          disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_against`}
-                          title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          {whippingId === `cv_${election.id}_against`
-                            ? "Issuing..."
-                            : "Whip AGAINST (keep speaker)"}
-                        </button>
-                      </div>
-                    ) : isImpeachment ? (
+                    {govVote ? (
                       <div className="flex flex-wrap gap-2">
                         <button
                           onClick={() =>
                             handleGovernmentVoteWhip(
                               election.id,
                               "for",
-                              "impeachmentVote",
-                              election.chamber
+                              govVote.targetType,
+                              isImpeachment ? election.chamber : undefined
                             )
                           }
                           disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_for`}
                           title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                           style={{
                             backgroundColor: !modeAlreadyUsed ? `${partyColor}20` : undefined,
                             color: !modeAlreadyUsed ? partyColor : undefined,
                           }}
                         >
-                          {whippingId === `cv_${election.id}_for`
-                            ? "Issuing..."
-                            : "Whip FOR (remove)"}
+                          {whippingId === `cv_${election.id}_for` ? "Issuing..." : govVote.forLabel}
                         </button>
                         <button
                           onClick={() =>
                             handleGovernmentVoteWhip(
                               election.id,
                               "against",
-                              "impeachmentVote",
-                              election.chamber
+                              govVote.targetType,
+                              isImpeachment ? election.chamber : undefined
                             )
                           }
                           disabled={modeAlreadyUsed || whippingId === `cv_${election.id}_against`}
                           title={disabledTitle}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_against`
                             ? "Issuing..."
-                            : "Whip AGAINST (acquit)"}
+                            : govVote.againstLabel}
                         </button>
                       </div>
                     ) : (
@@ -601,7 +506,7 @@ export function PlayerWhipPanel({
                                     ? "Already whipped for this candidate"
                                     : undefined
                               }
-                              className="px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              className="px-3 py-1.5 text-body-sm font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                               style={{
                                 backgroundColor:
                                   !modeAlreadyUsed && !isWhipped ? `${partyColor}20` : undefined,
@@ -626,7 +531,7 @@ export function PlayerWhipPanel({
         }}
         renderCabinet={() => {
           if (cabinetItems.length === 0) {
-            return <p className="text-sm text-muted italic">{t("noActiveNominations")}</p>;
+            return <p className="text-body text-muted italic">{t("noActiveNominations")}</p>;
           }
           return (
             <div className="space-y-3">
@@ -636,7 +541,7 @@ export function PlayerWhipPanel({
                 const disabledTitle = getPlayerWhipDisabledTitle(whip.existingWhips);
                 return (
                   <div key={item.id} className="rounded-lg border border-card-border bg-card p-4">
-                    <h4 className="font-medium text-sm mb-3">
+                    <h4 className="font-medium text-body mb-3">
                       <Link
                         href={
                           item.targetType === "scotusNomination"
@@ -656,7 +561,7 @@ export function PlayerWhipPanel({
                         onClick={() => handleCabinetWhip(item, "for")}
                         disabled={modeAlreadyUsed || whippingId === `cab_${item.id}_for`}
                         title={disabledTitle}
-                        className="px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="px-3 py-1.5 text-body-sm font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         style={{
                           backgroundColor: !modeAlreadyUsed ? `${partyColor}20` : undefined,
                           color: !modeAlreadyUsed ? partyColor : undefined,
@@ -668,7 +573,7 @@ export function PlayerWhipPanel({
                         onClick={() => handleCabinetWhip(item, "against")}
                         disabled={modeAlreadyUsed || whippingId === `cab_${item.id}_against`}
                         title={disabledTitle}
-                        className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         {whippingId === `cab_${item.id}_against` ? "Issuing..." : "Whip AGAINST"}
                       </button>

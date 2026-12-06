@@ -4,6 +4,7 @@ import type { Db } from "mongodb";
 vi.mock("@/lib/internationalOrganizations/service", () => ({
   loadOrganizationSummaries: vi.fn(),
   ensureFoundingMembershipsAndLeadership: vi.fn().mockResolvedValue(undefined),
+  loadOrganizationDef: vi.fn().mockResolvedValue(null),
 }));
 vi.mock("@/lib/turn/currentTurn", () => ({ getCurrentTurn: vi.fn().mockResolvedValue(200) }));
 // Only the US votes. FR is a full member with a real economy and no vote — the
@@ -118,6 +119,14 @@ describe("fund income splits the way the charge does", () => {
     expect(fund.tributeRateAnnual).toBe(0);
     expect(fund.annualTributeLocal).toBe(0);
     expect(fund.annualDuesLocal).toBeGreaterThan(0);
+  });
+
+  it("bills non-voting members dues where no tribute is levied", async () => {
+    // The turn charge bills every member dues when the org levies no tribute, so
+    // the projection must include members that cannot vote.
+    const base = await load("2019-default");
+    const richerClient = await load("2019-default", 20_000_000, 4_000_000);
+    expect(richerClient.annualDuesLocal).toBeGreaterThan(base.annualDuesLocal);
   });
 
   it("normalizes Ukrainian SSR GDP on the Soviet-ruble basis", async () => {

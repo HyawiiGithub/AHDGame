@@ -13,6 +13,7 @@ import {
   PROFILE_CONTAINER_CLASS,
   PROFILE_MAIN_WIDTH_CLASS,
 } from "@/app/profile/components/profileStyles";
+import { PILL_SHAPE, pillClass } from "@/components/ui/selectedState";
 
 // The political view is the default and stays eager; the military and business
 // views only render when their tab is selected, so they must not ride in every
@@ -37,7 +38,6 @@ type ProfileView = "political" | "military" | "business";
  * the view tabs; the selected view renders below it at page width.
  */
 export function ProfileTabs({
-  conflictsEnabled,
   subject,
   adopted,
   general,
@@ -52,7 +52,6 @@ export function ProfileTabs({
   actions,
   children,
 }: {
-  conflictsEnabled: boolean;
   subject: CharacterSubject;
   adopted: Record<string, number>;
   general: ProfileGeneral | null;
@@ -78,11 +77,10 @@ export function ProfileTabs({
   });
   const service = militaryService ?? { commissioned: !!general };
   const militaryAvailable =
-    conflictsEnabled &&
-    (service.commissioned ||
-      !!general ||
-      service.commissionedTurn != null ||
-      service.dismissedTurn != null);
+    service.commissioned ||
+    !!general ||
+    service.commissionedTurn != null ||
+    service.dismissedTurn != null;
   const requested = selection.subjectId === subject.id ? selection.view : "political";
   const tab =
     (requested === "military" && !militaryAvailable) || (requested === "business" && !business)
@@ -92,9 +90,7 @@ export function ProfileTabs({
     { id: "political", locked: null },
     {
       id: "military",
-      locked: militaryAvailable
-        ? null
-        : t(conflictsEnabled ? "militaryLocked" : "militaryDisabled"),
+      locked: militaryAvailable ? null : t("militaryLocked"),
     },
     { id: "business", locked: business ? null : t("businessLocked") },
   ];
@@ -107,7 +103,7 @@ export function ProfileTabs({
             <div
               role="tablist"
               aria-label={t("label")}
-              className="-mb-px flex gap-x-6 overflow-x-auto scrollbar-hide"
+              className="flex gap-1 overflow-x-auto pb-3 scrollbar-hide"
             >
               {tabs.map((item) => (
                 <button
@@ -141,7 +137,7 @@ export function ProfileTabs({
                       document.getElementById(`${id}-${next.id}`)?.focus();
                     }
                   }}
-                  className={`shrink-0 whitespace-nowrap border-b-2 pb-3 text-body font-medium transition-colors ${item.locked ? "cursor-not-allowed border-transparent text-muted opacity-60" : tab === item.id ? "border-foreground font-semibold text-foreground" : "border-transparent text-muted hover:text-foreground"}`}
+                  className={`shrink-0 whitespace-nowrap px-3 py-1.5 text-body ${item.locked ? `${PILL_SHAPE} cursor-not-allowed text-muted opacity-60` : pillClass(tab === item.id)}`}
                   title={item.locked ?? undefined}
                 >
                   {t(item.id)}

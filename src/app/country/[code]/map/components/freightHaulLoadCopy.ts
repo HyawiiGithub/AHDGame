@@ -3,19 +3,17 @@
  *
  * The map shows freight *capacity* (CommodityPrice.stateSupply.freight, what
  * logistics sectors clear against) alongside origin-state interstate *haul load*
- * from `sourcingNetworkLoad`. Since ticket #1039 haul TEU is booked as real
- * freight demand in the market turn (state legs + global), so haul moves freight
- * prices and sold %. Money wiring (plan step 5, who pays shipping) is still off.
+ * from `sourcingNetworkLoad`. Haul TEU is booked as real freight demand in the
+ * market turn (state legs + global), so haul moves freight prices and sold %.
+ * Money wiring (who pays shipping) is still off.
  */
 
 export type FreightHaulLoadEntry = {
   bulk: number;
   special: number;
   total: number;
-  /** Freight TEU supply in-state; 0 when unknown. */
+  /** Freight TEU supply in-state, when reported. */
   capacity?: number;
-  /** Unowned logistics market. This is an opportunity, not freight supply. */
-  openMarket?: number;
 };
 
 export const FREIGHT_HAUL_LOAD_MODE_DESCRIPTION =
@@ -40,6 +38,10 @@ function utilizationPct(haul: number, capacity: number): string | null {
   return `${Math.round(pct)}%`;
 }
 
+export function freightHaulExceedsCapacity(entry: FreightHaulLoadEntry): boolean {
+  return entry.capacity !== undefined && entry.total > entry.capacity;
+}
+
 export function freightHaulLoadTooltip(stateId: string, entry: FreightHaulLoadEntry): string[] {
   const capacity = entry.capacity ?? 0;
   const haul = entry.total;
@@ -59,7 +61,7 @@ export function freightHaulLoadTooltip(stateId: string, entry: FreightHaulLoadEn
   } else {
     lines.push(`No operating freight capacity`);
   }
-  if ((entry.openMarket ?? 0) > 0) lines.push("Open logistics market available");
+  if (freightHaulExceedsCapacity(entry)) lines.push("Haul above capacity");
   lines.push(`Bulk load: ${bulk} TEU/turn`);
   lines.push(`Special load: ${special} TEU/turn`);
   lines.push(
@@ -74,9 +76,8 @@ export function freightHaulLoadCaption(hasData: boolean): string {
     return "No freight data yet — capacity fills from the market turn; haul load after the sourcing pass runs.";
   }
   return (
-    "Green shows operating freight capacity. Amber shows an unowned logistics market waiting " +
-    "for an operator. Tooltips show interstate haul from the freight settlement ledger. Haul is " +
-    "booked as freight demand each market turn, so heavy-haul states lift freight prices and sold %. " +
+    "Green shading shows operating freight capacity. The state details show interstate haul. " +
+    "Haul adds to freight demand each market turn and can raise freight prices and sales. " +
     "Bulk and special loads share the same capacity; special cargo uses three times as much TEU per unit."
   );
 }
@@ -90,6 +91,5 @@ export function freightHaulLoadLabel(entry: FreightHaulLoadEntry | number): stri
   if (capacity > 0) {
     return `${formatFreightTeu(capacity)} TEU`;
   }
-  if ((entry.openMarket ?? 0) > 0) return "Open market";
   return `${formatFreightTeu(entry.total)} TEU`;
 }

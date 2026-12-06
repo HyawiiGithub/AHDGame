@@ -7,9 +7,6 @@ import { useState } from "react";
 /**
  * Accept or decline a pending central bank chair appointment.
  *
- * Ticket #1072: the nominee was shown "Awaiting acceptance" with a countdown and
- * no control, so an offer could only ever lapse. The routes already existed.
- *
  * Kept as its own client island rather than making `ChairCard` a client
  * component: that card renders appointment dates, and turning it into a client
  * component makes those dates resolve in the viewer's timezone while the server
@@ -48,7 +45,7 @@ export function ChairAppointmentActions({ countryCode }: { countryCode: string }
           type="button"
           onClick={() => respond("accept")}
           disabled={responding !== null}
-          className="rounded-md bg-primary px-3 py-1.5 text-body-sm font-semibold text-primary-foreground disabled:opacity-60"
+          className="rounded-md bg-primary px-3 py-1.5 text-body-sm font-semibold text-primary-foreground disabled:bg-card-border disabled:text-muted"
         >
           {responding === "accept" ? "Accepting..." : "Accept appointment"}
         </button>

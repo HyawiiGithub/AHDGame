@@ -14,13 +14,18 @@ import { ObjectId, type Db } from "mongodb";
 import type { CorporationHistory } from "@/lib/db/types/corporationHistory";
 import { groupHistoryInAnchor } from "./rules/financialHistory";
 import type { Corporation, GameState, GameConfig, State } from "@/lib/db/types";
-import { requireCeo } from "@/lib/api/corporations/resolveQuery";
+import { requireCeo, type CeoActor } from "@/lib/api/corporations/resolveQuery";
 import { resolveFormalizedGroups } from "./groupMembership";
 import { canActOnCorporationAsParent } from "../subsidiaries/authorization";
 import { requireCorporationActionsEnabled } from "@/lib/api/requireCorporationActions";
 import { scheduleGroupReceiving, effectiveGroupReceiving } from "./rules/participation";
 import type { GroupManagementCommand } from "./managementSchema";
 import type { GroupManagement } from "./managementTypes";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { corporationHistoryCollection } from "@/lib/db/repositories/corporationHistory";
 
 export const defaultGroupManagement = (root: Corporation): GroupManagement => ({
   name: root.name,
@@ -28,7 +33,17 @@ export const defaultGroupManagement = (root: Corporation): GroupManagement => ({
   ...root.groupManagement,
   supplyDiscount: clampGroupDiscount(root.groupManagement?.supplyDiscount),
 });
-export async function loadGroupManagement(db: Db, corporation: Corporation, userId: string) {
+/** The account id alone is accepted for account-level callers. */
+type ManagementActor = CeoActor | string;
+const asActor = (actor: ManagementActor): CeoActor =>
+  typeof actor === "string" ? { userId: actor } : actor;
+
+export async function loadGroupManagement(
+  db: Db,
+  corporation: Corporation,
+  actorInput: ManagementActor
+) {
+  const actor = asActor(actorInput);
   const membership = await resolveFormalizedGroups(db, {
     includeReserved: true,
     includeControl: true,
@@ -37,8 +52,7 @@ export async function loadGroupManagement(db: Db, corporation: Corporation, user
   const ids = rootId ? membership.membersByRootId.get(rootId) : undefined;
   if (!rootId || !ids) return null;
   const [corps, world, config, regions] = await Promise.all([
-    db
-      .collection<Corporation>("corporations")
+    corporationsCollection(db)
       .find(
         { _id: { $in: ids.map((id) => new ObjectId(id)) } },
         {
@@ -67,13 +81,8 @@ export async function loadGroupManagement(db: Db, corporation: Corporation, user
         }
       )
       .toArray(),
-    db
-      .collection<GameState>("gameState")
-      .findOne(
-        { _id: "current" },
-        { projection: { currentTurn: 1, subsidiaryCorporationsEnabled: 1 } }
-      ),
-    db.collection<GameConfig>("gameConfig").findOne(
+    gameStateCollection(db).findOne({ _id: "current" }, { projection: { currentTurn: 1 } }),
+    gameConfigCollection(db).findOne(
       { _id: "default" },
       {
         projection: {
@@ -83,16 +92,14 @@ export async function loadGroupManagement(db: Db, corporation: Corporation, user
         },
       }
     ),
-    db
-      .collection<State>("states")
+    statesCollection(db)
       .find({}, { projection: { name: 1, countryId: 1 } })
       .toArray(),
   ]);
   const root = corps.find((c) => c._id.toString() === rootId);
   if (!root) return null;
   const parent =
-    world?.subsidiaryCorporationsEnabled === true &&
-    !requireCeo(root, userId) &&
+    !requireCeo(root, actor) &&
     root.ceoType !== "npp" &&
     !root.suspended &&
     !!root.ceoId &&
@@ -107,27 +114,29 @@ export async function loadGroupManagement(db: Db, corporation: Corporation, user
     parent,
     regions,
     ...groupCapabilities({
-      subsidiariesEnabled: world?.subsidiaryCorporationsEnabled,
       marketSystemMode: config?.marketSystemMode,
       groupSupplyCoordinationEnabled: config?.groupSupplyCoordinationEnabled,
     }),
     supplyAgreementsEnabled: config?.supplyAgreementsEnabled === true,
-    enabled: world?.subsidiaryCorporationsEnabled === true,
   };
 }
-export async function groupManagementView(db: Db, corporation: Corporation, userId: string) {
-  const ctx = await loadGroupManagement(db, corporation, userId);
+export async function groupManagementView(
+  db: Db,
+  corporation: Corporation,
+  actorInput: ManagementActor
+) {
+  const actor = asActor(actorInput);
+  const ctx = await loadGroupManagement(db, corporation, actor);
   if (!ctx) return null;
   const rootId = ctx.root._id.toString();
   const privateIds = ctx.corps
     .filter(
-      (c) => ctx.parent || (!requireCeo(c, userId) && c.ceoType !== "npp" && !c.countryOwnerId)
+      (c) => ctx.parent || (!requireCeo(c, actor) && c.ceoType !== "npp" && !c.countryOwnerId)
     )
     .map((c) => c._id);
   const [history, debtByCorp] = await Promise.all([
     privateIds.length
-      ? db
-          .collection<CorporationHistory>("corporationHistory")
+      ? corporationHistoryCollection(db)
           .find(
             {
               corporationId: { $in: privateIds },
@@ -199,7 +208,6 @@ export async function groupManagementView(db: Db, corporation: Corporation, user
     settings: defaultGroupManagement(ctx.root),
     currentTurn: ctx.turn,
     canManage: ctx.parent,
-    managementEnabled: ctx.enabled,
     /** No economic activation is implied by saving a direction or participation preference. */
     supplyEngineEnabled: ctx.supplyEngineEnabled,
     directionsEnabled: ctx.directionsEnabled,
@@ -207,7 +215,7 @@ export async function groupManagementView(db: Db, corporation: Corporation, user
     supplyAgreementsEnabled: ctx.supplyAgreementsEnabled,
     regions: ctx.regions.map((r) => ({ id: String(r._id), name: r.name, countryId: r.countryId })),
     members: ctx.corps.map((c) => {
-      const own = !requireCeo(c, userId) && c.ceoType !== "npp" && !c.countryOwnerId;
+      const own = !requireCeo(c, actor) && c.ceoType !== "npp" && !c.countryOwnerId;
       const privateAccess = ctx.parent || own;
       const operator = groupOperator(c, rootId);
       const preference = c.groupReceiving;
@@ -233,7 +241,7 @@ export async function groupManagementView(db: Db, corporation: Corporation, user
         history: privateAccess ? (historyByCorp.get(c._id.toString()) ?? []) : null,
         operator: operator.operator,
         isRoot: c._id.equals(ctx.root._id),
-        canEdit: own && ctx.enabled && !operator.vacant,
+        canEdit: own && !operator.vacant,
         receiving: privateAccess ? effectiveGroupReceiving(operator, preference, ctx.turn) : null,
         requested:
           privateAccess && validPreference ? preference.enabled : privateAccess ? false : null,
@@ -246,18 +254,20 @@ export async function groupManagementView(db: Db, corporation: Corporation, user
 export async function updateGroupManagement(
   db: Db,
   corporation: Corporation,
-  userId: string,
+  actorInput: ManagementActor,
   command: GroupManagementCommand
 ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   const deny = (error: string, status = 403) => ({ ok: false as const, status, error });
   const paused = await requireCorporationActionsEnabled(db);
   if (paused) return deny("Corporation actions are paused.", 409);
-  const ctx = await loadGroupManagement(db, corporation, userId);
-  if (!ctx || !ctx.enabled) return deny("Subsidiary group management is unavailable.", 409);
+  const actor = asActor(actorInput);
+  const { userId } = actor;
+  const ctx = await loadGroupManagement(db, corporation, actor);
+  if (!ctx) return deny("Subsidiary group management is unavailable.", 409);
   const rootId = ctx.root._id.toString(),
     now = new Date();
   const own =
-    !requireCeo(corporation, userId) &&
+    !requireCeo(corporation, actor) &&
     corporation.ceoType !== "npp" &&
     !corporation.suspended &&
     !!corporation.ceoId &&
@@ -272,7 +282,7 @@ export async function updateGroupManagement(
       command.enabled,
       ctx.turn
     );
-    const result = await db.collection<Corporation>("corporations").updateOne(
+    const result = await corporationsCollection(db).updateOne(
       {
         _id: corporation._id,
         userId: new ObjectId(userId),
@@ -297,7 +307,7 @@ export async function updateGroupManagement(
       direction.ceoTenureKey !== groupOperator(corporation, rootId).ceoTenureKey
     )
       return deny("This suggestion is no longer current.", 409);
-    const result = await db.collection<Corporation>("corporations").updateOne(
+    const result = await corporationsCollection(db).updateOne(
       {
         _id: corporation._id,
         userId: new ObjectId(userId),
@@ -320,9 +330,9 @@ export async function updateGroupManagement(
     const target = ctx.corps.find((c) => c._id.toString() === command.memberId);
     if (!target || target._id.equals(ctx.root._id))
       return deny("Choose a current subsidiary.", 400);
-    if (!(await canActOnCorporationAsParent(db, new ObjectId(userId), target)))
+    if (!(await canActOnCorporationAsParent(db, actor, target)))
       return deny("You no longer control this subsidiary.");
-    const result = await db.collection<Corporation>("corporations").updateOne(
+    const result = await corporationsCollection(db).updateOne(
       {
         _id: target._id,
         ceoId: target.ceoId,
@@ -363,7 +373,7 @@ export async function updateGroupManagement(
       : command.action === "discount"
         ? { "groupManagement.supplyDiscount": command.discount }
         : { "groupManagement.supplyPolicy": command.policy };
-  const result = await db.collection<Corporation>("corporations").updateOne(
+  const result = await corporationsCollection(db).updateOne(
     {
       _id: ctx.root._id,
       userId: new ObjectId(userId),

@@ -1,3 +1,4 @@
+import { insertOpenBill } from "@/lib/legislature/commands/insertOpenBill";
 /**
  * Autonomous privatization bills for NPP-governed planned (or formerly planned)
  * economies. The rules core (`turn/npp/rules/privatizationSponsorship`) decides
@@ -9,13 +10,12 @@
  * clamps every carve to the anti-monopoly cap once more at enactment.
  */
 import { ObjectId, type Db } from "mongodb";
-import type { CountryId } from "@/lib/constants/countries";
+import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import type { PrivatizeProvision } from "@/lib/db/types/legislation";
 import type {
   Bill,
   BillChamber,
   BillStatus,
-  Corporation,
   CorporateSector,
   ElectedOfficial,
   NPP,
@@ -49,11 +49,21 @@ import {
   type PrivatizationCandidateSector,
 } from "@/lib/turn/npp/rules/privatizationSponsorship";
 import { NPP_BILL_VOTING_DURATION_HOURS } from "./constants";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { billsCollection } from "@/lib/db/repositories/bills";
 
 const PRIVATIZATION_BILL_CATEGORY = "state ownership";
 
 /** Same terminal set the NPP active-bill cap uses. */
-const TERMINAL_STATUSES: BillStatus[] = ["failed", "withdrawn", "signed", "override_failed"];
+const TERMINAL_STATUSES: BillStatus[] = [
+  "failed",
+  "withdrawn",
+  "signed",
+  "override_failed",
+  "floor_denied",
+];
 
 type SectorRow = Pick<
   CorporateSector,
@@ -62,8 +72,6 @@ type SectorRow = Pick<
   | "countryId"
   | "stateId"
   | "sectorType"
-  | "industryModel"
-  | "mediaDiscriminator"
   | "revenue"
   | "capitalStock"
   | "strategyId"
@@ -121,8 +129,7 @@ export async function proposeNppPrivatizationBill(
   }
 
   // One read answers the one-active cap, the cadence and the reselect window.
-  const recentBills = await db
-    .collection<Bill>("bills")
+  const recentBills = await billsCollection(db)
     .find(
       {
         countryId,
@@ -161,8 +168,7 @@ export async function proposeNppPrivatizationBill(
   });
   if (!gate.ok) return { ok: false, reason: gate.reason };
 
-  const natCorps = await db
-    .collection<Corporation>("corporations")
+  const natCorps = await corporationsCollection(db)
     .find(
       { countryOwnerId: countryId },
       { projection: { _id: 1, name: 1, countryOwnerId: 1, ownershipState: 1, countryId: 1 } }
@@ -171,8 +177,7 @@ export async function proposeNppPrivatizationBill(
   if (natCorps.length === 0) return { ok: false, reason: "no National Corporation" };
 
   const [sectorRows, strategicTypes] = await Promise.all([
-    db
-      .collection<CorporateSector>("corporateSectors")
+    corporateSectorsCollection(db)
       .find(
         { corporationId: { $in: natCorps.map((c) => c._id) }, countryId },
         {
@@ -182,8 +187,6 @@ export async function proposeNppPrivatizationBill(
             countryId: 1,
             stateId: 1,
             sectorType: 1,
-            industryModel: 1,
-            mediaDiscriminator: 1,
             revenue: 1,
             capitalStock: 1,
             strategyId: 1,
@@ -226,9 +229,10 @@ export async function proposeNppPrivatizationBill(
   // One-party-state banned-party guard, as for every other NPP bill.
   const runtime = await getCountryState(db, countryId);
   if (runtime.governmentType === "onePartyState" && npp.party) {
-    const party = await db
-      .collection<PoliticalParty>("politicalParties")
-      .findOne({ countryId, sequentialId: Number(npp.party) });
+    const party = await politicalPartiesCollection(db).findOne({
+      countryId,
+      sequentialId: Number(npp.party),
+    });
     if (isBannedParty({ governmentType: runtime.governmentType }, party)) {
       return { ok: false, reason: "banned party" };
     }
@@ -269,8 +273,7 @@ export async function proposeNppPrivatizationBill(
     (p) =>
       `${corpById.get(p.sourceCorporationId)?.name ?? countryId} ${CORPORATION_TYPE_LABELS[p.sectorType] ?? p.sectorType} Company`
   );
-  const takenDocs = await db
-    .collection<Corporation>("corporations")
+  const takenDocs = await corporationsCollection(db)
     .find(
       {
         name: {
@@ -330,21 +333,26 @@ export async function proposeNppPrivatizationBill(
     sponsorName: npp.name,
     sponsorParty: npp.party ?? undefined,
     nppSponsored: true,
-    status: "active",
+    status: countryId === COUNTRY_CONFIGS.US.id ? "proposed" : "active",
+    ...(countryId === COUNTRY_CONFIGS.US.id ? { floorLeadershipGate: true } : {}),
     votesFor: 0,
     votesAgainst: 0,
     votesAbstain: 0,
     votes: {},
     proposedAt: now,
     proposedTurn: currentTurn,
-    votingStartedAt: now,
-    votingEndsAt: new Date(now.getTime() + duration * 60 * 60 * 1000),
-    votingEndsOnTurn: currentTurn + duration,
+    ...(countryId !== COUNTRY_CONFIGS.US.id
+      ? {
+          votingStartedAt: now,
+          votingEndsAt: new Date(now.getTime() + duration * 60 * 60 * 1000),
+          votingEndsOnTurn: currentTurn + duration,
+        }
+      : {}),
     createdAt: now,
     updatedAt: now,
   };
   try {
-    const result = await db.collection<Omit<Bill, "_id">>("bills").insertOne(bill);
+    const result = await insertOpenBill(db, bill);
     return { ok: true, billId: result.insertedId.toString(), sectors: sectorCount };
   } catch (error) {
     if ((error as { code?: number }).code === 11000)

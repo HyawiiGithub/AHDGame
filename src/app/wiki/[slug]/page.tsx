@@ -6,6 +6,7 @@ import {
   getWikiPageData,
   getWikiPagesBySlugs,
 } from "@/lib/wiki/getWikiPageData";
+import { extractWikiHeadings } from "@/lib/wiki/headings";
 import { loadWikiContent } from "@/lib/wiki/loadContent";
 import { getRedirectTarget } from "@/lib/wiki/redirects";
 import {
@@ -17,13 +18,18 @@ import {
 import { MarkdownContent } from "@/components/wiki/MarkdownContent";
 import { realLifeDateRange, tenureRangeWeekYear } from "@/lib/wiki/officeTenureDisplay";
 import { OfficeHistoryAdmin } from "@/components/wiki/OfficeHistoryAdmin";
-import { WikiTableOfContents } from "@/components/wiki/WikiTableOfContents";
+import { WikiWriterProvider } from "@/components/wiki/WikiViewerContext";
+import { WikiTrustStrip } from "@/components/wiki/WikiTrustStrip";
+import { WikiArticleFrame } from "@/components/wiki/layout/WikiArticleFrame";
 import { Breadcrumbs } from "@/components/wiki/layout/Breadcrumbs";
 import { PageMetadata } from "@/components/wiki/layout/PageMetadata";
 import { getAuthUserWithCharacter } from "@/lib/auth";
 import { getDb } from "@/lib/mongodb";
 import { getWikiCanonicalUrl } from "@/lib/siteMetadata";
 import { getLowValueWikiSlugs } from "@/lib/wiki/starterStub";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { wikiPagesCollection } from "@/lib/db/repositories/wikiPages";
+import type { Document } from "mongodb";
 
 interface WikiPageProps {
   params: Promise<{ slug: string }>;
@@ -85,34 +91,13 @@ export async function generateMetadata({ params }: WikiPageProps): Promise<Metad
   };
 }
 
-function extractHeadings(content: string): { id: string; text: string; level: number }[] {
-  const headings: { id: string; text: string; level: number }[] = [];
-  for (const line of content.split("\n")) {
-    const h2 = line.match(/^##\s+(.+)$/);
-    const h3 = line.match(/^###\s+(.+)$/);
-    if (h2) {
-      const text = h2[1].trim();
-      headings.push({
-        id: text
-          .toLowerCase()
-          .replace(/\s+/g, "-")
-          .replace(/[^a-z0-9-]/g, ""),
-        text,
-        level: 2,
-      });
-    } else if (h3) {
-      const text = h3[1].trim();
-      headings.push({
-        id: text
-          .toLowerCase()
-          .replace(/\s+/g, "-")
-          .replace(/[^a-z0-9-]/g, ""),
-        text,
-        level: 3,
-      });
-    }
-  }
-  return headings;
+async function isPageAuthor(slug: string, userId: string): Promise<boolean> {
+  const db = await getDb();
+  const page = await wikiPagesCollection<Document>(db).findOne(
+    { slug },
+    { projection: { submittedBy: 1 } }
+  );
+  return page?.submittedBy?.toString() === userId;
 }
 
 export default async function WikiPage({ params }: WikiPageProps) {
@@ -144,42 +129,54 @@ export default async function WikiPage({ params }: WikiPageProps) {
   const content = await loadWikiContent(slug);
   if (!content) notFound();
 
-  const headings = extractHeadings(content);
+  const headings = extractWikiHeadings(content);
   const user = await getAuthUserWithCharacter();
+  // Only the page's author and moderators can edit it; everyone else sees no controls.
+  const canWrite =
+    !!user &&
+    (user.isAdmin === true ||
+      user.isModerator === true ||
+      (await isPageAuthor(slug, user.userId.toString())));
 
   // Fire-and-forget view count increment
   getDb()
-    .then((db) => db.collection("wikiPages").updateOne({ slug }, { $inc: { viewCount: 1 } }))
+    .then((db) => wikiPagesCollection<Document>(db).updateOne({ slug }, { $inc: { viewCount: 1 } }))
     .catch(() => {});
 
   // Track wiki visit for onboarding checklist
   if (slug === "getting-started" && user?.character) {
     getDb()
       .then((db) =>
-        db
-          .collection("characters")
-          .updateOne(
-            { _id: user.character!._id, hasReadWiki: { $ne: true } },
-            { $set: { hasReadWiki: true } }
-          )
+        charactersCollection(db).updateOne(
+          { _id: user.character!._id, hasReadWiki: { $ne: true } },
+          { $set: { hasReadWiki: true } }
+        )
       )
       .catch(() => {});
   }
 
   return (
-    <div className="mx-auto max-w-4xl min-w-0 overflow-x-hidden px-4 py-8">
+    <WikiArticleFrame content={content} headings={headings}>
       <Breadcrumbs items={[{ label: "Wiki", href: "/wiki" }, { label: page.title }]} />
 
-      {user && (
-        <div className="mb-4 flex justify-end">
+      {canWrite && (
+        <div className="mb-4 flex justify-end gap-2">
+          <Link
+            href={`/wiki/${slug}/history`}
+            className="rounded-md bg-card px-3 py-1.5 text-body-sm text-muted transition-colors hover:text-foreground"
+          >
+            History
+          </Link>
           <Link
             href={`/wiki/${slug}/edit`}
-            className="rounded-md border border-card-border bg-card/40 px-4 py-2 text-sm text-muted transition-colors hover:border-primary/40 hover:text-primary"
+            className="rounded-md bg-card px-3 py-1.5 text-body-sm text-muted transition-colors hover:text-foreground"
           >
             Edit page
           </Link>
         </div>
       )}
+
+      <WikiTrustStrip content={content} slug={slug} />
 
       <PageMetadata
         category={page.category}
@@ -193,10 +190,10 @@ export default async function WikiPage({ params }: WikiPageProps) {
         reportSlug={slug}
       />
 
-      {headings.length > 0 && <WikiTableOfContents headings={headings} className="mb-8" />}
-
-      <article className="prose prose-invert max-w-none overflow-x-hidden">
-        <MarkdownContent content={content} headings={headings} />
+      <article data-wiki-article className="max-w-none overflow-x-clip">
+        <WikiWriterProvider isWriter={canWrite}>
+          <MarkdownContent content={content} headings={headings} />
+        </WikiWriterProvider>
       </article>
 
       <RelatedPagesFooter
@@ -204,7 +201,7 @@ export default async function WikiPage({ params }: WikiPageProps) {
         currentCategory={page.category}
         currentTags={page.tags}
       />
-    </div>
+    </WikiArticleFrame>
   );
 }
 
@@ -222,11 +219,11 @@ function GeneratedOfficeWikiPage({
   isAdmin: boolean;
 }) {
   const content = editableContent ?? generatedOfficeDefaultContent(page.definition);
-  const headings = extractHeadings(content);
+  const headings = extractWikiHeadings(content);
   const current = page.currentHolder;
 
   return (
-    <div className="mx-auto max-w-4xl min-w-0 overflow-x-hidden px-4 py-8">
+    <WikiArticleFrame content={content} headings={headings}>
       <Breadcrumbs
         items={[
           { label: "Wiki", href: "/wiki" },
@@ -239,19 +236,23 @@ function GeneratedOfficeWikiPage({
         <div className="mb-4 flex justify-end">
           <Link
             href={`/wiki/${slug}/edit`}
-            className="rounded-md border border-card-border bg-card/40 px-4 py-2 text-sm text-muted transition-colors hover:border-primary/40 hover:text-primary"
+            className="rounded-md bg-card px-3 py-1.5 text-body-sm text-muted transition-colors hover:text-foreground"
           >
             Edit article text
           </Link>
         </div>
       )}
 
-      <header className="mb-6 border-b border-card-border pb-5">
-        <p className="section-label mb-2">Generated office page</p>
-        <h1 className="text-3xl font-bold tracking-tight text-foreground">
+      <header className="mb-5">
+        <p className="mb-2 text-body-sm font-semibold uppercase tracking-[0.06em] text-muted">
+          Generated office page
+        </p>
+        <h1 className="text-display font-extrabold leading-[1.15] tracking-[-0.03em] text-foreground">
           {page.definition.title}
         </h1>
-        <p className="mt-2 max-w-3xl text-muted">{page.definition.description}</p>
+        <p className="mt-3 max-w-[62ch] text-body-lg leading-[1.6] text-foreground">
+          {page.definition.description}
+        </p>
       </header>
 
       <PageMetadata
@@ -261,16 +262,16 @@ function GeneratedOfficeWikiPage({
         reportSlug={slug}
       />
 
-      {headings.length > 0 && <WikiTableOfContents headings={headings} className="mb-8" />}
-
-      <article className="prose prose-invert max-w-none overflow-x-hidden">
+      <article data-wiki-article className="max-w-none overflow-x-clip">
         <MarkdownContent content={content} headings={headings} />
       </article>
 
-      <section className="mt-8 rounded-xl border border-card-border bg-card/60 p-6">
-        <h2 className="mb-4 text-xl font-semibold text-foreground">Current holder</h2>
+      <section className="mt-8">
+        <h2 className="mb-3 text-heading font-extrabold tracking-[-0.03em] text-foreground">
+          Current holder
+        </h2>
         {current ? (
-          <div className="rounded-lg border border-card-border bg-card/40 p-4">
+          <div className="border-b border-card-border/60 py-2">
             <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 {current.profileHref ? (
@@ -284,16 +285,18 @@ function GeneratedOfficeWikiPage({
                   <span className="font-semibold text-foreground">{current.name}</span>
                 )}
                 {current.partyLabel && (
-                  <span className="ml-2 text-sm text-muted">({current.partyLabel})</span>
+                  <span className="ml-2 text-body text-muted">({current.partyLabel})</span>
                 )}
               </div>
-              <div className="font-mono text-xs text-muted">{tenureRangeWeekYear(current)}</div>
+              <div className="font-mono text-body-sm text-muted">
+                {tenureRangeWeekYear(current)}
+              </div>
             </div>
           </div>
         ) : (
-          <div className="rounded-lg border border-dashed border-card-border bg-card/40 p-6 text-center">
-            <p className="font-medium text-muted">Vacant or not yet recorded</p>
-            <p className="mt-1 text-sm text-muted">
+          <div className="py-2">
+            <p className="font-medium text-foreground">Vacant or not yet recorded</p>
+            <p className="mt-1 text-body-sm text-muted">
               The live history table will populate when the office is filled or when transition
               records are written.
             </p>
@@ -301,31 +304,43 @@ function GeneratedOfficeWikiPage({
         )}
       </section>
 
-      <section className="mt-8 rounded-xl border border-card-border bg-card/60 p-6">
-        <h2 className="mb-4 text-xl font-semibold text-foreground">Office holder history</h2>
+      <section className="mt-8">
+        <h2 className="mb-3 text-heading font-extrabold tracking-[-0.03em] text-foreground">
+          Office holder history
+        </h2>
         <div className="space-y-8">
           {page.tenureGroups.map((group) => (
             <div key={`${group.iteration.type}-${group.iteration.number}`}>
-              <h3 className="mb-3 text-sm font-semibold text-primary">{group.label}</h3>
+              <h3 className="mb-2 text-body-lg font-bold tracking-[-0.01em] text-foreground">
+                {group.label}
+              </h3>
               {group.entries.length > 0 ? (
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[680px] text-sm">
+                  <table className="w-full min-w-[680px] text-body">
                     <thead>
-                      <tr className="border-b border-card-border text-left text-sm font-semibold text-foreground">
-                        <th className="pb-2 pr-4 font-semibold">Holder</th>
-                        <th className="pb-2 pr-4 font-semibold">Party</th>
-                        <th className="pb-2 pr-4 font-semibold">Tenure</th>
-                        <th className="pb-2 pr-4 font-semibold">Dates</th>
-                        <th className="pb-2 font-semibold">Source</th>
+                      <tr className="text-left text-body-sm font-semibold uppercase tracking-[0.06em] text-muted">
+                        <th className="border-b border-card-border py-1.5 pr-4 font-semibold">
+                          Holder
+                        </th>
+                        <th className="border-b border-card-border py-1.5 pr-4 font-semibold">
+                          Party
+                        </th>
+                        <th className="border-b border-card-border py-1.5 pr-4 font-semibold">
+                          Tenure
+                        </th>
+                        <th className="border-b border-card-border py-1.5 pr-4 font-semibold">
+                          Dates
+                        </th>
+                        <th className="border-b border-card-border py-1.5 font-semibold">Source</th>
                       </tr>
                     </thead>
                     <tbody>
                       {group.entries.map((entry, index) => (
                         <tr
                           key={`${entry.name}-${entry.startWeekYear ?? entry.manualId ?? index}`}
-                          className="border-b border-card-border/50 last:border-0"
+                          className="border-b border-card-border/60 last:border-0"
                         >
-                          <td className="py-3 pr-4 font-medium text-foreground">
+                          <td className="py-2 pr-4 font-medium text-foreground">
                             {entry.profileHref ? (
                               <Link href={entry.profileHref} className="hover:text-primary">
                                 {entry.name}
@@ -334,30 +349,28 @@ function GeneratedOfficeWikiPage({
                               entry.name
                             )}
                             {entry.isCurrent && (
-                              <span className="ml-2 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary">
+                              <span className="ml-2 rounded-full bg-primary/15 px-2 py-0.5 text-body-sm font-semibold text-[var(--wiki-link)]">
                                 Incumbent
                               </span>
                             )}
                           </td>
-                          <td className="py-3 pr-4 text-muted">
+                          <td className="py-2 pr-4 text-muted">
                             {entry.partyLabel ?? entry.party ?? "-"}
                           </td>
-                          <td className="py-3 pr-4 font-mono text-xs text-muted">
+                          <td className="py-2 pr-4 font-mono text-body-sm text-muted">
                             {tenureRangeWeekYear(entry)}
                           </td>
-                          <td className="py-3 pr-4 text-xs text-muted">
+                          <td className="py-2 pr-4 text-body-sm text-muted">
                             {realLifeDateRange(entry)}
                           </td>
-                          <td className="py-3 text-muted">{entry.source.replace(/-/g, " ")}</td>
+                          <td className="py-2 text-muted">{entry.source.replace(/-/g, " ")}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
               ) : (
-                <p className="rounded-lg border border-dashed border-card-border bg-card/40 px-4 py-3 text-sm text-muted">
-                  No recorded holders yet.
-                </p>
+                <p className="py-2 text-body-sm text-muted">No recorded holders yet.</p>
               )}
               {isAdmin && (
                 <OfficeHistoryAdmin
@@ -391,7 +404,7 @@ function GeneratedOfficeWikiPage({
       </section>
 
       <RelatedPagesFooter currentSlug={slug} currentCategory="reference" />
-    </div>
+    </WikiArticleFrame>
   );
 }
 
@@ -436,14 +449,16 @@ async function RelatedPagesFooter({
     .slice(0, 8);
 
   return (
-    <footer className="mt-12 border-t border-card-border pt-6">
-      <h3 className="mb-3 text-sm font-semibold text-muted">Related pages</h3>
-      <div className="flex flex-wrap gap-2">
+    <footer className="mt-10 border-t border-card-border pt-5">
+      <h3 className="mb-2 text-body-lg font-semibold uppercase tracking-[0.06em] text-muted">
+        Related pages
+      </h3>
+      <div className="flex flex-wrap gap-x-4 gap-y-1">
         {scored.map(({ slug, title }) => (
           <Link
             key={slug}
             href={`/wiki/${slug}`}
-            className="rounded-lg border border-card-border bg-card/40 px-3 py-1.5 text-sm text-muted transition-all hover:-translate-y-px hover:border-primary/40 hover:text-primary"
+            className="text-body-sm text-[var(--wiki-link)] hover:underline"
           >
             {title}
           </Link>

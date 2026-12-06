@@ -1,3 +1,6 @@
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
+import { applyV2BillVotePolicyShift } from "@/lib/legislature/v2VotePolicyShift";
+import { billVotePositions } from "@/lib/legislature/votePositions";
 import { northernIrelandAssemblyAllows } from "@/lib/countries/uk/northernIreland/service";
 import { ObjectId, type Db } from "mongodb";
 import type { AuthUserWithCharacter } from "@/lib/auth";
@@ -8,13 +11,7 @@ import {
 } from "@/lib/constants/countries";
 import { applyBillVotePolicyShift, shouldApplyVoteShift } from "@/lib/policyShift";
 import { buildEmbeddedVoteTallyUpdate } from "@/lib/votes/embeddedVoteTally";
-import type {
-  Character,
-  ElectedOfficial,
-  GameState,
-  PoliticalParty,
-  StateBill,
-} from "@/lib/db/types";
+
 import { isBannedParty } from "@/lib/turn/onePartyConstraints";
 import { getCountryState } from "@/lib/countryState";
 import { createNotification } from "@/lib/notifications";
@@ -23,6 +20,11 @@ import { generateBillSignedNews, generateBillVetoedNews } from "@/lib/news";
 import { isVotingDeadlinePassed } from "@/lib/legislature/billVotingWindow";
 import type { LegislatureCommandResult } from "@/lib/legislature/commands/types";
 import { captureBillStatusChanged } from "@/lib/analytics/billStatusAnalytics";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { stateBillsCollection } from "@/lib/db/repositories/stateBills";
 
 const OVERRIDE_VOTING_HOURS = 24;
 
@@ -64,7 +66,7 @@ export async function castStateBillVote(
 
   const countryConfig = getCountryConfig(countryId);
   const subNationalOffice = getSubNationalLegislatureKey(countryId);
-  const official = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+  const official = await electedOfficialsCollection(db).findOne({
     officeType: subNationalOffice,
     state: stateId,
     characterId: character._id,
@@ -84,9 +86,10 @@ export async function castStateBillVote(
   // restrictions lift immediately on conversion.
   const runtimeState = await getCountryState(db, countryId);
   if (runtimeState.governmentType === "onePartyState" && character.party) {
-    const voterParty = await db
-      .collection<PoliticalParty>("politicalParties")
-      .findOne({ sequentialId: parseInt(character.party, 10), countryId });
+    const voterParty = await politicalPartiesCollection(db).findOne({
+      sequentialId: parseInt(character.party, 10),
+      countryId,
+    });
     // RUNTIME shape, not `countryConfig` — see the note in `nationalBillActions`.
     if (isBannedParty({ governmentType: runtimeState.governmentType }, voterParty)) {
       return {
@@ -97,7 +100,7 @@ export async function castStateBillVote(
   }
 
   const seatsHeld = official.seatsHeld ?? 1;
-  const bill = await db.collection<StateBill>("stateBills").findOne({
+  const bill = await stateBillsCollection(db).findOne({
     _id: new ObjectId(billId),
     stateId,
   });
@@ -109,16 +112,14 @@ export async function castStateBillVote(
     return { status: 400, body: { error: "Voting is not open for this bill" } };
   }
 
-  const voteAcceptGameState = await db
-    .collection<GameState>("gameState")
-    .findOne({ _id: "current" });
+  const voteAcceptGameState = await gameStateCollection(db).findOne({ _id: "current" });
   const voteAcceptTurn = voteAcceptGameState?.currentTurn ?? 0;
   if (isVotingDeadlinePassed(bill.votingEndsAt, now, bill.votingEndsOnTurn, voteAcceptTurn)) {
     return { status: 400, body: { error: "Voting has ended" } };
   }
 
   const charId = character._id.toString();
-  const updateResult = await db.collection<StateBill>("stateBills").updateOne(
+  const updateResult = await stateBillsCollection(db).updateOne(
     { _id: bill._id, status: "active" },
     buildEmbeddedVoteTallyUpdate({
       voteField: "votes",
@@ -142,24 +143,35 @@ export async function castStateBillVote(
 
   const previousVote = bill.votes?.[charId];
   const ledgerEntry = bill.policyShiftLedger?.[charId];
-  if (shouldApplyVoteShift(previousVote, ledgerEntry)) {
+  if (
+    bill.provisions?.some((p) => p.type === "reset_law") ||
+    shouldApplyVoteShift(previousVote, ledgerEntry)
+  ) {
     try {
-      await applyBillVotePolicyShift(db, {
+      const applyShift = bill.provisions?.some((p) => p.type === "reset_law")
+        ? (input: Parameters<typeof applyBillVotePolicyShift>[1]) =>
+            applyV2BillVotePolicyShift(db, input, "votes")
+        : (input: Parameters<typeof applyBillVotePolicyShift>[1]) =>
+            applyBillVotePolicyShift(db, input);
+      await applyShift({
         collection: "stateBills",
         billId: bill._id,
         characterId: character._id,
-        provisions: (bill.provisions ?? []).filter(
-          (provision) =>
-            provision.type !== "subsidy" &&
-            provision.type !== "end_subsidy" &&
-            provision.type !== "reset_law"
-        ),
+        provisions: billVotePositions(bill.provisions ?? []),
         vote,
         currentPolicies: character.policies,
         ledgerEntry,
       });
     } catch (error) {
       console.warn("[policyShift] Failed to apply policy shift from state vote:", error);
+      if (bill.provisions?.some((p) => p.type === "reset_law"))
+        return {
+          status: 503,
+          body: {
+            error:
+              "Your vote was recorded, but its policy position update is pending. Please retry your vote.",
+          },
+        };
     }
   }
 
@@ -192,7 +204,7 @@ export async function castStateBillOverrideVote(
   if (invalidBillId) return invalidBillId;
 
   const subNationalOffice = getSubNationalLegislatureKey(countryId);
-  const official = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+  const official = await electedOfficialsCollection(db).findOne({
     officeType: subNationalOffice,
     state: stateId,
     characterId: character._id,
@@ -208,7 +220,7 @@ export async function castStateBillOverrideVote(
   }
 
   const seatsHeld = official.seatsHeld ?? 1;
-  const bill = await db.collection<StateBill>("stateBills").findOne({
+  const bill = await stateBillsCollection(db).findOne({
     _id: new ObjectId(billId),
     stateId,
   });
@@ -220,9 +232,7 @@ export async function castStateBillOverrideVote(
   if (bill.status !== "veto_override") {
     return { status: 400, body: { error: "Override voting is not open for this bill" } };
   }
-  const overrideAcceptGameState = await db
-    .collection<GameState>("gameState")
-    .findOne({ _id: "current" });
+  const overrideAcceptGameState = await gameStateCollection(db).findOne({ _id: "current" });
   const overrideAcceptTurn = overrideAcceptGameState?.currentTurn ?? 0;
   if (
     isVotingDeadlinePassed(
@@ -236,7 +246,7 @@ export async function castStateBillOverrideVote(
   }
 
   const charId = character._id.toString();
-  const updateResult = await db.collection<StateBill>("stateBills").updateOne(
+  const updateResult = await stateBillsCollection(db).updateOne(
     { _id: bill._id, status: "veto_override" },
     buildEmbeddedVoteTallyUpdate({
       voteField: "overrideVotes",
@@ -257,10 +267,60 @@ export async function castStateBillOverrideVote(
     };
   }
 
+  if (bill.provisions?.some((p) => p.type === "reset_law")) {
+    try {
+      await applyV2BillVotePolicyShift(
+        db,
+        {
+          collection: "stateBills",
+          billId: bill._id,
+          characterId: character._id,
+          provisions: billVotePositions(bill.provisions),
+          vote,
+          currentPolicies: character.policies,
+          ledgerEntry: bill.policyShiftLedger?.[charId],
+        },
+        "overrideVotes"
+      );
+    } catch (error) {
+      console.warn("[policyShift] Failed to apply policy shift from override vote:", error);
+      if (bill.provisions?.some((p) => p.type === "reset_law"))
+        return {
+          status: 503,
+          body: {
+            error:
+              "Your vote was recorded, but its policy position update is pending. Please retry your vote.",
+          },
+        };
+    }
+  }
+
   return { status: 200, body: { success: true, vote, seatsHeld } };
 }
 
 export async function takeStateBillGovernorAction(
+  db: Db,
+  countryId: CountryId,
+  stateId: string,
+  billId: string,
+  user: AuthUserWithCharacter,
+  action: "signed" | "vetoed",
+  vetoMessage?: string
+): Promise<LegislatureCommandResult> {
+  return withSessionDb(db, (tx) =>
+    takeStateBillGovernorActionInTransaction(
+      tx,
+      countryId,
+      stateId,
+      billId,
+      user,
+      action,
+      vetoMessage
+    )
+  );
+}
+
+async function takeStateBillGovernorActionInTransaction(
   db: Db,
   countryId: CountryId,
   stateId: string,
@@ -309,7 +369,7 @@ export async function takeStateBillGovernorAction(
     };
   }
 
-  const bill = await db.collection<StateBill>("stateBills").findOne({
+  const bill = await stateBillsCollection(db).findOne({
     _id: new ObjectId(billId),
     stateId,
   });
@@ -346,7 +406,7 @@ export async function takeStateBillGovernorAction(
       }
     }
 
-    const signed = await db.collection<StateBill>("stateBills").updateOne(
+    const signed = await stateBillsCollection(db).updateOne(
       { _id: bill._id, status: "passed" },
       {
         $set: {
@@ -362,7 +422,7 @@ export async function takeStateBillGovernorAction(
       return { status: 409, body: { error: "This bill already received a governor decision." } };
     }
 
-    const gameState = await db.collection<GameState>("gameState").findOne({ _id: "current" });
+    const gameState = await gameStateCollection(db).findOne({ _id: "current" });
     const currentTurn = gameState?.currentTurn ?? 1;
     await captureBillStatusChanged({
       db,
@@ -393,17 +453,20 @@ export async function takeStateBillGovernorAction(
     }
 
     if (bill.sponsorId) {
-      const sponsor = await db
-        .collection<Character>("characters")
-        .findOne({ _id: bill.sponsorId }, { projection: { userId: 1 } });
+      const sponsor = await charactersCollection(db).findOne(
+        { _id: bill.sponsorId },
+        { projection: { userId: 1 } }
+      );
       if (sponsor) {
-        await createNotification({
-          userId: sponsor.userId,
-          type: "bill_signed",
-          title: "Bill Signed Into Law",
-          message: `Your bill "${bill.title}" has been signed by the Governor and is now law.`,
-          metadata: { billId: bill._id.toString(), stateId },
-        });
+        await afterCommit(db, () =>
+          createNotification({
+            userId: sponsor.userId,
+            type: "bill_signed",
+            title: "Bill Signed Into Law",
+            message: `Your bill "${bill.title}" has been signed by the Governor and is now law.`,
+            metadata: { billId: bill._id.toString(), stateId },
+          })
+        );
       }
     }
 
@@ -412,26 +475,27 @@ export async function takeStateBillGovernorAction(
     // governor-queued bills (sponsorId is null in that case).
     const sponsorName = bill.sponsorId
       ? ((
-          await db
-            .collection<Character>("characters")
-            .findOne({ _id: bill.sponsorId }, { projection: { name: 1 } })
+          await charactersCollection(db).findOne(
+            { _id: bill.sponsorId },
+            { projection: { name: 1 } }
+          )
         )?.name ??
         bill.sponsorName ??
         "Unknown")
       : (bill.sponsorName ?? "Unknown");
-    generateBillSignedNews(bill.title, sponsorName, "state", stateId).catch((error) =>
-      console.error("[News] Failed to generate state bill news:", error)
+    afterCommit(db, () => generateBillSignedNews(bill.title, sponsorName, "state", stateId)).catch(
+      (error) => console.error("[News] Failed to generate state bill news:", error)
     );
 
     return { status: 200, body: { success: true, action: "signed", statusText: "enacted" } };
   }
 
   const overrideVotingEndsAt = new Date(now.getTime() + OVERRIDE_VOTING_HOURS * 3_600_000);
-  const vetoGameState = await db.collection<GameState>("gameState").findOne({ _id: "current" });
+  const vetoGameState = await gameStateCollection(db).findOne({ _id: "current" });
   const vetoTurn = vetoGameState?.currentTurn ?? 1;
   const overrideVotingEndsOnTurn = vetoTurn + OVERRIDE_VOTING_HOURS;
   const trimmedVetoMessage = vetoMessage?.trim();
-  const vetoed = await db.collection<StateBill>("stateBills").updateOne(
+  const vetoed = await stateBillsCollection(db).updateOne(
     { _id: bill._id, status: "passed" },
     {
       $set: {
@@ -470,22 +534,25 @@ export async function takeStateBillGovernorAction(
   });
 
   if (bill.sponsorId) {
-    const sponsor = await db
-      .collection<Character>("characters")
-      .findOne({ _id: bill.sponsorId }, { projection: { userId: 1 } });
+    const sponsor = await charactersCollection(db).findOne(
+      { _id: bill.sponsorId },
+      { projection: { userId: 1 } }
+    );
     if (sponsor) {
-      await createNotification({
-        userId: sponsor.userId,
-        type: "bill_vetoed",
-        title: "Bill Vetoed",
-        message: `Your bill "${bill.title}" has been vetoed by the Governor. Override voting is now open.`,
-        metadata: { billId: bill._id.toString(), stateId },
-      });
+      await afterCommit(db, () =>
+        createNotification({
+          userId: sponsor.userId,
+          type: "bill_vetoed",
+          title: "Bill Vetoed",
+          message: `Your bill "${bill.title}" has been vetoed by the Governor. Override voting is now open.`,
+          metadata: { billId: bill._id.toString(), stateId },
+        })
+      );
     }
   }
 
-  generateBillVetoedNews(bill.title, "state", stateId, countryId).catch((error) =>
-    console.error("[News] Failed to generate state veto news:", error)
+  afterCommit(db, () => generateBillVetoedNews(bill.title, "state", stateId, countryId)).catch(
+    (error) => console.error("[News] Failed to generate state veto news:", error)
   );
 
   return {

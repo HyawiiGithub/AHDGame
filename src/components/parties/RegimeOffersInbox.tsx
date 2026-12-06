@@ -59,10 +59,8 @@ export function RegimeOffersInbox({ countryCode, partySequentialId }: Props) {
     };
   }, [countryCode, partySequentialId]);
 
-  // `offers` is read defensively rather than trusted: the value comes
-  // straight off a fetch, and a response that parses but carries no
-  // `offers` array (an error envelope, a truncated payload) used to
-  // throw here and take the whole party hub down with it.
+  // `offers` is read defensively: it comes straight off a fetch, and a
+  // response that parses but lacks an `offers` array would throw here.
   if (!data || !Array.isArray(data.offers) || data.offers.length === 0) return null;
 
   return (
@@ -70,7 +68,7 @@ export function RegimeOffersInbox({ countryCode, partySequentialId }: Props) {
       className="rounded-lg border border-card-border bg-card p-4"
       data-testid="regime-offers-inbox"
     >
-      <h3 className="text-sm font-semibold text-foreground">Regime notifications</h3>
+      <h3 className="text-body-lg font-semibold text-foreground">Regime notifications</h3>
       <ul className="mt-2 space-y-2">
         {data.offers.map((o) => (
           <li
@@ -80,14 +78,14 @@ export function RegimeOffersInbox({ countryCode, partySequentialId }: Props) {
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <div className="text-sm text-foreground">{o.title}</div>
+                <div className="text-body text-foreground">{o.title}</div>
                 {o.subtype && (
-                  <div className="mt-0.5 text-xs text-muted">
+                  <div className="mt-0.5 text-body-sm text-muted">
                     {SUBTYPE_LABEL[o.subtype] ?? o.subtype}
                   </div>
                 )}
               </div>
-              <span className="shrink-0 text-xs text-muted">Turn {o.turn}</span>
+              <span className="shrink-0 text-body-sm text-muted">Turn {o.turn}</span>
             </div>
           </li>
         ))}

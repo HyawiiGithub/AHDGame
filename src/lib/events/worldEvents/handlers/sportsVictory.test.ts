@@ -1,3 +1,7 @@
+vi.mock("@/lib/db/sessionDb", async () =>
+  (await import("@/lib/test-utils/atomicDomainMock")).atomicDomainMock()
+);
+import { approvalDeltaUpdate } from "@/lib/approval/rules/adjustment";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -74,14 +78,14 @@ describe("worldEvents.sportsVictory — offer → resolve → effects (Phase 0 p
     await resolveEvent(db as never, offered._id, "acknowledge", "player", 100);
 
     // approvalDelta
-    expect(db.collectionMocks.governmentApprovals!.updateOne).toHaveBeenCalledWith(
-      { _id: "US" },
-      { $inc: { approvalRating: 2 } }
+    expect(db.collectionMocks.governmentApprovals!.bulkWrite).toHaveBeenCalledWith(
+      [{ updateOne: { filter: { _id: "US" }, update: approvalDeltaUpdate(2) } }],
+      { ordered: true }
     );
     // treasuryDelta moved the treasury and logged a conservation-tracked tx row.
     expect(db.collectionMocks.federalBudget!.updateOne).toHaveBeenCalledWith(
       { countryId: "US" },
-      expect.objectContaining({ $set: expect.objectContaining({ treasuryBalance: 1_005_000 }) })
+      expect.objectContaining({ $inc: { treasuryBalance: 5_000 } })
     );
     expect(db.collectionMocks.financialTxLog!.insertOne).toHaveBeenCalledTimes(1);
     const txDoc = db.collectionMocks.financialTxLog!.insertOne.mock.calls[0][0];

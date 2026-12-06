@@ -1,3 +1,5 @@
+vi.mock("@/lib/audit/recordAudit", () => ({ recordAuditBulk: vi.fn() }));
+import { recordAuditBulk } from "@/lib/audit/recordAudit";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
@@ -6,14 +8,22 @@ import type { Character } from "@/lib/db/types";
 // Campaign funds are decoupled from live forex: the campaign-fund debit must use
 // the frozen INITIAL_RATES scale (NG ×1550), NOT the live exchange rate. We mock
 // loadCharacterFxRate to a sentinel 9999 to prove it is ignored for campaign funds.
+// National GDP per capita is a database read; pin it to the era baseline so
+// these tests keep exercising the pre-existing scalar of exactly 1.0.
+vi.mock("@/lib/campaigns/nationalGdpBasis", async () => {
+  const { gdpBaselinePerCapita } = await import("@/lib/campaigns/rules/gdpBaseline");
+  const { getGameState } = await import("@/lib/gameState");
+  return {
+    loadNationalGdpPerCapita: vi.fn(async (_db: unknown, countryId: string) =>
+      gdpBaselinePerCapita(countryId, (await getGameState())?.preset)
+    ),
+  };
+});
 vi.mock("@/lib/gameState", () => ({
   getGameState: vi.fn().mockResolvedValue({ currentTurn: 1, preset: undefined }),
 }));
 vi.mock("@/lib/currency/featureFlag", () => ({
   isForexEnabled: vi.fn().mockResolvedValue(true),
-}));
-vi.mock("@/lib/stats/featureFlag", () => ({
-  isRpgStatsEnabled: vi.fn().mockResolvedValue(false),
 }));
 vi.mock("@/lib/achievements/triggers", () => ({
   checkActionAchievements: vi.fn().mockResolvedValue(undefined),
@@ -74,6 +84,8 @@ describe("executeCharacterAction — campaign-fund de-forex", () => {
             }),
           };
         }
+        if (name === "actionLogs")
+          return { insertMany: async () => ({ insertedIds: { 0: new ObjectId() } }) };
         if (name === "characters") {
           return { findOne: vi.fn().mockResolvedValue(character), findOneAndUpdate };
         }
@@ -119,9 +131,13 @@ describe("executeCharacterAction — campaign-fund de-forex", () => {
       character,
       characterQuery: { _id: character._id },
       actionType: "advertise",
-      actor: { userId: null },
+      actor: { userId: new ObjectId() },
     });
     expect(res.ok).toBe(true);
+    const audit = vi.mocked(recordAuditBulk).mock.calls.at(-1)![0][0];
+    expect(audit.anchorAmount).toBeLessThan(0);
+    expect(audit.amount).toBeUndefined();
+    expect(audit.currencyCode).toBeUndefined();
     const pipeline = findOneAndUpdate.mock.calls[0]![1] as [{ $set: Record<string, unknown> }];
     const campaignAdd = (pipeline[0].$set["currencyBalances.campaign"] as { $add: unknown[] }).$add;
     return campaignAdd[1] as number;
@@ -141,8 +157,8 @@ describe("executeCharacterAction — campaign-fund de-forex", () => {
 
   it("debits a 2027 DE campaign in its frozen EUR denomination", async () => {
     vi.mocked(getGameState).mockResolvedValue({ currentTurn: 1, preset: "2027-default" } as never);
-    // The 2027 price-level quote is 90,000 anchor before the EUR basis ×0.92.
-    expect(await campaignDebit("DE", 0.92)).toBe(-82_800);
+    // The 2027 price-level quote is 85,000 anchor before the EUR basis ×0.92.
+    expect(await campaignDebit("DE", 0.92)).toBe(-78_200);
   });
 
   it("applies favorability immediately without creating a corporation-backed media order", async () => {

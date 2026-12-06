@@ -1,11 +1,17 @@
 /**
  * Party data for wiki party pages.
  */
+import { unstable_cache } from "next/cache";
 import { getDb } from "@/lib/mongodb";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { cycleAnchorContextFromGameState } from "@/lib/elections/cycleAnchorContext";
+import { loadPartySeatHistory, type PartySeatHistory } from "@/lib/wiki/chamberElectionResult";
 import type { Filter } from "mongodb";
 import type { PoliticalParty, ElectedOfficial } from "@/lib/db/types";
 import { COUNTRY_CONFIGS } from "@/lib/constants/countries";
 import type { CountryId } from "@/lib/constants/countries";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
 
 export interface PartyData {
   id: string;
@@ -27,7 +33,7 @@ export interface PartyData {
 
 export async function getAllPartySlugs(): Promise<{ id: string; countryId: CountryId }[]> {
   const db = await getDb();
-  const parties = await db.collection<PoliticalParty>("politicalParties").find({}).toArray();
+  const parties = await politicalPartiesCollection(db).find({}).toArray();
   // Include countryId to disambiguate parties with same sequential ID across countries
   return parties.map((p) => ({ id: String(p.sequentialId), countryId: p.countryId ?? "US" }));
 }
@@ -47,13 +53,13 @@ export async function getPartyData(
       : { countryId };
 
   // Filter by both sequentialId and countryId to avoid cross-country collisions.
-  const party = await db
-    .collection<PoliticalParty>("politicalParties")
-    .findOne({ sequentialId: Number(id), ...partyCountryQuery });
+  const party = await politicalPartiesCollection(db).findOne({
+    sequentialId: Number(id),
+    ...partyCountryQuery,
+  });
   if (!party) return null;
 
-  const officials = await db
-    .collection<ElectedOfficial>("electedOfficials")
+  const officials = await electedOfficialsCollection(db)
     .find({ party: id, ...officialCountryQuery })
     .toArray();
 
@@ -82,3 +88,30 @@ export async function getPartyData(
     seatCounts: { senate, house, governor, president, vicePresident },
   };
 }
+
+async function loadSeatHistory(
+  countryId: string,
+  partyId: string,
+  name: string,
+  abbreviation: string,
+  color: string
+): Promise<PartySeatHistory[]> {
+  const db = await getDb();
+  const gameState = await gameStateCollection(db).findOne(
+    { _id: "current" },
+    { projection: { startingYear: 1, preset: 1, preIterationTurns: 1, "preIteration.active": 1 } }
+  );
+  return loadPartySeatHistory(
+    db,
+    countryId,
+    partyId,
+    new Map([[partyId, { name, abbreviation, color }]]),
+    cycleAnchorContextFromGameState(gameState)
+  );
+}
+
+/** Seats per chamber election for one party. Cached: it reads every chamber election. */
+export const getPartySeatHistory = unstable_cache(loadSeatHistory, ["wiki-party-seat-history"], {
+  revalidate: 600,
+  tags: ["wiki-party-seat-history"],
+});

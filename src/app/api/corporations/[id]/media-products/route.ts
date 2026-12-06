@@ -6,10 +6,12 @@ import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { requireBasicAuth } from "@/lib/api/requireAuth";
 import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
 import { marketAtLeast, getMarketSystemMode } from "@/lib/market/featureFlag";
-import type { GameConfig, CorporateSector } from "@/lib/db/types";
 import { getMediaProductKind, MEDIA_PRODUCT_KINDS } from "@/lib/products/mediaProductCatalog";
 import { getMediaOperatingModel } from "@/lib/mediaOperatingModels/catalog";
-import { MEDIA_PRODUCT_PROJECTS, type MediaProductProject } from "@/lib/products/mediaProduct";
+import { type MediaProductProject } from "@/lib/products/mediaProduct";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { mediaProductProjectsV1Collection } from "@/lib/db/repositories/mediaProductProjectsV1";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -18,7 +20,7 @@ interface RouteParams {
 const noStore = { "Cache-Control": "private, no-store" };
 
 async function slatesAvailable(db: Awaited<ReturnType<typeof getDb>>) {
-  const config = await db.collection<GameConfig>("gameConfig").findOne(
+  const config = await gameConfigCollection(db).findOne(
     { _id: "default" },
     {
       projection: {
@@ -52,21 +54,19 @@ export async function GET(_request: Request, { params }: RouteParams) {
     const enabled = await slatesAvailable(db);
     if (!enabled) {
       return NextResponse.json(
-        { enabled: false, isCeo: requireCeo(resolved.corporation, auth.user.userId) === null },
+        { enabled: false, isCeo: requireCeo(resolved.corporation, auth.user) === null },
         { headers: noStore }
       );
     }
     const corporationId = resolved.corporation._id.toString();
     const [projects, sectors, gameState, currentTurn] = await Promise.all([
-      db
-        .collection<MediaProductProject>(MEDIA_PRODUCT_PROJECTS)
+      mediaProductProjectsV1Collection<MediaProductProject>(db)
         .find({ corporationId })
         .project<MediaProductProject>({
           _id: 1,
           corporationId: 1,
           activeDevelopmentCorporationId: 1,
           sectorId: 1,
-          operatingSectorType: 1,
           kindId: 1,
           title: 1,
           allocationShare: 1,
@@ -85,13 +85,11 @@ export async function GET(_request: Request, { params }: RouteParams) {
           productBrand: 1,
         })
         .toArray(),
-      db
-        .collection<CorporateSector>("corporateSectors")
+      corporateSectorsCollection(db)
         .find({ corporationId: resolved.corporation._id })
         .project({
           _id: 1,
           sectorType: 1,
-          mediaDiscriminator: 1,
           strategyId: 1,
           capitalStock: 1,
           capacityBookAnchor: 1,
@@ -112,7 +110,7 @@ export async function GET(_request: Request, { params }: RouteParams) {
     return NextResponse.json(
       {
         enabled: true,
-        isCeo: requireCeo(resolved.corporation, auth.user.userId) === null,
+        isCeo: requireCeo(resolved.corporation, auth.user) === null,
         currentTurn,
         currentYear: gameState?.currentYear ?? null,
         projects: projects.map((project) => ({
@@ -135,8 +133,6 @@ export async function GET(_request: Request, { params }: RouteParams) {
         sectors: eligibleSectors.map((sector) => ({
           id: sector._id.toString(),
           strategyId: sector.strategyId,
-          operatingSectorType:
-            sector.mediaDiscriminator === "entertainment" ? "media_entertainment" : "media",
           capitalStock: sector.capitalStock ?? 0,
         })),
       },

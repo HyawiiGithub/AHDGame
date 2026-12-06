@@ -5,6 +5,10 @@ export type SenateClass = 1 | 2 | 3;
 
 export interface ElectedOfficial {
   _id: ObjectId;
+  impeachmentFilingRevision?: number;
+  billConfidenceRevision?: number;
+  /** Serializes member-filed PM nominations with seat changes. */
+  pmNominationFence?: number;
   countryId?: CountryId;
   officeType:
     | "senate"
@@ -19,6 +23,12 @@ export interface ElectedOfficial {
     | (string & {});
   state?: string;
   senateClass?: SenateClass;
+  /** Governor-row fence for concurrent Senate vacancy appointments. */
+  senateAppointmentRevision?: number;
+  /** Transaction fence for concurrent Senate expulsion filings. */
+  senateExpulsionRevision?: number;
+  /** President-row fence for acting appointments and changes of administration. */
+  actingAppointmentRevision?: number;
   /** Staggered multi-seat chamber class (e.g. JP Sangiin 1/2). Distinct from senateClass,
    * which is single-seat US Senate. Needed to scope deletion/sweep when one class
    * resolves so the other class's officials aren't wiped. */
@@ -33,6 +43,8 @@ export interface ElectedOfficial {
   isNPP?: boolean;
   nppId?: ObjectId | null;
   electedAt?: Date;
+  /** General election that seated this row; lets a rerun of that election recognise its own seating. */
+  electionId?: ObjectId;
   termEnds?: Date;
   /** True if appointed (Senate only), false if elected */
   isAppointment?: boolean;
@@ -64,7 +76,7 @@ export interface ElectedOfficial {
     rootCandidateId: string;
   };
   /**
-   * Vice-president self-serve action pool (player suggestion #67). Present only
+   * Vice-president self-serve action pool. Present only
    * on the `vicePresident` office doc. Gains +1 every `VP_ACTION_ACCRUAL_TURNS`
    * turns up to `VP_ACTION_CAP` (see vicePresidentActionReset.ts) and is
    * spent one-per-action by the VP action endpoint. Absent on non-VP offices
@@ -78,10 +90,9 @@ export interface ElectedOfficial {
   /** Turn the VP last bought +1 action with main AP (once per turn). */
   lastVpActionTopUpTurn?: number;
   /**
-   * Westminster whip withdrawal (issue #859). True while the MP sits suspended
-   * from the parliamentary party: the whip is withdrawn, they sit as an
-   * independent, and they face elevated reselection risk. Set only by the
-   * sitting PM via the whip withdraw/restore endpoints; absent means whipped.
+   * Westminster whip withdrawal: true while the MP sits suspended from the
+   * parliamentary party as an independent with elevated reselection risk.
+   * Set only by the sitting PM; absent means whipped.
    */
   whipWithdrawn?: boolean;
   /** When the whip was withdrawn. */

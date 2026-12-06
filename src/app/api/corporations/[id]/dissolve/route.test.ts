@@ -1,3 +1,27 @@
+vi.mock("@/lib/bonds/dissolutionCash", () => ({
+  retireDissolvedCorporationCash: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock("@/lib/api/requireCorporationActions", () => ({
+  requireCorporationActionsEnabled: vi.fn().mockResolvedValue(null),
+}));
+// Collection-spy route fixtures isolate admission and session transport.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  fenceEconomicTurn: async () => null,
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", async (original) => ({
+  ...(await original<typeof import("@/lib/turn/withTurnValueSettlement")>()),
+  withTurnValueSettlement: (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => work(db),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -37,13 +61,12 @@ beforeEach(() => {
   db.collection("characters");
   db.collection("corporateSectors");
   db.collection("exchangeRates");
-  db.collection("unownedSectors");
   db.collection("corporationExits");
   db.collection("corporationHistory");
 });
 
 describe("POST /api/corporations/[id]/dissolve", () => {
-  it("restores sector revenue in anchor units and deletes the sectors", async () => {
+  it("deletes the sectors without crediting any market pool", async () => {
     const corpId = new ObjectId();
     const sectorId = new ObjectId();
 
@@ -73,11 +96,17 @@ describe("POST /api/corporations/[id]/dissolve", () => {
 
     db.collectionMocks.corporations.findOne.mockResolvedValue({
       _id: corpId,
+      isPrivate: true,
       ceoId: new ObjectId(),
       countryId: "UK",
       liquidCurrencyCode: "GBP",
       liquidCapital: 0,
       name: "Test Corp",
+    });
+    db.collectionMocks.characters.findOne.mockResolvedValue({
+      _id: new ObjectId(),
+      name: "CEO",
+      countryId: "UK",
     });
     db.collectionMocks.corporateSectors.find.mockReturnValue({
       toArray: async () => [
@@ -100,7 +129,6 @@ describe("POST /api/corporations/[id]/dissolve", () => {
     db.collectionMocks.exchangeRates.find.mockReturnValue({
       toArray: async () => [{ currencyCode: "GBP", rate: 2 }],
     });
-    db.collectionMocks.unownedSectors.findOneAndUpdate.mockResolvedValue(null);
     db.collectionMocks.corporateSectors.deleteMany.mockResolvedValue({ deletedCount: 1 });
     db.collectionMocks.corporations.deleteOne.mockResolvedValue({ deletedCount: 1 });
 
@@ -112,7 +140,7 @@ describe("POST /api/corporations/[id]/dissolve", () => {
 
     expect(response.status).toBe(200);
     expect(data.success).toBe(true);
-    expect(db.collectionMocks.unownedSectors.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
     const sectorDeleteFilter = db.collectionMocks.corporateSectors.deleteMany.mock.calls[0][0];
     expect(sectorDeleteFilter._id.$in).toEqual([sectorId]);
     expect(sectorDeleteFilter["constructionPropertyTransition.kind"]).toBe("restore");
@@ -158,6 +186,13 @@ describe("POST /api/corporations/[id]/dissolve", () => {
     } as never);
     vi.mocked(requireCeo).mockReturnValue(null);
 
+    db.collectionMocks.corporations.findOne.mockResolvedValue({
+      _id: corpId,
+      isPrivate: true,
+      liquidCapital: 0,
+      ceoId: new ObjectId(),
+      name: "Test Corp",
+    });
     db.collectionMocks.bonds.countDocuments.mockResolvedValue(0);
     db.collectionMocks.corporations.updateOne.mockResolvedValue({
       matchedCount: 0,
@@ -194,6 +229,14 @@ describe("POST /api/corporations/[id]/dissolve", () => {
     });
 
     const { resolveCorporation, requireCeo } = await import("@/lib/api/corporations/resolveQuery");
+    db.collectionMocks.corporations.findOne.mockResolvedValue({
+      _id: corpId,
+      isPrivate: true,
+      liquidCapital: 0,
+      ceoId: new ObjectId(),
+      foundedAtTurn: 0,
+      name: "Fresh Corp",
+    });
     // Founded this turn (gameState currentTurn defaults to 0) → too young.
     vi.mocked(resolveCorporation).mockResolvedValue({
       ok: true,
@@ -218,4 +261,47 @@ describe("POST /api/corporations/[id]/dissolve", () => {
     // Blocked before any settlement work.
     expect(db.collectionMocks.characters.updateOne).not.toHaveBeenCalled();
   });
+  it.each(["fundId", "nppId"])(
+    "requires a vote when a public company has a %s co-owner",
+    async (holderKind) => {
+      const ceoId = new ObjectId(),
+        corpId = new ObjectId();
+      const corporation = {
+        _id: corpId,
+        ceoId,
+        countryId: "US",
+        liquidCapital: 0,
+        foundedAtTurn: 0,
+        isPrivate: false,
+        totalShares: 100,
+        shareholders: [
+          { characterId: ceoId, shares: 10 },
+          { [holderKind]: new ObjectId(), shares: 90 },
+        ],
+      };
+      const { getDb } = await import("@/lib/mongodb");
+      vi.mocked(getDb).mockResolvedValue(db as unknown as import("mongodb").Db);
+      const { requireBasicAuth } = await import("@/lib/api/requireAuth");
+      vi.mocked(requireBasicAuth).mockResolvedValue({
+        ok: true,
+        user: { userId: "owner" },
+      } as never);
+      const { checkRateLimit } = await import("@/lib/api/rateLimit");
+      vi.mocked(checkRateLimit).mockReturnValue({ ok: true } as never);
+      const { resolveCorporation, requireCeo } =
+        await import("@/lib/api/corporations/resolveQuery");
+      vi.mocked(resolveCorporation).mockResolvedValue({ ok: true, corporation } as never);
+      vi.mocked(requireCeo).mockReturnValue(null);
+      db.collectionMocks.corporations.findOne.mockResolvedValue(corporation);
+      db.collection("gameState");
+      db.collectionMocks.gameState.findOne.mockResolvedValue({ _id: "current", currentTurn: 50 });
+      const { POST } = await import("./route");
+      const response = await POST(
+        new Request("http://localhost/dissolve", { method: "POST", body: "{}" }),
+        { params: Promise.resolve({ id: corpId.toString() }) }
+      );
+      expect(response.status).toBe(403);
+      expect(db.collectionMocks.corporations.deleteOne).not.toHaveBeenCalled();
+    }
+  );
 });

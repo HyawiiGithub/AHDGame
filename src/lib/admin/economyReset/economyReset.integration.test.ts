@@ -44,7 +44,8 @@ function sovereignFace(rows: Document[]) {
 }
 
 beforeAll(async () => {
-  const { createInMemoryDb } = await import("@/lib/test-utils/inMemoryDb");
+  const { createTransactionalMemoryDb } = await import("@/lib/test-utils/transactionalMemoryDb");
+  const createInMemoryDb = () => createTransactionalMemoryDb().memory;
   db = createInMemoryDb() as unknown as Db;
   const { bootstrapGameWorld } = await import("@/lib/admin/bootstrapGameWorld");
   await bootstrapGameWorld({ db, preset: "1991-default", resetReference: true, log: () => {} });
@@ -374,7 +375,8 @@ describe("economy-only reset end to end", () => {
     ).toBe(0);
     expect(await db.collection("corporations").countDocuments({})).toBe(freshCorporations);
     expect(await db.collection("corporateSectors").countDocuments({})).toBe(freshSectors);
-    expect(await db.collection("unownedSectors").countDocuments({})).toBeGreaterThan(0);
+    // The retired market collection is dropped, not rebuilt.
+    expect(await db.collection("unownedSectors").countDocuments({})).toBe(0);
     expect(await db.collection("stockExchangeSnapshots").countDocuments({})).toBeGreaterThan(0);
   });
 

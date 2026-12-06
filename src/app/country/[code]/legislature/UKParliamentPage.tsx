@@ -44,6 +44,7 @@ import { CommonsVacancyPanel } from "@/components/uk/CommonsVacancyPanel";
 import { fetchJson } from "@/lib/observability/fetchJson";
 import type { ExecutiveGovernmentResponse } from "@/lib/government/executiveViewerState";
 import { apiErrorText } from "@/lib/errors/catalog";
+import { NoConfidenceProposeControl } from "@/components/legislature/NoConfidenceProposeControl";
 
 const COMMONS_HERO = {
   image:
@@ -101,7 +102,7 @@ function CompositionTab({
   }
 
   if (!members) {
-    return <p className="text-center text-sm text-muted py-12">Composition data unavailable.</p>;
+    return <p className="text-center text-body text-muted py-12">Composition data unavailable.</p>;
   }
 
   const compositionData = legislatureCompositionData(members, countryId, { includeAvatars: true });
@@ -142,7 +143,7 @@ function BillsTab({
   }
 
   if (!bills) {
-    return <p className="text-center text-sm text-muted py-12">Bills data unavailable.</p>;
+    return <p className="text-center text-body text-muted py-12">Bills data unavailable.</p>;
   }
 
   const {
@@ -161,16 +162,16 @@ function BillsTab({
       {(canPropose || hasActiveBill) && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/20 bg-primary/5 px-4 py-3">
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium text-foreground">
+            <p className="text-body font-medium text-foreground">
               {adminOverride
                 ? "Admin — propose a Commons bill"
                 : "You are a seated MP — propose a bill"}
             </p>
-            <p className="text-xs text-muted">Opens to a vote among seated MPs immediately.</p>
+            <p className="text-body-sm text-muted">Opens to a vote among seated MPs immediately.</p>
           </div>
           <button
             onClick={() => setShowModal(true)}
-            className="shrink-0 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white hover:bg-primary/90 transition-colors"
+            className="shrink-0 rounded-lg bg-primary px-4 py-2 text-body font-semibold text-primary-foreground hover:bg-primary/90 transition-colors"
           >
             Propose bill
           </button>
@@ -188,7 +189,7 @@ function BillsTab({
 
       <BillsList bills={filtered} onVoted={onProposed} />
 
-      <p className="text-xs text-muted">
+      <p className="text-body-sm text-muted">
         {filtered.length} bill{filtered.length !== 1 ? "s" : ""} total
       </p>
 
@@ -291,7 +292,7 @@ function LeadershipTab({
   }
 
   if (!leaders) {
-    return <p className="text-center text-sm text-muted py-12">Leadership data unavailable.</p>;
+    return <p className="text-center text-body text-muted py-12">Leadership data unavailable.</p>;
   }
 
   return (
@@ -299,14 +300,14 @@ function LeadershipTab({
       {government?.status === "pending" && viewerMayAppoint && (
         <div className="flex items-center justify-between rounded-xl border border-primary/20 bg-primary/5 px-4 py-3">
           <div>
-            <p className="text-sm font-medium text-foreground">Government pending formation</p>
-            <p className="text-xs text-muted">
+            <p className="text-body font-medium text-foreground">Government pending formation</p>
+            <p className="text-body-sm text-muted">
               As party or coalition chair, you may nominate a PM.
             </p>
           </div>
           <button
             onClick={() => setAppointModalOpen(true)}
-            className="shrink-0 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white hover:bg-primary/90 transition-colors"
+            className="shrink-0 rounded-lg bg-primary px-4 py-2 text-body font-semibold text-primary-foreground hover:bg-primary/90 transition-colors"
           >
             Appoint prime minister
           </button>
@@ -317,8 +318,8 @@ function LeadershipTab({
         <div className="rounded-xl border border-warning/20 bg-warning/5 px-4 py-3">
           <div className="mb-2 flex items-center justify-between gap-4">
             <div>
-              <p className="text-sm font-medium text-foreground">Dissolve parliament</p>
-              <p className="text-xs text-muted">
+              <p className="text-body font-medium text-foreground">Dissolve parliament</p>
+              <p className="text-body-sm text-muted">
                 As Prime Minister, you may call a snap election. All active legislation will fail.
               </p>
             </div>
@@ -336,47 +337,22 @@ function LeadershipTab({
       {government?.status === "formed" && viewerIsCommonsMp && !activeNoConfidenceVote && (
         <div className="flex items-center justify-between rounded-xl border border-warning/20 bg-warning/5 px-4 py-3">
           <div>
-            <p className="text-sm font-medium text-foreground">Propose a no-confidence motion</p>
-            <p className="text-xs text-muted">
+            <p className="text-body font-medium text-foreground">Propose a no-confidence motion</p>
+            <p className="text-body-sm text-muted">
               {noConfidenceCooldownTurns && noConfidenceCooldownTurns > 0
                 ? `Cooldown: ${noConfidenceCooldownTurns} turn${noConfidenceCooldownTurns === 1 ? "" : "s"} remaining`
                 : "As an elected MP you may challenge the sitting Prime Minister."}
             </p>
           </div>
-          {noConfidenceCooldownTurns && noConfidenceCooldownTurns > 0 ? (
-            <button
-              disabled
-              title={`No-confidence cooldown: ${noConfidenceCooldownTurns} turn${noConfidenceCooldownTurns === 1 ? "" : "s"} remaining`}
-              className="shrink-0 rounded-lg border border-warning/20 bg-warning/5 px-4 py-2 text-sm font-semibold text-warning/40 cursor-not-allowed opacity-50"
-            >
-              Propose no-confidence
-            </button>
-          ) : noConfirmOpen ? (
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="text-xs text-warning">Are you sure?</span>
-              <button
-                onClick={handleProposeNoConfidence}
-                disabled={proposingNoConfidence || !viewerMayProposeNoConfidence}
-                className="rounded-lg bg-warning px-3 py-1.5 text-xs font-semibold text-black hover:bg-warning/90 disabled:opacity-50 transition-colors"
-              >
-                {proposingNoConfidence ? "Proposing…" : "Confirm"}
-              </button>
-              <button
-                onClick={() => setNoConfirmOpen(false)}
-                className="rounded-lg border border-card-border px-3 py-1.5 text-xs text-muted hover:text-foreground transition-colors"
-              >
-                Cancel
-              </button>
-            </div>
-          ) : (
-            <button
-              onClick={() => setNoConfirmOpen(true)}
-              disabled={!viewerMayProposeNoConfidence}
-              className="shrink-0 rounded-lg border border-warning/40 bg-warning/10 px-4 py-2 text-sm font-semibold text-warning hover:bg-warning/20 disabled:opacity-50 transition-colors"
-            >
-              Propose no-confidence
-            </button>
-          )}
+          <NoConfidenceProposeControl
+            cooldownTurns={noConfidenceCooldownTurns}
+            showCooldownTitle
+            confirmOpen={noConfirmOpen}
+            onConfirmOpenChange={setNoConfirmOpen}
+            proposing={proposingNoConfidence}
+            canPropose={viewerMayProposeNoConfidence}
+            onPropose={handleProposeNoConfidence}
+          />
         </div>
       )}
 
@@ -423,7 +399,7 @@ function LeadershipTab({
         />
       )}
       <div className="rounded-xl border border-card-border/40 bg-card-muted/30 p-4">
-        <p className="text-xs text-muted leading-relaxed">
+        <p className="text-body-sm text-muted leading-relaxed">
           The Prime Minister is the leader of the party commanding a majority in the House of
           Commons. The Opposition Leader is the chair of the largest non-governing party. Other
           parliamentary roles (Whips, Cabinet) are managed through the UK government system.

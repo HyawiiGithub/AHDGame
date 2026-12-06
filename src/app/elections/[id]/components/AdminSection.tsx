@@ -8,10 +8,6 @@ const PresAdminPanel = dynamic(
   () => import("./PresAdminPanel").then((m) => ({ default: m.PresAdminPanel })),
   { ssr: false }
 );
-const ElectionAdminPanel = dynamic(
-  () => import("./ElectionAdminPanel").then((m) => ({ default: m.ElectionAdminPanel })),
-  { ssr: false }
-);
 
 interface AdminSectionProps {
   electionId: string;
@@ -42,7 +38,7 @@ export function AdminSection({
     <div className="mb-6">
       <button
         onClick={onToggleAdmin}
-        className="flex items-center gap-1.5 text-xs text-muted hover:text-amber-400 transition-colors"
+        className="flex items-center gap-1.5 text-body-sm text-muted hover:text-amber-400 transition-colors"
         title={adminOpen ? "Hide admin controls" : "Show admin controls"}
       >
         <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -71,6 +67,7 @@ export function AdminSection({
       </button>
       {adminOpen && (
         <div className="mt-3">
+          {/* Only the presidency renders here; other races' admin tools are in Campaign Manager. */}
           {electionType === "president" ? (
             <PresAdminPanel
               electionId={electionId}
@@ -79,14 +76,7 @@ export function AdminSection({
               candidates={candidates}
               onSuccess={onSuccess}
             />
-          ) : (
-            <ElectionAdminPanel
-              electionId={electionId}
-              inPrimary={localInPrimary}
-              isEnded={localIsEnded}
-              onSuccess={onSuccess}
-            />
-          )}
+          ) : null}
         </div>
       )}
     </div>

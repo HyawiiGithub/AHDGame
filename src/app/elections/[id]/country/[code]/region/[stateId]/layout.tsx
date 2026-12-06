@@ -1,3 +1,4 @@
+import { electionRegionUrl } from "@/lib/urls";
 import { CDN_LOGO_URL } from "@/lib/images/staticCdnAssets";
 import type { Metadata } from "next";
 import { ObjectId } from "mongodb";
@@ -6,6 +7,10 @@ import type { Election } from "@/lib/db/types/election";
 import type { State } from "@/lib/db/types";
 import { canonicalRegionId } from "@/lib/constants/countries";
 import { getSiteUrl } from "@/lib/siteMetadata";
+import { redirect } from "next/navigation";
+import { downBallotRedirectTarget } from "@/lib/elections/downBallotRedirect";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { electionsCollection } from "@/lib/db/repositories/elections";
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -37,9 +42,10 @@ export async function generateMetadata({
   if (!ObjectId.isValid(id)) return {};
 
   const db = await getDb();
-  const election = await db
-    .collection<Election>("elections")
-    .findOne({ _id: new ObjectId(id) }, { projection: { electionType: 1, cycle: 1 } });
+  const election = await electionsCollection(db).findOne(
+    { _id: new ObjectId(id) },
+    { projection: { electionType: 1, cycle: 1 } }
+  );
   if (!election) return {};
 
   const typeLabel = ELECTION_TYPE_LABELS[election.electionType] ?? "Election";
@@ -48,16 +54,14 @@ export async function generateMetadata({
   const countryId = code.toUpperCase();
   // `states._id` is globally unique across countries, so the id alone is a
   // sufficient (and Filter<State>-typed) lookup for the raw URL param.
-  const state = await db
-    .collection<State>("states")
-    .findOne(
-      { _id: canonicalRegionId(countryId, stateId.toUpperCase()) },
-      { projection: { name: 1 } }
-    );
+  const state = await statesCollection(db).findOne(
+    { _id: canonicalRegionId(countryId, stateId.toUpperCase()) },
+    { projection: { name: 1 } }
+  );
   const regionName = state?.name ?? stateId;
   const title = `${typeLabel} — ${regionName} | A House Divided`;
   const description = `Regional results for the ${typeLabel.toLowerCase()} in ${regionName}, ${countryId} — county / district breakdown.`;
-  const url = `${getSiteUrl()}/elections/${id}/country/${code}/region/${stateId}`;
+  const url = `${getSiteUrl()}${electionRegionUrl(id, code, stateId)}`;
 
   return {
     title,
@@ -74,6 +78,10 @@ export async function generateMetadata({
   };
 }
 
-export default function ElectionRegionLayout({ children }: LayoutProps) {
+/** A down-ballot race's region view is Campaign Manager's map; the presidency stays here. */
+export default async function ElectionRegionLayout({ children, params }: LayoutProps) {
+  const { id } = await params;
+  const elsewhere = await downBallotRedirectTarget(await getDb(), id);
+  if (elsewhere) redirect(elsewhere);
   return <>{children}</>;
 }

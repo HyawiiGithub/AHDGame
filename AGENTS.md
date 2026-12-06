@@ -13,7 +13,7 @@ Treat every change as production-bound.
   them. `.env.local` is git-ignored and stays that way.
 - **Never commit player data or personal information.**
 - **Never open a public issue for a vulnerability or game exploit.** See
-  [SECURITY.md](./SECURITY.md).
+  [SECURITY.md](./.github/SECURITY.md).
 - Match the surrounding code. Strict TypeScript, Zod on all request bodies,
   and no new dependencies without discussion. Prefer collection getters under
   `src/lib/db/collections` when one exists; typed direct
@@ -46,6 +46,15 @@ line that has to be rewritten wherever the system runs next.
 Existing systems are not being retrofitted in bulk. The rule bites on what you
 touch: if your change adds or reworks a formula, that formula lands in `rules/`.
 
+## Comments
+
+Explain why, not history. No dates, issue or ticket numbers, or change narration
+("previously", "used to", "the owner decided") in code comments: that belongs in
+commits, PRs and changelogs. Keep comments short and prefer a clear name. The
+comment ratchet in `npm run architecture:contracts` fails a file that gains
+overlong blocks or narrative lines; after cleanups run
+`npm run comment:ratchet:lower`. See [CONTRIBUTING.md](./CONTRIBUTING.md#code-comments).
+
 ## Commands
 
 ```bash
@@ -66,7 +75,7 @@ one:
 
 1. **`verify`**: aggregates the CI jobs (lint with architecture audit, format, typecheck, sharded tests, Next build, federation transactions). This is the required gate.
 2. **`verify:build`**: the Next build run by CI. `npm run build` also runs postbuild quality publishing.
-3. **Semgrep `custom-rules`** — project-specific rules in `.semgrep/`. A hit here
+3. **Semgrep `custom-rules`** — project-specific rules in `.github/semgrep.yml`. A hit here
    is a real bug, not a style nit; fix the code, do not silence the rule.
 4. **Dependency Review** — fails on a new high-severity or license-incompatible
    dependency.
@@ -136,8 +145,8 @@ scripts/perf/trace-callsites.ts`. For CPU: `--profile out.cpuprofile`.
 
 Balance changes (economy constants, election math, demographic weights, action
 costs), new mechanics, and schema changes under `src/lib/db/types`. Balance
-changes merge only with a simulation report from `scripts/sim/`. See
-CONTRIBUTING.md for the full policy.
+changes need rules tests and live read-only evidence; a world simulation is
+not a merge requirement. See CONTRIBUTING.md for the full policy.
 
 ## Keep touched issues current
 

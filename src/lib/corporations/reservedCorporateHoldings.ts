@@ -1,7 +1,11 @@
 import type { Db, ObjectId } from "mongodb";
+import { viewerRunsCorporation } from "@/lib/corporations/ceoActor";
 import type { Corporation, ShareListing, ShareOrder } from "@/lib/db/types";
 import { getControllingCorporateParent } from "@/lib/corporations/corporateOwnership";
 import { shouldRedactCorporation } from "@/lib/corporations/redaction";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { shareOrdersCollection } from "@/lib/db/repositories/shareOrders";
+import { shareListingsCollection } from "@/lib/db/repositories/shareListings";
 
 export interface ReservedCorporatePosition {
   corporationId: ObjectId;
@@ -75,8 +79,7 @@ export async function loadReservedCorporatePositions(
   targetCorpId: ObjectId
 ): Promise<ReservedCorporatePosition[]> {
   const [orders, listings] = await Promise.all([
-    db
-      .collection<ShareOrder>("shareOrders")
+    shareOrdersCollection(db)
       .find({
         corporationId: targetCorpId,
         type: "sell",
@@ -84,8 +87,7 @@ export async function loadReservedCorporatePositions(
         placerCorporationId: { $exists: true },
       })
       .toArray(),
-    db
-      .collection<ShareListing>("shareListings")
+    shareListingsCollection(db)
       .find({
         corporationId: targetCorpId,
         status: "open",
@@ -104,36 +106,55 @@ export async function loadReservedCorporatePositionsByTarget(
   if (targetCorpIds?.length === 0) return new Map();
   const targetFilter = targetCorpIds ? { corporationId: { $in: [...targetCorpIds] } } : {};
   const [orders, listings] = await Promise.all([
-    db
-      .collection<ShareOrder>("shareOrders")
+    shareOrdersCollection(db)
       .find({
         ...targetFilter,
         type: "sell",
         status: "open",
         placerCorporationId: { $exists: true },
       })
+      .project<OpenCorpSell>({
+        corporationId: 1,
+        type: 1,
+        status: 1,
+        placerCorporationId: 1,
+        sharesRemaining: 1,
+      })
       .toArray(),
-    db
-      .collection<ShareListing>("shareListings")
+    shareListingsCollection(db)
       .find({
         ...targetFilter,
         status: "open",
         sellerCorporationId: { $exists: true },
       })
+      .project<OpenCorpListing>({
+        corporationId: 1,
+        status: 1,
+        sellerCorporationId: 1,
+        sharesRemaining: 1,
+      })
       .toArray(),
   ]);
 
-  const targetIds = new Set<string>();
-  for (const order of orders) targetIds.add(order.corporationId.toString());
-  for (const listing of listings) targetIds.add(listing.corporationId.toString());
+  const grouped = new Map<
+    string,
+    { targetId: ObjectId; orders: OpenCorpSell[]; listings: OpenCorpListing[] }
+  >();
+  const rowsFor = (targetId: ObjectId) => {
+    const key = targetId.toString();
+    let rows = grouped.get(key);
+    if (!rows) {
+      rows = { targetId, orders: [], listings: [] };
+      grouped.set(key, rows);
+    }
+    return rows;
+  };
+  for (const order of orders) rowsFor(order.corporationId).orders.push(order);
+  for (const listing of listings) rowsFor(listing.corporationId).listings.push(listing);
 
   const map = new Map<string, ReservedCorporatePosition[]>();
-  for (const id of targetIds) {
-    const targetId =
-      orders.find((o) => o.corporationId.toString() === id)?.corporationId ??
-      listings.find((l) => l.corporationId.toString() === id)?.corporationId;
-    if (!targetId) continue;
-    map.set(id, reservedCorporatePositions(orders, listings, targetId));
+  for (const [id, rows] of grouped) {
+    map.set(id, reservedCorporatePositions(rows.orders, rows.listings, rows.targetId));
   }
   return map;
 }
@@ -147,16 +168,14 @@ export async function loadReservedPositionsPlacedBy(
   placerCorpId: ObjectId
 ): Promise<Array<{ targetCorpId: ObjectId; shares: number }>> {
   const [orders, listings] = await Promise.all([
-    db
-      .collection<ShareOrder>("shareOrders")
+    shareOrdersCollection(db)
       .find({
         placerCorporationId: placerCorpId,
         type: "sell",
         status: "open",
       })
       .toArray(),
-    db
-      .collection<ShareListing>("shareListings")
+    shareListingsCollection(db)
       .find({
         sellerCorporationId: placerCorpId,
         status: "open",
@@ -198,15 +217,17 @@ export async function resolveControllingCorporateParent(
 export async function isSittingCeoOfControllingParent(
   db: Db,
   corporation: Corporation,
-  viewerUserId: string | undefined | null
+  viewerUserId: string | undefined | null,
+  viewerCharacterId?: string | null
 ): Promise<boolean> {
   if (!viewerUserId) return false;
   const controllingParent = await resolveControllingCorporateParent(db, corporation);
   if (!controllingParent) return false;
-  const parent = await db
-    .collection<Corporation>("corporations")
-    .findOne({ _id: controllingParent.corporationId }, { projection: { userId: 1, ceoVacant: 1 } });
-  return parent != null && parent.ceoVacant !== true && parent.userId?.toString() === viewerUserId;
+  const parent = await corporationsCollection(db).findOne(
+    { _id: controllingParent.corporationId },
+    { projection: { userId: 1, ceoId: 1, ceoType: 1, caretakerCeo: 1, ceoVacant: 1 } }
+  );
+  return parent != null && viewerRunsCorporation(parent, viewerUserId, viewerCharacterId);
 }
 
 /**
@@ -220,17 +241,19 @@ export async function shouldRedactCorporationForViewer(
   corporation: Corporation,
   viewerUserId: string | undefined | null,
   viewerIsAdmin: boolean,
-  viewerHasModeratorOverride = false
+  viewerHasModeratorOverride = false,
+  viewerCharacterId?: string | null
 ): Promise<boolean> {
   if (
     !shouldRedactCorporation(
       corporation,
       viewerUserId ?? undefined,
       viewerIsAdmin,
-      viewerHasModeratorOverride
+      viewerHasModeratorOverride,
+      viewerCharacterId
     )
   ) {
     return false;
   }
-  return !(await isSittingCeoOfControllingParent(db, corporation, viewerUserId));
+  return !(await isSittingCeoOfControllingParent(db, corporation, viewerUserId, viewerCharacterId));
 }

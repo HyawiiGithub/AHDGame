@@ -1,4 +1,5 @@
 import { stockSaleDeductions } from "@/lib/budget/rules/stockWithholding";
+import { buildSaleTaxBreakdown } from "@/lib/corporations/rules/saleTaxBreakdown";
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
@@ -25,6 +26,7 @@ import {
   takeHoldingShares,
 } from "@/lib/corporations/rules/holdingTerms";
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
+import { usersCollection } from "@/lib/db/repositories/users";
 
 const schema = z.object({
   shares: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
@@ -46,7 +48,7 @@ export async function quoteSaleTax(
     if (!body.success) return errorResponse(body.status, body.error);
     const db = await getDb();
     const userId = new ObjectId(auth.user.userId);
-    const user = await db.collection<User>("users").findOne(
+    const user = await usersCollection(db).findOne(
       { _id: userId },
       {
         projection: {
@@ -81,6 +83,7 @@ export async function quoteSaleTax(
       ) / 100;
     if (!Number.isFinite(gross) || gross < 0) return errorResponse(400, "Invalid sale amount");
     let deductions = stockSaleDeductions(gross, 0);
+    let breakdown: ReturnType<typeof buildSaleTaxBreakdown> = null;
     if (body.data.shares > 0 && context) {
       const holder = corp.shareholders?.find((row) =>
         imperial ? row.imperialCharacterId?.equals(actor._id) : row.characterId?.equals(actor._id)
@@ -107,10 +110,12 @@ export async function quoteSaleTax(
         context
       );
       deductions = stockSaleDeductions(gross, receipt.amount, receipt);
+      breakdown = buildSaleTaxBreakdown(receipt, context, deductions.withheldTax);
     }
     return NextResponse.json({
       grossProceeds: gross,
       ...deductions,
+      taxBreakdown: breakdown,
       outstandingArrears: statement.unpaidTaxAnchor,
       turn,
     });

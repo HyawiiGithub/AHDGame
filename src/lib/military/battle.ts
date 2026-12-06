@@ -1,3 +1,21 @@
+import type {
+  GeneralBinding,
+  BattleContext,
+  AggItem,
+  SupplyState,
+  OwnSideProfile,
+  EngagementPlan,
+} from "@/lib/military/battleProfiles";
+import { genForUnit, generalOf, ownSideProfile } from "@/lib/military/battleProfiles";
+export { supplyState } from "@/lib/military/battleProfiles";
+export type {
+  GeneralBinding,
+  BattleContext,
+  AggItem,
+  SupplyState,
+  OwnSideProfile,
+  EngagementPlan,
+} from "@/lib/military/battleProfiles";
 /**
  * How a battle is resolved. forecast gives the odds before an attack; computeBattle
  * runs the seeded rounds and reports per-unit results and casualties (BattleResult).
@@ -9,25 +27,32 @@
 // DCLogic (forecast/computeBattle/applyOutcome). Pure + seeded — the caller
 // passes a BattleContext (units, role assignments, general assignments, national
 // doctrine mods, country scale/bloc); nothing here touches React or globals.
+
+// Battle resolution engine, ported verbatim from the Combat Command design's
+// DCLogic (forecast/computeBattle/applyOutcome). Pure + seeded — the caller
+// passes a BattleContext (units, role assignments, general assignments, national
+// doctrine mods, country scale/bloc); nothing here touches React or globals.
 import type { NatMods } from "./doctrineTree";
-import { WIN_BONUS_XP, LOSS_BONUS_XP, type GenMods } from "./generals";
+import { WIN_BONUS_XP, LOSS_BONUS_XP } from "./generals";
 import { type ProfileGeneral, generalMods } from "./generalsTree";
-import { type ConflictAssignment, generalLeadingUnit, theaterCommanderOf } from "./assignments";
+import { generalLeadingUnit, theaterCommanderOf } from "./assignments";
 import {
   THEATER_COMMAND,
   ATTRITION,
-  OCCUPATION,
   READINESS_DROP_BASE,
   READINESS_TEMPO_K,
   CASUALTY_RATE_SCALE,
-  FRONT_SUPPLY,
 } from "./config";
-import { applyReserveOdds, battleEffectiveRatio } from "./rules/battleFortune";
+import {
+  applyReserveOdds,
+  battleEffectiveRatio,
+  enemyEngagedExposure,
+} from "./rules/battleFortune";
 import { readinessBaselineOf } from "./readinessDrift";
+import { buildEnemy, rng, type EnemyUnit } from "./rules/enemyRoster";
 import { EQUIPMENT_TRACK_MAX } from "./arsenal";
 import {
   type CombatUnit,
-  type StatObj,
   type Front,
   combatValue,
   frontageCost,
@@ -37,93 +62,23 @@ import {
   navalReach,
   getRole,
   roleDef,
-  effUpkeep,
   frontById,
   capacityOfTerrain,
 } from "./combat";
-import { NO_SUPPORT } from "@/lib/navair/frontSupport";
+import { NO_SUPPORT, MARINE_SUSTAINMENT_SEA_CONTROL } from "@/lib/navair/frontSupport";
 import type { FrontSupport } from "@/lib/navair/types";
 
-/**
- * The general↔units↔front binding used by battle math.
- *
- * `assignments` says where each general is and which units they lead there;
- * `generalsById` carries the authoritative profiles, resolved server-side from
- * characterGenerals. Client input never reaches this. Full profiles, not bare
- * `General`s: a general's modifiers come from the tree nodes they trained (`gtraits`).
- */
-export interface GeneralBinding {
-  assignments: ConflictAssignment[];
-  generalsById: Record<string, ProfileGeneral>;
-}
-
-export interface BattleContext extends GeneralBinding {
-  units: CombatUnit[];
-  positions: Record<string, string>;
-  natMods: NatMods;
-  countryScale: number;
-  /**
-   * Which side of the conflict these forces fight on. Only naming reads it (see
-   * `enemyFaction`); absent means the country could not be placed, and the enemy is
-   * named generically. Replaced a `bloc` field, which asked a global question the
-   * conflict already answers locally — and answered it wrong for most of the roster.
-   */
-  side?: "A" | "B";
-  /**
-   * The fronts in play, keyed by theaterId — built from the live conflicts a unit
-   * can sit at (conflictToFront). The battle math resolves a unit's front from here
-   * instead of a static table. Absent → homeland reserve is the only known front.
-   */
-  fronts?: Record<string, Front>;
-  /**
-   * This side's supply at the conflict being fought (ConflictDoc.supplyA/supplyB),
-   * which occupation derives from how far the front has moved. Scales throughput in
-   * supplyState. Absent = neutral, so every caller that predates occupation — and any
-   * that cannot resolve which side a country is on — is unaffected.
-   */
-  conflictSupply?: number;
-  /**
-   * Logistics-command coverage keyed by strategic region, as effectiveness 0..1. What
-   * it is worth depends on the demand it covers (see `supplyState`).
-   */
-  logisticsCoverageByRegion?: Record<string, number>;
-}
-
-/**
- * The general commanding a unit, or null. Resolves through the unit's assigned
- * general, who commands only at the front they are posted to (and to which the
- * unit's reconciled theater follows them).
- */
-function genForUnit(b: GeneralBinding, u: CombatUnit): ProfileGeneral | null {
-  const gid = generalLeadingUnit(b.assignments, u.assignedGeneralId, u.theaterId);
-  return gid ? (b.generalsById[gid] ?? null) : null;
-}
-function generalOf(ctx: BattleContext, u: CombatUnit): ProfileGeneral | null {
-  return genForUnit(ctx, u);
-}
 /** Test seam — battle math resolves a unit's general through the assignment layer. */
 export function generalOfForTest(ctx: BattleContext, u: CombatUnit): ProfileGeneral | null {
   return generalOf(ctx, u);
 }
-function cv(ctx: BattleContext, u: CombatUnit): number {
-  return combatValue(u, ctx.natMods, generalMods(generalOf(ctx, u)));
-}
+
 /** What this formation costs in frontage — see `frontageCost`. Readiness excluded. */
 function frontage(ctx: BattleContext, u: CombatUnit): number {
   return frontageCost(u, ctx.natMods, generalMods(generalOf(ctx, u)));
 }
 
 /** Deterministic mulberry32-style RNG (design rng). */
-function rng(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a += 0x6d2b79f5;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 export function hashStr(str: string): number {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
@@ -132,122 +87,6 @@ export function hashStr(str: string): number {
   }
   return h >>> 0;
 }
-
-export interface EnemyUnit {
-  id: string;
-  name: string;
-  icon: string;
-  domain: string;
-  traits: string[];
-  s: StatObj;
-  cv: number;
-}
-
-const ENEMY_KIND: Record<
-  string,
-  { icon: string; domain: string; t: string[]; s: StatObj; names: string[] }
-> = {
-  armor: {
-    icon: "tank",
-    domain: "ground",
-    t: ["armored", "antiarmor"],
-    s: { fp: 74, ar: 88, sh: 86, mo: 62, mb: 55, rn: 25, aa: 20, rc: 35 },
-    names: ["Guards Tank Regiment", "Heavy Armor Bde", "Armor Division"],
-  },
-  mech: {
-    icon: "tank",
-    domain: "ground",
-    t: ["armored", "rapid"],
-    s: { fp: 64, ar: 68, sh: 66, mo: 60, mb: 74, rn: 28, aa: 32, rc: 45 },
-    names: ["Motor Rifle Division", "Mechanized Bde"],
-  },
-  infantry: {
-    icon: "soldier",
-    domain: "ground",
-    t: ["allweather", "recon"],
-    s: { fp: 50, ar: 40, sh: 46, mo: 58, mb: 42, rn: 30, aa: 26, rc: 50 },
-    names: ["Infantry Brigade", "Militia Column", "Airborne Bde"],
-  },
-  arty: {
-    icon: "artillery",
-    domain: "ground",
-    t: ["longrange", "antiarmor"],
-    s: { fp: 90, ar: 30, sh: 42, mo: 55, mb: 35, rn: 88, aa: 10, rc: 32 },
-    names: ["Rocket Artillery Bde", "Artillery Group"],
-  },
-  air: {
-    icon: "jet",
-    domain: "air",
-    t: ["antiair", "rapid"],
-    s: { fp: 86, ar: 30, sh: 80, mo: 65, mb: 96, rn: 82, aa: 88, rc: 76 },
-    names: ["Air Regiment", "Fighter Wing", "Air Assault Bde"],
-  },
-  airdef: {
-    icon: "missile",
-    domain: "air",
-    t: ["antiair"],
-    s: { fp: 42, ar: 40, sh: 34, mo: 58, mb: 52, rn: 74, aa: 95, rc: 60 },
-    names: ["Air Defense Corps", "SAM Regiment"],
-  },
-  missile: {
-    icon: "missile",
-    domain: "rocket",
-    t: ["longrange", "strategic"],
-    s: { fp: 92, ar: 32, sh: 82, mo: 55, mb: 45, rn: 95, aa: 8, rc: 52 },
-    names: ["Missile Battalion", "Rocket Brigade"],
-  },
-  naval: {
-    icon: "ship",
-    domain: "naval",
-    t: ["antiair", "longrange"],
-    s: { fp: 72, ar: 55, sh: 58, mo: 62, mb: 68, rn: 80, aa: 70, rc: 66 },
-    names: ["Destroyer Flotilla", "Naval Squadron"],
-  },
-};
-/** Fallback enemy composition when a front carries no `enemyMix` of its own. */
-const DEFAULT_ENEMY_MIX = ["mech", "infantry", "arty"];
-
-/** Deterministic enemy force generator for a front (design buildEnemy). */
-export function buildEnemy(front: Front, seed: number): EnemyUnit[] {
-  const r = rng(seed);
-  const pick = <T>(arr: T[]): T => arr[Math.floor(r() * arr.length)];
-  const mix = front.enemyMix ?? DEFAULT_ENEMY_MIX;
-  const count = 3 + Math.floor(r() * 2);
-  const arr: EnemyUnit[] = [];
-  for (let i = 0; i < count; i++) {
-    const k = ENEMY_KIND[mix[Math.floor(r() * mix.length)]];
-    const grade = 0.85 + r() * 0.4;
-    const s = {} as StatObj;
-    for (const key in k.s) {
-      const kk = key as keyof StatObj;
-      s[kk] = Math.max(3, Math.min(100, Math.round(k.s[kk] * (kk === "mo" ? 1 : grade))));
-    }
-    arr.push({
-      id: "e" + i,
-      name: pick(k.names),
-      icon: k.icon,
-      domain: k.domain,
-      traits: k.t,
-      s,
-      cv: Math.round((45 + r() * 75) * grade),
-    });
-  }
-  return arr;
-}
-
-export interface AggItem {
-  cv: number;
-  s: StatObj;
-  domain: string;
-}
-/**
- * Sea control a side needs to keep an amphibious force properly supplied ashore.
- *
- * Below the landing threshold on purpose: getting marines ashore against opposition is
- * far harder than keeping them fed once they are. A side that can no longer land can
- * still sustain what it already put there.
- */
-const MARINE_SUSTAINMENT_SEA_CONTROL = 40;
 
 /** What an unsupported marine formation is worth: light infantry, not a landing force. */
 const MARINE_UNSUPPORTED_FRACTION = 0.6;
@@ -338,155 +177,12 @@ export interface SideMults {
 export function sideMults(A: SideAgg, B: SideAgg): SideMults {
   const cl = (x: number) => Math.max(-0.5, Math.min(0.5, x));
   const pen = 1 + 0.3 * cl((A.fp - B.ar) / 120);
-  // Head to head hold on the sky, decided by `navairOperations` before this battle
-  // ran. The 0.24 coefficient and the 120 spread are UNCHANGED from the previous
-  // formula on purpose: the input changes, the magnitude does not, so the static
-  // replay isolates the effect of measuring air power properly from the effect of
-  // retuning it. Retune only once the replay says what the first change did.
+  // Air superiority comes from navairOperations before this battle. Coefficients and spread are unchanged on purpose so static replay isolates the input change from retuning.
   const airm = 1 + 0.24 * cl((A.airSuperiority - B.airSuperiority) / 120);
   const rec = 1 + 0.15 * cl((A.rc - B.rc) / 120);
   const stand = 1 + 0.15 * cl((A.rn - B.rn) / 120);
   const shock = 1 + 0.12 * cl((A.sh - B.ar) / 120);
   return { pen, airm, rec, stand, shock, total: pen * airm * rec * stand * shock };
-}
-
-export interface SupplyState {
-  level: number;
-  state: { l: string; c: string };
-  effMult: number;
-  attrMult: number;
-  demand: number;
-  throughput: number;
-}
-/**
- * One side's supply at a front.
- *
- * Takes every contingent on the side: demand is per unit and must be costed under
- * its OWN nation's doctrine and scale, while throughput is a single pool the whole
- * coalition draws on. `natMods.supply` is a per-nation logistics doctrine added once
- * per side, so it is mass-weighted across contingents — summing it would hand a
- * five-ally coalition five times the bonus, and taking the first contingent's would
- * make the result depend on roster order.
- */
-export function supplyState(
-  ctxs: BattleContext[],
-  frontId: string,
-  plan?: EngagementPlan,
-  /**
-   * 0..1 of this side's throughput cut by ENEMY interdiction: bombers striking behind the
-   * line, and a blockade closing the sea lane that feeds the front. Optional, so a caller
-   * that predates the naval and air layer is unaffected.
-   */
-  interdiction = 0
-): SupplyState {
-  const front = frontById(frontId, ctxs[0]?.fronts);
-  let demand = 0;
-  let throughput = front.infra != null ? front.infra : 60;
-  let depthCount = 0;
-  let supportCount = 0;
-  let formations = 0;
-  const seenForm: Record<string, number> = {};
-  let supplyMass = 0;
-  let supplyWeighted = 0;
-  let commandSupplyWeighted = 0;
-  for (const ctx of ctxs) {
-    const units = ctx.units.filter((u) => u.theaterId === frontId);
-    // This contingent's own draw on the pool, which is what its Logistics command
-    // covers. Per contingent, so one command per flag feeds its own formations and a
-    // coalition cannot stack several into unlimited throughput.
-    let contingentDemand = 0;
-    for (const u of units) {
-      const id = String(u._id);
-      const role = plan?.roleOf.get(id) ?? getRole(ctx.positions, u);
-      const tk = computeCard(u).traitKeys || [];
-      // The PLAN is the authority on who is actually behind the line. Reading the
-      // player's label instead let a side collect depot throughput for formations that
-      // were standing in the line, which made perfect supply a matter of typing "rear"
-      // enough times -- depth still engages at 0.10, so the label cost nothing.
-      const inDepth = plan ? !plan.inContact.has(id) : role === "rear";
-      // What this formation draws. Upkeep is a treasury figure, so an air wing or a
-      // missile brigade costs like three divisions without eating like them at a land
-      // front; and depth engages at 0.10, so it is not burning ammunition like the
-      // line. Both shares are FRONT_SUPPLY, with the measurements that set them.
-      let draw = effUpkeep(u, ctx.natMods, generalMods(generalOf(ctx, u)), ctx.countryScale) / 12;
-      if (u.domain !== "ground" && u.domain !== "marine") draw *= FRONT_SUPPLY.offFrontDemand;
-      // Plan-only. Without a plan `inDepth` is the player's own label, and a discount
-      // read off the label is exactly the exploit the plan closed for the tail bonus.
-      if (plan && inDepth) draw *= FRONT_SUPPLY.depthDemand;
-      demand += draw;
-      contingentDemand += draw;
-      formations++;
-      if (inDepth) depthCount++;
-      else if (role === "support") supportCount++;
-      if (tk.indexOf("logistics") >= 0) throughput += 22;
-      if (u.domain === "air" && tk.indexOf("rapid") >= 0) throughput += 6;
-      // A general's supply contribution counts once, not once per unit they lead.
-      const gid = generalLeadingUnit(ctx.assignments, u.assignedGeneralId, u.theaterId);
-      if (gid && !seenForm[gid]) {
-        seenForm[gid] = 1;
-        throughput += generalMods(generalOf(ctx, u)).supply;
-      }
-      supplyMass += 1;
-      supplyWeighted += ctx.natMods.supply;
-    }
-    // A Logistics command over this region delivers a share of what its own contingent
-    // draws, times its effectiveness. Sized by the force it feeds rather than a flat
-    // figure, which was +20 against a coalition front's deficit of ~1,160. Entered
-    // once per formation so the unit-weighted average below treats it exactly like the
-    // national doctrine term.
-    const coverage = ctx.logisticsCoverageByRegion?.[front.region] ?? 0;
-    commandSupplyWeighted +=
-      units.length * FRONT_SUPPLY.logisticsCommandShare * contingentDemand * coverage;
-  }
-  // Tooth to tail. Depth exists to feed the line, so it is counted only up to the size
-  // of the line it feeds: a tail longer than its teeth is not logistics, it is parking.
-  // Self-scaling, so it needs no constant of its own and grows with the war.
-  const teeth = formations - depthCount;
-  throughput += 34 * Math.min(depthCount, teeth) + 14 * supportCount;
-  // Unit-weighted so allies cannot stack the bonus. With no units present there is
-  // nothing to weight by, so fall back to the first contingent's own figure — which
-  // is exactly what a single-country side did before contingents existed.
-  throughput += supplyMass ? supplyWeighted / supplyMass : (ctxs[0]?.natMods.supply ?? 0);
-  // A coalition cannot stack one Logistics command per flag into unlimited throughput.
-  // Weight each contingent's regional coverage by the formations drawing on the pool,
-  // exactly like the national doctrine contribution above.
-  throughput += supplyMass ? commandSupplyWeighted / supplyMass : 0;
-  // Territorial position: a side squeezed by a losing front hauls less through a
-  // degraded theatre. Multiplicative rather than additive so a floored supply at a
-  // low-infrastructure front cannot drive throughput negative. The figure is per
-  // SIDE, so any contingent carries it; take the first that has one.
-  const conflictSupply = ctxs.find((c) => c.conflictSupply != null)?.conflictSupply;
-  if (conflictSupply != null) {
-    throughput = Math.max(0, throughput) * (conflictSupply / OCCUPATION.supplyNeutral);
-  }
-  // Fighting at home: interior lines, depots and rail. The front carries which side
-  // that is (`conflictToFront`); the contingent's own `side` says whether it is them.
-  // Multiplicative, before interdiction, so a blockade still takes its share of a
-  // larger haul rather than being the one thing the home advantage cancels.
-  const hostSide = front.hostSide;
-  if (hostSide && ctxs.some((c) => c.side === hostSide)) {
-    throughput = Math.max(0, throughput) * FRONT_SUPPLY.hostSideThroughput;
-  }
-  demand = Math.max(1, Math.round(demand));
-  throughput = Math.round(throughput);
-  // Interdiction cuts what actually arrives, not what the front asks for. Applied here,
-  // after every source of throughput is summed and before anything derives from it, so a
-  // strangled front reads as short of supply through the SAME path as a front with poor
-  // infrastructure, rather than through a second mechanism nobody would think to check.
-  throughput *= 1 - Math.max(0, Math.min(1, interdiction));
-
-  const level = Math.max(0, Math.min(100, Math.round((throughput / demand) * 100)));
-  const state =
-    level >= 85
-      ? { l: "SUPPLIED", c: "#86d978" }
-      : level >= 55
-        ? { l: "STRAINED", c: "#d4af37" }
-        : level >= 30
-          ? { l: "SHORTAGE", c: "#f59e0b" }
-          : { l: "CUT OFF", c: "#ef8a8a" };
-  const effMult = 0.55 + 0.45 * (level / 100);
-  const attrMult = 1 + (1 - level / 100) * 1.6;
-  return { level, state, effMult, attrMult, demand, throughput };
 }
 
 export interface Forecast {
@@ -520,74 +216,6 @@ export interface Forecast {
   sup: SupplyState;
   deepDegrade: number;
 }
-/** A side's engaged aggregate + role buffs + supply at a front (own-perspective).
- *  Shared by the synthetic forecast and the real-vs-real resolver. No rng. */
-export interface OwnSideProfile {
-  engaged: AggItem[];
-  combatMass: number;
-  supportBuff: number;
-  flankBuff: number;
-  /** Front-wide multiplier from the Theater Commander in charge here. 1 when none. */
-  tcBuff: number;
-  reserveRes: number;
-  rearShare: number;
-  deepShare: number;
-  /**
-   * Mass-weighted `1 + natMods.deep` across contingents, so a coalition's deep-strike
-   * doctrine reflects whoever actually brought the deep-strike units. 1 when nobody did.
-   */
-  deepBuff: number;
-  genEnemyMin: number;
-  /**
-   * Each unit id at this front mapped to the rear/reserve shares of ITS OWN contingent.
-   *
-   * `sustain` used to be a single side-wide number applied to every unit's casualties,
-   * so a coalition partner's rear echelon sheltered your frontline divisions. On the
-   * German front that handed side B a flat ~25% casualty reduction across its whole line
-   * because the Soviet air force was parked behind it, while side A got ~2.5% for having
-   * two airlift wings. A nation's tail now protects that nation's own troops.
-   */
-  contingentSustain: Map<string, { rearShare: number; reserveRes: number }>;
-  sup: SupplyState;
-  ownTf: number;
-}
-
-/**
- * The Theater Commander's front-wide command multiplier.
- *
- * A share of the cv edge their own training gives, applied once to the whole front —
- * so it scales with the TC's quality, never with force size, and is strictly weaker
- * than putting that general on the units directly.
- *
- * Reads flat `cv` only, deliberately: `cvTrait` bonuses are unit-specific expertise
- * (an armor specialist's edge with armour) and do not generalise to a whole front.
- * A TC trained purely into `cvTrait` paths therefore confers no command bonus — they
- * are a specialist, not a theater commander. That is intended, not a gap.
- */
-function theaterCommandBuff(ctxs: BattleContext[], frontId: string): number {
-  // A conflict designates at most one Theater Commander, but in a coalition it can
-  // belong to any ally, so search every contingent for the one holding the billet.
-  for (const ctx of ctxs) {
-    const tc = theaterCommanderOf(ctx.assignments, frontId);
-    if (!tc) continue;
-    const g = ctx.generalsById[tc];
-    if (g) return 1 + (generalMods(g).cv - 1) * THEATER_COMMAND.bonusShare;
-  }
-  return 1;
-}
-/**
- * One side's combat profile at a front, pooled across every contingent on that side.
- *
- * Each unit is still evaluated under its OWN nation's context — doctrine, scale and
- * generals — because `cv()` applies those per unit. That is what lets a coalition
- * fight as one army without any nation's doctrine leaking onto another's troops.
- */
-/** Which formations stand in the line at a front, and which are held in depth. */
-export interface EngagementPlan {
-  inContact: Set<string>;
-  /** unit id -> effective role, for the overflow only. Empty when the side fits. */
-  roleOf: Map<string, string>;
-}
 
 /** Who stands in the line first. The player's own role choice leads. */
 const ENGAGE_PRIORITY: Record<string, number> = {
@@ -599,24 +227,19 @@ const ENGAGE_PRIORITY: Record<string, number> = {
   rear: 5,
 };
 
-/**
- * Fill a front to `capacity` in combat value; hold everything past it in depth.
+/*
+ * Fill a front to `capacity` in combat value; hold the rest in depth.
  *
- * Computed ONCE for a whole side and consumed by both the strength path
- * (`ownSideProfile`) and the casualty path (`unitOutcomes`). Those were independent, and
- * that is exactly how a formation could be out of contact for strength purposes and go
- * on bleeding anyway.
+ * Computed once per side and consumed by both `ownSideProfile` (strength) and
+ * `unitOutcomes` (casualties), so they cannot disagree about who is in contact.
  *
- * Order: the player's own role assignment first, so the existing role system is the
- * control surface and there is no new concept to learn; then combat value, so the best
- * formations hold the line; then unit id, so a tie never depends on the order Mongo
- * returned the units in. That last tiebreak is not cosmetic -- the roster reaches the
- * battle report.
+ * Order: player role assignment, then combat value, then unit id. The id
+ * tiebreak keeps the ordering stable in the battle report regardless of Mongo
+ * return order.
  *
- * Deliberately NOT applied to `supplyState`: a formation held in depth really is doing
- * rear-area work, and its logistics presence is not the question the cap is asking.
+ * Not applied to `supplyState`: depth formations still do rear-area work.
  *
- * One formation is always in contact. A side that fielded nothing would not be a battle.
+ * One formation is always in contact; a side with no units would not be battle.
  */
 export function planEngagement(
   ctxs: BattleContext[],
@@ -660,110 +283,6 @@ export function planEngagement(
     }
   }
   return { inContact, roleOf };
-}
-
-function ownSideProfile(
-  ctxs: BattleContext[],
-  frontId: string,
-  plan?: EngagementPlan,
-  /** Enemy interdiction against THIS side. See `supplyState`. */
-  interdiction = 0
-): OwnSideProfile {
-  // Terrain is a property of the front, not of its id. Resolved once here off the
-  // first context that knows this front — every contingent is fighting on the same
-  // ground, so they must all be weighted by the same terrain.
-  const front = frontById(frontId, ctxs.find((c) => c.fronts?.[frontId])?.fronts);
-  let rawTot = 0,
-    tfTot = 0,
-    deepMass = 0,
-    deepWeighted = 0;
-  const roleMass: Record<string, number> = {
-    frontline: 0,
-    support: 0,
-    reserve: 0,
-    flank: 0,
-    rear: 0,
-    deepstrike: 0,
-  };
-  const engaged: AggItem[] = [];
-  const seenG: Record<string, number> = {};
-  let genEnemy = 1;
-
-  // Per-contingent role mass, accumulated in the SAME pass and with the same terrain and
-  // reach weighting as the side-wide totals, so a nation's own sustain is measured exactly
-  // as the side's is rather than by a parallel formula that could drift.
-  const perCtx: Array<{ roleMass: Record<string, number>; unitIds: string[] }> = [];
-
-  for (const ctx of ctxs) {
-    const own = {
-      roleMass: {
-        frontline: 0,
-        support: 0,
-        reserve: 0,
-        flank: 0,
-        rear: 0,
-        deepstrike: 0,
-      } as Record<string, number>,
-      unitIds: [] as string[],
-    };
-    perCtx.push(own);
-    for (const u of ctx.units.filter((x) => x.theaterId === frontId)) {
-      const base = cv(ctx, u);
-      const card = computeCard(u);
-      const adj =
-        base *
-        terrainFactor(front, u.domain, card.traitKeys) *
-        navalReach(front, u.domain, card.traitKeys);
-      rawTot += base;
-      tfTot += adj;
-      const role = plan?.roleOf.get(String(u._id)) ?? getRole(ctx.positions, u);
-      roleMass[role] += adj;
-      own.roleMass[role] += adj;
-      own.unitIds.push(String(u._id));
-      engaged.push({ cv: adj * roleDef(role).engage, s: statObj(u), domain: u.domain });
-      if (role === "deepstrike") {
-        deepMass += adj;
-        deepWeighted += adj * (1 + ctx.natMods.deep);
-      }
-      // Each general debuffs the enemy once for the whole coalition — not once per
-      // unit, and not once per contingent they appear in.
-      const gid = generalLeadingUnit(ctx.assignments, u.assignedGeneralId, u.theaterId);
-      if (gid && !seenG[gid]) {
-        seenG[gid] = 1;
-        genEnemy = Math.min(genEnemy, generalMods(generalOf(ctx, u)).enemy);
-      }
-    }
-  }
-
-  const ownTf = rawTot ? tfTot / rawTot : 1;
-  const totalMass = Object.keys(roleMass).reduce((a, k) => a + roleMass[k], 0);
-  const share = (rl: string) => (totalMass ? Math.min(1, (roleMass[rl] / totalMass) * 2) : 0);
-
-  const contingentSustain = new Map<string, { rearShare: number; reserveRes: number }>();
-  for (const own of perCtx) {
-    const tot = Object.keys(own.roleMass).reduce((a, k) => a + own.roleMass[k], 0);
-    const ownShare = (rl: string) => (tot ? Math.min(1, (own.roleMass[rl] / tot) * 2) : 0);
-    // One object per contingent, shared by reference across its units: the value is
-    // identical for all of them and this keeps a large front's map cheap.
-    const v = { rearShare: ownShare("rear"), reserveRes: ownShare("reserve") };
-    for (const id of own.unitIds) contingentSustain.set(id, v);
-  }
-
-  return {
-    engaged,
-    combatMass: engaged.reduce((a, e) => a + e.cv, 0),
-    supportBuff: 1 + 0.28 * share("support"),
-    flankBuff: 1 + 0.16 * share("flank"),
-    tcBuff: theaterCommandBuff(ctxs, frontId),
-    reserveRes: share("reserve"),
-    rearShare: share("rear"),
-    deepShare: share("deepstrike"),
-    deepBuff: deepMass ? deepWeighted / deepMass : 1,
-    genEnemyMin: genEnemy,
-    contingentSustain,
-    sup: supplyState(ctxs, frontId, plan, interdiction),
-    ownTf,
-  };
 }
 
 export function forecast(ctx: BattleContext, frontId: string, seed: number): Forecast {
@@ -877,21 +396,18 @@ function enemyFaction(ctx: BattleContext, f: Front): string {
 }
 
 /** Per-unit casualties/readiness/xp for one contingent at a front, given the battle ratio
- *  (own perspective) and a shared rng stream. Two draws per unit — the exact order
- *  the synthetic and PvP paths both rely on. Returns results + total casualties.
+ *  (own perspective) and a shared rng stream. Two draws per unit, the order both the
+ *  synthetic and PvP paths rely on.
  *
- * `share` is the unit's fraction of the SIDE's combat value at the front, passed in
- * as `sideRawTotal` by the PvP path. The old denominator renormalised every
- * contingent to 1.0, so a one-unit ally's `share` read 1.0 and its (0.6 + share)
- * concentration term charged it as though its handful of divisions were the whole
- * army. Absent `sideRawTotal` (the synthetic forecast path, one context by
- * construction) the contingent's own total is the denominator, exactly as before.
+ * `share` is the unit's fraction of the SIDE's combat value, passed as `sideRawTotal`
+ * by the PvP path. Without it the contingent renormalises to 1.0 and a one-unit ally's
+ * concentration term overcharges it. Absent `sideRawTotal` (synthetic forecast path,
+ * one context by construction) the contingent's own total is the denominator.
  *
- * `sustain` is the opposite question and takes the opposite answer: it is a property of
- * a nation's OWN tail, looked up per unit in `contingentSustain`. Side-wide, it let an
- * ally's rear echelon shelter your frontline. The `rearShare`/`reserveRes` scalars remain
- * as the fallback for the synthetic path, where the side IS the contingent and the two
- * are identical by construction. */
+ * `sustain` is the opposite: property of a nation's OWN tail, looked up per unit in
+ * `contingentSustain`. Side-wide, an ally's rear echelon shelters your frontline.
+ * `rearShare`/`reserveRes` are the fallback for the synthetic path, where side and
+ * contingent are identical by construction. */
 function unitOutcomes(
   units: CombatUnit[],
   positions: Record<string, string>,
@@ -904,7 +420,9 @@ function unitOutcomes(
   reserveRes: number,
   plan?: EngagementPlan,
   sideRawTotal?: number,
-  contingentSustain?: Map<string, { rearShare: number; reserveRes: number }>
+  contingentSustain?: Map<string, { rearShare: number; reserveRes: number }>,
+  /** Casualty multiplier from the enemy's engaged share of the front; 1 = no change. */
+  exposure: number = 1
 ): { unitResults: UnitResult[]; loss: number } {
   const att = units.filter((u) => u.theaterId === frontId);
   const cvOf = (u: CombatUnit) => combatValue(u, natMods, generalMods(genForUnit(binding, u)));
@@ -932,21 +450,19 @@ function unitOutcomes(
     const intensity =
       ((1 - ratio) * 0.5 + r() * 0.25) * armorMit * moraleMit * rc * sustainOf(u) * gcas;
     const casualties = Math.round(
-      u.personnel * Math.min(0.4, Math.max(0, intensity) * CASUALTY_RATE_SCALE) * (0.6 + share)
+      u.personnel *
+        Math.min(0.4, Math.max(0, intensity) * CASUALTY_RATE_SCALE) *
+        (0.6 + share) *
+        exposure
     );
     /**
-     * Readiness is SUBTRACTED, not assigned.
-     *
-     * `armorMit` and `rc` are the same terms the casualty line above uses, and they are
-     * correct for a subtraction: armour reduces what a battle takes out of a crew, and a
-     * more exposed role increases it. Assigning them to a LEVEL inverted both, which is
-     * why an armoured division used to end a battle more exhausted than the infantry
-     * beside it, and a carrier that lost three men ended more exhausted than either.
+     * Readiness is SUBTRACTED, not assigned. `armorMit` and `rc` are correct for a
+     * subtraction: armour reduces what a battle takes out of a crew, and exposure
+     * increases it. Assigning them to a LEVEL inverts both.
      *
      * `depletion` is measured against the NOMINAL posture baseline, not the arrears- or
-     * tier-suppressed one: it asks how worn this formation is against what its posture
-     * normally holds, and an unfunded army must not read as fresher merely because its
-     * target sagged.
+     * tier-suppressed one: an unfunded army must not read as fresher because its target
+     * sagged.
      */
     const baseline = readinessBaselineOf(u.posture);
     const depletion = Math.max(0, Math.min(1, 1 - u.readiness / Math.max(1, baseline)));
@@ -1200,9 +716,7 @@ export function battleForecast(
   theaterId: string,
   /**
    * What the naval and air layer delivered to each side at this front this turn.
-   * Optional so every existing caller keeps its previous behaviour exactly: absent
-   * means no air superiority, no close air support and no interdiction, which is
-   * what a battle fought before this subsystem existed had.
+   * Optional: absent means no air superiority, close air support or interdiction.
    */
   supportA: FrontSupport = NO_SUPPORT,
   supportD: FrontSupport = NO_SUPPORT
@@ -1380,8 +894,10 @@ export function resolvePvpBattle(
     sides: BattleSide[],
     profile: OwnSideProfile,
     sideRatio: number,
-    plan: EngagementPlan
+    plan: EngagementPlan,
+    enemyShare: number
   ): { unitResults: UnitResult[]; loss: number } => {
+    const exposure = enemyEngagedExposure(enemyShare, ATTRITION.engagedForceFloor);
     const unitResults: UnitResult[] = [];
     let loss = 0;
     // One denominator for the whole side: each contingent's combat value summed
@@ -1411,7 +927,8 @@ export function resolvePvpBattle(
         profile.reserveRes,
         plan,
         sideRawTotal,
-        profile.contingentSustain
+        profile.contingentSustain,
+        exposure
       );
       // Stamp attribution on the way into the shared list. This is the only point
       // that still knows which contingent produced these results — once they are
@@ -1421,8 +938,8 @@ export function resolvePvpBattle(
     }
     return { unitResults, loss };
   };
-  const attOut = sideOutcomes(attackers, PA, effRatio, fc.attackerPlan);
-  const defOut = sideOutcomes(defenders, PD, 1 - effRatio, fc.defenderPlan);
+  const attOut = sideOutcomes(attackers, PA, effRatio, fc.attackerPlan, 1 - ratio);
+  const defOut = sideOutcomes(defenders, PD, 1 - effRatio, fc.defenderPlan, ratio);
 
   // Breaking off saves men: the side that disengaged takes a fraction of the
   // casualties it would have fighting the engagement out.
@@ -1564,4 +1081,4 @@ export function applyOutcome(
 }
 
 // re-export for convenience
-export type { GenMods };
+export type { GenMods } from "./generals";

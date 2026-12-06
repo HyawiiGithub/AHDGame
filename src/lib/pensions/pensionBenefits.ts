@@ -1,40 +1,31 @@
+import { loadFxRatesByCurrency, requireCurrencyRate } from "@/lib/currency/corporationCapital";
+import { runInLanes } from "@/lib/turn/settlementLanes";
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
 /**
  * A8 phase 2, part A: benefits in payment.
  *
- * A scheme that only ever collects is a savings account. This is the turn pass
- * where the promise comes due.
+ * Union membership is modelled in aggregate, so there is no member to pay.
+ * A retiring player character is deleted by `retireCharacter`, which
+ * removes the wallet a benefit could be credited to. Benefits are a flow
+ * paid to the modelled covered workforce, ledgered against
+ * `counterpartyType: "system"`. The scheme's assets fall by what it
+ * pays; nothing is created.
  *
- * ## Who gets paid
- *
- * Nobody addressable, and that is a finding rather than a shortcut. Union
- * membership is modelled in aggregate (a sector's unionization rate and a
- * union's membership pressure); there is no member document and no link from a
- * character to a union. A player character who retires is DELETED outright by
- * `retireCharacter`, which snapshots them into `retiredCharacters` and removes
- * the wallet a benefit could be credited to. So benefits are a flow paid to the
- * modelled covered workforce and out of the instrumented perimeter, ledgered
- * against `counterpartyType: "system"` exactly like every other payment to
- * households. The scheme's assets fall by what it pays; nothing is created.
- *
- * ## The cut
- *
- * Benefits are paid from CASH. When the cash is short every pensioner takes the
- * same proportional cut and the unpaid claim stays on the books. This is the
- * whole consequence of underfunding and the reason the funding ratio is worth
- * computing. See `pensionBenefitPayment` for why the scheme never overdraws.
+ * Benefits are paid from CASH. When cash is short every pensioner takes
+ * the same proportional cut and the unpaid claim stays on the books.
+ * See `pensionBenefitPayment` for why the scheme never overdraws.
  */
 
 import type { Db } from "mongodb";
 import type { PensionScheme } from "@/lib/db/types/pensionScheme";
-import type { CurrencyCode } from "@/lib/constants/currencies";
-import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
-import { emitTx } from "@/lib/financialTxLog/emit";
+import { emitTx, loadTxThresholds } from "@/lib/financialTxLog/emit";
+import { loadTurnLengthMinutes } from "@/lib/financialTxLog/expiresAt";
 import {
   pensionBenefitPayment,
   pensionBenefitsDueForTurn,
   pensionRetirementsForTurn,
 } from "./rules";
-import { PENSION_SCHEMES } from "./schemeAssets";
+import { pensionSchemesCollection } from "@/lib/db/repositories/pensionSchemes";
 
 export interface PensionBenefitsResult {
   schemesPaying: number;
@@ -57,7 +48,8 @@ export interface PensionBenefitsResult {
  */
 export async function runPensionBenefitsTurn(
   db: Db,
-  currentTurn: number
+  currentTurn: number,
+  _rerunSafe = false
 ): Promise<PensionBenefitsResult> {
   const result: PensionBenefitsResult = {
     schemesPaying: 0,
@@ -68,74 +60,134 @@ export async function runPensionBenefitsTurn(
     errors: [],
   };
 
-  const schemes = await db
-    .collection<PensionScheme>(PENSION_SCHEMES)
-    .find({ liabilitiesAnchor: { $gt: 0 } })
+  const schemes = await pensionSchemesCollection<PensionScheme>(db)
+    .find(
+      {
+        liabilitiesAnchor: { $gt: 0 },
+        $or: [{ lastBenefitTurn: { $lt: currentTurn } }, { lastBenefitTurn: { $exists: false } }],
+      },
+      { projection: { _id: 1 } }
+    )
     .toArray();
   if (schemes.length === 0) return result;
+  const [receiptRate, txThresholds, turnLengthMinutes] = await Promise.all([
+    loadFxRatesByCurrency(db).then((rates) => rates.get("USD")),
+    loadTxThresholds(db),
+    loadTurnLengthMinutes(db),
+  ]);
 
-  for (const scheme of schemes) {
+  const outcomes = new Map<
+    string,
+    { retirements: number; paid: number; unpaid: number; cutting: boolean } | string | null
+  >();
+  await runInLanes(schemes, 8, async (candidate) => {
+    const id = String(candidate._id);
     try {
-      const inPaymentBefore = scheme.benefitsInPaymentAnchor ?? 0;
+      const accepted = await withTurnValueSettlement(
+        db,
+        "pension-benefits",
+        currentTurn,
+        async (db) => {
+          const scheme = await pensionSchemesCollection<PensionScheme>(db).findOne({
+            _id: candidate._id,
+          });
+          if (
+            !scheme ||
+            (scheme.lastBenefitTurn ?? -1) >= currentTurn ||
+            scheme.liabilitiesAnchor <= 0
+          )
+            return null;
+          const inPaymentBefore = scheme.benefitsInPaymentAnchor ?? 0;
 
-      const retirements = pensionRetirementsForTurn({
-        liabilitiesAnchor: scheme.liabilitiesAnchor,
-        benefitsInPaymentAnchor: inPaymentBefore,
-      });
-      const inPayment = inPaymentBefore + retirements;
+          const retirements = pensionRetirementsForTurn({
+            liabilitiesAnchor: scheme.liabilitiesAnchor,
+            benefitsInPaymentAnchor: inPaymentBefore,
+          });
+          const inPayment = inPaymentBefore + retirements;
 
-      const due = pensionBenefitsDueForTurn(inPayment);
-      const payment = pensionBenefitPayment({
-        benefitsDueAnchor: due,
-        cashAnchor: scheme.assetsAnchor,
-      });
+          const due = pensionBenefitsDueForTurn(inPayment);
+          const payment = pensionBenefitPayment({
+            benefitsDueAnchor: due,
+            cashAnchor: scheme.assetsAnchor,
+          });
 
-      const now = new Date();
-      // A guarded update. `assetsAnchor: { $gte: paid }` is the belt to the
-      // pure function's braces: if anything else moved this scheme's cash
-      // between the read and the write, the payment simply does not happen
-      // rather than driving the balance negative. A pension scheme with
-      // negative assets would be a mint wearing a disguise.
-      const update = await db.collection<PensionScheme>(PENSION_SCHEMES).updateOne(
-        { _id: scheme._id, assetsAnchor: { $gte: payment.paidAnchor } },
-        {
-          $inc: {
-            assetsAnchor: -payment.paidAnchor,
-            // Paying a benefit discharges the claim. Without this the funding
-            // ratio would never improve no matter how much a scheme paid out,
-            // and the whole measure would be meaningless.
-            liabilitiesAnchor: -payment.paidAnchor,
-            benefitsInPaymentAnchor: retirements - payment.paidAnchor,
-            totalBenefitsPaidAnchor: payment.paidAnchor,
-            totalBenefitsUnpaidAnchor: payment.unpaidAnchor,
-          },
-          $set: {
-            lastBenefitTurn: currentTurn,
-            lastBenefitCutFraction: payment.cutFraction,
-            updatedAt: now,
-          },
-        }
+          const now = new Date();
+          // A guarded update. `assetsAnchor: { $gte: paid }` is the belt to the
+          // pure function's braces: if anything else moved this scheme's cash
+          // between the read and the write, the payment simply does not happen
+          // rather than driving the balance negative. A pension scheme with
+          // negative assets would be a mint wearing a disguise.
+          const update = await pensionSchemesCollection<PensionScheme>(db).updateOne(
+            {
+              _id: scheme._id,
+              assetsAnchor: { $gte: payment.paidAnchor },
+              // Paid at most once per turn: the stamp below lands in this same update.
+              $or: [
+                { lastBenefitTurn: { $lt: currentTurn } },
+                { lastBenefitTurn: { $exists: false } },
+              ],
+            },
+            {
+              $inc: {
+                assetsAnchor: -payment.paidAnchor,
+                // Paying a benefit discharges the claim. Without this the funding
+                // ratio would never improve no matter how much a scheme paid out,
+                // and the whole measure would be meaningless.
+                liabilitiesAnchor: -payment.paidAnchor,
+                benefitsInPaymentAnchor: retirements - payment.paidAnchor,
+                totalBenefitsPaidAnchor: payment.paidAnchor,
+                totalBenefitsUnpaidAnchor: payment.unpaidAnchor,
+              },
+              $set: {
+                lastBenefitTurn: currentTurn,
+                lastBenefitCutFraction: payment.cutFraction,
+                updatedAt: now,
+              },
+            }
+          );
+          if (update.matchedCount !== 1)
+            throw new Error("Pension scheme changed before its benefit settled");
+
+          if (payment.paidAnchor > 0) {
+            await emitBenefitTx(
+              db,
+              scheme,
+              currentTurn,
+              now,
+              payment.paidAnchor,
+              payment.cutFraction,
+              requireCurrencyRate("USD", receiptRate),
+              txThresholds,
+              turnLengthMinutes
+            );
+          }
+          return {
+            retirements,
+            paid: payment.paidAnchor,
+            unpaid: payment.unpaidAnchor,
+            cutting: payment.cutFraction > 0,
+          };
+        },
+        { sourceKey: `${candidate._id}:${currentTurn}` }
       );
-      if (update.matchedCount === 0) {
-        result.errors.push(
-          `Scheme ${scheme._id.toString()}: cash moved under the benefit payment; skipped`
-        );
-        continue;
-      }
-
-      result.schemesPaying += 1;
-      result.retirementsAnchor += retirements;
-      result.benefitsPaidAnchor += payment.paidAnchor;
-      result.benefitsUnpaidAnchor += payment.unpaidAnchor;
-      if (payment.cutFraction > 0) result.schemesCutting += 1;
-
-      if (payment.paidAnchor > 0) {
-        await emitBenefitTx(db, scheme, currentTurn, now, payment.paidAnchor, payment.cutFraction);
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      result.errors.push(`Scheme ${scheme._id.toString()}: ${message}`);
+      outcomes.set(id, accepted);
+    } catch (error) {
+      outcomes.set(id, `Scheme ${id}: ${error instanceof Error ? error.message : String(error)}`);
     }
+  });
+
+  for (const candidate of schemes) {
+    const accepted = outcomes.get(String(candidate._id));
+    if (typeof accepted === "string") {
+      result.errors.push(accepted);
+      continue;
+    }
+    if (!accepted) continue;
+    result.schemesPaying += 1;
+    result.retirementsAnchor += accepted.retirements;
+    result.benefitsPaidAnchor += accepted.paid;
+    result.benefitsUnpaidAnchor += accepted.unpaid;
+    if (accepted.cutting) result.schemesCutting += 1;
   }
 
   return result;
@@ -147,29 +199,37 @@ async function emitBenefitTx(
   turn: number,
   now: Date,
   paidAnchor: number,
-  cutFraction: number
+  cutFraction: number,
+  receiptRate: number,
+  txThresholds: Awaited<ReturnType<typeof loadTxThresholds>>,
+  turnLengthMinutes: number
 ): Promise<void> {
-  await emitTx(db, {
-    type: "pension_benefit",
-    turn,
-    createdAt: now,
-    subjectType: "pension_scheme",
-    subjectId: scheme._id,
-    subjectName: `${scheme.unionName} pension scheme`,
-    amount: -paidAnchor,
-    anchorAmount: -paidAnchor,
-    // The scheme's own country currency, matching how the phase 1 contribution
-    // rows are denominated. Amounts are ₳, stated outright as `anchorAmount`.
-    currencyCode: (COUNTRY_CURRENCY_MAP[scheme.countryId] ?? "USD") as CurrencyCode,
-    // Pensioners are modelled workforce, not documents. The other leg leaves
-    // the instrumented perimeter, so it derives to a sink rather than to an
-    // account that does not exist.
-    counterpartyType: "system",
-    counterpartyName: "Pensioners",
-    meta: {
-      schemeId: scheme._id.toString(),
-      unionId: scheme.unionId.toString(),
-      cutFraction,
+  await emitTx(
+    db,
+    {
+      type: "pension_benefit",
+      turn,
+      createdAt: now,
+      subjectType: "pension_scheme",
+      subjectId: scheme._id,
+      subjectName: `${scheme.unionName} pension scheme`,
+      amount: -paidAnchor * receiptRate,
+      anchorAmount: -paidAnchor,
+      currencyCode: "USD",
+      // Pensioners are modelled workforce, not documents. The other leg leaves
+      // the instrumented perimeter, so it derives to a sink rather than to an
+      // account that does not exist.
+      counterpartyType: "system",
+      counterpartyName: "Pensioners",
+      meta: {
+        schemeId: scheme._id.toString(),
+        unionId: scheme.unionId.toString(),
+        cutFraction,
+        receiptValuationRate: receiptRate,
+        bookCurrency: "anchor",
+      },
     },
-  });
+    txThresholds,
+    { turnLengthMinutes }
+  );
 }

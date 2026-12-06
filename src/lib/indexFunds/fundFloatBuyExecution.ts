@@ -21,8 +21,10 @@ import {
   loadFloatAuditContext,
   openFundFloatBatch,
   prepareFundFloatTrade,
+  applyFundFloatPoolCash,
   type FloatAuditContext,
 } from "./fundFloatTradePlan";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
 
 export type FundBuyCorp = IndexFundCandidate & {
   publicFloat?: number;
@@ -72,9 +74,10 @@ export async function executeFundShareBuy(
     pools
   );
   if (fund.mandate?.mode === "picked_stocks") {
-    const current = await db
-      .collection<SettlementFund>("indexFunds")
-      .findOne({ _id: fund._id }, { projection: { cashAnchor: 1, holdings: 1 } });
+    const current = await indexFundsCollection<SettlementFund>(db).findOne(
+      { _id: fund._id },
+      { projection: { cashAnchor: 1, holdings: 1 } }
+    );
     if (!current) return { ok: false, sharesBought: 0, anchorSpent: 0 };
     shares = pickedStockPurchaseShares({
       mandate: fund.mandate,
@@ -112,8 +115,7 @@ export async function executeFundShareBuy(
   if (batch) batch.expectedGeneration = (prepared.fund.floatSettlementGeneration ?? 0) + 1;
   if (!(await settleFundFloatPlan(db, fund._id, prepared.plan)))
     return { ok: false, sharesBought: 0, anchorSpent: 0 };
-  const pool = pools.get(prepared.currency);
-  if (pool) pool.cashLocal += prepared.poolDelta;
+  applyFundFloatPoolCash(pools, prepared.plan);
   return { ok: true, sharesBought: shares, anchorSpent: actualCost };
 }
 
@@ -244,24 +246,21 @@ export async function executeFundShareBuys(
     const sealed = open.seal();
     index += consumed;
     if (!sealed) continue;
-    const restorePools = () => {
-      for (const [code, cash] of poolCashBefore) {
-        const pool = pools.get(code);
-        if (pool) pool.cashLocal = cash;
-      }
-    };
+    for (const [code, cash] of poolCashBefore) {
+      const pool = pools.get(code);
+      if (pool) pool.cashLocal = cash;
+    }
     const claimed = await claimFundFloatPlan(db, sealed.fund, sealed.plan);
     if (!claimed) {
-      restorePools();
       await sequential(handled);
       continue;
     }
     batch.expectedGeneration = (sealed.fund.floatSettlementGeneration ?? 0) + 1;
     if (!(await settleFundFloatPlan(db, fund._id, sealed.plan))) {
-      restorePools();
       await sequential(handled);
       continue;
     }
+    applyFundFloatPoolCash(pools, sealed.plan);
     buys += open.count();
   }
   return { buys };

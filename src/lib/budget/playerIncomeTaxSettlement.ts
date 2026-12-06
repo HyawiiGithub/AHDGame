@@ -1,11 +1,14 @@
+import { creditRegionalCash } from "./regionalCash";
+import { planTaxCollection, outstandingTax, type TaxCollectionSlice } from "./rules/taxCollection";
 import { playerTaxWalletDebit } from "./rules/incomeTaxTiers";
-import { planTaxCollection, type TaxCollectionSlice } from "./rules/taxCollection";
+import { planTaxFunding, type TaxFundingLeg } from "./rules/playerTaxFunding";
+
 /**
  * Income-tax collection batches guarded wallet debits and treasury credits.
  * One active batch freezes each payer's outcome before any treasury is credited;
  * monotonic target receipts make crashes, concurrency and stale retries safe.
  */
-import type { FederalBudget, StateBudget } from "@/lib/db/types/budget";
+import type { FederalBudget } from "@/lib/db/types/budget";
 import { createHash } from "node:crypto";
 import { ObjectId, type Db, type Document, type AnyBulkWriteOperation } from "mongodb";
 import type {
@@ -13,12 +16,30 @@ import type {
   IncomeTaxBatchReceipt,
 } from "@/lib/db/types/incomeTax";
 import { computeExpiresAtSync } from "@/lib/financialTxLog/expiresAt";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { financialTxLogCollection } from "@/lib/db/repositories/financialTxLog";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { ledgerEntriesCollection } from "@/lib/db/repositories/ledgerEntries";
+import { imperialCharactersCollection } from "@/lib/db/repositories/imperialCharacters";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { playerIncomeTaxAssessmentsCollection } from "@/lib/db/repositories/playerIncomeTaxAssessments";
+import { playerIncomeTaxBatchesCollection } from "@/lib/db/repositories/playerIncomeTaxBatches";
 
 interface Payer {
   ownerCollection: Assessment["ownerCollection"];
   characterId: ObjectId;
   debits: Record<string, number>;
   assessmentIds: string[];
+}
+interface AssessmentFunding {
+  primary: number;
+  converted: TaxFundingLeg[];
+  rounding: TaxFundingLeg | null;
+}
+interface WalletDoc {
+  _id: ObjectId;
+  cashOnHand?: number;
+  currencyBalances?: { personal?: Partial<Record<string, number>> };
 }
 type CollectionAssessment = Assessment & { collection?: TaxCollectionSlice };
 interface Batch {
@@ -30,6 +51,7 @@ interface Batch {
   assessments: CollectionAssessment[];
   paidIds: string[];
   scanAfter?: string;
+  funding?: Record<string, AssessmentFunding>;
   fundedTreasury: boolean;
   ledgerShadow: boolean;
   createdAt: Date;
@@ -49,7 +71,7 @@ const receiptGuard = (turn: number) => ({
 
 /** All monetary writes are batched; a failed wallet guard cannot block another payer. */
 async function deliver(db: Db, original: Batch): Promise<void> {
-  const batches = db.collection<Batch>("playerIncomeTaxBatches");
+  const batches = playerIncomeTaxBatchesCollection<Batch>(db);
   let batch = original;
   if (batch.stage === "complete") return;
   const identity = { _id: batch._id, key: batch.key };
@@ -96,11 +118,10 @@ async function deliver(db: Db, original: Batch): Promise<void> {
         });
     const regularOps = operations("characters"),
       imperialOps = operations("imperialCharacters");
-    if (regularOps.length) await db.collection("characters").bulkWrite(regularOps);
-    if (imperialOps.length) await db.collection("imperialCharacters").bulkWrite(imperialOps);
+    if (regularOps.length) await charactersCollection<Document>(db).bulkWrite(regularOps);
+    if (imperialOps.length) await imperialCharactersCollection<Document>(db).bulkWrite(imperialOps);
     const [regularProof, imperialProof] = await Promise.all([
-      db
-        .collection<{ _id: ObjectId; incomeTaxBatchReceipt?: IncomeTaxBatchReceipt }>("characters")
+      charactersCollection<{ _id: ObjectId; incomeTaxBatchReceipt?: IncomeTaxBatchReceipt }>(db)
         .find(
           {
             _id: {
@@ -112,10 +133,10 @@ async function deliver(db: Db, original: Batch): Promise<void> {
           { projection: { incomeTaxBatchReceipt: 1 } }
         )
         .toArray(),
-      db
-        .collection<{ _id: ObjectId; incomeTaxBatchReceipt?: IncomeTaxBatchReceipt }>(
-          "imperialCharacters"
-        )
+      imperialCharactersCollection<{
+        _id: ObjectId;
+        incomeTaxBatchReceipt?: IncomeTaxBatchReceipt;
+      }>(db)
         .find(
           {
             _id: {
@@ -172,7 +193,7 @@ async function deliver(db: Db, original: Batch): Promise<void> {
     }));
   if (batch.stage === "debited") {
     if (batch.paidIds.length)
-      await db.collection<Assessment>("playerIncomeTaxAssessments").bulkWrite(
+      await playerIncomeTaxAssessmentsCollection<Assessment>(db).bulkWrite(
         assessments.map((assessment) => ({
           updateOne: {
             filter: {
@@ -233,34 +254,18 @@ async function deliver(db: Db, original: Batch): Promise<void> {
         },
       })
     );
-    const regionalOps: AnyBulkWriteOperation<StateBudget>[] = Array.from(regional, ([id, sum]) => ({
-      updateOne: {
-        filter: { _id: id, countryId: sum.countryId, ...receiptGuard(batch.turn) },
-        update: {
-          $inc: { balance: sum.amount },
-          $set: { incomeTaxBatchReceipt: { key: batch.key, turn: batch.turn } },
-        },
-      },
-    }));
-    if (nationalOps.length)
-      await db.collection<FederalBudget>("federalBudget").bulkWrite(nationalOps);
-    if (regionalOps.length) await db.collection<StateBudget>("stateBudgets").bulkWrite(regionalOps);
-    const [nationalProof, regionalProof] = await Promise.all([
-      db
-        .collection<FederalBudget>("federalBudget")
-        .find({ _id: { $in: [...national.keys()] } }, { projection: { incomeTaxBatchReceipt: 1 } })
-        .toArray(),
-      db
-        .collection<StateBudget>("stateBudgets")
-        .find({ _id: { $in: [...regional.keys()] } }, { projection: { incomeTaxBatchReceipt: 1 } })
-        .toArray(),
-    ]);
+    if (nationalOps.length) await federalBudgetCollection(db).bulkWrite(nationalOps);
+    await creditRegionalCash(
+      db,
+      [...regional].map(([stateId, row]) => ({ stateId, ...row })),
+      { receipt: { key: batch.key, turn: batch.turn } }
+    );
+    const nationalProof = await federalBudgetCollection(db)
+      .find({ _id: { $in: [...national.keys()] } }, { projection: { incomeTaxBatchReceipt: 1 } })
+      .toArray();
     if (
       nationalProof.length !== national.size ||
-      regionalProof.length !== regional.size ||
-      [...nationalProof, ...regionalProof].some(
-        (target) => target.incomeTaxBatchReceipt?.key !== batch.key
-      )
+      nationalProof.some((target) => target.incomeTaxBatchReceipt?.key !== batch.key)
     )
       throw new Error("Income-tax treasury delivery is incomplete");
     await batches.updateOne({ ...identity, stage: "debited" }, { $set: { stage: "credited" } });
@@ -354,7 +359,7 @@ async function deliver(db: Db, original: Batch): Promise<void> {
         : []),
     ]);
     if (transactions.length)
-      await db.collection("financialTxLog").bulkWrite(
+      await financialTxLogCollection<Document>(db).bulkWrite(
         [...transactions, ...governmentReceipts].map((transaction) => ({
           updateOne: {
             filter: { _id: transaction._id },
@@ -366,16 +371,50 @@ async function deliver(db: Db, original: Batch): Promise<void> {
     if (batch.ledgerShadow && assessments.length) {
       const entries = assessments.flatMap((assessment) => {
         const total = assessment.federal + assessment.regional;
-        const legs = [
-          {
-            account:
-              "character:" + assessment.characterId.toHexString() + ":" + assessment.currency,
-            amount: -total,
-            currencyCode: assessment.currency,
-            anchorAmount: -total / assessment.sourceFx,
-            role: "primary",
-          },
-        ];
+        const f = batch.funding?.[assessment._id];
+        const char = (code: string) =>
+          "character:" + assessment.characterId.toHexString() + ":" + code;
+        const legs = f
+          ? [
+              ...(f.primary > 0
+                ? [
+                    {
+                      account: char(assessment.currency),
+                      amount: -f.primary,
+                      currencyCode: assessment.currency,
+                      anchorAmount: -f.primary / (assessment.walletFx ?? assessment.sourceFx),
+                      role: "primary",
+                    },
+                  ]
+                : []),
+              ...f.converted.map((leg) => ({
+                account: char(leg.currency),
+                amount: -leg.amount,
+                currencyCode: leg.currency,
+                anchorAmount: -leg.anchorAmount,
+                role: "primary",
+              })),
+              ...(f.rounding
+                ? [
+                    {
+                      account: "sink:income_tax_rounding:" + f.rounding.currency,
+                      amount: f.rounding.amount,
+                      currencyCode: f.rounding.currency,
+                      anchorAmount: f.rounding.anchorAmount,
+                      role: "contra",
+                    },
+                  ]
+                : []),
+            ]
+          : [
+              {
+                account: char(assessment.currency),
+                amount: -total,
+                currencyCode: assessment.currency,
+                anchorAmount: -total / assessment.sourceFx,
+                role: "primary",
+              },
+            ];
         if (assessment.federal)
           legs.push({
             account: "government:" + assessment.countryId + ":" + assessment.nationalCurrency,
@@ -434,7 +473,7 @@ async function deliver(db: Db, original: Batch): Promise<void> {
           },
         ];
       });
-      await db.collection("ledgerEntries").bulkWrite(
+      await ledgerEntriesCollection<Document>(db).bulkWrite(
         entries.map((entry) => ({
           updateOne: {
             filter: { _id: entry._id },
@@ -445,7 +484,7 @@ async function deliver(db: Db, original: Batch): Promise<void> {
       );
     }
     if (batch.paidIds.length)
-      await db.collection<Assessment>("playerIncomeTaxAssessments").updateMany(
+      await playerIncomeTaxAssessmentsCollection<Assessment>(db).updateMany(
         {
           _id: {
             $in: assessments.filter((a) => a.collection?.fullyPaid !== false).map((a) => a._id),
@@ -464,9 +503,10 @@ export async function settlePlayerIncomeTaxAssessments(
   worldId: string,
   fundedTreasury: boolean,
   ledgerShadow: boolean,
-  turnLengthMinutes: number
+  turnLengthMinutes: number,
+  forexEnabled = false
 ): Promise<void> {
-  const batches = db.collection<Batch>("playerIncomeTaxBatches");
+  const batches = playerIncomeTaxBatchesCollection<Batch>(db);
   let active = await batches.findOne({ _id: worldId });
   if (active && active.stage !== "complete") {
     await deliver(db, active);
@@ -477,8 +517,7 @@ export async function settlePlayerIncomeTaxAssessments(
   // the active BSON plan indefinitely or starving other taxpayers.
   const scanLimit = 1000;
   const scan = (limit: number, after?: string, through?: string) =>
-    db
-      .collection<Assessment>("playerIncomeTaxAssessments")
+    playerIncomeTaxAssessmentsCollection<Assessment>(db)
       .find({
         worldId,
         status: "unpaid",
@@ -494,8 +533,7 @@ export async function settlePlayerIncomeTaxAssessments(
   if (active?.scanAfter && candidates.length < scanLimit)
     candidates.push(...(await scan(scanLimit - candidates.length, undefined, active.scanAfter)));
   const [regularWallets, imperialWallets] = await Promise.all([
-    db
-      .collection("characters")
+    charactersCollection<WalletDoc>(db)
       .find(
         {
           _id: {
@@ -507,8 +545,7 @@ export async function settlePlayerIncomeTaxAssessments(
         { projection: { "currencyBalances.personal": 1, cashOnHand: 1 } }
       )
       .toArray(),
-    db
-      .collection("imperialCharacters")
+    imperialCharactersCollection<WalletDoc>(db)
       .find(
         {
           _id: {
@@ -527,28 +564,78 @@ export async function settlePlayerIncomeTaxAssessments(
       (wallet) => ["imperialCharacters:" + wallet._id.toHexString(), wallet] as const
     ),
   ]);
-  const available = new Map<string, number>();
+  const rates: Record<string, number> = {};
+  if (forexEnabled) {
+    const quotes = await exchangeRatesCollection(db).find({}).toArray();
+    for (const quote of quotes)
+      if (Number.isFinite(quote.rate) && quote.rate > 0) rates[quote.currencyCode] = quote.rate;
+  }
+  // Wallets are planned in candidate order so one payer's money cannot fund
+  // two assessments in one batch.
+  const personal = new Map<string, Record<string, number>>();
+  const cash = new Map<string, number>();
+  const balancesFor = (actorKey: string, wallet?: WalletDoc) => {
+    let balances = personal.get(actorKey);
+    if (!balances) {
+      balances = {};
+      for (const [code, value] of Object.entries(wallet?.currencyBalances?.personal ?? {}))
+        if (typeof value === "number" && Number.isFinite(value) && value > 0)
+          balances[code] = value;
+      personal.set(actorKey, balances);
+    }
+    return balances;
+  };
+  const funding = new Map<string, AssessmentFunding>();
   const assessments: CollectionAssessment[] = candidates.flatMap((assessment) => {
     if (assessment.withheldAtSource) return [assessment];
     const actorKey = assessment.ownerCollection + ":" + assessment.characterId.toHexString();
-    const key = actorKey + ":" + assessment.sourcePath;
     const wallet = wallets.get(actorKey);
-    const balance =
-      available.get(key) ??
-      (assessment.sourcePath === "cashOnHand"
-        ? wallet?.cashOnHand
-        : wallet?.currencyBalances?.personal?.[assessment.currency]) ??
-      0;
-    if (!Number.isFinite(balance) || balance <= 0) return [];
-    const { slice, walletDebit } = planTaxCollection(
+    const balances = balancesFor(actorKey, wallet);
+    const cashKey = actorKey + ":cashOnHand";
+    const primaryAvailable =
+      assessment.sourcePath === "cashOnHand"
+        ? (cash.get(cashKey) ?? Math.max(0, wallet?.cashOnHand ?? 0))
+        : (balances[assessment.currency] ?? 0);
+    const remaining = outstandingTax(assessment);
+    let collection = planTaxCollection(
       assessment,
-      Math.max(0, balance),
+      Number.MAX_VALUE,
       assessment.sourceFx,
       assessment.walletFx
-    );
-    if (slice.federal + slice.regional <= 0) return [];
-    available.set(key, Math.max(0, balance - walletDebit));
-    return [{ ...assessment, collection: slice }];
+    ).slice;
+    let plan = planTaxFunding({
+      owed: playerTaxWalletDebit(
+        remaining.federal + remaining.regional,
+        assessment.sourceFx,
+        assessment.walletFx
+      ),
+      sourceFx: assessment.walletFx ?? assessment.sourceFx,
+      currency: assessment.currency,
+      primaryAvailable,
+      available: balances,
+      rates,
+    });
+    if (!plan.funded) {
+      const partial = planTaxCollection(
+        assessment,
+        primaryAvailable,
+        assessment.sourceFx,
+        assessment.walletFx
+      );
+      collection = partial.slice;
+      plan = { primary: partial.walletDebit, converted: [], rounding: null, funded: true };
+    }
+    if (collection.federal + collection.regional <= 0) return [];
+    if (assessment.sourcePath === "cashOnHand") cash.set(cashKey, primaryAvailable - plan.primary);
+    else if (plan.primary > 0) balances[assessment.currency] = primaryAvailable - plan.primary;
+    for (const leg of plan.converted)
+      balances[leg.currency] = (balances[leg.currency] ?? 0) - leg.amount;
+    funding.set(assessment._id, {
+      primary: plan.primary,
+      converted: plan.converted,
+      rounding: plan.rounding,
+    });
+    return [{ ...assessment, collection }];
   });
   const payerMap = new Map<string, Payer>();
   for (const assessment of assessments) {
@@ -560,14 +647,13 @@ export async function settlePlayerIncomeTaxAssessments(
       debits: {},
       assessmentIds: [],
     };
-    payer.debits[assessment.sourcePath] =
-      (payer.debits[assessment.sourcePath] ?? 0) +
-      playerTaxWalletDebit(
-        (assessment.collection?.federal ?? assessment.federal) +
-          (assessment.collection?.regional ?? assessment.regional),
-        assessment.sourceFx,
-        assessment.walletFx
-      );
+    const plan = funding.get(assessment._id)!;
+    const debit = (path: string, amount: number) => {
+      if (amount > 0) payer.debits[path] = (payer.debits[path] ?? 0) + amount;
+    };
+    debit(assessment.sourcePath, plan.primary);
+    for (const leg of plan.converted)
+      debit("currencyBalances.personal." + leg.currency, leg.amount);
     payer.assessmentIds.push(assessment._id);
     payerMap.set(id, payer);
   }
@@ -578,6 +664,7 @@ export async function settlePlayerIncomeTaxAssessments(
     stage: "claimed",
     payers: [...payerMap.values()],
     assessments,
+    funding: Object.fromEntries(funding),
     paidIds: [],
     scanAfter: candidates.at(-1)?._id,
     fundedTreasury,

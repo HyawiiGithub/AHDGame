@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Avatar } from "@/components/Avatar";
+import { OfficeholderPortrait } from "@/components/OfficeholderPortrait";
 import { SectionLabel } from "@/components/ui";
 import { PartyChip } from "@/app/congress/components/CongressShared";
 import { getDb } from "@/lib/mongodb";
@@ -10,6 +10,10 @@ import { getCountryFlagUrl } from "@/lib/constants";
 import { getGovernmentFormationsCollection } from "@/lib/db/collections/governmentFormation";
 import { getCabinetMembersCollection } from "@/lib/db/collections/cabinetMembers";
 import type { Character, ElectedOfficial, PoliticalParty } from "@/lib/db/types";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +24,7 @@ interface PageProps {
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { code } = await params;
   const id = code.toUpperCase() as CountryId;
-  if (id !== "IE") return { title: "Áras Not Found | A House Divided" };
+  if (!countryHasFeature("ieUi", id)) return { title: "Áras Not Found | A House Divided" };
   return {
     title: "Áras an Uachtaráin | A House Divided",
     description:
@@ -31,27 +35,26 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 export default async function ArasPage({ params }: PageProps) {
   const { code } = await params;
   const id = code.toUpperCase() as CountryId;
-  if (id !== "IE") notFound();
+  if (!countryHasFeature("ieUi", id)) notFound();
 
   const db = await getDb();
 
   // Sitting Uachtarán
-  const uachtaranOfficial = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+  const uachtaranOfficial = await electedOfficialsCollection(db).findOne({
     countryId: "IE",
     officeType: "uachtaran",
   });
   let uachtaran: Character | null = null;
   let uachtaranParty: PoliticalParty | null = null;
   if (uachtaranOfficial?.characterId) {
-    uachtaran = await db
-      .collection<Character>("characters")
-      .findOne({ _id: uachtaranOfficial.characterId });
+    uachtaran = await charactersCollection(db).findOne({ _id: uachtaranOfficial.characterId });
     if (uachtaran?.party) {
       const seq = Number.parseInt(uachtaran.party, 10);
       if (!Number.isNaN(seq)) {
-        uachtaranParty = await db
-          .collection<PoliticalParty>("politicalParties")
-          .findOne({ countryId: "IE", sequentialId: seq });
+        uachtaranParty = await politicalPartiesCollection(db).findOne({
+          countryId: "IE",
+          sequentialId: seq,
+        });
       }
     }
   }
@@ -60,7 +63,7 @@ export default async function ArasPage({ params }: PageProps) {
   const govFormation = await getGovernmentFormationsCollection(db).findOne({ _id: "IE" });
   const taoiseachId = govFormation?.pmCharacterId ?? null;
   const taoiseach = taoiseachId
-    ? await db.collection<Character>("characters").findOne({ _id: taoiseachId })
+    ? await charactersCollection(db).findOne({ _id: taoiseachId })
     : null;
   // Tánaiste is seated through the cabinet (positionId "tanaiste"), so the
   // unified cabinetMembers collection is the source of truth — same as the
@@ -70,7 +73,7 @@ export default async function ArasPage({ params }: PageProps) {
     positionId: "tanaiste",
   });
   const tanaiste = tanaisteMember?.characterId
-    ? await db.collection<Character>("characters").findOne({ _id: tanaisteMember.characterId })
+    ? await charactersCollection(db).findOne({ _id: tanaisteMember.characterId })
     : null;
 
   const heroSrc = getCountryFlagUrl("IE");
@@ -94,7 +97,7 @@ export default async function ArasPage({ params }: PageProps) {
               </Link>{" "}
               · Áras an Uachtaráin
             </p>
-            <h1 className="mt-2 text-3xl font-bold text-foreground">Office of the uachtarán</h1>
+            <h1 className="mt-2 text-display font-bold text-foreground">Office of the uachtarán</h1>
             <p className="mt-1 text-body-sm text-muted">
               Head of state of Ireland — directly elected to a seven-year term, maximum two terms
               (Bunreacht na hÉireann, Article 12).
@@ -104,50 +107,33 @@ export default async function ArasPage({ params }: PageProps) {
 
         {/* Sitting Uachtarán card */}
         <section className="rounded-2xl border border-card-border bg-card p-6 shadow-card">
-          <SectionLabel as="h2">Sitting uachtarán</SectionLabel>
-          {uachtaran ? (
-            <div className="flex items-center gap-4">
-              <Link href={uachtaranHref!} className="shrink-0">
-                <Avatar
-                  url={uachtaran.avatarUrl}
-                  name={uachtaran.name}
-                  size="h-20 w-20"
-                  className="rounded-xl text-3xl ring-2 ring-card-border"
-                />
-              </Link>
-              <div className="min-w-0 flex-1">
-                <Link
-                  href={uachtaranHref!}
-                  className="text-body-lg font-semibold text-foreground transition-colors hover:text-primary"
-                >
-                  {uachtaran.name}
-                </Link>
-                {uachtaranParty && (
-                  <div className="mt-1">
-                    <PartyChip
-                      partyName={uachtaranParty.name}
-                      partyColor={uachtaranParty.color}
-                      partyId={uachtaran.party}
-                      countryId="IE"
-                      logoUrl={uachtaranParty.logoUrl}
-                    />
-                  </div>
-                )}
-              </div>
+          <OfficeholderPortrait
+            role={<SectionLabel as="h2">Sitting uachtarán</SectionLabel>}
+            vacancyLabel="No sitting Uachtarán"
+            holder={
+              uachtaran && {
+                name: uachtaran.name,
+                avatarUrl: uachtaran.avatarUrl,
+                href: uachtaranHref ?? undefined,
+              }
+            }
+          />
+          {uachtaran && uachtaranParty && (
+            <div className="mt-2 flex justify-center">
+              <PartyChip
+                partyName={uachtaranParty.name}
+                partyColor={uachtaranParty.color}
+                partyId={uachtaran.party}
+                countryId="IE"
+                logoUrl={uachtaranParty.logoUrl}
+              />
             </div>
-          ) : (
-            <div className="flex items-center gap-4">
-              <div className="flex h-20 w-20 items-center justify-center rounded-xl bg-card-elevated text-3xl text-muted ring-2 ring-dashed ring-card-border">
-                —
-              </div>
-              <div className="flex-1">
-                <p className="italic text-muted">No sitting Uachtarán</p>
-                <p className="mt-0.5 text-body-sm text-muted">
-                  The Office of the Uachtarán is vacant. The next nationwide election will be
-                  spawned at the start of the canonical cycle.
-                </p>
-              </div>
-            </div>
+          )}
+          {!uachtaran && (
+            <p className="mt-2 text-center text-body-sm text-muted">
+              The Office of the Uachtarán is vacant. The next nationwide election will be spawned at
+              the start of the canonical cycle.
+            </p>
           )}
         </section>
 
@@ -184,7 +170,7 @@ export default async function ArasPage({ params }: PageProps) {
               <span className="text-muted italic">not modeled</span>
             </li>
           </ul>
-          <p className="mt-4 text-xs text-muted italic">
+          <p className="mt-4 text-body-sm text-muted italic">
             Presidential nominees and former office-holders not modeled. Article 26 referral (bills
             referred to the Supreme Court for constitutional review) is a planned future feature
             gated on a cross-country judiciary subsystem.

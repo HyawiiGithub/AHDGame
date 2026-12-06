@@ -10,6 +10,7 @@ import {
   regionUrl,
   scotusJusticeOfficeUrl,
 } from "@/lib/urls";
+import { campaignManagerHref } from "@/lib/campaignManager/links";
 import { rankDesktopLinks, type DesktopNavLink, type DesktopNavMenu } from "./desktopNavModel";
 import {
   HELP_DISCORD_URL,
@@ -20,6 +21,7 @@ import {
 import type { NationDetailSection } from "./nationDetailsSections";
 import { visibleWorldNavItems } from "./worldNavItems";
 import type { StaffNavItem } from "./staffNavItems";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 export type DesktopMenuKey = "nation" | "world" | "state" | "help" | "staff";
 
@@ -50,7 +52,7 @@ export function stateLegislatureLabelFor(
   t: NavTranslator,
   homeState?: { id: string; countryId: string }
 ): string {
-  if (!homeState || homeState.countryId !== "UK") return t("state.legislature");
+  if (!homeState || !countryHasFeature("ukUi", homeState.countryId)) return t("state.legislature");
   const nation = UK_NATIONS.find((n) => n.id === homeState.id);
   if (nation?.devolvedBody) return nation.devolvedBody;
   const region = UK_REGIONS.find((r) => r.id === homeState.id);
@@ -75,7 +77,6 @@ export interface DesktopMenusInput {
   myCorporationId?: number | null;
   myCorporationHasGroup?: boolean;
   myUnionId?: string | null;
-  conflictsEnabled?: boolean;
   unionsEnabled?: boolean;
   settlementCrisisLive?: boolean;
   nationalDetailSections: NationDetailSection[];
@@ -107,7 +108,6 @@ export function buildDesktopMenus({
   myCorporationId,
   myCorporationHasGroup,
   myUnionId,
-  conflictsEnabled,
   unionsEnabled,
   settlementCrisisLive,
   nationalDetailSections,
@@ -170,7 +170,7 @@ export function buildDesktopMenus({
               ),
             ]
           : []),
-        ...(userCountry === "US"
+        ...(countryHasFeature("usUi", userCountry)
           ? [
               desktopLink(
                 "politicalOperations",
@@ -195,11 +195,11 @@ export function buildDesktopMenus({
     const markets = new Set(["stockMarket", "banking", "forex", "trade", "imf"]);
     const industry = new Set(["sectors", "governmentContracts", "unions", "news"]);
     const desktopWorldItems = visibleWorldNavItems({
+      cabinetOffice,
       countryId: pageCountry,
       myCorporationId,
       myCorporationHasGroup,
       myUnionId,
-      conflictsEnabled,
       unionsEnabled,
       settlementCrisisLive,
     });
@@ -207,7 +207,9 @@ export function buildDesktopMenus({
       desktopLink(item.id, t(item.labelKey), item.href, { parentId: item.parentId })
     );
     const personal = new Set(
-      desktopWorldItems.filter((item) => item.section === "corporate").map((item) => item.id)
+      desktopWorldItems
+        .filter((item) => item.section === "corporate" || item.section === "personal")
+        .map((item) => item.id)
     );
     desktopMenus.world = {
       title: t("common.world"),
@@ -271,6 +273,10 @@ export function buildDesktopMenus({
               stateLegislatureLabel,
               regionLegislatureUrl(homeState.countryId, homeState.id)
             ),
+            ...(governorOffice?.stateId === homeState.id &&
+            governorOffice.countryCode.toLowerCase() === homeState.countryId.toLowerCase()
+              ? [desktopLink("governorOffice", t("state.governorOffice"), `${region}/office`)]
+              : []),
           ],
         },
         {
@@ -285,12 +291,9 @@ export function buildDesktopMenus({
               desktopLink(
                 "activeElection",
                 t("state.myElection"),
-                `/elections/${activeElection.seatId ?? activeElection.id}`
+                campaignManagerHref({ race: activeElection.id })
               ),
             ]
-          : []),
-        ...(governorOffice && governorOffice.stateId === homeState.id
-          ? [desktopLink("governorOffice", t("state.governorOffice"), `${region}/office`)]
           : []),
         ...(cabinetOffice
           ? [

@@ -9,7 +9,6 @@
 import type { Db, ObjectId } from "mongodb";
 import type { CommodityType } from "@/lib/constants/commodities";
 import type { Corporation } from "@/lib/db/types/corporation";
-import type { CorporationExit } from "@/lib/db/types/corporationExit";
 import { supplyAgreementsExpiredNotification } from "@/lib/corporations/supplyExchange/notifications";
 import { createNotifications } from "@/lib/notifications";
 import { clampAgreementPremium, type SupplyAgreement } from "@/lib/db/types/supplyAgreement";
@@ -20,6 +19,11 @@ import {
 } from "@/lib/market/commodityMarketScope";
 import { migrateStateScopedSupplyAgreements } from "./migrateStateScopedSupplyAgreements";
 import type { SettleableSupplyAgreement } from "./settleSupplyAgreements";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { supplyAgreementsCollection } from "@/lib/db/repositories/supplyAgreements";
+import type { Document } from "mongodb";
+import { logger } from "@/lib/observability/logger";
+import { corporationExitsCollection } from "@/lib/db/repositories/corporationExits";
 
 /**
  * Keys a located sector's output is credited under for contract settlement:
@@ -45,6 +49,10 @@ type LiveAgreementDoc = {
   stateId?: string;
   volumeCap: number;
   pricePremium?: number;
+  priceMode?: SupplyAgreement["priceMode"];
+  fixedUnitPrice?: number;
+  lastMarketUnitPrice?: number;
+  lastContractUnitPrice?: number;
   volumeCapBasis?: SupplyAgreement["volumeCapBasis"];
   lastDeliveryTurn?: number;
   lastDeliveredUnits?: number;
@@ -61,8 +69,7 @@ async function notifyExpiredAgreements(
 ): Promise<void> {
   try {
     const corpIds = [...new Set(expired.flatMap((a) => [a.supplierCorpId, a.buyerCorpId]))];
-    const corps = await db
-      .collection<Pick<Corporation, "_id" | "userId">>("corporations")
+    const corps = await corporationsCollection<Pick<Corporation, "_id" | "userId">>(db)
       .find({ _id: { $in: corpIds } }, { projection: { userId: 1 } })
       .toArray();
     const byId = new Map(corps.map((c) => [c._id.toString(), c]));
@@ -87,7 +94,7 @@ async function notifyExpiredAgreements(
     });
     await createNotifications(inputs);
   } catch (err) {
-    console.error("[loadSettleableSupplyAgreements] expiry notifications failed:", err);
+    logger.error("loadSettleableSupplyAgreements", "Expiry notifications failed", err);
   }
 }
 
@@ -114,13 +121,12 @@ export async function loadSettleableSupplyAgreements(args: {
     status: { $in: ["active", "cancelling"] as SupplyAgreement["status"][] },
     expiresAtTurn: { $lte: turn },
   };
-  const expiring = await db
-    .collection<SupplyAgreement>("supplyAgreements")
+  const expiring = await supplyAgreementsCollection(db)
     .find(expiringFilter, {
       projection: { supplierCorpId: 1, buyerCorpId: 1, commodity: 1, status: 1 },
     })
     .toArray();
-  await db.collection<SupplyAgreement>("supplyAgreements").updateMany(expiringFilter, {
+  await supplyAgreementsCollection(db).updateMany(expiringFilter, {
     $set: { status: "cancelled", updatedAt: now },
     $unset: { cancelEffectiveTurn: "" },
   });
@@ -131,20 +137,20 @@ export async function loadSettleableSupplyAgreements(args: {
   // everything still live. Ordering matters, a contract that expires this
   // turn must not settle again.
   const agreementMigration = await migrateStateScopedSupplyAgreements({
-    agreements: db.collection<SupplyAgreement>("supplyAgreements"),
+    agreements: supplyAgreementsCollection(db),
     turn,
     now,
   });
   if (agreementMigration.noticeServed > 0 || agreementMigration.pendingCancelled > 0) {
-    console.info(
-      `[corporationTurn] retiring corporation-wide state-local agreements: ` +
+    logger.info(
+      "corporationTurn",
+      `Retiring corporation-wide state-local agreements: ` +
         `${agreementMigration.noticeServed} given notice, ` +
         `${agreementMigration.pendingCancelled} pending withdrawn`
     );
   }
-  const docs = (await db
-    .collection("supplyAgreements")
-    .find(
+  const docs = await supplyAgreementsCollection<Document>(db)
+    .find<LiveAgreementDoc>(
       { status: { $in: ["active", "cancelling"] } },
       {
         projection: {
@@ -154,6 +160,10 @@ export async function loadSettleableSupplyAgreements(args: {
           stateId: 1,
           volumeCap: 1,
           pricePremium: 1,
+          priceMode: 1,
+          fixedUnitPrice: 1,
+          lastMarketUnitPrice: 1,
+          lastContractUnitPrice: 1,
           volumeCapBasis: 1,
           lastDeliveryTurn: 1,
           lastDeliveredUnits: 1,
@@ -165,7 +175,7 @@ export async function loadSettleableSupplyAgreements(args: {
         },
       }
     )
-    .toArray()) as unknown as LiveAgreementDoc[];
+    .toArray();
 
   let legacyStateLocalAgreementLive = false;
   const agreements: SettleableSupplyAgreement[] = [];
@@ -179,15 +189,13 @@ export async function loadSettleableSupplyAgreements(args: {
   }
   const exits =
     counterparties.size > 0
-      ? await db
-          .collection<CorporationExit>("corporationExits")
+      ? await corporationExitsCollection(db)
           .find({ _id: { $in: [...counterparties.values()] } }, { projection: { _id: 1 } })
           .toArray()
       : [];
   const restored =
     exits.length > 0
-      ? await db
-          .collection<Corporation>("corporations")
+      ? await corporationsCollection(db)
           .find({ _id: { $in: exits.map((exit) => exit._id) } }, { projection: { _id: 1 } })
           .toArray()
       : [];
@@ -200,7 +208,7 @@ export async function loadSettleableSupplyAgreements(args: {
       departedIds.has(agreement.buyerCorpId.toString())
   );
   if (obsolete.length > 0) {
-    await db.collection<SupplyAgreement>("supplyAgreements").updateMany(
+    await supplyAgreementsCollection(db).updateMany(
       {
         _id: { $in: obsolete.map((agreement) => agreement._id) },
         status: { $in: ["active", "cancelling"] },
@@ -226,6 +234,14 @@ export async function loadSettleableSupplyAgreements(args: {
       ...(a.stateId ? { stateId: a.stateId } : {}),
       volumeCap: Math.max(0, a.volumeCap ?? 0),
       pricePremium: clampAgreementPremium(a.pricePremium ?? 0),
+      lastMarketUnitPrice: a.lastMarketUnitPrice,
+      lastContractUnitPrice: a.lastContractUnitPrice,
+      ...(a.priceMode === "fixed" || a.priceMode === "indexed"
+        ? {
+            priceMode: a.priceMode,
+            ...(a.priceMode === "fixed" ? { fixedUnitPrice: a.fixedUnitPrice ?? 0 } : {}),
+          }
+        : {}),
       // Shortfall damages only apply to contracts whose `volumeCap` was
       // checked against scaled plant capacity when it was signed. Contracts
       // predating that check carry no basis, so they settle their price
@@ -242,8 +258,9 @@ export async function loadSettleableSupplyAgreements(args: {
     });
   }
   if (legacyStateLocalAgreementLive) {
-    console.warn(
-      "[corporationTurn] state-local clearing deferred: a legacy state-local supply agreement is still live"
+    logger.warn(
+      "corporationTurn",
+      "State-local clearing deferred: a legacy state-local supply agreement is still live"
     );
   }
   return { agreements, legacyStateLocalAgreementLive };

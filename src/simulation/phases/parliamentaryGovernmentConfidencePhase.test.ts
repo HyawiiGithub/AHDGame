@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import type { Db, Document } from "mongodb";
 import { createInMemoryDb } from "@/lib/test-utils/inMemoryDb";
-vi.mock("@/lib/country/registeredCountries", () => ({
-  getRegisteredCountryIds: vi.fn().mockResolvedValue(["UK", "JP", "DE"]),
+vi.mock("@/lib/country/countryTier", () => ({
+  getFullSimulationCountryIds: vi.fn().mockResolvedValue(["UK", "JP", "DE"]),
 }));
 vi.mock("@/lib/db/collections/gameState", () => ({
   getGameStatePreset: vi.fn().mockResolvedValue("1991-default"),
@@ -10,7 +10,7 @@ vi.mock("@/lib/db/collections/gameState", () => ({
 vi.mock("@/lib/turn/parliamentaryGovernment", () => ({
   getParliamentaryCountryIds: vi.fn().mockReturnValue(["UK", "JP", "DE"]),
 }));
-vi.mock("@/lib/uk/confidence/confidenceGaugeStore", () => ({
+vi.mock("@/lib/countries/uk/confidence/confidenceGaugeStore", () => ({
   tickParliamentaryGovernmentConfidence: vi.fn(async (db: Db) => {
     await db
       .collection<Document & { _id: string }>("governmentFormations")
@@ -21,6 +21,7 @@ import { runParliamentaryGovernmentConfidencePhase } from "./parliamentaryGovern
 describe("post-election confidence ordering", () => {
   it("finishes the snap turn at exactly 50 after normal drift, then permits later drift", async () => {
     const memory = createInMemoryDb();
+    memory.seed("gameConfig", [{ _id: "default", governmentConfidenceEnabled: true }]);
     memory.seed(
       "governmentFormations",
       ["UK", "JP", "DE"].map((_id) => ({ _id, confidenceGauge: 47 }))
@@ -44,6 +45,7 @@ describe("post-election confidence ordering", () => {
   });
   it("leaves ordinary confidence ticks alone without a completed snap", async () => {
     const memory = createInMemoryDb();
+    memory.seed("gameConfig", [{ _id: "default", governmentConfidenceEnabled: true }]);
     memory.seed("governmentFormations", [{ _id: "JP", confidenceGauge: 10 }]);
     await runParliamentaryGovernmentConfidencePhase(memory as unknown as Db, new Date(), 100);
     expect(

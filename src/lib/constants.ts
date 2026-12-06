@@ -9,63 +9,9 @@
  * The `constants/` directory contains modular constant files (countries, states, cabinet, etc.).
  */
 
-/**
- * All US state abbreviations in alphabetical order
- */
-export const US_STATES = [
-  "AL",
-  "AK",
-  "AZ",
-  "AR",
-  "CA",
-  "CO",
-  "CT",
-  "DE",
-  "FL",
-  "GA",
-  "HI",
-  "ID",
-  "IL",
-  "IN",
-  "IA",
-  "KS",
-  "KY",
-  "LA",
-  "ME",
-  "MD",
-  "MA",
-  "MI",
-  "MN",
-  "MS",
-  "MO",
-  "MT",
-  "NE",
-  "NV",
-  "NH",
-  "NJ",
-  "NM",
-  "NY",
-  "NC",
-  "ND",
-  "OH",
-  "OK",
-  "OR",
-  "PA",
-  "RI",
-  "SC",
-  "SD",
-  "TN",
-  "TX",
-  "UT",
-  "VT",
-  "VA",
-  "WA",
-  "WV",
-  "WI",
-  "WY",
-] as const;
+import { US_STATES } from "./countries/us/usStateCodes";
 
-export type StateAbbreviation = (typeof US_STATES)[number];
+export { US_STATES };
 
 /**
  * Representative landmark/landscape photos for each state.
@@ -84,7 +30,7 @@ const STATE_IMAGES: Record<string, string> = {
   GA: "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c8/A2ATL20250614-0721_%28cropped%29.jpg/1280px-A2ATL20250614-0721_%28cropped%29.jpg",
   HI: "https://upload.wikimedia.org/wikipedia/commons/thumb/9/93/Diamond_Head_Hawaii_From_Round_Top_Rd.JPG/1280px-Diamond_Head_Hawaii_From_Round_Top_Rd.JPG",
   ID: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b1/Shoshone_Falls%2C_Idaho.jpg/1280px-Shoshone_Falls%2C_Idaho.jpg",
-  IL: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a5/Chicago_River_ferry_b.jpg/1280px-Chicago_River_ferry_b.jpg",
+  IL: "/heroes/illinois-chicago-river.webp",
   IN: "https://upload.wikimedia.org/wikipedia/commons/thumb/9/95/Indianapolis-1872528.jpg/1280px-Indianapolis-1872528.jpg",
   IA: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b5/Big_bear_mound_at_Effigy_Mounds_State_Park.jpg/1280px-Big_bear_mound_at_Effigy_Mounds_State_Park.jpg",
   KS: "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e3/Sunset_falls_across_the_beautiful_Flint_Hills_%28f0f6c731-1dd8-b71b-0b88-d326127c9973%29.jpg/1280px-Sunset_falls_across_the_beautiful_Flint_Hills_%28f0f6c731-1dd8-b71b-0b88-d326127c9973%29.jpg",
@@ -157,6 +103,12 @@ const STATE_DESCRIPTORS: Record<string, string> = {
   MA: "The Commonwealth of",
   PA: "The Commonwealth of",
   VA: "The Commonwealth of",
+  // Canada's three territories are not provinces.
+  CA_YT: "The Territory of",
+  CA_NT: "The Territory of",
+  CA_NU: "The Territory of",
+  // The District is federal, not a state.
+  DC: "The Nation's Capital",
   // Default for others is "The State of"
 };
 
@@ -249,6 +201,18 @@ export const PARTY_LOGOS: Record<string, string> = {
   // US parties
   "US:DEM": "https://upload.wikimedia.org/wikipedia/commons/0/02/DemocraticLogo.svg",
   "US:REP": "https://upload.wikimedia.org/wikipedia/commons/9/9b/Republicanlogo.svg",
+  "US:GRN":
+    "https://upload.wikimedia.org/wikipedia/commons/b/be/Green_Party_of_the_United_States_social_media_logo.svg",
+  "US:LIB":
+    "https://upload.wikimedia.org/wikipedia/en/5/5b/Libertarian_Party_%28United_States%29_Banner_Logo.svg",
+  // Canadian defaults use their real federal identities, keyed independently of US abbreviations.
+  "CA:LIB":
+    "https://upload.wikimedia.org/wikipedia/commons/b/b9/Liberal_Party_of_Canada_red_symbol.svg",
+  "CA:CON":
+    "https://upload.wikimedia.org/wikipedia/commons/c/c7/Conservative_Party_of_Canada_symbol.svg",
+  "CA:NDP": "https://upload.wikimedia.org/wikipedia/commons/4/43/Orange_NDP_logo_English.svg",
+  "CA:BQ": "https://upload.wikimedia.org/wikipedia/en/3/3b/BlocQuebecois_Logo2015.png",
+  "CA:GRN": "https://upload.wikimedia.org/wikipedia/commons/6/68/GPCLogo2025_-_Green_Wordmark.svg",
   // UK parties (2019-default + 1991-default)
   "UK:LAB":
     "https://assets.lbc.co.uk/2016/29/labour-party-logo---lbc-1468834582-editorial-long-form-0.jpg",

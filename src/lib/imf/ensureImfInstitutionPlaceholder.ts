@@ -14,12 +14,12 @@
  * still reference imfCorp._id; trade/news consumers gracefully handle empty
  * shareholders) until an admin assigns Board.
  */
+import { IMF_INSTITUTION_PLAYER_DESCRIPTION } from "@/lib/imf/constants";
 import type { Db } from "mongodb";
 import type { Corporation } from "@/lib/db/types";
 import { getNextSequentialId } from "@/lib/db/sequentialId";
-import { DEFAULT_SHARE_PRICE, CEO_INITIAL_SHARES } from "@/lib/constants/corporations";
-import { getEraFounderShares } from "@/lib/constants/sectorSeedEra";
-import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
+import { DEFAULT_SHARE_PRICE } from "@/lib/constants/corporations";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 export interface EnsureImfPlaceholderResult {
   corporationId: string;
@@ -28,9 +28,7 @@ export interface EnsureImfPlaceholderResult {
 }
 
 export async function ensureImfInstitutionPlaceholder(db: Db): Promise<EnsureImfPlaceholderResult> {
-  const existing = await db
-    .collection<Corporation>("corporations")
-    .findOne({ imfInstitution: true });
+  const existing = await corporationsCollection(db).findOne({ imfInstitution: true });
   if (existing) {
     return {
       corporationId: existing._id.toString(),
@@ -49,16 +47,15 @@ export async function ensureImfInstitutionPlaceholder(db: Db): Promise<EnsureImf
   // shareholders gracefully — they just see "no Board" until repair.
   const doc = {
     name: "International Monetary Fund",
-    description:
-      "IMF institution. Admin must assign Board members via System → Post Reset Checklist.",
+    description: IMF_INSTITUTION_PLAYER_DESCRIPTION,
     type: "financial" as const,
     countryId: "US",
     headquartersState: "DC",
     ceoVacant: true,
-    // Era share base, so the placeholder's cap table matches every other
-    // corporation minted in this world (no holders and price is the default,
-    // so this is consistency rather than an economic change).
-    totalShares: getEraFounderShares(CEO_INITIAL_SHARES, await getGameStatePresetOrDefault(db)),
+    // No holders and no float yet, so no shares exist. Issuing the era base here
+    // left totalShares at 10M with nothing accounted for (share_accounting
+    // breach). `seedImfInstitution` mints the shares when the Board is assigned.
+    totalShares: 0,
     shareholders: [],
     updatedAt: now,
     liquidCapital: 0,
@@ -76,8 +73,6 @@ export async function ensureImfInstitutionPlaceholder(db: Db): Promise<EnsureImf
     createdAt: now,
   };
 
-  const { insertedId } = await db
-    .collection<Corporation>("corporations")
-    .insertOne(doc as unknown as Corporation);
+  const { insertedId } = await corporationsCollection(db).insertOne(doc as unknown as Corporation);
   return { corporationId: insertedId.toString(), created: true, sequentialId };
 }

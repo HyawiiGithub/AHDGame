@@ -1,33 +1,19 @@
-import { referenceValuation } from "../acquisitions/referenceValuation";
+import { withSessionDb } from "@/lib/db/sessionDb";
 import { controllerTransferBarrierError } from "../acquisitions/controllerTransferBarrier";
 import type { Db, ObjectId } from "mongodb";
 import type { Character, Corporation, CorporationPrivatizationVote } from "@/lib/db/types";
 import {
-  PRIVATIZATION_BUYOUT_PREMIUM,
   PRIVATIZATION_THRESHOLD_PCT,
   PRIVATIZATION_VOTE_DURATION_TURNS,
 } from "@/lib/constants/corporations";
-import {
-  atomicallyDebitCharacterCash,
-  refundCharacterCash,
-} from "@/lib/financialTxLog/atomicCashGuard";
+import { atomicallyDebitCharacterCash } from "@/lib/financialTxLog/atomicCashGuard";
 import { getHomeCurrency } from "@/lib/currency/characterFunds";
-import {
-  anchorToCorpCapital,
-  corpCapitalToAnchor,
-  fxRateForCorpFromMap,
-  loadFxRatesByCurrency,
-} from "@/lib/currency/corporationCapital";
-import { loadBankingPolicy } from "@/lib/banking/policy";
-import { savingsReadsAuthoritative } from "@/lib/banking/rules/policy";
-import {
-  applyBankNavFloor,
-  bankNavFloorPerShareAnchor,
-  takeoverBankNav,
-} from "../takeovers/rules/bankNavFloor";
+import { quotePrivatizationBuyout } from "./privatizationQuote";
 import { shareholderVotingPower, totalVotingPower } from "@/lib/corporations/superShares";
-import { executeFundOnlyBuyout } from "./fundOnlyBuyout";
+import { executeFundOnlyBuyout, FundBuyoutRefusal } from "./fundOnlyBuyout";
 import { unplacedIpoShares } from "@/lib/corporations/rules/dividendShares";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporationPrivatizationVotesCollection } from "@/lib/db/repositories/corporationPrivatizationVotes";
 
 export interface OpenPrivatizationVoteInput {
   db: Db;
@@ -64,6 +50,19 @@ export type OpenPrivatizationVoteResult =
  * holders + corp treasury (for the public-float chunk).
  */
 export async function openPrivatizationVote(
+  input: OpenPrivatizationVoteInput
+): Promise<OpenPrivatizationVoteResult> {
+  try {
+    return await withSessionDb(input.db, (db) => openInTransaction({ ...input, db }));
+  } catch (error) {
+    if (error instanceof FundBuyoutRefusal) return error.result;
+    if ((error as { code?: number }).code === 11000)
+      return { ok: false, error: "A privatization vote is already open", status: 400 };
+    throw error;
+  }
+}
+
+async function openInTransaction(
   input: OpenPrivatizationVoteInput
 ): Promise<OpenPrivatizationVoteResult> {
   const { db, corporation, character, currentTurn, forexEnabled } = input;
@@ -111,12 +110,25 @@ export async function openPrivatizationVote(
     };
   }
 
-  const existingOpen = await db
-    .collection<CorporationPrivatizationVote>("corporationPrivatizationVotes")
-    .findOne({ corporationId: corporation._id, status: "open" });
+  const existingOpen = await corporationPrivatizationVotesCollection(db).findOne({
+    corporationId: corporation._id,
+    status: "open",
+  });
   if (existingOpen) {
     return { ok: false, error: "A privatization vote is already open", status: 400 };
   }
+
+  const ownershipFence = await corporationsCollection(db).updateOne(
+    {
+      _id: corporation._id,
+      isPrivate: { $ne: true },
+      ceoId: character._id,
+      shareholders: corporation.shareholders,
+      totalShares: corporation.totalShares,
+    },
+    { $set: { updatedAt: new Date() } }
+  );
+  if (ownershipFence.matchedCount !== 1) throw new Error("Privatization ownership changed");
 
   const nonCeoShares = Math.max(
     0,
@@ -126,14 +138,13 @@ export async function openPrivatizationVote(
   // CEO holds 100% — no minority holders to buy out, skip the vote entirely.
   if (nonCeoShares === 0) {
     const now = new Date();
-    // #908: a private corp is single-class. This path never rebuilds the
-    // shareholders array, so strip the CEO's per-holder `superShares` flag and
-    // drop the corp-level dual-class fields, or hasSuperShares() would keep
-    // reporting 10× voting on the now-private corp.
+    // A private corp is single-class. This path does not rebuild shareholders,
+    // so strip superShares and corp-level dual-class fields, or hasSuperShares()
+    // keeps reporting 10x voting.
     const cleanedShareholders = (corporation.shareholders ?? []).map(
       ({ superShares: _superShares, ...rest }) => rest
     );
-    await db.collection<Corporation>("corporations").updateOne(
+    await corporationsCollection(db).updateOne(
       { _id: corporation._id },
       {
         $set: {
@@ -166,7 +177,8 @@ export async function openPrivatizationVote(
   const hasNonCeoCharOrCorp = corporation.shareholders.some(
     (s) =>
       (s.characterId && s.characterId.toString() !== corporation.ceoId.toString()) ||
-      Boolean(s.corporationId)
+      Boolean(s.corporationId) ||
+      Boolean(s.nppId)
   );
   const hasFundHolders = corporation.shareholders.some(
     (s) => s.fundId && !s.characterId && !s.corporationId
@@ -184,67 +196,8 @@ export async function openPrivatizationVote(
   const lockedCurrency = corporation.liquidCurrencyCode ?? "USD";
   const ceoCurrency = getHomeCurrency(character);
 
-  // Round to two decimal places to avoid float drift through later arithmetic.
-  const marketLockedPrice =
-    Math.round(corporation.sharePrice * (1 + PRIVATIZATION_BUYOUT_PREMIUM) * 100) / 100;
-  // Bank-NAV floor (issue #1750): a take-private buys out the minority by force,
-  // exactly like the hostile-takeover squeeze-out, so it shares the same floor.
-  // Without it a CEO could take a bank-heavy corp private at the haircut market
-  // price and capture the bank's realizable net assets for less than they are
-  // worth. Inert for corps without an active charter; a missing floor fails open
-  // to the market locked price, never to zero.
-  let lockedBuyoutPrice = marketLockedPrice;
-  let bankNavFloorApplied = false;
-  const activeCharter =
-    corporation.bankCharter?.status === "active" ? corporation.bankCharter : null;
-  if (activeCharter) {
-    try {
-      const fxByCurrency = await loadFxRatesByCurrency(db);
-      const bankCurrency = activeCharter.currency;
-      let playerDepositsAreLiabilities = false;
-      try {
-        const bankingPolicy = await loadBankingPolicy(db);
-        playerDepositsAreLiabilities = bankCurrency
-          ? savingsReadsAuthoritative(bankingPolicy, bankCurrency)
-          : false;
-      } catch {
-        playerDepositsAreLiabilities = false;
-      }
-      const navAnchor = corpCapitalToAnchor(
-        takeoverBankNav(activeCharter, { playerDepositsAreLiabilities }),
-        bankCurrency,
-        bankCurrency ? (fxByCurrency.get(bankCurrency) ?? 1) : 1
-      );
-      const floorLocked = anchorToCorpCapital(
-        bankNavFloorPerShareAnchor({
-          bankNavAnchor: navAnchor,
-          totalShares: corporation.totalShares ?? 0,
-        }),
-        lockedCurrency,
-        fxRateForCorpFromMap(corporation, fxByCurrency)
-      );
-      const floored = applyBankNavFloor(marketLockedPrice, floorLocked);
-      if (floored.floorApplied) {
-        lockedBuyoutPrice = Math.round(floored.pricePerShareAnchor * 100) / 100;
-        bankNavFloorApplied = true;
-      }
-    } catch {
-      // Floor infra unavailable: proceed at the market locked price.
-    }
-  }
-  const assetFloor = await referenceValuation(db, corporation);
-  if (assetFloor.minimumPriceAnchor > 0) {
-    const assetFloorFx = await loadFxRatesByCurrency(db);
-    lockedBuyoutPrice = Math.max(
-      lockedBuyoutPrice,
-      anchorToCorpCapital(
-        assetFloor.minimumPriceAnchor / Math.max(1, corporation.totalShares),
-        lockedCurrency,
-        fxRateForCorpFromMap(corporation, assetFloorFx)
-      )
-    );
-  }
-  const totalReservedCash = Math.ceil(nonCeoShares * lockedBuyoutPrice);
+  const quote = await quotePrivatizationBuyout(db, corporation, ceoShares);
+  const { lockedBuyoutPrice, totalReservedCash, bankNavFloorApplied } = quote;
 
   // Cross-currency privatization is out of scope for v1 — surface a clear error.
   // This only matters under forex; legacy USD corps + USD CEOs always pass.
@@ -271,45 +224,25 @@ export async function openPrivatizationVote(
     };
   }
 
-  // Insert can fail for two reasons we need to handle:
-  //   1. The partial unique index on (corporationId, status="open") rejects a
-  //      duplicate when another open() raced past our existing-vote check.
-  //   2. Any other DB error. In both cases we MUST refund the cash we just
-  //      debited; otherwise the CEO is silently deducted with no vote to show.
   const now = new Date();
-  let insertedId;
-  try {
-    const result = await db
-      .collection<CorporationPrivatizationVote>("corporationPrivatizationVotes")
-      .insertOne({
-        corporationId: corporation._id,
-        openedByCharacterId: character._id,
-        openedAtTurn: currentTurn,
-        deadlineAtTurn: currentTurn + PRIVATIZATION_VOTE_DURATION_TURNS,
-        lockedBuyoutPrice,
-        lockedBuyoutCurrency: lockedCurrency,
-        totalReservedCash,
-        reservedCashCurrency: lockedCurrency,
-        votes: [],
-        status: "open",
-        createdAt: now,
-        updatedAt: now,
-      } as unknown as CorporationPrivatizationVote);
-    insertedId = result.insertedId;
-  } catch (err) {
-    await refundCharacterCash(db, character._id, lockedCurrency, totalReservedCash, forexEnabled);
-    // Duplicate-key error from the partial unique index ⇒ another vote slipped
-    // past the check. Surface the user-friendly version.
-    const code = (err as { code?: number })?.code;
-    if (code === 11000) {
-      return { ok: false, error: "A privatization vote is already open", status: 400 };
-    }
-    throw err;
-  }
+  const result = await corporationPrivatizationVotesCollection(db).insertOne({
+    corporationId: corporation._id,
+    openedByCharacterId: character._id,
+    openedAtTurn: currentTurn,
+    deadlineAtTurn: currentTurn + PRIVATIZATION_VOTE_DURATION_TURNS,
+    lockedBuyoutPrice,
+    lockedBuyoutCurrency: lockedCurrency,
+    totalReservedCash,
+    reservedCashCurrency: lockedCurrency,
+    votes: [],
+    status: "open",
+    createdAt: now,
+    updatedAt: now,
+  } as unknown as CorporationPrivatizationVote);
 
   return {
     ok: true,
-    voteId: insertedId,
+    voteId: result.insertedId,
     lockedBuyoutPrice,
     totalReservedCash,
     bankNavFloorApplied,

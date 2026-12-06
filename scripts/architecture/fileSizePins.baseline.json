@@ -1,0 +1,4 @@
+{
+  "note": "Capped files over 1500 lines, pinned at their size. Pins may only go down: run `node scripts/architecture-audit.mjs --lower-size-pins` after a file shrinks.",
+  "files": {}
+}

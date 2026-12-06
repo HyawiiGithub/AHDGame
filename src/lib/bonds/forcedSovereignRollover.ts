@@ -6,11 +6,15 @@
  * Debt principal and Treasury cash are untouched by the exchange itself.
  */
 import { type Db } from "mongodb";
-import type { Bond, FederalBudget } from "@/lib/db/types";
+import type { Bond } from "@/lib/db/types";
 import { BOND_UNIT_FACE_VALUE, type BondMaturityTurns } from "@/lib/db/types/bond";
 import { runRequiredTransaction } from "@/lib/db/runRequiredTransaction";
 import { planForcedPoolRollover } from "./rules/forcedSovereignRollover";
 import { primaryDocumentId } from "./sovereignPrimarySettlement";
+import { frozenClaimPoolCashPerFace } from "./sovereignMaturityPayoutTargets";
+import { sovereignRolloverBondId, sovereignRolloverBondUpsert } from "./sovereignRolloverBond";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
 
 type MaturityClaim = NonNullable<Bond["sovereignMaturityClaim"]>;
 
@@ -31,6 +35,8 @@ export async function rollOverUnfundedSovereignPoolFloat(
     couponRate: number;
     budgetId: string;
     client?: import("mongodb").MongoClient;
+    /** Add the units to the issuer's shared rollover bond for the turn. */
+    consolidateReplacement?: boolean;
   }
 ): Promise<boolean> {
   const { bond, claim, turn, now, couponRate, budgetId, client } = input;
@@ -59,21 +65,39 @@ export async function rollOverUnfundedSovereignPoolFloat(
   );
   if (poolLegIndex < 0) return false;
   const poolLeg = claim.holderLegs[poolLegIndex]!;
+  // A claim frozen under the fiscal scale split repays the pool book face times
+  // the scale. Rolling units moves book face; the cash it stops owing is that
+  // face at the same rate.
+  const cashPerFace = frozenClaimPoolCashPerFace(claim);
   const plan = planForcedPoolRollover({
     liveFloatUnits: bond.publicFloat,
     liveTotalIssued: bond.totalIssued,
-    poolLegAmount: poolLeg.amount,
+    poolLegAmount: poolLeg.amount / cashPerFace,
     novatedUnits,
   });
   if (plan.refusal) return false;
 
   const { units, faceLocal } = plan;
+  const cashLocal = faceLocal * cashPerFace;
   const sourceCouponRate =
     disposition?.mode === "novation" ? disposition.sourceCouponRate : bond.couponRate;
   const couponDelta = ((couponRate - sourceCouponRate) / 100) * faceLocal;
-  const replacementId = primaryDocumentId(`${claim.id}:forced-rollover`);
+  const sharedIdentity = input.consolidateReplacement
+    ? {
+        countryId,
+        currencyCode: claim.currencyCode,
+        issuerName: bond.issuerName,
+        corporationId: bond.corporationId,
+        couponRate,
+        maturityTurns: FORCED_ROLLOVER_MATURITY,
+        issuedAtTurn: turn,
+      }
+    : null;
+  const replacementId = sharedIdentity
+    ? sovereignRolloverBondId(sharedIdentity)
+    : primaryDocumentId(`${claim.id}:forced-rollover`);
   const holderLegs = claim.holderLegs.map((leg, index) =>
-    index === poolLegIndex ? { ...leg, amount: leg.amount - faceLocal } : leg
+    index === poolLegIndex ? { ...leg, amount: leg.amount - cashLocal } : leg
   );
   const replacement: Omit<Bond, "_id"> = {
     issuerType: "sovereign",
@@ -104,10 +128,20 @@ export async function rollOverUnfundedSovereignPoolFloat(
   try {
     await runRequiredTransaction(
       async (session) => {
-        await db
-          .collection<Bond>("bonds")
-          .insertOne({ _id: replacementId, ...replacement } as Bond, { session });
-        const source = await db.collection<Bond>("bonds").updateOne(
+        if (sharedIdentity) {
+          // The source guard below is the one-shot receipt: a replay aborts
+          // the transaction before these units are added twice.
+          const shared = sovereignRolloverBondUpsert(sharedIdentity, units, now);
+          await bondsCollection(db).updateOne(shared.filter, shared.update, {
+            upsert: true,
+            session,
+          });
+        } else {
+          await bondsCollection(db).insertOne({ _id: replacementId, ...replacement } as Bond, {
+            session,
+          });
+        }
+        const source = await bondsCollection(db).updateOne(
           {
             _id: bond._id,
             issuerType: "sovereign",
@@ -126,12 +160,12 @@ export async function rollOverUnfundedSovereignPoolFloat(
             $inc: {
               totalIssued: -faceLocal,
               publicFloat: -units,
-              "sovereignMaturityClaim.amountLocal": -faceLocal,
+              "sovereignMaturityClaim.amountLocal": -cashLocal,
               "sovereignMaturityClaim.sourcePublicFloat": -units,
               ...(disposition?.mode === "novation"
                 ? {
                     "sovereignMaturityClaim.publicFloatDisposition.sourceTotalIssued": -faceLocal,
-                    "sovereignMaturityClaim.publicFloatDisposition.residualAmountLocal": -faceLocal,
+                    "sovereignMaturityClaim.publicFloatDisposition.residualAmountLocal": -cashLocal,
                   }
                 : {}),
             },
@@ -152,7 +186,7 @@ export async function rollOverUnfundedSovereignPoolFloat(
         );
         if (source.matchedCount !== 1)
           throw new Error("Sovereign bond changed before forced rollover commit");
-        const budget = await db.collection<FederalBudget>("federalBudget").updateOne(
+        const budget = await federalBudgetCollection(db).updateOne(
           { _id: budgetId, countryId },
           {
             $inc: {
@@ -170,9 +204,10 @@ export async function rollOverUnfundedSovereignPoolFloat(
       { client }
     );
   } catch (error) {
-    const latest = await db
-      .collection<Bond>("bonds")
-      .findOne({ _id: bond._id }, { projection: { sovereignMaturityClaim: 1 } });
+    const latest = await bondsCollection(db).findOne(
+      { _id: bond._id },
+      { projection: { sovereignMaturityClaim: 1 } }
+    );
     if (!latest?.sovereignMaturityClaim?.forcedRollover) throw error;
   }
   return true;
@@ -180,8 +215,9 @@ export async function rollOverUnfundedSovereignPoolFloat(
 
 /** Face (local currency) a forced rollover moved off this bond instead of paying it from Treasury cash. */
 export async function readForcedRolloverFaceLocal(db: Db, bond: Bond): Promise<number> {
-  const stored = await db
-    .collection<Bond>("bonds")
-    .findOne({ _id: bond._id }, { projection: { sovereignMaturityClaim: 1 } });
+  const stored = await bondsCollection(db).findOne(
+    { _id: bond._id },
+    { projection: { sovereignMaturityClaim: 1 } }
+  );
   return stored?.sovereignMaturityClaim?.forcedRollover?.faceLocal ?? 0;
 }

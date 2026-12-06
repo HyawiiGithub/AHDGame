@@ -1,33 +1,20 @@
 import type { Db } from "mongodb";
-import type { Corporation, CorporateSector, UnownedSector } from "@/lib/db/types";
-import { absorbOwnedSectorIntoNatCorp, absorbUnownedDocIntoNatCorp } from "./seedToNatCorp";
+import type { CorporateSector } from "@/lib/db/types";
+import { absorbOwnedSectorIntoNatCorp } from "./seedToNatCorp";
 import {
   enactedLawAllowsCorpMerge,
   loadSectorWideTakingAuthority,
   sectorTakingKey,
   type EnactedSectorTaking,
 } from "./enactedSectorTaking";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
-/**
- * `(stateId:sectorType)` key for a market bucket. Shared format across the
- * unowned-growth and NPP-expansion guards so they agree on what "this bucket" is.
- */
-export function bucketKey(
-  stateId: string,
-  sectorType: string,
-  industryModel?: string | null,
-  mediaDiscriminator?: string | null
-): string {
-  if (mediaDiscriminator) {
-    return `${stateId}:${sectorType}:${industryModel ?? "generic"}:${mediaDiscriminator}`;
-  }
-  return industryModel ? `${stateId}:${sectorType}:${industryModel}` : `${stateId}:${sectorType}`;
-}
+import { bucketKey } from "@/lib/market/marketBuckets";
 
 /** The `_id` strings of every National Corporation (countryOwnerId set). Few rows. */
 export async function loadNationalCorpIds(db: Db): Promise<Set<string>> {
-  const natCorps = await db
-    .collection<Corporation>("corporations")
+  const natCorps = await corporationsCollection(db)
     .find({ countryOwnerId: { $exists: true } }, { projection: { _id: 1, countryOwnerId: 1 } })
     .toArray();
   return new Set(natCorps.filter((c) => c.countryOwnerId != null).map((c) => c._id.toString()));
@@ -35,7 +22,7 @@ export async function loadNationalCorpIds(db: Db): Promise<Set<string>> {
 
 /**
  * Buckets a National Corporation controls **via nationalization**, by revenue
- * majority. Protecting these keeps NPP auto-expansion and unowned regrowth from
+ * majority. Protecting these keeps NPP auto-expansion from
  * slowly re-fragmenting a sector the state nationalized. Scoped to buckets where
  * the national corp holds at least one BILL-nationalized sector (`nationalizedAtTurn`
  * stamped), so seeded state monopolies (e.g. the NHS, which intentionally keeps a
@@ -46,13 +33,7 @@ export async function loadNationalCorpIds(db: Db): Promise<Set<string>> {
 export function computeStateControlledBuckets(
   corpSectors: Pick<
     CorporateSector,
-    | "stateId"
-    | "sectorType"
-    | "industryModel"
-    | "mediaDiscriminator"
-    | "revenue"
-    | "corporationId"
-    | "nationalizedAtTurn"
+    "stateId" | "sectorType" | "revenue" | "corporationId" | "nationalizedAtTurn"
   >[],
   nationalCorpIds: ReadonlySet<string>
 ): Set<string> {
@@ -60,7 +41,7 @@ export function computeStateControlledBuckets(
   const otherRev = new Map<string, number>();
   const hasNationalized = new Set<string>();
   for (const s of corpSectors) {
-    const key = bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator);
+    const key = bucketKey(s.stateId, s.sectorType);
     const rev = Number.isFinite(s.revenue) ? (s.revenue as number) : 0;
     if (nationalCorpIds.has(s.corporationId.toString())) {
       stateRev.set(key, (stateRev.get(key) ?? 0) + rev);
@@ -77,36 +58,6 @@ export function computeStateControlledBuckets(
 }
 
 /**
- * Buckets where the National Corporation is the **only** corporate holder — no
- * private or NPC corp shares the (state, sectorType) cell. When nationalization
- * consumes the unowned pool the doc is deleted; admin unowned seeding must not
- * recreate it or market share and GDP growth get diluted.
- */
-export function computeNatCorpSoleOwnerBuckets(
-  corpSectors: Pick<
-    CorporateSector,
-    "stateId" | "sectorType" | "industryModel" | "mediaDiscriminator" | "corporationId"
-  >[],
-  nationalCorpIds: ReadonlySet<string>
-): Set<string> {
-  const holdersByBucket = new Map<string, Set<string>>();
-  for (const s of corpSectors) {
-    const key = bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator);
-    const holders = holdersByBucket.get(key) ?? new Set<string>();
-    holders.add(s.corporationId.toString());
-    holdersByBucket.set(key, holders);
-  }
-  const sole = new Set<string>();
-  for (const [key, holders] of holdersByBucket) {
-    if (holders.size === 1) {
-      const only = [...holders][0];
-      if (nationalCorpIds.has(only)) sole.add(key);
-    }
-  }
-  return sole;
-}
-
-/**
  * Captured markets where non–national-corp corporate holdings are erroneous
  * (e.g. players split into a bill-nationalized bucket). Honors enacted
  * `sectorScope`: unowned-only laws never merge private corps; partial carves
@@ -116,14 +67,7 @@ export function computeNatCorpSoleOwnerBuckets(
 export function computeCapturedMarketMergeBuckets(
   corpSectors: Pick<
     CorporateSector,
-    | "stateId"
-    | "sectorType"
-    | "industryModel"
-    | "mediaDiscriminator"
-    | "countryId"
-    | "revenue"
-    | "corporationId"
-    | "nationalizedAtTurn"
+    "stateId" | "sectorType" | "countryId" | "revenue" | "corporationId" | "nationalizedAtTurn"
   >[],
   nationalCorpIds: ReadonlySet<string>,
   enactedTakings: ReadonlyMap<string, EnactedSectorTaking> = new Map()
@@ -134,7 +78,7 @@ export function computeCapturedMarketMergeBuckets(
   const countryByBucket = new Map<string, string>();
   const sectorTypeByBucket = new Map<string, string>();
   for (const s of corpSectors) {
-    const key = bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator);
+    const key = bucketKey(s.stateId, s.sectorType);
     if (s.countryId) countryByBucket.set(key, s.countryId);
     sectorTypeByBucket.set(key, s.sectorType);
   }
@@ -142,7 +86,7 @@ export function computeCapturedMarketMergeBuckets(
   const hasNatNationalized = new Set<string>();
   const hasPrivate = new Set<string>();
   for (const s of corpSectors) {
-    const key = bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator);
+    const key = bucketKey(s.stateId, s.sectorType);
     if (nationalCorpIds.has(s.corporationId.toString())) {
       if (s.nationalizedAtTurn != null) hasNatNationalized.add(key);
     } else {
@@ -172,50 +116,19 @@ export function computeCapturedMarketMergeBuckets(
   return merge;
 }
 
-/** Union of bill-nationalized buckets and nat-corp sole-owner captures. */
-export function computeSeedProtectedBuckets(
-  corpSectors: Pick<
-    CorporateSector,
-    | "stateId"
-    | "sectorType"
-    | "industryModel"
-    | "mediaDiscriminator"
-    | "revenue"
-    | "corporationId"
-    | "nationalizedAtTurn"
-  >[],
-  nationalCorpIds: ReadonlySet<string>
-): Set<string> {
-  const protectedBuckets = computeStateControlledBuckets(corpSectors, nationalCorpIds);
-  for (const key of computeNatCorpSoleOwnerBuckets(corpSectors, nationalCorpIds)) {
-    protectedBuckets.add(key);
-  }
-  return protectedBuckets;
-}
-
 type CorpSectorBucketFields = Pick<
   CorporateSector,
-  | "stateId"
-  | "sectorType"
-  | "industryModel"
-  | "mediaDiscriminator"
-  | "countryId"
-  | "revenue"
-  | "corporationId"
-  | "nationalizedAtTurn"
+  "stateId" | "sectorType" | "countryId" | "revenue" | "corporationId" | "nationalizedAtTurn"
 >;
 
 async function loadCorpSectorBucketFields(db: Db): Promise<CorpSectorBucketFields[]> {
-  return db
-    .collection<CorporateSector>("corporateSectors")
+  return corporateSectorsCollection(db)
     .find(
       {},
       {
         projection: {
           stateId: 1,
           sectorType: 1,
-          industryModel: 1,
-          mediaDiscriminator: 1,
           countryId: 1,
           revenue: 1,
           corporationId: 1,
@@ -226,43 +139,11 @@ async function loadCorpSectorBucketFields(db: Db): Promise<CorpSectorBucketField
     .toArray();
 }
 
-/** Load bucket keys where unowned seeding routes to the National Corporation. */
-export async function loadSeedProtectedBucketKeys(db: Db): Promise<Set<string>> {
-  const [corpSectors, nationalCorpIds] = await Promise.all([
-    loadCorpSectorBucketFields(db),
-    loadNationalCorpIds(db),
-  ]);
-  return computeSeedProtectedBuckets(corpSectors, nationalCorpIds);
-}
-
-/**
- * `(stateId, sectorType)` pairs whose persisted unowned docs are erroneous —
- * the national corp fully controls the corporate market (sole owner or bill
- * nationalization). Used by the admin heal path after mistaken unowned seeding.
- */
-function computeErroneousUnownedBuckets(
-  corpSectors: Pick<
-    CorporateSector,
-    | "stateId"
-    | "sectorType"
-    | "industryModel"
-    | "mediaDiscriminator"
-    | "revenue"
-    | "corporationId"
-    | "nationalizedAtTurn"
-  >[],
-  nationalCorpIds: ReadonlySet<string>
-): Set<string> {
-  return computeSeedProtectedBuckets(corpSectors, nationalCorpIds);
-}
-
 type OwnedSectorMergeFields = Pick<
   CorporateSector,
   | "_id"
   | "stateId"
   | "sectorType"
-  | "industryModel"
-  | "mediaDiscriminator"
   | "countryId"
   | "revenue"
   | "workers"
@@ -271,8 +152,7 @@ type OwnedSectorMergeFields = Pick<
 >;
 
 async function loadOwnedSectorMergeFields(db: Db): Promise<OwnedSectorMergeFields[]> {
-  return db
-    .collection<CorporateSector>("corporateSectors")
+  return corporateSectorsCollection(db)
     .find(
       {},
       {
@@ -280,8 +160,6 @@ async function loadOwnedSectorMergeFields(db: Db): Promise<OwnedSectorMergeField
           _id: 1,
           stateId: 1,
           sectorType: 1,
-          industryModel: 1,
-          mediaDiscriminator: 1,
           countryId: 1,
           revenue: 1,
           workers: 1,
@@ -295,93 +173,53 @@ async function loadOwnedSectorMergeFields(db: Db): Promise<OwnedSectorMergeField
 
 export interface HealCapturedMarketsResult {
   dryRun: boolean;
-  unownedAbsorbedCount: number;
-  unownedRevenueTransferred: number;
   ownedSectorsMergedCount: number;
   ownedRevenueMerged: number;
   sampleKeys: string[];
 }
 
-/** Fix captured markets: absorb erroneous unowned pools and merge intruder corp sectors. */
+/** Fix captured markets: merge intruder corp sectors into the National Corporation. */
 export async function healCapturedMarkets(
   db: Db,
   opts: { dryRun?: boolean } = {}
 ): Promise<HealCapturedMarketsResult> {
   const dryRun = opts.dryRun ?? false;
   const nationalCorpIds = await loadNationalCorpIds(db);
-  const [corpSectors, enactedTakings, unownedSectors, ownedSectors] = await Promise.all([
+  const [corpSectors, enactedTakings, ownedSectors] = await Promise.all([
     loadCorpSectorBucketFields(db),
     loadSectorWideTakingAuthority(db, nationalCorpIds),
-    db
-      .collection<UnownedSector>("unownedSectors")
-      .find(
-        {},
-        {
-          projection: {
-            _id: 1,
-            stateId: 1,
-            sectorType: 1,
-            industryModel: 1,
-            mediaDiscriminator: 1,
-            countryId: 1,
-            revenue: 1,
-          },
-        }
-      )
-      .toArray(),
     loadOwnedSectorMergeFields(db),
   ]);
 
-  const protectedBuckets = computeErroneousUnownedBuckets(corpSectors, nationalCorpIds);
   const mergeBuckets = computeCapturedMarketMergeBuckets(
     corpSectors,
     nationalCorpIds,
     enactedTakings
   );
 
-  const toAbsorbUnowned = unownedSectors.filter((u) =>
-    protectedBuckets.has(bucketKey(u.stateId, u.sectorType, u.industryModel, u.mediaDiscriminator))
-  );
   const toMergeOwned = ownedSectors.filter(
     (s) =>
-      mergeBuckets.has(bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator)) &&
+      mergeBuckets.has(bucketKey(s.stateId, s.sectorType)) &&
       !nationalCorpIds.has(s.corporationId.toString())
   );
 
-  let unownedRevenueTransferred = 0;
   let ownedRevenueMerged = 0;
 
   if (!dryRun) {
-    for (const doc of toAbsorbUnowned) {
-      unownedRevenueTransferred += await absorbUnownedDocIntoNatCorp(db, doc);
-    }
     for (const sector of toMergeOwned) {
       ownedRevenueMerged += await absorbOwnedSectorIntoNatCorp(db, sector);
     }
   } else {
-    unownedRevenueTransferred = toAbsorbUnowned.reduce(
-      (sum, u) => sum + Math.max(0, Math.round(u.revenue ?? 0)),
-      0
-    );
     ownedRevenueMerged = toMergeOwned.reduce(
       (sum, s) => sum + Math.max(0, Math.round(s.revenue ?? 0)),
       0
     );
   }
 
-  const sampleKeys = [
-    ...toAbsorbUnowned.map((u) =>
-      bucketKey(u.stateId, u.sectorType, u.industryModel, u.mediaDiscriminator)
-    ),
-    ...toMergeOwned.map((s) =>
-      bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator)
-    ),
-  ].slice(0, 12);
+  const sampleKeys = [...toMergeOwned.map((s) => bucketKey(s.stateId, s.sectorType))].slice(0, 12);
 
   return {
     dryRun,
-    unownedAbsorbedCount: toAbsorbUnowned.length,
-    unownedRevenueTransferred,
     ownedSectorsMergedCount: toMergeOwned.length,
     ownedRevenueMerged,
     sampleKeys,

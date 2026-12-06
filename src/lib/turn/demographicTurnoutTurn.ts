@@ -1,9 +1,18 @@
+import { withTurnValueSettlement } from "./withTurnValueSettlement";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { getCampaignCurrency } from "@/lib/campaigns/rules/currency";
+export { applyDecayToAllStates, processPlayerCanvassing } from "@/lib/parties/playerTurnout";
+import type { RevenueContext } from "@/lib/parties/revenueFromDemographics";
+import { calculatePartyRevenueFromContext } from "@/lib/parties/revenueFromDemographics";
 /**
  * Party turnout and registration budgets spend treasury each turn.
  * processPartyGOTV applies funded turnout campaigns and registration drives;
  * registration drives reach only regions with live party presence.
  */
+
 import { resolveCampaignPriceLevel } from "@/lib/campaigns/rules/priceLevel";
+import { campaignGdpPerCapitaIndex } from "@/lib/campaigns/rules/gdpBaseline";
+import { loadCampaignCurrencyRates } from "@/lib/campaigns/campaignCurrency";
 import {
   getStateDemographicTurnoutCollection,
   getPartyBudgetCollection,
@@ -18,23 +27,16 @@ import type {
   StateRegistrationPool,
   OrgRegLedger,
   NPP,
-  GameConfig,
-  ElectedOfficial,
 } from "@/lib/db/types";
 import { POOL_SENTINEL_PARTY_ID } from "@/lib/db/types";
-import { decayTurnout, canvassingBoost } from "@/lib/campaignTargeting/rules";
-import { applyDecay } from "@/lib/utils/turnoutDecay";
+
 import {
   calculateAlignmentMultiplier,
   DOLLARS_PER_TURNOUT_POINT,
 } from "@/lib/utils/demographicAlignment";
-import {
-  projectCharacterGeneration,
-  projectNppGeneration,
-  calculateTaxAmount,
-} from "@/lib/utils/fundGeneration";
+
 import { getDb } from "@/lib/mongodb";
-import { ObjectId } from "mongodb";
+import { ObjectId, type Db } from "mongodb";
 import {
   applyBoost,
   calculateGOTVSpend,
@@ -42,9 +44,7 @@ import {
   calculateSuppressionSpend,
   calculateNationalGOTVBoost,
   calculateStateGOTVBoost,
-  calculateCanvassingBoost,
 } from "./demographicTurnoutCalculations";
-import { resolveCanvassGroup } from "@/lib/demographics/countryDemographics";
 import { resolvePartyTurnoutTargetLean } from "@/lib/demographics/partyTurnoutTargetResolver";
 import {
   calculateRegistrationDriveBoost,
@@ -65,96 +65,19 @@ import {
   buildRegistrationPresence,
   registrationPresenceKey,
 } from "@/lib/parties/rules/registrationPresence";
+import { getPoliticalPartiesCollection } from "@/lib/db/collections/politicalParties";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { partyBudgetCollection } from "@/lib/db/repositories/partyBudget";
+import { stateRegistrationPoolCollection } from "@/lib/db/repositories/stateRegistrationPool";
+import { orgRegLedgerCollection } from "@/lib/db/repositories/orgRegLedger";
 
 type StoredPartyBudget = PartyBudget & { countryId?: CountryId };
-
-/**
- * Apply decay to all demographic modifiers in all states.
- * Called at the start of each turn.
- *
- * @param states - Optional array of states for testing. If not provided, fetches from DB.
- * @returns Array of states with decayed modifiers and updated timestamps
- */
-export async function applyDecayToAllStates(
-  states?: StateDemographicTurnout[]
-): Promise<StateDemographicTurnout[]> {
-  // For testing, accept states array; otherwise fetch from DB
-  let turnoutData: StateDemographicTurnout[];
-  let collection;
-
-  if (states) {
-    // Deep copy for testing to avoid mutation (JSON method preserves types correctly)
-    turnoutData = JSON.parse(JSON.stringify(states)) as StateDemographicTurnout[];
-  } else {
-    try {
-      collection = await getStateDemographicTurnoutCollection();
-      turnoutData = await collection.find({}).toArray();
-
-      if (turnoutData.length === 0) {
-        logger.warn("Demographic Turnout Turn", "No state demographic data found");
-        return [];
-      }
-    } catch (error) {
-      logger.error("Demographic Turnout Turn", "Error fetching state data", error);
-      throw error;
-    }
-  }
-
-  const results: StateDemographicTurnout[] = [];
-
-  for (const state of turnoutData) {
-    state.campaignModifiers = decayTurnout(state.campaignModifiers ?? state.modifiers);
-    if (state.campaignContactModifiers) {
-      state.campaignContactModifiers = decayTurnout(state.campaignContactModifiers);
-    }
-    const modifiers = state.modifiers;
-
-    // Apply decay to all categories.
-    // Iterates dynamically over whatever category keys exist in the document —
-    // supports both legacy US documents (race/age/education/wealth/ideology) and
-    // new country-specific documents (e.g. UK voterGroups).
-    for (const category of Object.keys(modifiers)) {
-      const categoryModifiers = modifiers[category] as Record<string, number>;
-      if (!categoryModifiers || typeof categoryModifiers !== "object") continue;
-      for (const group of Object.keys(categoryModifiers)) {
-        categoryModifiers[group] = applyDecay(categoryModifiers[group]);
-      }
-    }
-
-    state.lastDecayApplied = new Date();
-    state.lastUpdated = new Date();
-
-    results.push(state);
-  }
-
-  // Bulk update DB if not in test mode
-  if (!states && collection && results.length > 0) {
-    try {
-      const ops = results.map((state) => ({
-        updateOne: {
-          filter: { _id: state._id },
-          update: {
-            $set: {
-              modifiers: state.modifiers,
-              ...(state.campaignModifiers ? { campaignModifiers: state.campaignModifiers } : {}),
-              ...(state.campaignContactModifiers
-                ? { campaignContactModifiers: state.campaignContactModifiers }
-                : {}),
-              lastDecayApplied: state.lastDecayApplied,
-              lastUpdated: state.lastUpdated,
-            },
-          },
-        },
-      }));
-      await collection.bulkWrite(ops);
-    } catch (error) {
-      logger.error("Demographic Turnout Turn", "Error updating state data", error);
-      throw error;
-    }
-  }
-
-  return results;
-}
 
 // Re-export for backwards compatibility
 export { LAYER1_DEMOGRAPHICS } from "@/lib/utils/demographicAlignment";
@@ -169,136 +92,18 @@ interface ProcessGOTVResult {
   budgets: PartyBudget[];
 }
 
-/** Pre-fetched data for revenue calculation (avoids N+1 queries) */
-interface RevenueContext {
-  /** World reset preset selecting the GDP-baseline era (issue #798). */
-  preset: string;
-  priceLevel?: number;
-  partyMap: Map<string, PoliticalParty>;
-  statePartyOrgMap: Map<string, StatePartyOrg>;
-  statePopMap: Map<string, number>;
-  // Raw state GDP (undefined when absent → country-average scalar 1.0, matching
-  // the turn processor; coalescing to 0 would wrongly clamp to the 0.9 floor).
-  stateGdpMap: Map<string, number | undefined>;
-  // NPPs only generate/are taxed when the economy is enabled (mirrors
-  // processNppFundGeneration); otherwise they contribute $0 to revenue, so GOTV
-  // never budgets against NPP income the treasury will not receive.
-  nppEconomyEnabled: boolean;
-  charactersByParty: Map<string, Character[]>;
-  charactersByPartyState: Map<string, Character[]>;
-  nppsByParty: Map<string, NPP[]>;
-  nppsByPartyState: Map<string, NPP[]>;
-}
-
 interface BudgetCountryResolution {
   countryId: CountryId;
   canBackfill: boolean;
 }
 
 /**
- * Calculate the expected hourly revenue for a national or state party.
- * Revenue = sum of tax income from all members' fund generation.
- * Uses pre-fetched data to avoid per-budget DB queries.
- */
-function calculatePartyRevenueFromContext(
-  partyId: string,
-  scope: "national" | "state",
-  ctx: RevenueContext,
-  countryId?: CountryId,
-  stateId?: string
-): number {
-  if (scope === "national") {
-    if (!countryId) return 0;
-    const party = ctx.partyMap.get(`${countryId}:${partyId}`);
-    const nationalTaxRate = party?.nationalTaxRate ?? 0;
-    if (nationalTaxRate <= 0) return 0;
-
-    const partyKey = `${countryId}:${partyId}`;
-    const characters = ctx.charactersByParty.get(partyKey) ?? [];
-    const npps = ctx.nppsByParty.get(partyKey) ?? [];
-
-    let revenue = 0;
-    for (const member of characters) {
-      const pop = ctx.statePopMap.get(member.homeState) ?? 0;
-      const totalFundRate = projectCharacterGeneration({
-        population: pop,
-        donorBaseLevel: member.donorBaseLevel,
-        currentOffice: member.currentOffice,
-        stateGdpMillions: ctx.stateGdpMap.get(member.homeState),
-        countryId,
-        politicalInfluence: member.politicalInfluence ?? 0,
-        preset: ctx.preset,
-        priceLevel: ctx.priceLevel,
-      });
-      revenue += calculateTaxAmount(totalFundRate, nationalTaxRate);
-    }
-    for (const npp of npps) {
-      const pop = ctx.statePopMap.get(npp.homeState) ?? 0;
-      const totalFundRate = projectNppGeneration({
-        population: pop,
-        donorBaseLevel: npp.donorBaseLevel ?? 0,
-        currentFundsLocal: (npp.funds ?? 0) / (ctx.priceLevel ?? 1),
-        nppEconomyEnabled: ctx.nppEconomyEnabled,
-      });
-      revenue += calculateTaxAmount(totalFundRate * (ctx.priceLevel ?? 1), nationalTaxRate);
-    }
-    return revenue;
-  } else {
-    if (!stateId) return 0;
-    const statePartyKey = `${stateId}_${partyId}`;
-    const stateParty = ctx.statePartyOrgMap.get(statePartyKey);
-    const stateTaxRate = stateParty?.stateTaxRate ?? 0;
-    if (stateTaxRate <= 0) return 0;
-
-    const pop = ctx.statePopMap.get(stateId) ?? 0;
-    if (pop === 0) return 0;
-
-    const key = `${countryId ?? DEFAULT_LEGACY_COUNTRY_ID}:${partyId}_${stateId}`;
-    const characters = ctx.charactersByPartyState.get(key) ?? [];
-    const npps = ctx.nppsByPartyState.get(key) ?? [];
-
-    let revenue = 0;
-    for (const member of characters) {
-      const totalFundRate = projectCharacterGeneration({
-        population: pop,
-        donorBaseLevel: member.donorBaseLevel,
-        currentOffice: member.currentOffice,
-        stateGdpMillions: ctx.stateGdpMap.get(stateId),
-        countryId,
-        politicalInfluence: member.politicalInfluence ?? 0,
-        preset: ctx.preset,
-        priceLevel: ctx.priceLevel,
-      });
-      revenue += calculateTaxAmount(totalFundRate, stateTaxRate);
-    }
-    for (const npp of npps) {
-      const totalFundRate = projectNppGeneration({
-        population: pop,
-        donorBaseLevel: npp.donorBaseLevel ?? 0,
-        currentFundsLocal: (npp.funds ?? 0) / (ctx.priceLevel ?? 1),
-        nppEconomyEnabled: ctx.nppEconomyEnabled,
-      });
-      revenue += calculateTaxAmount(totalFundRate * (ctx.priceLevel ?? 1), stateTaxRate);
-    }
-    return revenue;
-  }
-}
-
-/**
- * Process party GOTV spending for all active party budgets.
- * Boosts demographics within 2 points of party position.
+ * Process party GOTV spending and boost demographics within 2 points of the
+ * party position.
  *
- * gotvBudgetPercent (0-25) is the percentage of hourly revenue allocated to GOTV.
- * The actual dollar amount spent each turn is computed from this percentage.
- *
- * @param budgets - Optional array of budgets for testing. If not provided, fetches active budgets from DB.
- * @param turnoutData - Optional array of turnout data for testing. If not provided, fetches from DB.
- * @param partyPosition - Optional party position for testing. If not provided, fetches from DB.
- * @param revenueOverride - Optional revenue for testing. If provided, skips DB revenue calculation.
- * @param preloadedStateMap - Optional pre-loaded state map to avoid duplicate DB query.
- * @param statePartyOrgOverrides - Optional state party orgs for testing (treasury source for state budgets). If not provided with `budgets`, state-scope treasury defaults to 0.
- * @param politicalPartyOverrides - Optional political parties for testing (treasury source for national budgets). If not provided with `budgets`, national-scope treasury defaults to 0.
- * @returns Updated turnout data and budgets
+ * `gotvBudgetPercent` (0-25) is the share of hourly revenue spent on GOTV.
+ * Optional params are for testing or to skip DB lookups; when `budgets` are
+ * passed without party overrides, the relevant treasury defaults to 0.
  */
 export async function processPartyGOTV(
   budgets?: PartyBudget[],
@@ -308,7 +113,52 @@ export async function processPartyGOTV(
   preloadedStateMap?: Map<string, State>,
   statePartyOrgOverrides?: StatePartyOrg[],
   politicalPartyOverrides?: PoliticalParty[],
-  turn?: number
+  turn?: number,
+  providedDb?: Db
+): Promise<ProcessGOTVResult> {
+  if (budgets)
+    return settlePartyGOTV(
+      budgets,
+      turnoutData,
+      partyPosition,
+      revenueOverride,
+      preloadedStateMap,
+      statePartyOrgOverrides,
+      politicalPartyOverrides,
+      turn
+    );
+  const db = providedDb ?? (await getDb());
+  const processingTurn =
+    turn ??
+    (await gameStateCollection(db).findOne({ _id: "current" }, { projection: { currentTurn: 1 } }))
+      ?.currentTurn;
+  if (processingTurn === undefined)
+    throw new Error("Party turnout spending requires a processing turn");
+  return withTurnValueSettlement(db, "party-turnout-spending", processingTurn, (db) =>
+    settlePartyGOTV(
+      undefined,
+      turnoutData,
+      partyPosition,
+      revenueOverride,
+      preloadedStateMap,
+      statePartyOrgOverrides,
+      politicalPartyOverrides,
+      processingTurn,
+      db
+    )
+  );
+}
+
+async function settlePartyGOTV(
+  budgets?: PartyBudget[],
+  turnoutData?: StateDemographicTurnout[],
+  partyPosition?: PartyPosition,
+  revenueOverride?: number,
+  preloadedStateMap?: Map<string, State>,
+  statePartyOrgOverrides?: StatePartyOrg[],
+  politicalPartyOverrides?: PoliticalParty[],
+  turn?: number,
+  providedDb?: Db
 ): Promise<ProcessGOTVResult> {
   let budgetCollection;
   let turnoutCollection;
@@ -316,12 +166,13 @@ export async function processPartyGOTV(
   // For testing, accept arrays; otherwise fetch from DB
   let partyBudgets: StoredPartyBudget[];
   let stateTurnout: StateDemographicTurnout[];
+  const dirtyTurnoutIds = new Set<string>();
 
   if (budgets) {
     partyBudgets = budgets;
   } else {
     try {
-      budgetCollection = await getPartyBudgetCollection();
+      budgetCollection = await getPartyBudgetCollection(providedDb);
       // Fetch all rows so country-scoped replacements can suppress legacy rows
       // that still carry old spending values during the compatibility window.
       partyBudgets = (await budgetCollection.find({}).toArray()) as StoredPartyBudget[];
@@ -336,7 +187,7 @@ export async function processPartyGOTV(
     stateTurnout = JSON.parse(JSON.stringify(turnoutData)) as StateDemographicTurnout[];
   } else {
     try {
-      turnoutCollection = await getStateDemographicTurnoutCollection();
+      turnoutCollection = await getStateDemographicTurnoutCollection(providedDb);
       stateTurnout = await turnoutCollection.find({}).toArray();
     } catch (error) {
       logger.error("Demographic Turnout Turn", "Error fetching turnout data", error);
@@ -345,9 +196,11 @@ export async function processPartyGOTV(
   }
 
   // Load treasury sources: statePartyOrg for state budgets, politicalParty for national.
-  const db = budgets ? null : await getDb();
+  const db = budgets ? null : (providedDb ?? (await getDb()));
   const now = new Date();
-  const thresholds = db ? await loadTxThresholds(db) : null;
+  const thresholdsRead = db
+    ? Promise.allSettled([loadTxThresholds(db)]).then(([result]) => result)
+    : Promise.resolve(null);
   const txGotvEntries: Omit<FinancialTxLogEntry, "_id" | "expiresAt" | "flagged">[] = [];
   const statePartyOrgMap = new Map<string, StatePartyOrg>();
   const nationalPartyMap = new Map<string, PoliticalParty>();
@@ -390,6 +243,7 @@ export async function processPartyGOTV(
       ? Promise.resolve<
           Array<{
             _id: string;
+            countryId?: string;
             population: number;
             gdp?: number;
             votingEligiblePopulation?: number;
@@ -397,21 +251,40 @@ export async function processPartyGOTV(
         >(
           [...preloadedStateMap.values()].map((s) => ({
             _id: s._id,
+            countryId: s.countryId,
             population: s.population,
             gdp: s.gdp,
             votingEligiblePopulation: s.votingEligiblePopulation,
           }))
         )
-      : db
-          .collection<State>("states")
-          .find({}, { projection: { _id: 1, population: 1, gdp: 1, votingEligiblePopulation: 1 } })
+      : statesCollection(db)
+          .find(
+            {},
+            {
+              projection: {
+                _id: 1,
+                countryId: 1,
+                population: 1,
+                gdp: 1,
+                votingEligiblePopulation: 1,
+              },
+            }
+          )
           .toArray();
 
-    const [statePartyOrgs, parties, allCharacters, allNPPs, allStates] = await Promise.all([
-      db.collection<StatePartyOrg>("statePartyOrg").find({}).toArray(),
-      db.collection<PoliticalParty>("politicalParties").find({}).toArray(),
-      db
-        .collection<Character>("characters")
+    const [
+      statePartyOrgs,
+      parties,
+      allCharacters,
+      allNPPs,
+      allStates,
+      gameConfig,
+      preset,
+      campaignRates,
+    ] = await Promise.all([
+      statePartyOrgCollection(db).find({}).toArray(),
+      politicalPartiesCollection(db).find({}).toArray(),
+      charactersCollection(db)
         .find(
           {},
           {
@@ -426,8 +299,7 @@ export async function processPartyGOTV(
           }
         )
         .toArray(),
-      db
-        .collection<NPP>("npps")
+      nppsCollection(db)
         .find(
           { retiredAt: null },
           {
@@ -443,12 +315,11 @@ export async function processPartyGOTV(
         )
         .toArray(),
       statesPromise,
+      gameConfigCollection(db).findOne({ _id: "default" }),
+      getGameStatePresetOrDefault(db),
+      loadCampaignCurrencyRates(db),
     ]);
-    const gameConfig = await db.collection<GameConfig>("gameConfig").findOne({ _id: "default" });
     const nppEconomyEnabled = gameConfig?.nppEconomyEnabled !== false;
-    // GDP-baseline era for revenue math: the world's reset preset, so
-    // historical worlds budget against their own denomination (issue #798).
-    const preset = await getGameStatePresetOrDefault(db);
     for (const spo of statePartyOrgs) {
       statePartyOrgMap.set(spo._id, spo);
     }
@@ -493,14 +364,17 @@ export async function processPartyGOTV(
     revenueCtx = {
       preset,
       priceLevel: resolveCampaignPriceLevel(gameConfig?.campaignEraPriceLevelEnabled, preset),
+      campaignRates,
       partyMap: nationalPartyMap,
       statePartyOrgMap,
-      // Donor base = adults: use the voting-age population (P1b-1c), falling back
-      // to total on unseeded worlds. Fund generation scales with this base.
-      statePopMap: new Map(
-        allStates.map((s) => [s._id, s.votingEligiblePopulation ?? s.population])
-      ),
+      // Both deposit phases scale generation with total state population, so
+      // the revenue estimate uses the same base.
+      statePopMap: new Map(allStates.map((s) => [s._id, s.population])),
       stateGdpMap: new Map(allStates.map((s) => [s._id, s.gdp])),
+      nationalGdpIndex: campaignGdpPerCapitaIndex(allStates, {
+        live: gameConfig?.campaignLiveGdpBasisEnabled === true,
+        preset,
+      }),
       nppEconomyEnabled,
       charactersByParty,
       charactersByPartyState,
@@ -529,8 +403,7 @@ export async function processPartyGOTV(
     if (anyRegistrationBudget) {
       // Reuse the already loaded rosters. One projected officeholder read per
       // phase, not one presence query per party/region. Cached flags can be stale.
-      const officials = await db
-        .collection<ElectedOfficial>("electedOfficials")
+      const officials = await electedOfficialsCollection(db)
         .find({}, { projection: { countryId: 1, party: 1, state: 1 } })
         .toArray();
       registrationPresence = buildRegistrationPresence(
@@ -539,10 +412,7 @@ export async function processPartyGOTV(
         allNPPs,
         officials
       );
-      const pools = await db
-        .collection<StateRegistrationPool>("stateRegistrationPool")
-        .find({})
-        .toArray();
+      const pools = await stateRegistrationPoolCollection(db).find({}).toArray();
       for (const pool of pools) {
         registrationPoolMap.set(`${pool.countryId}:${pool.stateId}`, pool);
       }
@@ -639,8 +509,8 @@ export async function processPartyGOTV(
       const targetGroup = budget.gotvTargetGroup;
 
       if (targetCategory && targetGroup) {
-        // Party targeting now accepts the same Layer-1 bucket catalog as the
-        // region Demographics tab while preserving established targets.
+        // Party targets are census buckets, the same catalog as the region
+        // Demographics tab. A stale target resolves to null and is not charged.
         const lean = resolvePartyTurnoutTargetLean(
           budgetCountryId,
           targetCategory,
@@ -678,6 +548,7 @@ export async function processPartyGOTV(
               })
             ) {
               state.lastUpdated = new Date();
+              dirtyTurnoutIds.add(state._id);
               applied = true;
             }
           }
@@ -693,7 +564,10 @@ export async function processPartyGOTV(
               boost,
               { initializeMissingCategory: true }
             );
-            if (applied) state.lastUpdated = new Date();
+            if (applied) {
+              state.lastUpdated = new Date();
+              dirtyTurnoutIds.add(state._id);
+            }
           }
         }
         // Invalid stale targets and scopes with no turnout document cannot
@@ -761,6 +635,7 @@ export async function processPartyGOTV(
               })
             ) {
               state.lastUpdated = new Date();
+              dirtyTurnoutIds.add(state._id);
               applied = true;
             }
           }
@@ -779,7 +654,10 @@ export async function processPartyGOTV(
               -negBoost,
               { initializeMissingCategory: true }
             );
-            if (applied) state.lastUpdated = new Date();
+            if (applied) {
+              state.lastUpdated = new Date();
+              dirtyTurnoutIds.add(state._id);
+            }
           }
         }
         if (applied) {
@@ -978,7 +856,7 @@ export async function processPartyGOTV(
         subjectType: "party",
         subjectName: partyName,
         amount: -totalSpend,
-        currencyCode: "USD",
+        currencyCode: getCampaignCurrency(budgetCountryId, revenueCtx?.preset),
         meta: {
           scope: budget.scope,
           stateId: "stateId" in budget ? budget.stateId : null,
@@ -1010,7 +888,7 @@ export async function processPartyGOTV(
         update: { $inc: { treasury: -amount }, $set: { updatedAt: new Date() } },
       },
     }));
-    await db.collection<StatePartyOrg>("statePartyOrg").bulkWrite(ops);
+    await statePartyOrgCollection(db).bulkWrite(ops);
 
     for (const [key, amount] of statePartyTreasuryDeductions.entries()) {
       const sp = statePartyOrgMap.get(key);
@@ -1040,7 +918,7 @@ export async function processPartyGOTV(
         },
       };
     });
-    await db.collection<PoliticalParty>("politicalParties").bulkWrite(ops);
+    await politicalPartiesCollection(db).bulkWrite(ops);
 
     for (const [key, amount] of nationalPartyGotvDeductions.entries()) {
       const [cidRaw, seqStr] = key.split(":");
@@ -1096,7 +974,7 @@ export async function processPartyGOTV(
   }
 
   if (db && budgetCountryBackfills.size > 0) {
-    await db.collection<StoredPartyBudget>("partyBudget").bulkWrite(
+    await partyBudgetCollection<StoredPartyBudget>(db).bulkWrite(
       [...budgetCountryBackfills.entries()].map(([budgetId, countryId]) => ({
         updateOne: {
           filter: { _id: new ObjectId(budgetId), countryId: { $exists: false } },
@@ -1124,30 +1002,54 @@ export async function processPartyGOTV(
       } as PartyBudget);
     }
 
-    await Promise.all(
-      [...uniqueBudgetRefs.values()].map((budget) =>
-        resetPartyBudgetSpending(
-          db,
-          budget.scope === "state"
-            ? {
-                countryId: budget.countryId,
-                partyId: budget.partyId,
-                scope: "state",
-                stateId: budget.stateId,
-              }
-            : {
-                countryId: budget.countryId,
-                partyId: budget.partyId,
-                scope: "national",
-              },
-          now
-        )
-      )
-    );
+    const resetBudgets = [...uniqueBudgetRefs.values()];
+    const stateResetOps = resetBudgets
+      .filter((budget) => budget.scope === "state")
+      .map((budget) => ({
+        updateMany: {
+          filter: {
+            partyId: budget.partyId,
+            scope: "state" as const,
+            stateId: budget.stateId,
+            $or: [{ countryId: budget.countryId }, { countryId: { $exists: false } }],
+          },
+          update: {
+            $set: {
+              countryId: budget.countryId,
+              gotvBudgetPerTurn: 0,
+              gotvBudgetPercent: 0,
+              suppressionBudgetPercent: 0,
+              orgBuildingPercent: 0,
+              registrationBudgetPercent: 0,
+              updatedAt: now,
+            },
+          },
+        },
+      }));
+    await Promise.all([
+      stateResetOps.length > 0
+        ? partyBudgetCollection(db).bulkWrite(stateResetOps, { ordered: false })
+        : Promise.resolve(),
+      ...resetBudgets
+        .filter((budget) => budget.scope !== "state")
+        .map((budget) =>
+          resetPartyBudgetSpending(
+            db,
+            {
+              countryId: budget.countryId,
+              partyId: budget.partyId,
+              scope: "national",
+            },
+            now
+          )
+        ),
+    ]);
   }
 
-  if (db && thresholds && txGotvEntries.length > 0) {
-    void emitTxBulk(db, txGotvEntries, thresholds);
+  const thresholdsResult = await thresholdsRead;
+  if (thresholdsResult?.status === "rejected") throw thresholdsResult.reason;
+  if (db && thresholdsResult?.status === "fulfilled" && txGotvEntries.length > 0) {
+    await emitTxBulk(db, txGotvEntries, thresholdsResult.value);
   }
 
   // Commit registration-drive writes (suggestion #81): reg deltas on state-party
@@ -1155,7 +1057,7 @@ export async function processPartyGOTV(
   // multiple parties in the same state compose without lost updates, and so this
   // phase composes with the later regDriftDecay phase in the same turn.
   if (db && registrationRegDeltas.size > 0) {
-    await db.collection<StatePartyOrg>("statePartyOrg").bulkWrite(
+    await statePartyOrgCollection(db).bulkWrite(
       [...registrationRegDeltas.entries()].map(([rowId, delta]) => ({
         updateOne: {
           filter: { _id: rowId },
@@ -1164,30 +1066,35 @@ export async function processPartyGOTV(
       }))
     );
   }
+  const tailWrites: Promise<unknown>[] = [];
   if (db && (registrationPoolUnregDrawn.size > 0 || registrationPoolIndepDrawn.size > 0)) {
     const poolIds = new Set<string>([
       ...registrationPoolUnregDrawn.keys(),
       ...registrationPoolIndepDrawn.keys(),
     ]);
-    await db.collection<StateRegistrationPool>("stateRegistrationPool").bulkWrite(
-      [...poolIds].map((poolId) => ({
-        updateOne: {
-          filter: { _id: poolId },
-          update: {
-            $inc: {
-              unregistered: -(registrationPoolUnregDrawn.get(poolId) ?? 0),
-              independent: -(registrationPoolIndepDrawn.get(poolId) ?? 0),
+    tailWrites.push(
+      stateRegistrationPoolCollection(db).bulkWrite(
+        [...poolIds].map((poolId) => ({
+          updateOne: {
+            filter: { _id: poolId },
+            update: {
+              $inc: {
+                unregistered: -(registrationPoolUnregDrawn.get(poolId) ?? 0),
+                independent: -(registrationPoolIndepDrawn.get(poolId) ?? 0),
+              },
+              $set: { lastUpdatedTurn: turn ?? 0, updatedAt: now },
             },
-            $set: { lastUpdatedTurn: turn ?? 0, updatedAt: now },
           },
-        },
-      }))
+        }))
+      )
     );
   }
   if (db && registrationLedgerRows.length > 0) {
-    await db
-      .collection<OrgRegLedger>("orgRegLedger")
-      .insertMany(registrationLedgerRows.map((r) => ({ ...r }) as OrgRegLedger));
+    tailWrites.push(
+      orgRegLedgerCollection(db).insertMany(
+        registrationLedgerRows.map((r) => ({ ...r }) as OrgRegLedger)
+      )
+    );
   }
 
   // (Legacy passive Org Building application block removed — Org growth
@@ -1195,29 +1102,39 @@ export async function processPartyGOTV(
   // at request time. Decay when not investing remains in `partyOrgTurn`.)
 
   // Save turnout changes
-  if (!turnoutData && turnoutCollection && stateTurnout.length > 0) {
-    try {
-      const ops = stateTurnout.map((state) => ({
-        updateOne: {
-          filter: { _id: state._id },
-          update: {
-            $set: {
-              modifiers: state.modifiers,
-              ...(state.campaignModifiers ? { campaignModifiers: state.campaignModifiers } : {}),
-              ...(state.campaignContactModifiers
-                ? { campaignContactModifiers: state.campaignContactModifiers }
-                : {}),
-              lastUpdated: state.lastUpdated,
-            },
-          },
-        },
-      }));
-      await turnoutCollection.bulkWrite(ops);
-    } catch (error) {
-      logger.error("Demographic Turnout Turn", "Error updating turnout data", error);
-      throw error;
-    }
+  if (!turnoutData && turnoutCollection && dirtyTurnoutIds.size > 0) {
+    tailWrites.push(
+      (async () => {
+        try {
+          const ops = stateTurnout
+            .filter((state) => dirtyTurnoutIds.has(state._id))
+            .map((state) => ({
+              updateOne: {
+                filter: { _id: state._id },
+                update: {
+                  $set: {
+                    modifiers: state.modifiers,
+                    ...(state.campaignModifiers
+                      ? { campaignModifiers: state.campaignModifiers }
+                      : {}),
+                    ...(state.campaignContactModifiers
+                      ? { campaignContactModifiers: state.campaignContactModifiers }
+                      : {}),
+                    lastUpdated: state.lastUpdated,
+                  },
+                },
+              },
+            }));
+          await turnoutCollection.bulkWrite(ops);
+        } catch (error) {
+          logger.error("Demographic Turnout Turn", "Error updating turnout data", error);
+          throw error;
+        }
+      })()
+    );
   }
+
+  await Promise.all(tailWrites);
 
   return { turnout: stateTurnout, budgets: partyBudgets as PartyBudget[] };
 }
@@ -1267,9 +1184,9 @@ async function getPartyPosition(
 ): Promise<PartyPosition> {
   const db = await getDb();
   // Parties are uniquely identified by (countryId, sequentialId).
-  const party = await db
-    .collection<PoliticalParty>("politicalParties")
-    .findOne({ sequentialId: Number(partyId), countryId });
+  const party = await (
+    await getPoliticalPartiesCollection(db)
+  ).findOne({ sequentialId: Number(partyId), countryId });
   if (!party) return { economic: 0, social: 0 };
   return { economic: party.economicPosition, social: party.socialPosition };
 }
@@ -1282,123 +1199,4 @@ function getPartyPositionFromMap(
   const party = partyMap.get(partyId);
   if (!party) return { economic: 0, social: 0 };
   return { economic: party.economicPosition, social: party.socialPosition };
-}
-
-interface CanvassingAction {
-  characterId: ObjectId;
-  stateId: string;
-  demographic: { category: string; group: string };
-  characterPosition: { economic: number; social: number };
-  costFunds: number;
-  costActions: number;
-  isActiveCampaignSeason: boolean;
-}
-
-/**
- * Process player canvassing actions.
- * Applies boosts scaled by alignment and campaign season.
- *
- * @param actions - Optional array of canvassing actions for testing. If not provided, fetches from action queue.
- * @param turnoutData - Optional array of turnout data for testing. If not provided, fetches from DB.
- * @returns Updated turnout data
- */
-export async function processPlayerCanvassing(
-  actions?: CanvassingAction[],
-  turnoutData?: StateDemographicTurnout[]
-): Promise<StateDemographicTurnout[]> {
-  let turnoutCollection;
-
-  // For testing, accept arrays; otherwise fetch from DB
-  let stateTurnout: StateDemographicTurnout[];
-
-  if (turnoutData) {
-    // Deep copy for testing to avoid mutation (JSON method preserves types correctly)
-    stateTurnout = JSON.parse(JSON.stringify(turnoutData)) as StateDemographicTurnout[];
-  } else {
-    try {
-      turnoutCollection = await getStateDemographicTurnoutCollection();
-      stateTurnout = await turnoutCollection.find({}).toArray();
-    } catch (error) {
-      logger.error("Demographic Turnout Turn", "Error fetching turnout data", error);
-      throw error;
-    }
-  }
-
-  // Get canvassing actions for this turn (from action queue)
-  const canvassingActions = actions ?? (await getCanvassingActionsForTurn());
-
-  for (const action of canvassingActions) {
-    const state = stateTurnout.find((s) => s._id === action.stateId);
-    if (!state) continue;
-
-    // Country-aware lean lookup off the canvassed region's own country
-    // (US-only lookup collapsed non-US targets to a (0,0) lean).
-    const canvassLean = resolveCanvassGroup(
-      state.countryId,
-      action.demographic.category,
-      action.demographic.group
-    );
-    const demoLean = canvassLean
-      ? { economic: canvassLean.economicLean, social: canvassLean.socialLean }
-      : { economic: 0, social: 0 };
-
-    // Calculate effectiveness
-    const boost = calculateCanvassingBoost(
-      action.characterPosition,
-      demoLean,
-      action.isActiveCampaignSeason
-    );
-
-    // Apply with diminishing returns
-    applyBoost(
-      state,
-      action.demographic,
-      boost,
-      canvassingBoost(
-        {
-          economicLean: action.characterPosition.economic,
-          socialLean: action.characterPosition.social,
-        },
-        { economicLean: demoLean.economic, socialLean: demoLean.social },
-        action.isActiveCampaignSeason
-      )
-    );
-    state.lastUpdated = new Date();
-  }
-
-  // Save changes
-  if (!turnoutData && turnoutCollection && stateTurnout.length > 0) {
-    try {
-      const ops = stateTurnout.map((state) => ({
-        updateOne: {
-          filter: { _id: state._id },
-          update: {
-            $set: {
-              modifiers: state.modifiers,
-              ...(state.campaignModifiers ? { campaignModifiers: state.campaignModifiers } : {}),
-              ...(state.campaignContactModifiers
-                ? { campaignContactModifiers: state.campaignContactModifiers }
-                : {}),
-              lastUpdated: state.lastUpdated,
-            },
-          },
-        },
-      }));
-      await turnoutCollection.bulkWrite(ops);
-    } catch (error) {
-      logger.error("Demographic Turnout Turn", "Error updating turnout data", error);
-      throw error;
-    }
-  }
-
-  return stateTurnout;
-}
-
-/**
- * Canvassing effects are applied immediately at action time via /api/canvassing,
- * not queued for turn processing. This function exists as a placeholder from an
- * earlier design that was superseded by immediate application.
- */
-async function getCanvassingActionsForTurn(): Promise<CanvassingAction[]> {
-  return [];
 }

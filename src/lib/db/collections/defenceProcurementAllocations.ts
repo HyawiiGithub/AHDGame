@@ -29,6 +29,8 @@ export interface DefenceContractAvailability extends DefenceContractLotCaps {
   supplierUsed: number;
   countryRemaining: number;
   supplierRemaining: number;
+  countryRemainingAmount: number;
+  supplierRemainingAmount: number;
   maxLots: number;
 }
 
@@ -58,7 +60,7 @@ export async function getDefenceContractAvailability(
     currentTurn: number;
     defenseLine: number;
     pricePerLot: number;
-    /** National Corporations skip the private anti-dumping cap (ticket #1134). */
+    /** National Corporations skip the private anti-dumping cap. */
     stateOwned?: boolean;
     /**
      * Already-loaded allocation document. The cabinet briefing quotes every
@@ -91,6 +93,8 @@ export async function getDefenceContractAvailability(
     supplierUsed,
     countryRemaining,
     supplierRemaining,
+    countryRemainingAmount,
+    supplierRemainingAmount,
     maxLots: Math.min(countryRemaining, supplierRemaining),
   };
 }

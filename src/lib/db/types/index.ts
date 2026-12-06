@@ -88,9 +88,11 @@ export type {
   WikiPageContentType,
   WikiPageDifficulty,
   EditHistoryEntry,
+  PendingWikiEdit,
   AutoGenerateConfig,
 } from "./wikiPage";
 export type { WikiReport, WikiReportReason } from "./wikiReport";
+export type { WikiRevision, WikiRevisionKind } from "./wikiRevision";
 export type { SystemTag } from "./systemTag";
 export type { WikiTemplate, TemplateField, TemplateFieldType } from "./wikiTemplate";
 export * from "./politicianOverride";
@@ -311,7 +313,6 @@ export type {
   EndSubsidyProvision,
 } from "./legislation";
 export type { DiscordBotFund } from "./discordBotFund";
-export type { UnownedSector } from "./unownedSector";
 export type { RegionalBudget } from "./regionalBudget";
 export * from "./patreon";
 export type { ImperialCharacter } from "./imperialCharacter";
@@ -327,7 +328,6 @@ export type {
   PopulationStats,
   EconomyStats,
 } from "./gameHealthSnapshot";
-export type { CodeQualitySnapshot } from "./codeQualitySnapshot";
 export type { SystemSettings } from "./systemSettings";
 export type { ExchangeRate } from "./exchangeRate";
 export type { TradeHistoryEntry, TradeSource } from "./tradeHistory";
@@ -343,7 +343,6 @@ export type {
   SuspiciousFlag,
   SuppressedFlag,
 } from "./activityLog";
-export type { SiteTrafficPageview } from "./siteTrafficPageview";
 export type { BannedIp } from "./bannedIp";
 export type { BannedDevice, BannedDeviceKind } from "./bannedDevice";
 export type { StateResourceCapacity } from "./stateResourceCapacity";

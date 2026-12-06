@@ -1,9 +1,9 @@
 import { ObjectId, type Db } from "mongodb";
-import type { Character, Corporation, FederalBudget } from "@/lib/db/types";
+import { withSessionDb } from "@/lib/db/sessionDb";
+import type { Corporation } from "@/lib/db/types";
 import { COUNTRY_CURRENCY_MAP, type CurrencyCode } from "@/lib/constants/currencies";
 import { getHomeCurrency } from "@/lib/currency/characterFunds";
 import { loadFxRatesByCurrency } from "@/lib/currency/corporationCapital";
-import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
 import { emitTxBulk, loadTxThresholds } from "@/lib/financialTxLog/emit";
 import type {
   Defect,
@@ -13,6 +13,12 @@ import type {
   HealResult,
   VerifyResult,
 } from "../types";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { financialTxLogCollection } from "@/lib/db/repositories/financialTxLog";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { shareTradeHistoryCollection } from "@/lib/db/repositories/shareTradeHistory";
+import type { Document } from "mongodb";
 
 export const DEFECT_ID = "AHD-tinky-stale-vote-excess";
 
@@ -175,16 +181,14 @@ async function survey(db: Db): Promise<Survey> {
   ];
 
   const [corporation, characters, budgets, sourceTradeCount, fxByCurrency] = await Promise.all([
-    db.collection<Corporation>("corporations").findOne({ _id: new ObjectId(CORPORATION_ID) }),
-    db
-      .collection<Character>("characters")
+    corporationsCollection(db).findOne({ _id: new ObjectId(CORPORATION_ID) }),
+    charactersCollection(db)
       .find({ _id: { $in: characterClaims.map((claim) => new ObjectId(claim.destinationId)) } })
       .toArray(),
-    db
-      .collection<FederalBudget>("federalBudget")
+    federalBudgetCollection(db)
       .find({ countryId: { $in: treasuryCountries } })
       .toArray(),
-    db.collection("shareTradeHistory").countDocuments({
+    shareTradeHistoryCollection<Document>(db).countDocuments({
       _id: { $in: SOURCE_TRADE_IDS.map((id) => new ObjectId(id)) },
       corporationId: new ObjectId(CORPORATION_ID),
     }),
@@ -359,15 +363,25 @@ function marker(payload: IncidentPlanPayload, ctx: HealContext, detail: Record<s
 }
 
 async function apply(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<HealResult> {
+  return withSessionDb(db, (tx) => applyInTransaction(tx, healPlan, ctx));
+}
+
+async function applyInTransaction(
+  db: Db,
+  healPlan: HealPlan,
+  ctx: HealContext
+): Promise<HealResult> {
   const payload = healPlan.payload as IncidentPlanPayload | undefined;
   if (!payload || healPlan.affected === 0) {
     return { documentsScanned: 0, documentsUpdated: 0, notes: ["nothing to heal"] };
   }
 
   let updated = 0;
+  const creditedCharacters = new Set<string>();
+  const creditedCountries = new Set<string>();
   for (const credit of payload.characterCredits) {
     const path = `currencyBalances.personal.${credit.currencyCode}`;
-    const result = await db.collection<Character>("characters").updateOne(
+    const result = await charactersCollection(db).updateOne(
       { _id: new ObjectId(credit.characterId), [MARKER_PATH]: { $exists: false } },
       {
         $inc: { [path]: credit.localAmount },
@@ -383,14 +397,30 @@ async function apply(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<Heal
         },
       }
     );
-    if (result.modifiedCount !== 1)
-      throw new Error(`recipient ${credit.claimId} moved during apply`);
-    updated += 1;
+    if (result.modifiedCount !== 1) {
+      const previous = await charactersCollection(db).findOne(
+        {
+          _id: new ObjectId(credit.characterId),
+          [`${MARKER_PATH}.claimId`]: credit.claimId,
+          [`${MARKER_PATH}.creditAnchor`]: credit.anchorAmount,
+        },
+        { projection: { _id: 1 } }
+      );
+      if (!previous) throw new Error(`recipient ${credit.claimId} moved during apply`);
+    } else {
+      updated += 1;
+      creditedCharacters.add(credit.characterId);
+    }
   }
 
   for (const credit of payload.treasuryCredits) {
-    const result = await db.collection<FederalBudget>("federalBudget").updateOne(
-      { _id: credit.budgetId, [MARKER_PATH]: { $exists: false } },
+    const result = await federalBudgetCollection(db).updateOne(
+      {
+        _id: credit.budgetId,
+        countryId: credit.countryId,
+        [MARKER_PATH]: { $exists: false },
+        $or: [{ currencyCode: credit.currencyCode }, { currencyCode: { $exists: false } }],
+      },
       {
         $inc: { treasuryBalance: credit.localAmount },
         $set: {
@@ -405,15 +435,25 @@ async function apply(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<Heal
         },
       }
     );
-    if (result.modifiedCount !== 1)
-      throw new Error(`${credit.countryId} treasury moved during apply`);
-    updated += 1;
+    if (result.modifiedCount !== 1) {
+      const previous = await federalBudgetCollection(db).findOne(
+        { _id: credit.budgetId, [`${MARKER_PATH}.creditAnchor`]: credit.anchorAmount },
+        { projection: { _id: 1 } }
+      );
+      if (!previous) throw new Error(`${credit.countryId} treasury moved during apply`);
+    } else {
+      updated += 1;
+      creditedCountries.add(credit.countryId);
+    }
   }
 
-  const corporation = await db.collection<Corporation>("corporations").updateOne(
+  const corporation = await corporationsCollection(db).updateOne(
     {
       _id: new ObjectId(payload.corporationId),
       [MARKER_PATH]: { $exists: false },
+      ...(payload.corporationCurrencyCode === "USD"
+        ? { $or: [{ liquidCurrencyCode: "USD" }, { liquidCurrencyCode: { $exists: false } }] }
+        : { liquidCurrencyCode: payload.corporationCurrencyCode }),
       liquidCapital: { $gte: payload.debitLocal },
       shareIssuanceProceeds: { $gte: payload.debitLocal },
     },
@@ -432,72 +472,91 @@ async function apply(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<Heal
       },
     }
   );
-  if (corporation.modifiedCount !== 1) throw new Error("issuer balance moved or is insufficient");
-  updated += 1;
+  if (corporation.modifiedCount !== 1) {
+    const previous = await corporationsCollection(db).findOne(
+      {
+        _id: new ObjectId(payload.corporationId),
+        [`${MARKER_PATH}.debitAnchor`]: payload.debitAnchor,
+      },
+      { projection: { _id: 1 } }
+    );
+    if (!previous) throw new Error("issuer balance moved or is insufficient");
+  } else updated += 1;
+
+  if (updated === 0) {
+    return { documentsScanned: CLAIMS.length, documentsUpdated: 0, notes: ["already applied"] };
+  }
 
   const thresholds = await loadTxThresholds(db);
   await emitTxBulk(
     db,
     [
-      {
-        type: "admin_transfer" as const,
-        turn: 262,
-        createdAt: ctx.now,
-        subjectType: "corporation" as const,
-        subjectId: new ObjectId(payload.corporationId),
-        subjectName: payload.corporationName,
-        amount: -payload.debitLocal,
-        currencyCode: payload.corporationCurrencyCode,
-        anchorAmount: -payload.debitAnchor,
-        counterpartyType: "system" as const,
-        counterpartyName: "Stale-vote incident remediation",
-        meta: { defectId: DEFECT_ID, runId: ctx.runId ?? null, side: "issuer_debit" },
-      },
-      ...payload.characterCredits.map((credit) => ({
-        type: "admin_transfer" as const,
-        turn: 262,
-        createdAt: ctx.now,
-        subjectType: "character" as const,
-        subjectId: new ObjectId(credit.characterId),
-        subjectName: credit.characterName,
-        amount: credit.localAmount,
-        currencyCode: credit.currencyCode,
-        anchorAmount: credit.anchorAmount,
-        counterpartyType: "system" as const,
-        counterpartyName: "Stale-vote incident remediation",
-        meta: {
-          defectId: DEFECT_ID,
-          runId: ctx.runId ?? null,
-          claimId: credit.claimId,
-          side: "direct_loss_credit",
-        },
-      })),
-      ...payload.treasuryCredits.map((credit) => ({
-        type: "admin_transfer" as const,
-        turn: 262,
-        createdAt: ctx.now,
-        subjectType: "government" as const,
-        countryId: credit.countryId,
-        subjectName: `${credit.countryId} Treasury`,
-        amount: credit.localAmount,
-        currencyCode: credit.currencyCode,
-        anchorAmount: credit.anchorAmount,
-        counterpartyType: "system" as const,
-        counterpartyName: "Stale-vote incident remediation",
-        meta: {
-          defectId: DEFECT_ID,
-          runId: ctx.runId ?? null,
-          claimIds: credit.claimIds,
-          side: "treasury_credit",
-        },
-      })),
+      ...(corporation.modifiedCount === 1
+        ? [
+            {
+              type: "admin_transfer" as const,
+              turn: 262,
+              createdAt: ctx.now,
+              subjectType: "corporation" as const,
+              subjectId: new ObjectId(payload.corporationId),
+              subjectName: payload.corporationName,
+              amount: -payload.debitLocal,
+              currencyCode: payload.corporationCurrencyCode,
+              anchorAmount: -payload.debitAnchor,
+              counterpartyType: "system" as const,
+              counterpartyName: "Stale-vote incident remediation",
+              meta: { defectId: DEFECT_ID, runId: ctx.runId ?? null, side: "issuer_debit" },
+            },
+          ]
+        : []),
+      ...payload.characterCredits
+        .filter((credit) => creditedCharacters.has(credit.characterId))
+        .map((credit) => ({
+          type: "admin_transfer" as const,
+          turn: 262,
+          createdAt: ctx.now,
+          subjectType: "character" as const,
+          subjectId: new ObjectId(credit.characterId),
+          subjectName: credit.characterName,
+          amount: credit.localAmount,
+          currencyCode: credit.currencyCode,
+          anchorAmount: credit.anchorAmount,
+          counterpartyType: "system" as const,
+          counterpartyName: "Stale-vote incident remediation",
+          meta: {
+            defectId: DEFECT_ID,
+            runId: ctx.runId ?? null,
+            claimId: credit.claimId,
+            side: "direct_loss_credit",
+          },
+        })),
+      ...payload.treasuryCredits
+        .filter((credit) => creditedCountries.has(credit.countryId))
+        .map((credit) => ({
+          type: "admin_transfer" as const,
+          turn: 262,
+          createdAt: ctx.now,
+          subjectType: "government" as const,
+          countryId: credit.countryId,
+          subjectName: `${credit.countryId} Treasury`,
+          amount: credit.localAmount,
+          currencyCode: credit.currencyCode,
+          anchorAmount: credit.anchorAmount,
+          counterpartyType: "system" as const,
+          counterpartyName: "Stale-vote incident remediation",
+          meta: {
+            defectId: DEFECT_ID,
+            runId: ctx.runId ?? null,
+            claimIds: credit.claimIds,
+            side: "treasury_credit",
+          },
+        })),
     ],
     thresholds
   );
 
   const insertedTxIds = ctx.runId
-    ? await db
-        .collection<FinancialTxLogEntry>("financialTxLog")
+    ? await financialTxLogCollection(db)
         .find({ type: "admin_transfer", "meta.runId": ctx.runId }, { projection: { _id: 1 } })
         .toArray()
     : [];
@@ -525,13 +584,13 @@ async function verify(db: Db): Promise<VerifyResult> {
   const budgetIds = payload?.treasuryCredits.map((row) => row.budgetId) ?? [];
   const [markedCharacters, markedBudgets] = await Promise.all([
     recipientIds.length > 0
-      ? db.collection<Character>("characters").countDocuments({
+      ? charactersCollection(db).countDocuments({
           _id: { $in: recipientIds },
           [MARKER_PATH]: { $exists: true },
         })
       : 0,
     budgetIds.length > 0
-      ? db.collection<FederalBudget>("federalBudget").countDocuments({
+      ? federalBudgetCollection(db).countDocuments({
           _id: { $in: budgetIds },
           [MARKER_PATH]: { $exists: true },
         })

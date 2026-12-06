@@ -15,10 +15,7 @@ interface MergerReviewResponse {
  * are caught in, and nothing else.
  *
  * Deciding referrals is the competition officeholder's job and lives on their
- * cabinet office page. It used to be bolted onto this panel, which meant the
- * only route to a national duty ran through some corporation's Deals tab, and
- * meant a seated minister who ran no corporation could not reach their own
- * work at all.
+ * cabinet office page, not here.
  */
 export default function MergerReviewPanel() {
   const [data, setData] = useState<MergerReviewResponse | null>(null);
@@ -44,8 +41,10 @@ export default function MergerReviewPanel() {
   return (
     <section className="min-w-0">
       <div className="flex min-h-8 items-baseline gap-2 border-b border-card-border pb-1.5">
-        <h2 className="text-sm font-semibold text-foreground">Merger review</h2>
-        <p className="text-xs text-muted">deals of yours that competition policy has touched</p>
+        <h2 className="text-body font-semibold text-foreground">Merger review</h2>
+        <p className="text-body-sm text-muted">
+          deals of yours that competition policy has touched
+        </p>
       </div>
       <ul className="divide-y divide-card-border/60">
         {data.involving.map((review) => (

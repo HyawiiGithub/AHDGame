@@ -1,4 +1,5 @@
 "use client";
+import { useEconomicIntent } from "@/hooks/useEconomicIntent";
 
 import { InlineError } from "@/components/ui/InlineError";
 import { useState } from "react";
@@ -81,7 +82,7 @@ export function NationDossier({ view, target, orgId, viewerCountryId, onCommitte
           remainderLabel={view.remainderLabel}
           size="lead"
         />
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-body-xs">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-body-sm">
           {view.poles.map((p) => (
             <span
               key={p.id}
@@ -172,7 +173,7 @@ export function NationDossier({ view, target, orgId, viewerCountryId, onCommitte
           priced.
         </p>
       ) : (
-        <p className="text-body-xs text-muted">
+        <p className="text-body-sm text-muted">
           {t("pricing", {
             nation: target.name,
             cap: turnCap,
@@ -216,6 +217,7 @@ function CommitPlayForm({
   viewerCountryId: string;
   onCommitted: () => void;
 }) {
+  const requestEconomic = useEconomicIntent();
   const [amount, setAmount] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -228,18 +230,15 @@ function CommitPlayForm({
   const fundCode = COUNTRY_CURRENCY_MAP[view.fundCurrencyCountryId] ?? "USD";
   const inFundCurrency = (n: number) => formatFundAmount(n, fundCode);
 
-  // The field takes the K/M/B shorthand the panel itself prints, via the same
-  // parser every other money input uses. A plain-units field next to figures
-  // quoted as "SUR 4.0M" reads as "type 4", which buys nothing (ticket #1236).
+  // Takes the K/M/B shorthand the panel itself prints, via the shared money
+  // parser. A plain-units field next to "SUR 4.0M" reads as "type 4".
   const typed = parseMoneyAmountInput(amount);
   const pointCost = target.pointCostLocal ?? 0;
   const hasPreview = typed > 0 && pointCost > 0;
-  // The quote carries resistance but not channel strength, strain, opposition,
-  // the turn ceiling or normalization. Never display this intermediate pressure.
-  // One play is capped before anything else, so
-  // past playMaxPoints the money buys nothing even against a rival (ticket #1371).
-  // The turn limit is different: it bounds what is left after opposing pushes
-  // cancel, so points past it still count when a rival pushes back.
+  // Never display this intermediate pressure. The play cap applies first, so
+  // points past playMaxPoints buy nothing even against a rival. The turn cap
+  // bounds what is left after opposing pushes cancel, so points past it still
+  // count when a rival pushes back.
   const rawPoints = hasPreview ? typed / pointCost : 0;
   const playPoints = Math.min(rawPoints, target.playMaxPoints);
   const overPlayCap = rawPoints > target.playMaxPoints;
@@ -281,13 +280,9 @@ function CommitPlayForm({
     setSubmitting(true);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await requestEconomic(
         `/api/country/${viewerCountryId}/international-organizations/${orgId}/influence`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ targetEntityId: target.entityId, amountLocal }),
-        }
+        { targetEntityId: target.entityId, amountLocal }
       );
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -308,7 +303,7 @@ function CommitPlayForm({
         <span className="text-body-sm font-medium text-muted">
           Paid from the {view.fundCurrencyCountryId} organisation fund
         </span>
-        <span className="font-mono text-body-xs tabular-nums text-foreground">
+        <span className="font-mono text-body-sm tabular-nums text-foreground">
           {inFundCurrency(view.fundBalanceLocal)} available
         </span>
       </div>
@@ -365,7 +360,7 @@ function CommitPlayForm({
         </p>
       )}
 
-      <p className="text-body-xs text-muted">{t("settlement")}</p>
+      <p className="text-body-sm text-muted">{t("settlement")}</p>
 
       <InlineError error={error} className="text-body-sm text-error" />
     </form>

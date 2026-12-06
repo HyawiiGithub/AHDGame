@@ -47,7 +47,7 @@ describe("evaluateMarketEntry", () => {
     const verdict = evaluateMarketEntry({ ...OPEN_FACTS, nppControlled: true });
     expect(verdict.reason).toBe("player_control_required");
     expect(verdict.message).toBe(
-      "Resume player control before building plants for this corporation"
+      "Resume player control of this corporation in its settings, then try again."
     );
   });
 
@@ -60,7 +60,9 @@ describe("evaluateMarketEntry", () => {
   it("refuses a market the corporation already operates in", () => {
     const verdict = evaluateMarketEntry({ ...OPEN_FACTS, alreadyOperating: true });
     expect(verdict.reason).toBe("already_operating");
-    expect(verdict.message).toBe("You already have operations in this state");
+    expect(verdict.message).toBe(
+      "You already operate in this state. Open that sector and order more capacity there."
+    );
   });
 
   it("refuses new Retail during the demand unwind and says how long is left", () => {
@@ -113,13 +115,47 @@ describe("evaluateMarketEntry", () => {
 });
 
 describe("quoteFoundingEntry", () => {
+  it("prices and sizes the chosen plant while leaving omitted strategy on the default", () => {
+    const inputs = {
+      sectorType: "manufacturing" as const,
+      preset: "2027-default",
+      currentYear: 2027,
+      eraUnitScale: 1,
+      techExpansionDiscount: 0,
+      techGrowthCostMultiplier: 1,
+      techDominanceShield: 0,
+      nationalMarketSharePercent: 0,
+      primeRate: 5,
+      acumen: 50,
+      hostCostOfLivingIndex: 100,
+    };
+    const chosen = quoteFoundingEntry({ ...inputs, strategyId: "vehicle_assembly" });
+    const defaultQuote = quoteFoundingEntry(inputs);
+    expect(chosen.starterUnits).toBe(1);
+    expect(defaultQuote.starterUnits).toBe(foundingStarterUnits("manufacturing"));
+    expect(chosen.starterBuildAnchor).toBe(
+      computeBuildCost({
+        sectorType: inputs.sectorType,
+        units: chosen.starterUnits,
+        strategyId: "vehicle_assembly",
+        year: inputs.currentYear,
+        preset: inputs.preset,
+        eraUnitScale: inputs.eraUnitScale,
+        marketSharePercent: 0,
+        nationalMarketSharePercent: 0,
+        primeRate: 5,
+        acumen: 50,
+        hostCostOfLivingIndex: 100,
+        techGrowthCostMultiplier: 1,
+        techDominanceShield: 0,
+        founding: true,
+      }).totalAnchor
+    );
+  });
+
   it("is the entry fee plus one founding-discounted facility", () => {
     const quote = quoteFoundingEntry({
-      identity: {
-        sectorType: "manufacturing",
-        industryModel: "vehicles",
-        mediaDiscriminator: null,
-      },
+      sectorType: "manufacturing",
       preset: undefined,
       currentYear: 1991,
       eraUnitScale: 1,
@@ -131,11 +167,9 @@ describe("quoteFoundingEntry", () => {
       acumen: 60,
       hostCostOfLivingIndex: 110,
     });
-    const starterUnits = foundingStarterUnits("manufacturing", "vehicles", null);
+    const starterUnits = foundingStarterUnits("manufacturing");
     const starterBuild = computeBuildCost({
       sectorType: "manufacturing",
-      industryModel: "vehicles",
-      mediaDiscriminator: null,
       units: starterUnits,
       strategyId: null,
       year: 1991,

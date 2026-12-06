@@ -28,7 +28,7 @@ import {
 // ── computeWeightedGrowthRate ─────────────────────────────────────────────────
 
 describe("computeWeightedGrowthRate", () => {
-  it("returns DEFAULT_UNOWNED_GROWTH_RATE (0.5%) when no sectors exist", () => {
+  it("returns DEFAULT_BACKGROUND_GROWTH_RATE (0.5%) when no sectors exist", () => {
     expect(computeWeightedGrowthRate([], [])).toBe(0.5);
   });
 
@@ -278,6 +278,16 @@ describe("updateRevenueSnapshots", () => {
     }
     expect(log.length).toBe(REVENUE_SNAPSHOT_KEEP);
     expect(log[log.length - 1]!.turn).toBe(REVENUE_SNAPSHOT_EVERY * 12);
+  });
+
+  it("does not let a zero founding snapshot hold the cadence slot", () => {
+    expect(updateRevenueSnapshots([{ turn: 2, value: 0 }], 3, 500)).toEqual([
+      { turn: 3, value: 500 },
+    ]);
+  });
+
+  it("does not log a zero level", () => {
+    expect(updateRevenueSnapshots(undefined, 2, 0)).toEqual([]);
   });
 
   it("drops future-turn entries (a rolled-back world cannot poison the baseline)", () => {

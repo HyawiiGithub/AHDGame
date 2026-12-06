@@ -31,7 +31,7 @@ export const NPP_REINVEST_MAX_QUEUE_DEPTH = 20;
 export const NPP_REINVEST_MAX_GROWTH_QUEUE_DEPTH = 2;
 /**
  * Growth builds from nothing, like a player's `buildCapacity` — it is NOT gated
- * or sized by the unowned-headroom pool. A plant that is profitable, selling
+ * or sized by a stored market pool. A plant that is profitable, selling
  * through its output (fill >= MIN_FILL) and in a market that is not glutted
  * grows by deploying this share of its post-floor surplus into capacity each
  * turn it can. The per-sector affordability rail and the cash floor bound the
@@ -61,7 +61,7 @@ export const NPP_GROWTH_MIN_UTILIZATION = 0.85;
 export const NPP_GROWTH_MIN_THROTTLE = 0.9;
 /**
  * Per-turn growth ceiling as a fraction of the capacity the plant actually RUNS.
- * The demand anchor that replaces the phantom unowned pool: a plant's proven
+ * The demand anchor: a plant's proven
  * throughput is the honest read on how much more it can sell, so it grows by up
  * to this share of run capacity a turn and reassesses next turn (a player adds a
  * chunk to a selling-out plant, not 10,000x it because they hold cash). Growth
@@ -77,7 +77,7 @@ export const NPP_REINVEST_MAINTENANCE_CASH_SHARE = 0.25;
 
 // Anchor-denominated rails gate expansion, dividends, and growth capex. Their
 // ratios preserve a cash buffer while fitting the 1953 economy scale.
-export const CASH_FLOOR = 250_000; // Never spend below this
+export const CASH_FLOOR = 200_000; // Never spend below this
 export const EXPANSION_COST = 500_000;
 export const EXPANSION_MIN_CASH = 625_000; // Need this much above floor to expand
 export const EXPANSION_MIN_MARGIN = 15; // Corp-level avg margin must be healthy
@@ -96,22 +96,12 @@ export const NPP_SHORTAGE_ENTRIES_PER_TURN = 1;
  * entering a market does not stop at one plant — they follow the entry with a
  * `buildCapacity` order scaled to their cash and the shortage. An NPP founds at
  * the same scale, committing this share of its post-floor, post-fee surplus to
- * the first build (still capped by the market's unowned headroom, still floored
+ * the first build (still capped by the market's unmet demand, still floored
  * at one facility). Kept below 1 so a single founding bet never zeroes the
  * treasury or starves reinvestment. Fixes the "$2M treasury funds one plant"
  * under-deployment.
  */
 export const NPP_FOUNDING_DEPLOY_FRACTION = 0.6;
-
-/**
- * A single founding may claim at most this share of a genuinely UNOWNED
- * market's headroom (unmet demand nobody has built into yet — real for a fresh
- * bucket, unlike the ~0 headroom of an already-owned one, which is why growth
- * no longer reads the pool at all). Cash is the primary bind; the cap only
- * keeps a cash-rich corp from vacuuming a fresh market on entry. Floored at one
- * facility below.
- */
-export const NPP_FOUNDING_HEADROOM_SHARE = 0.5;
 
 /**
  * Extraction founds against DEPOSITS, not local demand, so it has no
@@ -124,7 +114,7 @@ export const NPP_FOUNDING_HEADROOM_SHARE = 0.5;
 export const NPP_EXTRACTION_FOUNDING_MAX_FACILITIES = 8;
 
 // Archetypes may scale the rails but never remove the minimum buffer.
-export const SAFE_CASH_FLOOR_MIN = 125_000; // an aggressive floor still leaves a buffer
+export const SAFE_CASH_FLOOR_MIN = 100_000; // an aggressive floor still leaves a buffer
 export const MAX_DIVIDEND_RATE = 12; // cap any archetype-boosted payout
 
 /** Default archetype for corps whose CEO NPP can't be resolved (legacy / mid-migration). */
@@ -145,6 +135,30 @@ export const GLUT_RESTART_PRICE_RATIO = 0.9;
  * stop the bleed within half a game year.
  */
 export const COST_MOTHBALL_LOSS_TURNS = 12;
+
+/**
+ * Turns an autopilot corporation leaves a sector running after its owner
+ * restarted it by hand. Covers every autopilot mothball path (glut, floor-stuck,
+ * chronic cost loss); the owner can still mothball the sector themselves.
+ */
+export const MANUAL_RESTART_GRACE_TURNS = 24;
+
+/** True while a sector's owner-restart grace holds off automatic mothballing. */
+export function inManualRestartGrace(
+  sector: { manualReactivatedTurn?: number | null },
+  turn: number
+): boolean {
+  const restarted = sector.manualReactivatedTurn;
+  return restarted != null && turn < restarted + MANUAL_RESTART_GRACE_TURNS;
+}
+
+/** First turn autopilot may mothball the sector again, or null when no grace applies. */
+export function manualRestartGraceEndsTurn(sector: {
+  manualReactivatedTurn?: number | null;
+}): number | null {
+  const restarted = sector.manualReactivatedTurn;
+  return restarted == null ? null : restarted + MANUAL_RESTART_GRACE_TURNS;
+}
 
 /**
  * Ordinary (non-essential-shortage) NPP foundings require the target's peak
@@ -172,3 +186,19 @@ export const NPP_WAGE_GLUT_TARGET = 0.95;
  */
 export const NPP_RD_MAINTENANCE_BUDGET_MIN = 1;
 export const NPP_RD_MAINTENANCE_SHARE = 0.001;
+
+/**
+ * Share of a cell's unmet demand, net of capacity already under construction,
+ * that all NPP corporations together may order as new capacity in one turn
+ * (founding plus expansion). The gap only closes as plants come online, so
+ * ordering all of it at once overshoots by the number of builders that read
+ * it; half a turn closes a real shortage in a handful of turns, never orders
+ * more than the open gap, and lets each reading correct the next step.
+ */
+export const NPP_PACE_UNMET_SHARE = 0.5;
+
+/**
+ * Plants all NPP corporations together may order in one cell per turn when its
+ * gap cannot be read. A measured gap is paced by NPP_PACE_UNMET_SHARE alone.
+ */
+export const NPP_PACE_UNREADABLE_GAP_PLANTS = 6;

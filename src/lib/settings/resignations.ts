@@ -1,3 +1,5 @@
+import { withSessionDb, afterCommit, unboundDb } from "@/lib/db/sessionDb";
+import { heldBlocRowIds, releaseVacatedBlocSeats } from "@/lib/elections/vacatedBlocSeats";
 import { captureOfficeTransition } from "@/lib/analytics/officeTransitionAnalytics";
 import type { GameState } from "@/lib/db/types";
 import { ObjectId, type Db } from "mongodb";
@@ -18,19 +20,32 @@ import { resignExecutiveOffice } from "@/lib/elections/resignExecutiveOffice";
 import { archiveCampaignsForCandidates } from "@/lib/campaigns/archiveWithdrawnCampaigns";
 import { getOfficeLabel } from "@/lib/utils/officeTitle";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
-import { vacateCommonsSeat } from "@/lib/uk/elections/commonsVacancyShell";
-import { preserveSurvivingCabinetRow } from "@/lib/uk/dualMinistry/survivor";
+import { vacateCommonsSeat } from "@/lib/countries/uk/elections/commonsVacancyShell";
+import { resignCabinetSeat } from "@/lib/cabinet/resignMember";
 import type {
   CabinetMember,
   Character,
   CentralBank,
   CongressLeader,
   ElectedOfficial,
-  ElectionCandidate,
-  ParliamentaryGovernment,
   PoliticalParty,
   StatePartyOrg,
 } from "@/lib/db/types";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { commonsChamberForOffice } from "@/lib/elections/rules/commonsByElectionChambers";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { electionCandidatesCollection } from "@/lib/db/repositories/electionCandidates";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
+import { coalitionsCollection } from "@/lib/db/repositories/coalitions";
+import type { Document } from "mongodb";
+import { cabinetMembersCollection } from "@/lib/db/repositories/cabinetMembers";
+import { congressLeadersCollection } from "@/lib/db/repositories/congressLeaders";
+import { statePartyCandidatesCollection } from "@/lib/db/repositories/statePartyCandidates";
+import { parliamentaryGovernmentsCollection } from "@/lib/db/repositories/parliamentaryGovernments";
 
 const PARTY_LEADERSHIP_FIELDS = ["chairId", "viceChairId", "treasurerId"] as const;
 type PartyLeadershipField = (typeof PARTY_LEADERSHIP_FIELDS)[number];
@@ -197,9 +212,9 @@ async function clearCurrentOfficeForOffice(
     filter["currentOffice.positionId"] = officeRecord.positionId;
   }
 
-  const result = await db
-    .collection<Character>("characters")
-    .updateOne(filter, { $set: { currentOffice: null, updatedAt: now } });
+  const result = await charactersCollection(db).updateOne(filter, {
+    $set: { currentOffice: null, updatedAt: now },
+  });
   return result.modifiedCount > 0;
 }
 
@@ -214,21 +229,17 @@ async function discoverPositions(db: Db, character: Character): Promise<Position
     legacyGovernments,
     banks,
   ] = await Promise.all([
-    db.collection<ElectedOfficial>("electedOfficials").find({ characterId }).toArray(),
-    db.collection<CabinetMember>("cabinetMembers").find({ characterId }).toArray(),
-    db
-      .collection<StatePartyOrg>("statePartyOrg")
+    electedOfficialsCollection(db).find({ characterId }).toArray(),
+    cabinetMembersCollection(db).find({ characterId }).toArray(),
+    statePartyOrgCollection(db)
       .find({
         $or: PARTY_LEADERSHIP_FIELDS.map((field) => ({ [field]: characterId })),
       })
       .toArray(),
-    db.collection<CongressLeader>("congressLeaders").find({ characterId }).toArray(),
+    congressLeadersCollection(db).find({ characterId }).toArray(),
     getGovernmentFormationsCollection(db).find({ pmCharacterId: characterId }).toArray(),
-    db
-      .collection<ParliamentaryGovernment>("parliamentaryGovernments")
-      .find({ pmCharacterId: characterId })
-      .toArray(),
-    db.collection<CentralBank>("centralBanks").find({ chairCharacterId: characterId }).toArray(),
+    parliamentaryGovernmentsCollection(db).find({ pmCharacterId: characterId }).toArray(),
+    centralBanksCollection(db).find({ chairCharacterId: characterId }).toArray(),
   ]);
 
   const partyFilters: Record<string, unknown>[] = PARTY_LEADERSHIP_FIELDS.map((field) => ({
@@ -240,10 +251,7 @@ async function discoverPositions(db: Db, character: Character): Promise<Position
       partyFilters.push({ countryId: organization.countryId, sequentialId });
     }
   }
-  const parties = await db
-    .collection<PoliticalParty>("politicalParties")
-    .find({ $or: partyFilters })
-    .toArray();
+  const parties = await politicalPartiesCollection(db).find({ $or: partyFilters }).toArray();
 
   const positions: PositionRecord[] = [];
 
@@ -401,11 +409,11 @@ async function resignOfficial(
 ): Promise<boolean> {
   if (!official.characterId?.equals(character._id)) return false;
 
-  // UK Commons seats (#860) are tombstoned, never deleted: the holder-less row
-  // anchors the durable vacancy the by-election watcher fills. `vacate` is
-  // idempotent (one live vacancy per row), so retries converge. Every other
-  // country and office keeps the delete/tombstone path below.
-  if (official.officeType === "commons" && (official.countryId ?? character.countryId) === "UK") {
+  // Commons seats are tombstoned, never deleted: the holder-less row anchors
+  // the durable vacancy the by-election watcher fills. `vacate` is idempotent
+  // (one live vacancy per row), so retries converge. Every other office keeps
+  // the delete/tombstone path below.
+  if (commonsChamberForOffice(official.officeType, official.countryId ?? character.countryId)) {
     const currentTurn = await getCurrentTurn(db);
     const vacancy = await vacateCommonsSeat(db, official, "resignation", currentTurn, now);
     if (!vacancy) return false;
@@ -418,7 +426,7 @@ async function resignOfficial(
   if (official.officeType === "president" || official.officeType === "vicePresident") {
     await resignExecutiveOffice(db, official, character, now);
   } else {
-    const officials = db.collection<ElectedOfficial>("electedOfficials");
+    const officials = electedOfficialsCollection(db);
     if (options?.preserveSeatRecord) {
       const result = await officials.updateOne(
         { _id: official._id, characterId: character._id },
@@ -428,6 +436,7 @@ async function resignOfficial(
         }
       );
       if (!hasChanged(result)) return false;
+      await releaseVacatedBlocSeats(db, [official._id], now);
     } else {
       const result = await officials.deleteOne({ _id: official._id, characterId: character._id });
       if (result.deletedCount === 0) return false;
@@ -453,9 +462,10 @@ async function resignPrimeMinister(
     _id: countryId,
     pmCharacterId: character._id,
   });
-  const legacyGovernment = await db
-    .collection<ParliamentaryGovernment>("parliamentaryGovernments")
-    .findOne({ _id: countryId, pmCharacterId: character._id });
+  const legacyGovernment = await parliamentaryGovernmentsCollection(db).findOne({
+    _id: countryId,
+    pmCharacterId: character._id,
+  });
   if (!canonicalGovernment && !legacyGovernment) {
     if (currentOfficeMatchesExecutive(character.currentOffice, countryId)) {
       await clearCurrentOfficeForOffice(db, character._id, character.currentOffice, now);
@@ -468,7 +478,7 @@ async function resignPrimeMinister(
     await unformGovernmentAndVacatePM(db, countryId, now, { reason: "snap" });
   }
   if (legacyGovernment) {
-    await db.collection<ParliamentaryGovernment>("parliamentaryGovernments").updateOne(
+    await parliamentaryGovernmentsCollection(db).updateOne(
       { _id: countryId, pmCharacterId: character._id },
       {
         $set: {
@@ -492,22 +502,9 @@ async function resignCabinet(
   character: Character,
   member: CabinetMember,
   now: Date
-): Promise<boolean> {
-  // NPP-held seats have no character holder and cannot resign down this path.
-  if (!member.characterId || !member.characterId.equals(character._id)) return false;
-  const result = await db
-    .collection<CabinetMember>("cabinetMembers")
-    .deleteOne({ _id: member._id, characterId: character._id });
-  if (result.deletedCount === 0) return false;
-  // A surviving second row keeps the holder in cabinet (issue #2049): repoint
-  // at it instead of clearing. Only a fully departed holder clears office.
-  if (
-    currentOfficeMatchesCabinet(character.currentOffice, member) &&
-    !(await preserveSurvivingCabinetRow(db, member.countryId, character._id, now))
-  ) {
-    await clearCurrentOfficeForOffice(db, character._id, character.currentOffice, now);
-  }
-  return true;
+): Promise<{ removed: boolean; leftCabinet: boolean }> {
+  if (!member.characterId?.equals(character._id)) return { removed: false, leftCabinet: false };
+  return resignCabinetSeat(db, member, now);
 }
 
 async function resignNationalPartyRole(
@@ -517,20 +514,16 @@ async function resignNationalPartyRole(
   field: PartyLeadershipField,
   now: Date
 ): Promise<boolean> {
-  const result = await db
-    .collection<PoliticalParty>("politicalParties")
-    .updateOne(
-      { _id: party._id, [field]: character._id },
-      { $set: { [field]: null, updatedAt: now } }
-    );
+  const result = await politicalPartiesCollection(db).updateOne(
+    { _id: party._id, [field]: character._id },
+    { $set: { [field]: null, updatedAt: now } }
+  );
   if (!hasChanged(result)) return false;
   if (field === "chairId") {
-    await db
-      .collection("coalitions")
-      .updateMany(
-        { chairPartyId: party._id },
-        { $set: { chairCharacterId: null, updatedAt: now } }
-      );
+    await coalitionsCollection<Document>(db).updateMany(
+      { chairPartyId: party._id },
+      { $set: { chairCharacterId: null, updatedAt: now } }
+    );
   }
   return true;
 }
@@ -542,12 +535,10 @@ async function resignStatePartyRole(
   field: PartyLeadershipField,
   now: Date
 ): Promise<boolean> {
-  const result = await db
-    .collection<StatePartyOrg>("statePartyOrg")
-    .updateOne(
-      { _id: organization._id, [field]: character._id },
-      { $set: { [field]: null, updatedAt: now } }
-    );
+  const result = await statePartyOrgCollection(db).updateOne(
+    { _id: organization._id, [field]: character._id },
+    { $set: { [field]: null, updatedAt: now } }
+  );
   return hasChanged(result);
 }
 
@@ -557,7 +548,7 @@ async function resignCongressLeadership(
   leader: CongressLeader,
   now: Date
 ): Promise<boolean> {
-  const result = await db.collection<CongressLeader>("congressLeaders").updateOne(
+  const result = await congressLeadersCollection(db).updateOne(
     { _id: leader._id, characterId: character._id },
     {
       $set: { characterId: null, characterName: "Vacant", updatedAt: now },
@@ -576,7 +567,7 @@ async function resignCentralBankChair(
   if (!bank.chairCharacterId?.equals(character._id)) return false;
   await vacateCentralBankChairCharacter(db, character._id);
   await vacateFomcChairSeat(db, bank._id);
-  const result = await db.collection<CentralBank>("centralBanks").updateOne(
+  const result = await centralBanksCollection(db).updateOne(
     { _id: bank._id, chairCharacterId: character._id },
     {
       $set: {
@@ -609,8 +600,11 @@ async function applyPosition(
         });
       case "prime-minister":
         return resignPrimeMinister(db, character, position.countryId, now);
-      case "cabinet":
-        return resignCabinet(db, character, position.member, now);
+      case "cabinet": {
+        const exit = await resignCabinet(db, character, position.member, now);
+        officeChanged = exit.leftCabinet;
+        return exit.removed;
+      }
       case "national-party":
         return resignNationalPartyRole(db, character, position.party, position.field, now);
       case "state-party":
@@ -630,11 +624,11 @@ async function applyPosition(
       !["president", "vicePresident"].includes(position.official.officeType)
         ? position.official.officeType
         : position.kind === "cabinet"
-          ? position.member.countryId === "US"
+          ? countryHasFeature("usAdmin", position.member.countryId)
             ? "usCabinet"
-            : position.member.countryId === "UK"
+            : countryHasFeature("ukAdmin", position.member.countryId)
               ? "ukCabinet"
-              : position.member.countryId === "DE"
+              : countryHasFeature("deAdmin", position.member.countryId)
                 ? "deCabinet"
                 : "parliamentaryCabinet"
           : position.kind === "central-bank"
@@ -651,17 +645,19 @@ async function applyPosition(
             : position.kind === "central-bank"
               ? position.bank.countryId
               : character.countryId;
-      await captureOfficeTransition({
-        db,
-        officeType,
-        transitionType: "left",
-        selectionMethod: "resignation",
-        partyId: character.party,
-        careerStage: character.careerHistory?.length ?? 0,
-        nationId,
-        turn: options?.telemetryState?.currentTurn ?? 0,
-        iteration: options?.telemetryState?.iteration,
-      }).catch(() => undefined);
+      await afterCommit(db, () =>
+        captureOfficeTransition({
+          db: unboundDb(db),
+          officeType,
+          transitionType: "left",
+          selectionMethod: "resignation",
+          partyId: character.party,
+          careerStage: character.careerHistory?.length ?? 0,
+          nationId,
+          turn: options?.telemetryState?.currentTurn ?? 0,
+          iteration: options?.telemetryState?.iteration,
+        }).catch(() => undefined)
+      );
     }
   }
   return changed;
@@ -672,8 +668,16 @@ export async function resignPosition(
   character: Character,
   positionId: string
 ): Promise<ResignPositionResult> {
+  return withSessionDb(db, (tx) => resignPositionInTransaction(tx, character, positionId));
+}
+
+async function resignPositionInTransaction(
+  db: Db,
+  character: Character,
+  positionId: string
+): Promise<ResignPositionResult> {
   const freshCharacter =
-    (await db.collection<Character>("characters").findOne({ _id: character._id })) ?? character;
+    (await charactersCollection(db).findOne({ _id: character._id })) ?? character;
   const position = (await discoverPositions(db, freshCharacter)).find(
     (candidate) => candidate.id === positionId
   );
@@ -686,7 +690,7 @@ export async function resignPosition(
     position.official.officeType !== "president" &&
     position.official.officeType !== "vicePresident"
   ) {
-    const activeElection = await db.collection<ElectionCandidate>("electionCandidates").findOne({
+    const activeElection = await electionCandidatesCollection(db).findOne({
       characterId: freshCharacter._id,
       electionId: { $exists: true },
       status: "active",
@@ -700,8 +704,7 @@ export async function resignPosition(
     }
   }
 
-  const telemetryState = await db
-    .collection<GameState>("gameState")
+  const telemetryState = await gameStateCollection(db)
     .findOne({ _id: "current" }, { projection: { currentTurn: 1, iteration: 1 } })
     .catch(() => null);
   const resigned = await applyPosition(db, freshCharacter, position, new Date(), {
@@ -714,23 +717,18 @@ export async function resignPosition(
 }
 
 async function withdrawActiveCandidacies(db: Db, characterId: ObjectId, now: Date) {
-  const activeRows = await db
-    .collection<ElectionCandidate>("electionCandidates")
+  const activeRows = await electionCandidatesCollection(db)
     .find({ characterId, status: "active" })
     .toArray();
   const [elections, stateParty] = await Promise.all([
-    db
-      .collection<ElectionCandidate>("electionCandidates")
-      .updateMany(
-        { characterId, status: "active" },
-        { $set: { status: "withdrawn", withdrawnAt: now } }
-      ),
-    db
-      .collection("statePartyCandidates")
-      .updateMany(
-        { characterId, status: "active" },
-        { $set: { status: "withdrawn", withdrawnAt: now } }
-      ),
+    electionCandidatesCollection(db).updateMany(
+      { characterId, status: "active" },
+      { $set: { status: "withdrawn", withdrawnAt: now } }
+    ),
+    statePartyCandidatesCollection<Document>(db).updateMany(
+      { characterId, status: "active" },
+      { $set: { status: "withdrawn", withdrawnAt: now } }
+    ),
   ]);
   // Withdrawn candidates' campaigns must leave active surfaces (ticket #1313).
   // Re-entry reactivates the campaign with funds/levels intact.
@@ -749,13 +747,19 @@ async function withdrawActiveCandidacies(db: Db, characterId: ObjectId, now: Dat
 }
 
 export async function resignAllPositions(db: Db, character: Character): Promise<ResignAllResult> {
+  return withSessionDb(db, (tx) => resignAllPositionsInTransaction(tx, character));
+}
+
+async function resignAllPositionsInTransaction(
+  db: Db,
+  character: Character
+): Promise<ResignAllResult> {
   const freshCharacter =
-    (await db.collection<Character>("characters").findOne({ _id: character._id })) ?? character;
+    (await charactersCollection(db).findOne({ _id: character._id })) ?? character;
   const positions = await discoverPositions(db, freshCharacter);
   const now = new Date();
   const resigned: string[] = [];
-  const telemetryState = await db
-    .collection<GameState>("gameState")
+  const telemetryState = await gameStateCollection(db)
     .findOne({ _id: "current" }, { projection: { currentTurn: 1, iteration: 1 } })
     .catch(() => null);
 
@@ -775,9 +779,10 @@ export async function resignAllPositions(db: Db, character: Character): Promise<
     }
   }
 
+  const leftoverBlocRowIds = await heldBlocRowIds(db, { characterId: freshCharacter._id });
   const [officialResult, partyResults, statePartyResult, congressResult, cabinetResult, bankRows] =
     await Promise.all([
-      db.collection<ElectedOfficial>("electedOfficials").updateMany(
+      electedOfficialsCollection(db).updateMany(
         { characterId: freshCharacter._id },
         {
           $set: { characterId: null, updatedAt: now },
@@ -786,15 +791,13 @@ export async function resignAllPositions(db: Db, character: Character): Promise<
       ),
       Promise.all(
         PARTY_LEADERSHIP_FIELDS.map((field) =>
-          db
-            .collection<PoliticalParty>("politicalParties")
-            .updateMany(
-              { [field]: freshCharacter._id },
-              { $set: { [field]: null, updatedAt: now } }
-            )
+          politicalPartiesCollection(db).updateMany(
+            { [field]: freshCharacter._id },
+            { $set: { [field]: null, updatedAt: now } }
+          )
         )
       ),
-      db.collection<StatePartyOrg>("statePartyOrg").updateMany(
+      statePartyOrgCollection(db).updateMany(
         {
           $or: PARTY_LEADERSHIP_FIELDS.map((field) => ({ [field]: freshCharacter._id })),
         },
@@ -807,21 +810,17 @@ export async function resignAllPositions(db: Db, character: Character): Promise<
           },
         }
       ),
-      db.collection<CongressLeader>("congressLeaders").updateMany(
+      congressLeadersCollection(db).updateMany(
         { characterId: freshCharacter._id },
         {
           $set: { characterId: null, characterName: "Vacant", updatedAt: now },
           $unset: { party: "", nominatedBy: "", electedAt: "" },
         }
       ),
-      db
-        .collection<CabinetMember>("cabinetMembers")
-        .deleteMany({ characterId: freshCharacter._id }),
-      db
-        .collection<CentralBank>("centralBanks")
-        .find({ chairCharacterId: freshCharacter._id })
-        .toArray(),
+      cabinetMembersCollection(db).deleteMany({ characterId: freshCharacter._id }),
+      centralBanksCollection(db).find({ chairCharacterId: freshCharacter._id }).toArray(),
     ]);
+  await releaseVacatedBlocSeats(db, leftoverBlocRowIds, now);
 
   if (officialResult.modifiedCount > 0)
     resigned.push(`Elected office records: ${officialResult.modifiedCount}`);
@@ -856,9 +855,10 @@ export async function resignAllPositions(db: Db, character: Character): Promise<
     resigned.push(`State party candidacies withdrawn: ${candidacies.stateParty.modifiedCount}`);
   }
 
-  await db
-    .collection<Character>("characters")
-    .updateOne({ _id: freshCharacter._id }, { $set: { currentOffice: null, updatedAt: now } });
+  await charactersCollection(db).updateOne(
+    { _id: freshCharacter._id },
+    { $set: { currentOffice: null, updatedAt: now } }
+  );
 
   if (resigned.length === 0) {
     return {

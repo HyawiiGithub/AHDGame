@@ -1,3 +1,7 @@
+vi.mock("@/lib/db/sessionDb", async () =>
+  (await import("@/lib/test-utils/atomicDomainMock")).atomicDomainMock()
+);
+import { approvalDeltaUpdate } from "@/lib/approval/rules/adjustment";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -56,13 +60,13 @@ describe("worldEvents.stateVisit — Phase 2 executive decision event", () => {
 
     await resolveEvent(db as never, offered._id, "lavish", "player", 100);
 
-    expect(db.collectionMocks.governmentApprovals!.updateOne).toHaveBeenCalledWith(
-      { _id: "US" },
-      { $inc: { approvalRating: 4 } }
+    expect(db.collectionMocks.governmentApprovals!.bulkWrite).toHaveBeenCalledWith(
+      [{ updateOne: { filter: { _id: "US" }, update: approvalDeltaUpdate(4) } }],
+      { ordered: true }
     );
     expect(db.collectionMocks.federalBudget!.updateOne).toHaveBeenCalledWith(
       { countryId: "US" },
-      expect.objectContaining({ $set: expect.objectContaining({ treasuryBalance: 985_000 }) })
+      expect.objectContaining({ $inc: { treasuryBalance: -15_000 } })
     );
     const txDoc = db.collectionMocks.financialTxLog!.insertOne.mock.calls[0][0];
     expect(txDoc.type).toBe("world_event_payout");
@@ -90,9 +94,9 @@ describe("worldEvents.stateVisit — Phase 2 executive decision event", () => {
 
     await resolveEvent(db as never, offered._id, "standard", "player", 100);
 
-    expect(db.collectionMocks.governmentApprovals!.updateOne).toHaveBeenCalledWith(
-      { _id: "US" },
-      { $inc: { approvalRating: 1 } }
+    expect(db.collectionMocks.governmentApprovals!.bulkWrite).toHaveBeenCalledWith(
+      [{ updateOne: { filter: { _id: "US" }, update: approvalDeltaUpdate(1) } }],
+      { ordered: true }
     );
     // deltaAnchor: 0 is a no-op short-circuit — no treasury/ledger writes at all.
     expect(db.collectionMocks.federalBudget!.updateOne).not.toHaveBeenCalled();
@@ -120,9 +124,9 @@ describe("worldEvents.stateVisit — Phase 2 executive decision event", () => {
 
     await resolveEvent(db as never, offered._id, "decline", "player", 100);
 
-    expect(db.collectionMocks.governmentApprovals!.updateOne).toHaveBeenCalledWith(
-      { _id: "US" },
-      { $inc: { approvalRating: -2 } }
+    expect(db.collectionMocks.governmentApprovals!.bulkWrite).toHaveBeenCalledWith(
+      [{ updateOne: { filter: { _id: "US" }, update: approvalDeltaUpdate(-2) } }],
+      { ordered: true }
     );
     expect(db.collectionMocks.federalBudget!.updateOne).not.toHaveBeenCalled();
   });

@@ -1,3 +1,6 @@
+vi.mock("@/lib/db/sessionDb", async () =>
+  (await import("@/lib/test-utils/atomicDomainMock")).atomicDomainMock()
+);
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
@@ -17,8 +20,20 @@ import type { Crisis, CrisisInteraction, CrisisDecisionNode } from "@/lib/db/typ
 import { YUGOSLAV_REFUGEE_RECEPTION } from "@/lib/livingConflict/rules/refugeeReception";
 
 vi.mock("@/lib/mongodb", () => ({ getDb: vi.fn() }));
+const ledgerMocks = vi.hoisted(() => ({ fundedTreasury: false }));
+vi.mock("@/lib/nationalization/treasuryLedger", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/nationalization/treasuryLedger")>();
+  return {
+    ...actual,
+    resolveTreasuryCashOptions: (
+      ...args: Parameters<typeof actual.resolveTreasuryCashOptions>
+    ): ReturnType<typeof actual.resolveTreasuryCashOptions> =>
+      ledgerMocks.fundedTreasury
+        ? Promise.resolve({ context: { treasuryCashLedgerEnabled: true } as never })
+        : actual.resolveTreasuryCashOptions(...args),
+  };
+});
 vi.mock("@/lib/wireEvent", () => ({ logWireEvent: vi.fn().mockResolvedValue(undefined) }));
-vi.mock("./featureFlag", () => ({ isCrisisAidBillsEnabled: vi.fn().mockResolvedValue(false) }));
 
 let db: MockDb;
 
@@ -436,12 +451,101 @@ describe("submitCrisisDecision", () => {
     expect(result.interaction.collectiveCurrent).toBe(5_000_000);
     expect(result.interaction.resolvedAt).toBeNull();
     expect(result.interaction.currentNodeId).toBe("fund");
-    // Treasury was debited via spendFromTreasury (uses $set, not $inc).
+    // Treasury was debited via spendFromTreasury as an atomic $inc.
     const debit = db.collectionMocks["federalBudget"]!.updateOne.mock.calls.at(-1);
     expect(debit?.[0]).toEqual({ countryId: "US" });
-    expect((debit?.[1] as { $set: { treasuryBalance: number } }).$set.treasuryBalance).toBe(
-      95_000_000
+    expect((debit?.[1] as { $inc: { treasuryBalance: number } }).$inc.treasuryBalance).toBe(
+      -5_000_000
     );
+  });
+
+  it("charges nothing when a concurrent request already claimed the contribution", async () => {
+    const interaction = makeInteraction({ currentNodeId: "fund", collectiveTarget: 10_000_000 });
+    db.collectionMocks["crisisInteractions"]!.findOne.mockResolvedValue(interaction);
+    db.collectionMocks["crisisInteractions"]!.updateOne.mockResolvedValueOnce({
+      matchedCount: 0,
+      modifiedCount: 0,
+    });
+    db.collectionMocks["federalBudget"]!.findOne.mockResolvedValue({
+      treasuryBalance: 100_000_000,
+    });
+    const charId = new ObjectId();
+
+    await expect(
+      submitCrisisDecision(mdb(), interaction._id, "contribute_5m", charId, "US", ["any"])
+    ).rejects.toThrow("already contributed");
+    const [filter, update] = db.collectionMocks["crisisInteractions"]!.updateOne.mock.calls[0];
+    expect(filter).toMatchObject({ "contributors.characterId": { $ne: charId } });
+    expect(update).toMatchObject({ $inc: { collectiveCurrent: 5_000_000 } });
+    expect(db.collectionMocks["federalBudget"]!.updateOne).not.toHaveBeenCalled();
+  });
+
+  it("releases the contribution claim when the treasury spend fails", async () => {
+    const interaction = makeInteraction({ currentNodeId: "fund", collectiveTarget: 10_000_000 });
+    db.collectionMocks["crisisInteractions"]!.findOne.mockResolvedValue(interaction);
+    db.collectionMocks["federalBudget"]!.findOne.mockResolvedValue({
+      treasuryBalance: 100_000_000,
+    });
+    db.collectionMocks["federalBudget"]!.updateOne.mockRejectedValue(new Error("write failed"));
+    const charId = new ObjectId();
+
+    await expect(
+      submitCrisisDecision(mdb(), interaction._id, "contribute_5m", charId, "US", ["any"])
+    ).rejects.toThrow("write failed");
+
+    const calls = db.collectionMocks["crisisInteractions"]!.updateOne.mock.calls;
+    expect(calls[0][1]).toMatchObject({ $inc: { collectiveCurrent: 5_000_000 } });
+    expect(calls[1][1]).toMatchObject({
+      $pull: { contributors: { characterId: charId } },
+      $inc: { collectiveCurrent: -5_000_000 },
+    });
+  });
+
+  it("applies nothing when a concurrent request already claimed the choice", async () => {
+    const costly: CrisisDecisionNode = {
+      ...TREE[0],
+      options: [
+        {
+          optionId: "costly",
+          label: "Costly",
+          description: "spends and acts",
+          requiredBudget: 1_000,
+          nextNodeId: "terminal",
+          effects: [
+            {
+              effectType: "flat",
+              targetType: "inflation",
+              metricCategory: null,
+              metricField: null,
+              value: 1.5,
+              sectorType: null,
+              strategyId: null,
+              label: "spike",
+            },
+          ],
+        },
+      ],
+    };
+    const interaction = makeInteraction({ decisionTree: [costly, TREE[2]] });
+    db.collectionMocks["crisisInteractions"]!.findOne.mockResolvedValue(interaction);
+    db.collectionMocks["federalBudget"]!.findOne.mockResolvedValue({ treasuryBalance: 1_000_000 });
+    db.collectionMocks["crisisInteractions"]!.updateOne.mockResolvedValueOnce({
+      matchedCount: 0,
+      modifiedCount: 0,
+    });
+
+    await expect(
+      submitCrisisDecision(mdb(), interaction._id, "costly", new ObjectId(), "US", [
+        "any",
+        "headOfState",
+      ])
+    ).rejects.toThrow("already made");
+    const [filter] = db.collectionMocks["crisisInteractions"]!.updateOne.mock.calls[0];
+    expect(filter).toMatchObject({
+      currentNodeId: "choice1",
+      updatedAt: interaction.updatedAt,
+    });
+    expect(db.collectionMocks["federalBudget"]!.updateOne).not.toHaveBeenCalled();
   });
 
   it("rejects a contribution when the treasury is short", async () => {
@@ -452,6 +556,24 @@ describe("submitCrisisDecision", () => {
     await expect(
       submitCrisisDecision(mdb(), interaction._id, "contribute_5m", new ObjectId(), "US", ["any"])
     ).rejects.toThrow("Insufficient treasury");
+  });
+
+  it("checks spendable cash, not the signed balance, in a funded world", async () => {
+    const interaction = makeInteraction({ currentNodeId: "fund", collectiveTarget: 10_000_000 });
+    db.collectionMocks["crisisInteractions"]!.findOne.mockResolvedValue(interaction);
+    db.collectionMocks["federalBudget"]!.findOne.mockResolvedValue({
+      treasuryBalance: 900_000_000,
+      treasuryCashLocal: 1_000,
+    });
+    ledgerMocks.fundedTreasury = true;
+    try {
+      await expect(
+        submitCrisisDecision(mdb(), interaction._id, "contribute_5m", new ObjectId(), "US", ["any"])
+      ).rejects.toThrow("Insufficient treasury");
+    } finally {
+      ledgerMocks.fundedTreasury = false;
+    }
+    expect(db.collectionMocks["federalBudget"]!.updateOne).not.toHaveBeenCalled();
   });
 
   it("rejects a choice lacking approval before it charges the treasury", async () => {
@@ -529,6 +651,17 @@ describe("autoResolveCrisisInteraction", () => {
     expect(setArg.$set.resolutionOutcome).toBe("auto");
     expect(setArg.$set.currentNodeId).toBeNull();
     expect(setArg.$set.resolutionPath).toEqual(["decline", "terminal"]);
+  });
+
+  it("closes an interaction whose current node is missing from its tree", async () => {
+    const interaction = makeInteraction({ currentNodeId: "gone" });
+    db.collectionMocks["crisisInteractions"]!.findOne.mockResolvedValue(interaction);
+
+    await autoResolveCrisisInteraction(mdb(), interaction._id);
+
+    const [filter, update] = db.collectionMocks["crisisInteractions"]!.updateOne.mock.calls.at(-1)!;
+    expect(filter).toEqual({ _id: interaction._id, resolvedAt: null });
+    expect(update.$set).toMatchObject({ currentNodeId: null, resolutionOutcome: "auto" });
   });
 
   it("closes an unanswered domestic bank window without funding an intervention", async () => {
@@ -929,11 +1062,8 @@ describe("submitCrisisDecision — aid node (decline path)", () => {
   });
 });
 
-describe("createCrisisInteraction — aid node transform (flag ON)", () => {
-  it("transforms a choice node with aid_contribute option into an aid node when flag is enabled", async () => {
-    const { isCrisisAidBillsEnabled } = await import("./featureFlag");
-    vi.mocked(isCrisisAidBillsEnabled).mockResolvedValueOnce(true);
-
+describe("createCrisisInteraction — aid node transform", () => {
+  it("transforms a choice node with aid_contribute option into an aid node", async () => {
     const templateTree: CrisisDecisionNode[] = [
       {
         nodeId: "response",
@@ -1029,72 +1159,6 @@ describe("createCrisisInteraction — aid node transform (flag ON)", () => {
     // The original template tree must NOT be mutated
     const originalAidNode = templateTree.find((n) => n.nodeId === "intl_aid");
     expect(originalAidNode!.type).toBe("choice");
-  });
-
-  it("leaves the tree unchanged when the flag is OFF", async () => {
-    // isCrisisAidBillsEnabled is mocked to return false by default
-    const templateTree: CrisisDecisionNode[] = [
-      {
-        nodeId: "aid_choice",
-        type: "choice",
-        title: "Aid",
-        description: "",
-        requiredRoles: ["any"],
-        timeLimitMinutes: null,
-        options: [
-          {
-            optionId: "aid_contribute",
-            label: "Send Aid",
-            description: "",
-            nextNodeId: "terminal",
-            effects: [],
-          },
-          {
-            optionId: "aid_skip",
-            label: "No Aid",
-            description: "",
-            nextNodeId: "terminal",
-            effects: [],
-          },
-        ],
-      },
-      {
-        nodeId: "terminal",
-        type: "terminal",
-        title: "Done",
-        description: "",
-        outcomeEffects: [],
-        outcomeMessage: "Done.",
-        requiredRoles: ["any"],
-        timeLimitMinutes: null,
-      },
-    ];
-
-    const crisis: Crisis = {
-      _id: new ObjectId(),
-      name: "Test",
-      description: "Test",
-      scope: "country",
-      countryIds: ["US"],
-      regionIds: [],
-      durationTurns: 6,
-      effects: [],
-      status: "active",
-      createdBy: new ObjectId(),
-      createdAt: new Date(),
-      resolvedAt: null,
-      startTurn: 1,
-      endTurn: null,
-      wireMessageOnStart: "start",
-      wireMessageOnEnd: "end",
-      interactionDefinition: { decisionTree: templateTree, autoResolveOnExpiry: true },
-    };
-
-    const result = await createCrisisInteraction(mdb(), crisis);
-
-    // Node should remain as "choice" type (not transformed)
-    const aidNode = result!.decisionTree.find((n) => n.nodeId === "aid_choice");
-    expect(aidNode!.type).toBe("choice");
   });
 });
 
@@ -1210,6 +1274,103 @@ describe("submitCrisisDecision — rejection status codes", () => {
 // option lookup misses and the responder was told "Invalid option" — the option
 // is fine, their nation simply is not party to the response. Same class of
 // misleading refusal the ticket is about.
+
+describe("submitCrisisDecision — single-country crisis with role-scoped options", () => {
+  function roleTree(): CrisisDecisionNode[] {
+    const tree = structuredClone(GLOBAL_TREE);
+    const [node] = tree;
+    node.optionsByRole = { belligerent: node.options! };
+    node.options = [];
+    return tree;
+  }
+
+  function stubSingleCountryRoleCrisis(interaction: CrisisInteraction) {
+    db.collectionMocks["crisisInteractions"]!.findOne.mockResolvedValue(interaction);
+    db.collectionMocks["crises"]!.findOne.mockResolvedValue({
+      ...makeCrisis(),
+      _id: interaction.crisisId,
+      scope: "country",
+      countryIds: ["US"],
+      interactionDefinition: { decisionTree: roleTree(), autoResolveOnExpiry: true },
+      globalResponse: {
+        conflictKey: "berlin",
+        eventKey: "berlin_bloc",
+        roleByCountry: { US: "belligerent" },
+        defaultOptionIdByRole: { belligerent: "reserves" },
+        outcomes: [],
+        defaultOutcomeId: "stalemate",
+      },
+    });
+    db.collection("characters");
+  }
+
+  it("accepts a role option the page offered instead of rejecting it as invalid", async () => {
+    const interaction = makeInteraction({ decisionTree: roleTree(), currentNodeId: "response" });
+    stubSingleCountryRoleCrisis(interaction);
+
+    const result = await submitCrisisDecision(
+      mdb(),
+      interaction._id,
+      "reserves",
+      new ObjectId(),
+      "US",
+      ["headOfState"]
+    );
+
+    expect(result.interaction.leaderResponses).toHaveLength(1);
+    expect(result.interaction.leaderResponses?.[0]).toMatchObject({
+      countryId: "US",
+      optionId: "reserves",
+      responseRole: "belligerent",
+    });
+  });
+
+  it("answers once per country: a second answer is a 409", async () => {
+    const interaction = makeInteraction({
+      decisionTree: roleTree(),
+      currentNodeId: "response",
+      leaderResponses: [
+        {
+          countryId: "US",
+          characterId: new ObjectId(),
+          characterName: "Prior Leader",
+          nodeId: "response",
+          optionId: "subsidies",
+          optionLabel: "Consumer Subsidies",
+          respondedAt: new Date(),
+        },
+      ],
+    });
+    stubSingleCountryRoleCrisis(interaction);
+
+    const err = await submitCrisisDecision(
+      mdb(),
+      interaction._id,
+      "reserves",
+      new ObjectId(),
+      "US",
+      ["headOfState"]
+    ).catch((e: unknown) => e);
+
+    expect((err as ApiError).status).toBe(409);
+  });
+
+  it("still rejects an option outside the country's role", async () => {
+    const interaction = makeInteraction({ decisionTree: roleTree(), currentNodeId: "response" });
+    stubSingleCountryRoleCrisis(interaction);
+
+    const err = await submitCrisisDecision(
+      mdb(),
+      interaction._id,
+      "not_an_option",
+      new ObjectId(),
+      "US",
+      ["headOfState"]
+    ).catch((e: unknown) => e);
+
+    expect((err as ApiError).status).toBe(400);
+  });
+});
 
 describe("submitCrisisDecision — a country with no role in the response", () => {
   function stubResponseCrisis(
@@ -1340,6 +1501,7 @@ describe("bilateral sequential peace decisions", () => {
     );
     expect(uk.interaction.currentNodeId).toBe("irish_position");
     expect(uk.interaction.leaderResponses).toBeUndefined();
+    db.collection("crisisInteractions").findOne.mockResolvedValue(uk.interaction);
     await expect(
       submitCrisisDecision(mdb(), interaction._id, "ie_coordinate", new ObjectId(), "UK", [
         "headOfState",

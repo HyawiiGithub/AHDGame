@@ -1,32 +1,20 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
 /**
- * NPP party-org-building command core (V3 full-agency finance/politics).
+ * NPP party-org-building command core. Lets an autonomous NPP trigger the
+ * same Build Org action as a player, via the same `spendPoliticalStrength`
+ * command, so autonomous and player-run parties share the same accumulated
+ * investment and inactivity rules.
  *
- * Lets an autonomous NPP trigger the same Build Org action a player
- * chair/vice-chair/campaigner would, depositing one fixed contribution unit
- * into the party's regional organization bucket and using the same PS command
- * (`spendPoliticalStrength`) the player route
- * (`/api/country/[code]/region/[id]/party/[partyId]/build-org`) uses, so
- * results are indistinguishable from a player click.
+ * Always spends from the STATE PS pool (no national-pool choice). Presence,
+ * bucket derivation, and ledger bookkeeping match the player route.
  *
- * NPPs use this path so autonomous and player-run parties participate in the
- * same accumulated-investment and inactivity-clock rules.
- *
- * Scope constraint vs. the player route: always spends from the STATE PS
- * pool (no national-pool choice).
- * Presence, bucket derivation, and ledger bookkeeping match the player route.
- *
- * The 2026-09-02 treasury cost DOES apply here, from the state treasury at the
- * state rate. Exempting the sweep would let an NPP-run party organise for free
- * the moment it wakes up, which is the whole reason this file exists.
+ * The treasury cost applies here, from the state treasury at the state rate:
+ * exempting NPPs would let an NPP-run party organise for free the moment it
+ * wakes up.
  */
 
 import { ObjectId, type Db } from "mongodb";
-import type {
-  OrgRegLedger,
-  PoliticalParty,
-  StatePartyOrg,
-  PartyStrengthPressure,
-} from "@/lib/db/types";
+import type { OrgRegLedger, PoliticalParty } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import { isNonPartyOrganizationUsRegion } from "@/lib/constants/states";
 import { findPartyBySequentialId } from "@/lib/db/partyLookup";
@@ -48,6 +36,10 @@ import {
   resolveOrgBuildSizeMultiplier,
 } from "@/lib/politicalStrength/orgBuildStateSize";
 import { buildOrganizationBucket } from "@/lib/parties/commands/buildOrganizationBucket";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
+import { partyStrengthPressureCollection } from "@/lib/db/repositories/partyStrengthPressure";
+import { orgRegLedgerCollection } from "@/lib/db/repositories/orgRegLedger";
 
 export type NppBuildOrgResult =
   { ok: true; orgGain: number; newOrg: number; psCost: number } | { ok: false; reason: string };
@@ -95,8 +87,7 @@ export async function preloadNppBuildOrgSweepCache(
   if (countryIds.length === 0) return cache;
   cache.orgBuildLedger = await loadOrgBuildLedgerContext(db);
 
-  const partyDocs = await db
-    .collection<PoliticalParty>("politicalParties")
+  const partyDocs = await politicalPartiesCollection(db)
     .find(
       { countryId: { $in: countryIds } },
       {
@@ -128,6 +119,28 @@ export async function nppBuildPartyOrg(
   currentTurn: number,
   sweepCache?: NppBuildOrgSweepCache
 ): Promise<NppBuildOrgResult> {
+  return withAtomicResult(db, (db) =>
+    buildNppOrganization(
+      db,
+      actorNppId,
+      countryId,
+      stateId,
+      partySequentialId,
+      currentTurn,
+      sweepCache
+    )
+  );
+}
+
+async function buildNppOrganization(
+  db: Db,
+  actorNppId: ObjectId,
+  countryId: CountryId,
+  stateId: string,
+  partySequentialId: number,
+  currentTurn: number,
+  sweepCache?: NppBuildOrgSweepCache
+): Promise<NppBuildOrgResult> {
   const spenderParty =
     sweepCache?.partiesByKey.get(partyCacheKey(countryId, partySequentialId)) ??
     (await findPartyBySequentialId(db, partySequentialId, countryId));
@@ -142,9 +155,11 @@ export async function nppBuildPartyOrg(
   const hasPresence = await checkPartyPresence(db, stateId, partyIdStr);
   if (!hasPresence) return { ok: false, reason: "No presence in this state." };
 
-  let spenderRow = await db
-    .collection<StatePartyOrg>("statePartyOrg")
-    .findOne({ countryId, stateId, partyId: partyIdStr });
+  let spenderRow = await statePartyOrgCollection(db).findOne({
+    countryId,
+    stateId,
+    partyId: partyIdStr,
+  });
   if (!spenderRow) {
     spenderRow = await ensureStatePartyOrgRow(db, {
       countryId,
@@ -160,9 +175,9 @@ export async function nppBuildPartyOrg(
   // the state rate from its state treasury; without this the sweep would
   // organise for free while players pay. Priced before the PS spend so a
   // refusal costs the party nothing.
-  const pressureRow = await db
-    .collection<PartyStrengthPressure>("partyStrengthPressure")
-    .findOne({ _id: `${countryId}_${partySequentialId}_${stateId}` });
+  const pressureRow = await partyStrengthPressureCollection(db).findOne({
+    _id: `${countryId}_${partySequentialId}_${stateId}`,
+  });
   const sizeMultiplier =
     sweepCache?.sizeMultiplierByKey.get(sizeCacheKey(countryId, stateId)) ??
     (await resolveOrgBuildSizeMultiplier(db, countryId, stateId));
@@ -256,7 +271,7 @@ export async function nppBuildPartyOrg(
       };
     });
   if (receipts.length > 0) {
-    await db.collection<OrgRegLedger>("orgRegLedger").insertMany(receipts);
+    await orgRegLedgerCollection(db).insertMany(receipts);
   }
 
   return {

@@ -1,7 +1,7 @@
 import { withSessionDb } from "@/lib/db/sessionDb";
 import { grantReferendum } from "./grantReferendum";
 import { nppReferendumDecision } from "./rules/decisions";
-import { getGovernmentFormationsCollection } from "@/lib/db/collections/governmentFormation";
+import { countriesWithNppDecisionMaker } from "./nppDecisionMaker";
 import type { GovernorOfficeState } from "@/lib/db/types/governorOfficeState";
 import { getNationalStateId } from "@/lib/policy/nationalStateId";
 import { cohortTurnout } from "./rules/cohorts";
@@ -16,14 +16,12 @@ import { GG_TURNOUT_MOD_CAP } from "@/lib/constants/referendum";
  *   polling     → actuating | settled      (resolve the public vote)
  *   actuating   → completed | cancelled    (all required consent bills pass / one fails)
  *
- * Registered as the `referendumLifecycle` turn phase, after
- * `independenceDesireDrift` so a settled No-vote dampens the just-updated
- * desire value. Mirrors the structure of other per-turn processors; the
- * vote math lives in pure helpers in `@/lib/constants/referendum`.
- *
- * See docs/superpowers/specs/2026-06-16-independence-process-design.md §5.1.
+ * Runs after `independenceDesireDrift` so a settled No-vote dampens the
+ * just-updated desire value. Vote math lives in pure helpers in
+ * `@/lib/constants/referendum`.
  */
 import type { Db, Filter, ObjectId } from "mongodb";
+import type { CountryId } from "@/lib/constants/countries";
 import type { Referendum, ReferendumStatus } from "@/lib/db/types/referendum";
 import type { Bill, StateDemographics } from "@/lib/db/types";
 import { getReferendumCollection } from "@/lib/db/collections/referendum";
@@ -42,6 +40,17 @@ import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
 import { referendumYesShare } from "@/lib/referendum/resolveYesShare";
 import { recordWireEvent, type WireInput } from "@/lib/referendum/wire";
 import { WIRE_SWING_THRESHOLD } from "@/lib/constants/referendum";
+import {
+  hostsSovereigntyReferendums,
+  independenceCopy,
+  sovereigntyMemberRegionIds,
+} from "@/lib/referendum/rules/sovereigntyRegions";
+import { loadBlocMembers } from "@/lib/referendum/blocMembers";
+import { poolCohorts } from "@/lib/referendum/rules/pooledElectorate";
+import { resolveWestminsterPolicy } from "@/lib/governorOffice/devolution/rules";
+import { billsCollection } from "@/lib/db/repositories/bills";
+import { stateDemographicsCollection } from "@/lib/db/repositories/stateDemographics";
+import { governorOfficeStateCollection } from "@/lib/db/repositories/governorOfficeState";
 
 /**
  * Snapshot a region's cohort baseline at campaign open, from the Layer-1
@@ -58,9 +67,28 @@ async function buildCohortBaseline(
   regionDesire: number,
   peaceAgreement = false
 ): Promise<ReferendumCohort[]> {
-  const demo = await db
-    .collection<StateDemographics>("stateDemographics")
-    .findOne({ _id: regionId });
+  if (sovereigntyMemberRegionIds(regionId).length === 1)
+    return buildMemberCohorts(db, regionId, regionDesire, peaceAgreement);
+  // A bloc votes as one electorate built from each member's own voters.
+  const members = await loadBlocMembers(db, regionId, regionDesire);
+  return poolCohorts(
+    await Promise.all(
+      members.map(async (member) => ({
+        ...member,
+        cohorts: await buildMemberCohorts(db, member.regionId, member.desire, peaceAgreement),
+      }))
+    ),
+    regionDesire
+  );
+}
+
+async function buildMemberCohorts(
+  db: Db,
+  regionId: string,
+  regionDesire: number,
+  peaceAgreement: boolean
+): Promise<ReferendumCohort[]> {
+  const demo = await stateDemographicsCollection(db).findOne({ _id: regionId });
   if (!demo?.countryId) {
     return [{ groupId: "_all", share: 1, turnout: 60, yesLean: regionDesire }];
   }
@@ -90,6 +118,7 @@ const ACTIVE_STATUSES: ReferendumStatus[] = [
 export interface ReferendumLifecycleResult {
   processed: number;
   transitions: Array<{ referendumId: string; from: string; to: string }>;
+  failures?: Array<{ referendumId: string; regionId: string; error: string }>;
 }
 
 /**
@@ -104,6 +133,10 @@ function seededVariance(id: string, turn: number): number {
     h = Math.imul(h, 16777619);
   }
   return ((h >>> 0) / 0xffffffff) * 2 - 1;
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 interface CampaignSnapshot {
@@ -148,16 +181,55 @@ export async function processReferendumLifecycle(
   const active = await refs.find({ status: { $in: ACTIVE_STATUSES } }).toArray();
   if (active.length === 0) return null;
 
-  const hasRequests = active.some((ref) => ref.status === "requested");
-  const ministry = hasRequests
-    ? await getGovernmentFormationsCollection(db).findOne({ _id: "UK" })
-    : null;
-  const nationalOffice = hasRequests
-    ? await db
-        .collection<GovernorOfficeState>("governorOfficeState")
-        .findOne({ countryId: "UK", stateId: getNationalStateId("UK") })
-    : null;
+  // An NPP Prime Minister decides each pending request for its own country.
+  const requestCountries = [
+    ...new Set(
+      active
+        .filter((ref) => ref.status === "requested" && hostsSovereigntyReferendums(ref.countryId))
+        .map((ref) => ref.countryId)
+    ),
+  ];
+  const [nppDecisionCountries, nationalOffices] = requestCountries.length
+    ? await Promise.all([
+        countriesWithNppDecisionMaker(db, requestCountries),
+        governorOfficeStateCollection(db)
+          .find({
+            $or: requestCountries.map((countryId) => ({
+              countryId,
+              stateId: getNationalStateId(countryId),
+            })),
+          })
+          .project<Pick<GovernorOfficeState, "countryId" | "westminsterStances">>({
+            _id: 0,
+            countryId: 1,
+            westminsterStances: 1,
+          })
+          .toArray(),
+      ])
+    : [new Set<CountryId>(), []];
+  const officeByCountry = new Map(nationalOffices.map((doc) => [doc.countryId, doc]));
   const transitions: ReferendumLifecycleResult["transitions"] = [];
+  const failures: NonNullable<ReferendumLifecycleResult["failures"]> = [];
+  const actuate = async (ref: Referendum, from: string) => {
+    try {
+      // Each actuation owns a transaction. A failed conversion rolls back its
+      // own writes, while unrelated regions can still complete this turn.
+      const result = await runReferendumActuation(db, ref, currentTurn);
+      if (result.ok) transitions.push({ referendumId: String(ref._id), from, to: "completed" });
+      else
+        failures.push({
+          referendumId: String(ref._id),
+          regionId: ref.regionId,
+          error: result.error ?? "Conversion did not complete",
+        });
+    } catch (error) {
+      failures.push({
+        referendumId: String(ref._id),
+        regionId: ref.regionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
   const now = new Date();
   const snapshots: CampaignSnapshot[] = [];
 
@@ -166,19 +238,17 @@ export async function processReferendumLifecycle(
     const from = ref.status;
 
     if (ref.status === "requested") {
-      if (
-        ref.countryId === "UK" &&
-        ministry?.status === "formed" &&
-        ministry.pmNppId &&
-        !ministry.pmCharacterId
-      ) {
-        const policy =
-          nationalOffice?.westminsterStances?.[ref.regionId as "SCO" | "WAL" | "NIR"]?.policy ??
-          "anti";
+      if (nppDecisionCountries.has(ref.countryId)) {
+        const stances = officeByCountry.get(ref.countryId)?.westminsterStances;
+        const policy = resolveWestminsterPolicy(
+          sovereigntyMemberRegionIds(ref.regionId)
+            .map((member) => stances?.[member]?.policy)
+            .find((candidate) => candidate != null) ?? stances?.[ref.regionId]?.policy
+        );
         const action = nppReferendumDecision(currentTurn, ref.requestedTurn, policy);
         if (action) {
           const decision = await grantReferendum(db, {
-            countryId: "UK",
+            countryId: ref.countryId,
             referendumId: id,
             isPM: true,
             currentTurn,
@@ -329,9 +399,9 @@ export async function processReferendumLifecycle(
       // bill; a dormant Ireland does not block the UK-side process.
       if (ref.kind === "reunification" && ref.westminsterBillId != null) {
         const [westminster, dail] = await Promise.all([
-          db.collection<Bill>("bills").findOne({ _id: ref.westminsterBillId }),
+          billsCollection(db).findOne({ _id: ref.westminsterBillId }),
           ref.dailBillId != null
-            ? db.collection<Bill>("bills").findOne({ _id: ref.dailBillId })
+            ? billsCollection(db).findOne({ _id: ref.dailBillId })
             : Promise.resolve(null),
         ]);
         const dailRequired = ref.dailBillId != null;
@@ -382,12 +452,7 @@ export async function processReferendumLifecycle(
         }
 
         if (billPassed(westminster) && (!dailRequired || billPassed(dail))) {
-          const res = await runReferendumActuation(db, ref, currentTurn);
-          if (res.ok) {
-            transitions.push({ referendumId: id, from, to: "completed" });
-          } else {
-            console.error(`${ref.regionId} auto-conversion failed: ${res.error}`);
-          }
+          await actuate(ref, from);
         } else if (billFailed(westminster) || (dailRequired && billFailed(dail))) {
           if (await cancelReferendum(db, ref, currentTurn, { cooldown: false }))
             transitions.push({ referendumId: id, from, to: "cancelled" });
@@ -399,9 +464,7 @@ export async function processReferendumLifecycle(
       // Passed → secede via `secedeRegion`; failed/withdrawn/missing → cancel (no
       // cooldown, the popular vote stands); still voting → wait.
       if (ref.kind === "independence" && ref.westminsterBillId != null) {
-        const westminster = await db
-          .collection<Bill>("bills")
-          .findOne({ _id: ref.westminsterBillId });
+        const westminster = await billsCollection(db).findOne({ _id: ref.westminsterBillId });
         const billPassed = (b: Bill | null) =>
           b != null && (b.status === "signed" || b.enactedAt != null);
         const billFailed = (b: Bill | null) =>
@@ -420,7 +483,7 @@ export async function processReferendumLifecycle(
             regionId: ref.regionId,
             turn: currentTurn,
             kind: "consent",
-            summary: `The Commons ${passed ? "passed" : "rejected"} the consent bill.`,
+            summary: `${capitalize(independenceCopy(ref.regionId, () => undefined).body)} ${passed ? "passed" : "rejected"} the consent bill.`,
           }).catch(() => {});
           await refs.updateOne(
             { _id: ref._id },
@@ -429,12 +492,7 @@ export async function processReferendumLifecycle(
         }
 
         if (billPassed(westminster)) {
-          const res = await runReferendumActuation(db, ref, currentTurn);
-          if (res.ok) {
-            transitions.push({ referendumId: id, from, to: "completed" });
-          } else {
-            console.error(`${ref.regionId} auto-secession failed: ${res.error}`);
-          }
+          await actuate(ref, from);
         } else if (billFailed(westminster)) {
           if (await cancelReferendum(db, ref, currentTurn, { cooldown: false }))
             transitions.push({ referendumId: id, from, to: "cancelled" });
@@ -449,5 +507,5 @@ export async function processReferendumLifecycle(
       transitions.push({ referendumId: String(snapshot.id), from: snapshot.from, to: snapshot.to });
     for (const event of snapshot.wire) await recordWireEvent(db, event).catch(() => {});
   }
-  return { processed: transitions.length, transitions };
+  return { processed: transitions.length, transitions, ...(failures.length ? { failures } : {}) };
 }

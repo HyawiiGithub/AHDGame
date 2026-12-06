@@ -31,7 +31,9 @@ describe("runRequiredStartupMigrations", () => {
     await runRequiredStartupMigrations(db);
 
     expect(REQUIRED_STARTUP_MIGRATIONS.map((migration) => migration.id)).toEqual([
+      "2026-11-16-nationalization-site-identity",
       "2026-10-21-backfill-mechanical-law-types",
+      "2026-11-09-successor-tax-types",
       "2026-10-14-contest-account-history",
       "2026-10-14-government-contract-bidding",
       "2026-10-15-income-tax-policy-parity",
@@ -47,23 +49,36 @@ describe("runRequiredStartupMigrations", () => {
       "2026-10-04-bank-treasury-trade-indexes",
       "2026-10-04-bank-prop-forex-fee-index",
       "2026-10-04-bank-failure-politics-index",
-      "2026-10-04-media-discriminator-market-indexes",
       "2026-10-04-construction-service-lease-index",
       "2026-10-04-media-product-projects-v1-index",
       "2026-10-04-manufacturing-product-projects-v2-index",
       "2026-10-04-underwriting-recovery-indexes",
       "2026-10-05-advertising-agreement-indexes",
-      "2026-10-05-fold-automobile-entertainment-types",
       "2026-10-08-product-venture-indexes",
       "2026-10-09-campaign-field-office-indexes",
+      "2026-11-30-party-funds-vote-index",
       "2026-10-09-market-cap-tick-indexes",
       "2026-10-10-supply-agreement-status-index",
+      "2026-11-10-navair-basing-index",
       "2026-10-09-corporate-fund-positions",
       "2026-10-09-subhour-wiki-cadence",
       "2026-10-15-live-world-npp-autonomy-v6",
       "2026-10-16-scotus-career-achievements",
       "2026-10-23-bank-money-move-unprojected-index",
+      "2026-11-26-supply-agreement-plan-index",
+      "2026-11-26-cn-wiki-purge-availability",
       "2026-10-23-drop-log-text-indexes",
+      "2026-11-09-jp-law-lean-effects",
+      "2026-11-11-bucket-approvals-rename",
+      "2026-11-11-region-group-drift-to-buckets",
+      "2026-11-16-split-renewables-power-method",
+      "2026-11-17-move-fracking-to-extraction",
+      "2026-11-17-linear-build-delivery",
+      "2026-11-20-corporations-wiki-margins",
+      "2026-11-21-faq-party-leadership",
+      "wartime-crisis-description",
+      "crisis-fade-descriptions",
+      "2026-12-01-funded-price-pace-decouple",
     ]);
     expect(REQUIRED_STARTUP_MIGRATIONS.every((migration) => migration.idempotent)).toBe(true);
     expect(runMigrationsMock).toHaveBeenNthCalledWith(1, db, {
@@ -80,19 +95,38 @@ describe("runRequiredStartupMigrations", () => {
     expect(runMigrationsMock).toHaveBeenCalledTimes(2);
   });
 
-  it("restores insert-only bond pools on a fresh 1991 world despite surviving markers", async () => {
-    findOne.mockResolvedValue({ preset: "1991-default", currentTurn: 1 });
+  it("recreates the ledger turn-order index on every boot, past its marker", async () => {
     await runRequiredStartupMigrations(db);
-    expect(runMigrationsMock).toHaveBeenNthCalledWith(3, db, {
-      migrations: [expect.objectContaining({ id: "2026-09-03-bond-market-pools" })],
-      only: ["2026-09-03-bond-market-pools"],
-      force: true,
-      dryRun: false,
-    });
+
+    expect(REQUIRED_STARTUP_INDEX_MIGRATIONS.map((migration) => migration.id)).toContain(
+      "2026-11-10-financial-tx-log-turn-order-index"
+    );
+    expect(runMigrationsMock).toHaveBeenNthCalledWith(
+      2,
+      db,
+      expect.objectContaining({
+        only: expect.arrayContaining(["2026-11-10-financial-tx-log-turn-order-index"]),
+        force: true,
+      })
+    );
   });
 
+  it.each(["1991-default", "2027-default"])(
+    "restores insert-only bond pools for a fresh %s world despite surviving markers",
+    async (preset) => {
+      findOne.mockResolvedValue({ preset, currentTurn: 1 });
+      await runRequiredStartupMigrations(db);
+      expect(runMigrationsMock).toHaveBeenNthCalledWith(3, db, {
+        migrations: [expect.objectContaining({ id: "2026-09-03-bond-market-pools" })],
+        only: ["2026-09-03-bond-market-pools"],
+        force: true,
+        dryRun: false,
+      });
+    }
+  );
+
   it("does not bootstrap bond cash into an existing world", async () => {
-    findOne.mockResolvedValue({ preset: "1991-default", currentTurn: 1329 });
+    findOne.mockResolvedValue({ preset: "2027-default", currentTurn: 55 });
     await runRequiredStartupMigrations(db);
     expect(runMigrationsMock).toHaveBeenCalledTimes(2);
   });

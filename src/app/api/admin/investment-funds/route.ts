@@ -1,10 +1,8 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
 import { requireAdmin } from "@/lib/api/requireAdmin";
-import { handleRouteError, errorResponse } from "@/lib/api/errors";
-import { isIndexFundsEnabled } from "@/lib/indexFunds/featureFlag";
-import { listFunds, FUND_POSITION_COLLECTION } from "@/lib/indexFunds/fundQueries";
-import { INDEX_FUNDS_DISABLED_MESSAGE } from "@/lib/indexFunds/featureFlag";
+import { handleRouteError } from "@/lib/api/errors";
+import { listFunds } from "@/lib/indexFunds/fundQueries";
 import { computeHoldingsValueAnchor } from "@/lib/indexFunds/fundAllocation";
 import { sumFundBondHoldingsValueAnchor } from "@/lib/bonds/fundBondHoldings";
 import { loadFxRatesRecord } from "@/lib/currency/corporationCapital";
@@ -12,6 +10,8 @@ import {
   loadOpenOrdersEscrowByFundId,
   loadQueuedRedemptionUnitsByFundId,
 } from "@/lib/indexFunds/fundValuation";
+import { indexFundPositionsCollection } from "@/lib/db/repositories/indexFundPositions";
+import type { Document } from "mongodb";
 
 // GET /api/admin/investment-funds — Admin list of all funds (including paused/delisted)
 export async function GET() {
@@ -20,9 +20,6 @@ export async function GET() {
     if (!auth.ok) return auth.response;
 
     const db = await getDb();
-    if (!(await isIndexFundsEnabled())) {
-      return errorResponse(403, INDEX_FUNDS_DISABLED_MESSAGE);
-    }
 
     const funds = await listFunds(db);
 
@@ -30,8 +27,7 @@ export async function GET() {
     // reading it back reported the seed figure forever even after retirement
     // releases moved units into the reserve. Derive it from the reserve
     // positions, which are the thing that actually moves.
-    const reservePositions = await db
-      .collection(FUND_POSITION_COLLECTION)
+    const reservePositions = await indexFundPositionsCollection<Document>(db)
       .find(
         { fundId: { $in: funds.map((f) => f._id) }, holderKind: "fund_reserve" },
         { projection: { fundId: 1, units: 1 } }
@@ -61,9 +57,7 @@ export async function GET() {
         const bondPrincipalAnchor = bondPrincipalByFundId.get(fundId) ?? 0;
         const openOrdersEscrowAnchor = openOrdersEscrowByFundId.get(fundId) ?? 0;
         const queuedRedemptionUnits = queuedUnitsByFundId.get(fundId) ?? 0;
-        // Queued units are claims on this backing, not a deduction from it.
-        // Netting them out here showed a solvent fund as under-backed on the
-        // one dashboard an operator reads during an incident.
+        // Queued units are claims on this backing, not a deduction from it. Netting them out understates backing per unit.
         const netBackingAnchor =
           fund.cashAnchor + holdingsValueAnchor + bondPrincipalAnchor + openOrdersEscrowAnchor;
         const totalClaimUnits = fund.unitSupply + queuedRedemptionUnits;

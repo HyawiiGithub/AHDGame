@@ -8,7 +8,7 @@
  * balance is derived from it; every reader is current-turn reconciliation, a
  * 48-turn turnover window, or an idempotent upsert that would rebuild an
  * identical row. `financialTxLog`, the forensic trail it mirrors, already
- * expires at the same 168-turn window.
+ * expires at the same 720-turn window.
  *
  * `bankMoneyMoves` doubles as the idempotency record for settlements, so only
  * terminal, fully projected moves of high-volume kinds whose keys embed the
@@ -19,6 +19,7 @@
  */
 import type { Db, Document } from "mongodb";
 import { TX_TTL_TURNS } from "@/lib/db/types/financialTxLog";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
 
 /** Turns of money-journal history kept live, matching `financialTxLog`. */
 export const MONEY_JOURNAL_RETENTION_TURNS = TX_TTL_TURNS;
@@ -75,7 +76,24 @@ function ledgerEntriesPruneFilter(cutoff: number): Document {
 function bankMoneyMovesPruneFilter(cutoff: number): Document {
   return {
     turn: { $lt: cutoff },
-    kind: { $in: [...PRUNABLE_MONEY_MOVE_KINDS] },
+    $and: [
+      {
+        $or: [
+          { kind: { $in: [...PRUNABLE_MONEY_MOVE_KINDS] } },
+          {
+            kind: "turn-value-settlement",
+            phase: {
+              $in: [
+                "supply-agreement-cash",
+                "supply-agreement-plan-chunk",
+                "supply-agreement-projection",
+              ],
+            },
+            supplyProjectionsComplete: true,
+          },
+        ],
+      },
+    ],
     status: { $in: ["applied", "rejected"] },
     treasuryReserveRecoveryPending: { $ne: true },
     // Keep legacy records whose projections never completed: recovery
@@ -118,9 +136,10 @@ export async function pruneMoneyJournals(
   db: Db,
   opts: MoneyJournalPruneOptions = {}
 ): Promise<MoneyJournalPruneResult> {
-  const state = await db
-    .collection<GameStateLock>("gameState")
-    .findOne({ _id: "current" }, { projection: { currentTurn: 1, isProcessing: 1 } });
+  const state = await gameStateCollection<GameStateLock>(db).findOne(
+    { _id: "current" },
+    { projection: { currentTurn: 1, isProcessing: 1 } }
+  );
   const currentTurn = state?.currentTurn;
   if (typeof currentTurn !== "number" || !Number.isFinite(currentTurn)) {
     return { skipped: "no-game-state", cutoff: 0, ledgerEntries: 0, bankMoneyMoves: 0 };

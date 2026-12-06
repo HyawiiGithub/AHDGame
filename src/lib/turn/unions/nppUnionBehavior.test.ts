@@ -12,36 +12,29 @@ import type { NPP } from "@/lib/db/types/npp";
 import { processNppUnionBehavior } from "./nppUnionBehavior";
 import {
   openBargainingCampaignFromLiveConditions,
-  persistBargainingCounter,
+  persistBargainingCounters,
   persistBargainingSettlement,
   persistUnionBargainingEscalation,
 } from "@/lib/unions/commands/bargaining";
 
 vi.mock("@/lib/unions/commands/bargaining", () => ({
+  bargainingMacroInputs: vi.fn().mockResolvedValue({ laborTightness: 50, lawSupport: 50 }),
+  costOfLivingByState: vi.fn().mockResolvedValue(new Map()),
   loadBargainingLastEnded: vi.fn().mockResolvedValue(new Map()),
   openBargainingCampaignFromLiveConditions: vi.fn().mockResolvedValue({ ok: true, status: 200 }),
-  persistBargainingCounter: vi.fn().mockResolvedValue({ ok: true, status: 200 }),
+  persistBargainingCounters: vi.fn().mockResolvedValue(0),
   persistBargainingMediationAction: vi.fn().mockResolvedValue({ ok: true, status: 200 }),
   persistBargainingSettlement: vi.fn().mockResolvedValue({ ok: true, status: 200 }),
   persistUnionBargainingEscalation: vi.fn().mockResolvedValue({ ok: true, status: 200 }),
 }));
 
 let nppAutonomyLevel: "off" | "v3" = "v3";
-let labourSystemMode: "off" | "full" = "full";
 
 vi.mock("@/lib/nppAutonomy/featureFlag", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/nppAutonomy/featureFlag")>();
   return {
     ...actual,
     getNppAutonomyLevel: vi.fn().mockImplementation(async () => nppAutonomyLevel),
-  };
-});
-
-vi.mock("@/lib/labour/featureFlag", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/labour/featureFlag")>();
-  return {
-    ...actual,
-    getLabourSystemMode: vi.fn().mockImplementation(async () => labourSystemMode),
   };
 });
 
@@ -112,7 +105,6 @@ function mockDb({
     }
     return {};
   });
-  const unionsUpdateMany = vi.fn().mockResolvedValue({});
   const sectorsFind = vi
     .fn()
     .mockImplementation(() => ({ toArray: () => Promise.resolve(sectors) }));
@@ -123,7 +115,6 @@ function mockDb({
         return {
           find: () => ({ toArray: () => Promise.resolve(unions) }),
           bulkWrite: unionsBulkWrite,
-          updateMany: unionsUpdateMany,
         };
       }
       if (name === "npps") {
@@ -152,7 +143,7 @@ function mockDb({
     },
   } as unknown as Db;
 
-  return { db, unionsBulkWrite, unionsUpdateMany, sectorsFind };
+  return { db, unionsBulkWrite, sectorsFind };
 }
 
 describe("processNppUnionBehavior", () => {
@@ -162,60 +153,9 @@ describe("processNppUnionBehavior", () => {
       ok: true,
       status: 200,
     });
-    vi.mocked(persistBargainingCounter).mockResolvedValue({ ok: true, status: 200 });
+    vi.mocked(persistBargainingCounters).mockResolvedValue(0);
     vi.mocked(persistBargainingSettlement).mockResolvedValue({ ok: true, status: 200 });
     vi.mocked(persistUnionBargainingEscalation).mockResolvedValue({ ok: true, status: 200 });
-  });
-  it(
-    "elects NPP leaders into every vacant union, regression: without this phase every seeded " +
-      "union stays permanently vacant (the turn-650 sandbox symptom, pre-dues-v1: 408 unions " +
-      "stuck unowned forever with nobody to run them)",
-    async () => {
-      const unions = [
-        makeUnion("PL", { treasury: 1000 }),
-        makeUnion("PL", { treasury: 1000 }),
-        makeUnion("PL", { treasury: 1000 }),
-        makeUnion("HU", { treasury: 1000 }),
-        makeUnion("HU", { treasury: 1000 }),
-        makeUnion("HU", { treasury: 1000 }),
-      ];
-      const npps = [
-        makeMilitantNpp("PL"),
-        makeMilitantNpp("PL"),
-        makeMilitantNpp("PL"),
-        makeMilitantNpp("HU"),
-        makeMilitantNpp("HU"),
-        makeMilitantNpp("HU"),
-      ];
-      const { db } = mockDb({ unions, npps });
-
-      const result = await processNppUnionBehavior(db, 1);
-
-      // Every vacant union got an NPP leader, the precondition for anything
-      // downstream (demands, strikes) to ever happen at all. Union dues v1
-      // retired the recruitment drive this test used to also assert
-      // (membershipPressure moving off its seed), members are now a real
-      // headcount derived from represented-sector workers x unionization every
-      // turn (`processUnionsTurn`), so there is nothing left here to recruit.
-      expect(result.leadersElected).toBe(6);
-      for (const union of unions) {
-        expect(union.ownerId).not.toBeNull();
-        expect(union.ownerType).toBe("npp");
-      }
-    }
-  );
-
-  it("is a no-op when labourSystemMode is below 'unions'", async () => {
-    labourSystemMode = "off";
-    const unions = [makeUnion("PL")];
-    const npps = [makeMilitantNpp("PL")];
-    const { db, unionsBulkWrite } = mockDb({ unions, npps });
-
-    const result = await processNppUnionBehavior(db, 1);
-
-    expect(result.leadersElected).toBe(0);
-    expect(unionsBulkWrite).not.toHaveBeenCalled();
-    labourSystemMode = "full"; // reset for subsequent tests
   });
 
   it("is a no-op when NPP autonomy is below 'v3'", async () => {
@@ -275,6 +215,8 @@ describe("processNppUnionBehavior", () => {
           unionization: 1,
           wageLevel: 1,
           profitMargin: 1,
+          workerExpectationIndex: 1,
+          stateId: 1,
         },
       })
     );
@@ -366,17 +308,18 @@ describe("processNppUnionBehavior", () => {
       campaigns: [campaign],
     });
 
+    vi.mocked(persistBargainingCounters).mockResolvedValue(1);
     const result = await processNppUnionBehavior(db, 2);
 
     expect(result.counteroffersMade).toBe(1);
-    expect(persistBargainingCounter).toHaveBeenCalledWith(
+    expect(persistBargainingCounters).toHaveBeenCalledWith(
       db,
-      campaign,
-      "employer",
-      expect.any(Object),
+      [{ campaign, proposedBy: "employer", terms: expect.any(Object) }],
       2
     );
-    expect(vi.mocked(persistBargainingCounter).mock.calls[0][3].wageLevel).toBeLessThan(1.2);
+    expect(vi.mocked(persistBargainingCounters).mock.calls[0][1][0].terms.wageLevel).toBeLessThan(
+      1.2
+    );
   });
 
   it("lets an NPP-led union accept an adequate player CEO counteroffer", async () => {
@@ -587,16 +530,23 @@ describe("processNppUnionBehavior", () => {
       ownerId: new ObjectId(),
       ownerType: "npp",
     });
-    const { db, unionsUpdateMany } = mockDb({ unions: [ledUnion], npps: [] });
+    const { db, unionsBulkWrite } = mockDb({ unions: [ledUnion], npps: [] });
 
     await processNppUnionBehavior(db, 10);
 
-    expect(unionsUpdateMany).toHaveBeenCalledWith(
-      { _id: { $in: [ledUnion._id] } },
-      expect.objectContaining({
-        $set: expect.objectContaining({ ownerId: null }),
-        $unset: { ownerType: "" },
-      })
+    expect(unionsBulkWrite).toHaveBeenCalledWith(
+      [
+        {
+          updateOne: {
+            filter: { _id: ledUnion._id, ownerId: expect.any(ObjectId), ownerType: "npp" },
+            update: {
+              $set: { ownerId: null, updatedAt: expect.any(Date) },
+              $unset: { ownerType: "" },
+            },
+          },
+        },
+      ],
+      { ordered: false }
     );
   });
 });

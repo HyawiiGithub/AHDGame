@@ -9,6 +9,7 @@ import {
   advanceProducerCapacity,
   PRODUCER_CATCH_UP_TURNS,
 } from "@/lib/market/producerMarket/capacityRules";
+import { STORE_THROUGHPUT_MULTIPLE } from "@/lib/stores/rules/storeRules";
 import { producerRecipe } from "@/lib/market/producerMarket/recipeRules";
 import type { ProductionPlan } from "@/lib/market/producerMarket/production";
 import type { ProducerQuotePolicy } from "@/lib/market/producerMarket/rules";
@@ -19,8 +20,6 @@ type SectorFacts = Pick<
   | "_id"
   | "corporationId"
   | "sectorType"
-  | "industryModel"
-  | "mediaDiscriminator"
   | "strategyId"
   | "capitalStock"
   | "capacityBookAnchor"
@@ -40,11 +39,16 @@ type SectorFacts = Pick<
 /**
  * The quote a sector posts without an explicit producer quote: automatic, with
  * the CEO's pricing posture as its markup over the market reference. Cost-plus
- * mode reads posture as a markup over cost, which this policy does not model,
- * so it stays at the market.
+ * mode reads posture as a markup over last run's unit cost; retained stock of
+ * a good the plant no longer makes has no run cost, so it stays automatic.
  */
-function defaultQuotePolicy(sector: SectorFacts): ProducerQuotePolicy {
+function defaultQuotePolicy(sector: SectorFacts, produced = true): ProducerQuotePolicy {
   const posture = sector.pricingPosture;
+  if (sector.pricingMode === "costPlus" && produced)
+    return {
+      kind: "costPlus",
+      markup: typeof posture === "number" ? clampPricingPosture(posture) : 0,
+    };
   return {
     kind: "automatic",
     targetMarkup:
@@ -63,6 +67,7 @@ export function prepareProducerSector(input: {
   sector: SectorFacts;
   /** Resolved production method, including any product line or retool blend. */
   recipe: Parameters<typeof producerRecipe>[0];
+  normalizedRecipe?: ReturnType<typeof producerRecipe>;
   markets: ReadonlyMap<
     CommodityType,
     {
@@ -137,8 +142,6 @@ export function prepareProducerSector(input: {
     recessionCapacityFactor: input.recessionCapacityFactor,
     plantType: {
       sectorType: sector.sectorType,
-      industryModel: sector.industryModel,
-      mediaDiscriminator: sector.mediaDiscriminator,
       // Plant size follows the recipe; a vehicle strategy builds vehicle plants.
       strategyId: sector.strategyId,
     },
@@ -151,7 +154,7 @@ export function prepareProducerSector(input: {
     operatingRecipeRatio: input.operatingRecipeRatio,
     recessionCapacityFactor: input.recessionCapacityFactor,
   });
-  const recipe = producerRecipe(input.recipe);
+  const recipe = input.normalizedRecipe ?? producerRecipe(input.recipe);
   const marketFor = (commodity: CommodityType) => {
     const market = input.markets.get(commodity);
     if (
@@ -165,14 +168,17 @@ export function prepareProducerSector(input: {
       throw new Error("Missing valued producer market");
     return market;
   };
-  const outputs: ProductionPlan["outputs"][number][] = recipe.outputs.map(
+  // A store resells goods bought by households' orders; it offers nothing to the book.
+  const isStore = sector.sectorType === "retail";
+  const outputs: ProductionPlan["outputs"][number][] = (isStore ? [] : recipe.outputs).map(
     ({ commodity, unitsPerOutput }) => {
       const market = marketFor(commodity);
       return {
         commodity,
         unitsPerOutput,
         book: market.book,
-        policy: sector.producerQuotes?.[commodity] ?? defaultQuotePolicy(sector),
+        policy:
+          sector.producerQuotes?.[commodity] ?? defaultQuotePolicy(sector, unitsPerOutput > 0),
         referenceUnitPrice: market.referenceUnitPrice,
         storable: isStorable(commodity),
       };
@@ -181,7 +187,7 @@ export function prepareProducerSector(input: {
   const currentOutputs = new Set(outputs.map((output) => output.commodity));
   const retained = new Map<string, typeof inventory.outputStock>();
   for (const stock of inventory.outputStock) {
-    if (stock.units === 0 || currentOutputs.has(stock.commodity)) continue;
+    if (isStore || stock.units === 0 || currentOutputs.has(stock.commodity)) continue;
     const rows = retained.get(stock.commodity) ?? [];
     rows.push(stock);
     retained.set(stock.commodity, rows);
@@ -201,7 +207,7 @@ export function prepareProducerSector(input: {
       commodity,
       unitsPerOutput: 0,
       book: market.book,
-      policy: sector.producerQuotes?.[commodity] ?? defaultQuotePolicy(sector),
+      policy: sector.producerQuotes?.[commodity] ?? defaultQuotePolicy(sector, false),
       referenceUnitPrice: market.referenceUnitPrice,
       storable: true,
       ...(retainedUnitCost != null ? { retainedUnitCost } : {}),
@@ -223,12 +229,24 @@ export function prepareProducerSector(input: {
         maximumUnitPrice: marketFor(commodity).maximumInputUnitPrice,
       })),
       outputs,
+      ...(isStore
+        ? {
+            store: {
+              resaleValuePerRunUnit:
+                recipe.outputs.reduce(
+                  (sum, { commodity, unitsPerOutput }) =>
+                    sum + unitsPerOutput * marketFor(commodity).referenceUnitPrice,
+                  0
+                ) * STORE_THROUGHPUT_MULTIPLE,
+            },
+          }
+        : {}),
       labourCost: input.labourCost,
       otherOperatingCost: input.otherOperatingCost,
       labourRecipientAccountId: input.labourRecipientAccountId,
       operatingRecipientAccountId: input.operatingRecipientAccountId,
       inputStock: inventory.inputStock,
-      outputStock: inventory.outputStock,
+      outputStock: isStore ? [] : inventory.outputStock,
     },
   };
 }

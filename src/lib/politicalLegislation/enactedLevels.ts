@@ -5,24 +5,46 @@
  */
 
 import type { Db } from "mongodb";
-import type { StatePolicy } from "@/lib/db/types/statePolicy";
 import { getCatalog, getLaw } from "./catalog";
 import type { LawCountryId } from "./types";
+import { statePoliciesCollection } from "@/lib/db/repositories/statePolicies";
 
 /**
  * National enacted levels for every program law of a country: lawId → 0–4.
  * Laws without a statePolicies record fall back to their authored baseline.
  */
 export async function getEnactedLevels(db: Db, countryId: string): Promise<Map<string, number>> {
-  const laws = getCatalog(countryId).filter((law) => law.kind !== "tax");
-  const records = await db
-    .collection<StatePolicy>("statePolicies")
-    .find(
-      { scope: "national", legislationTypeId: { $in: laws.map((law) => law.id) } },
-      { projection: { legislationTypeId: 1, policyOptionIndex: 1 } }
-    )
-    .toArray();
+  return (await getEnactedLevelsByCountry(db, [countryId])).get(countryId)!;
+}
+
+export async function getEnactedLevelsByCountry(
+  db: Db,
+  countryIds: readonly string[]
+): Promise<Map<string, Map<string, number>>> {
+  const lawsByCountry = new Map(
+    countryIds.map((id) => [id, getCatalog(id).filter((law) => law.kind !== "tax")])
+  );
+  const lawIds = [
+    ...new Set([...lawsByCountry.values()].flatMap((laws) => laws.map((law) => law.id))),
+  ];
+  const records = lawIds.length
+    ? await statePoliciesCollection(db)
+        .find(
+          { scope: "national", legislationTypeId: { $in: lawIds } },
+          { projection: { legislationTypeId: 1, policyOptionIndex: 1 } }
+        )
+        .toArray()
+    : [];
   const recorded = new Map(records.map((r) => [r.legislationTypeId, r.policyOptionIndex]));
+  return new Map(
+    [...lawsByCountry].map(([countryId, laws]) => [countryId, enactedLevels(laws, recorded)])
+  );
+}
+
+function enactedLevels(
+  laws: ReturnType<typeof getCatalog>,
+  recorded: ReadonlyMap<string, number>
+): Map<string, number> {
   const levels = new Map<string, number>();
   for (const law of laws) {
     // Regional-only laws never have a national baseline — missing national
@@ -50,14 +72,12 @@ export async function getEnactedLevel(
 ): Promise<number> {
   const law = getLaw(lawId);
   if (!law || law.kind === "tax") return 0;
-  const record = await db
-    .collection<StatePolicy>("statePolicies")
-    .findOne(
-      regionId
-        ? { scope: "state", stateId: regionId, legislationTypeId: lawId }
-        : { scope: "national", legislationTypeId: lawId },
-      { projection: { policyOptionIndex: 1 } }
-    );
+  const record = await statePoliciesCollection(db).findOne(
+    regionId
+      ? { scope: "state", stateId: regionId, legislationTypeId: lawId }
+      : { scope: "national", legislationTypeId: lawId },
+    { projection: { policyOptionIndex: 1 } }
+  );
   if (typeof record?.policyOptionIndex === "number") {
     return Math.max(0, Math.min(4, record.policyOptionIndex));
   }

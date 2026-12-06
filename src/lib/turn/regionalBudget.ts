@@ -1,38 +1,27 @@
+import { foreignRegionalRevenueFields } from "@/lib/budget/rules/regionalRevenueFields";
 /**
  * Regional budget constraint system for UK regions.
  *
- * Runs every turn as part of the effects & metrics group. Calculates each UK
- * region's budget from council tax, business rates, and the Westminster grant,
- * then compares against enacted spending. Regions in deficit for more than one
- * turn trigger forced austerity (most expensive programme downgraded one tier).
+ * Runs every turn in the effects & metrics group: computes each UK region's
+ * budget from council tax, business rates, and the Westminster grant, then
+ * compares against enacted spending. Deficits are financed by the regional debt service phase.
  *
- * **Revenue is derived from the region's own economy and the national grant
- * pool — never from a `legislationTypes` lookup.** The political-legislation
- * v2 preset unseeds every legacy `countryScope: "uk"` type (see
- * `seedLegislationTypes`), so the previous model — council tax rate read off
- * an enacted `uk_council_tax` policy, Westminster grant off a national
- * `uk_local_government_funding` policy — resolved to a silent 0 on every v2
- * world while the COST half kept pricing through the v2 catalog. That
- * asymmetry left all 12 UK regions with £0 revenue against real enacted costs,
- * pinning them in permanent deficit and firing forced austerity every turn.
- * RU/DE/CN/JP regional budgets already derive from the national budget; this
- * brings UK onto the same footing.
- *
- * The per-capita value bases that model replaced were also modern-calibrated
- * (a flat £120,000/head) with no era awareness: on the 1953 preset they billed
- * London £18.8B of council tax against a £17.5B *national* GDP. Anchoring to
- * live regional GDP is era-proof by construction.
+ * Revenue is derived from the region's own economy and the national grant
+ * pool, never from a `legislationTypes` lookup. The v2 preset unseeds all
+ * legacy `countryScope: "uk"` types, so a legislation-based model resolves to
+ * £0 revenue while costs still price through the v2 catalog, pinning every UK
+ * region in permanent deficit. RU/DE/CN/JP derive regional budgets from the
+ * national budget; UK does the same here. Anchoring to live regional GDP is
+ * era-proof where flat per-capita values were not.
  *
  * Pure calculation helpers are exported separately for testability.
  */
 
 import type { AnyBulkWriteOperation } from "mongodb";
 import type { State } from "@/lib/db/types";
-import type { FederalBudget } from "@/lib/db/types/budget";
 import type { StatePolicy } from "@/lib/db/types/statePolicy";
-import type { LegislationType, LegislationPolicyOption } from "@/lib/db/types/legislation";
+import type { LegislationType } from "@/lib/db/types/legislation";
 import type { RegionalBudget } from "@/lib/db/types/regionalBudget";
-import type { CabinetSetting } from "@/lib/db/types/cabinetSetting";
 import { loadAnnualSubsidyCostMaps } from "@/lib/subsidies/subsidyBudgetCosts";
 import { getNationalBudgetId } from "@/lib/bonds/sovereign";
 import { getLaw } from "@/lib/politicalLegislation/catalog";
@@ -46,6 +35,13 @@ import { settleRegionalBudget } from "@/lib/governmentFinance/rules/regionalSett
 import { resolveAnnualRegionalGrantPool } from "@/lib/governmentFinance/grantTransfers";
 import type { ResetLawProgramDocument } from "@/lib/resetLegislation/program";
 import { buildResetRegionalProgramClaims } from "@/lib/resetLegislation/rules/regionalClaims";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { legislationTypesCollection } from "@/lib/db/repositories/legislationTypes";
+import { statePoliciesCollection } from "@/lib/db/repositories/statePolicies";
+import { cabinetSettingsCollection } from "@/lib/db/repositories/cabinetSettings";
+import { regionalBudgetsCollection } from "@/lib/db/repositories/regionalBudgets";
+import { resetLawProgramsCollection } from "@/lib/db/repositories/resetLawPrograms";
 
 // ── Pure calculation types ───────────────────────────────────────────────────
 
@@ -76,13 +72,6 @@ export interface BudgetCalculationResult {
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
-
-/**
- * Fallback share, as a percentage, for a region the Chancellor's allocation map
- * omits (100/12 ≈ 8.33%). With NO allocation map at all the grant is split
- * population-proportionally instead, so this is not an even-split constant.
- */
-const UK_REGION_COUNT = 12;
 
 /** `states.gdp` is stored in millions of local currency; costs and revenue are absolute. */
 const GDP_MILLIONS = 1_000_000;
@@ -270,7 +259,7 @@ function computeSpendingMultiplier(
  * Main turn processing function for UK regional budgets.
  *
  * Called once per turn. Fetches all UK regions, calculates budgets, detects
- * deficits, applies forced austerity when needed, drifts value bases, and
+ * deficits, drifts value bases, and
  * upserts RegionalBudget documents.
  *
  * @returns Object with regionsProcessed count.
@@ -282,27 +271,26 @@ export async function processRegionalBudgets(
   turnsElapsed = 1,
   regionalFinanceEnabled = false,
   resetLegislationV2Enabled = false,
-  resetWorldId?: string
+  resetWorldId?: string,
+  countryId: "UK" | "SCO" | "WAL" = "UK"
 ): Promise<{ regionsProcessed: number }> {
   // 1. Fetch all UK regions
-  const ukRegions = await db.collection<State>("states").find({ countryId: "UK" }).toArray();
+  const ukRegions = await statesCollection(db).find({ countryId }).toArray();
 
   if (ukRegions.length === 0) return { regionsProcessed: 0 };
 
   const { stateCostByStateId } = await loadAnnualSubsidyCostMaps(db);
 
   // 2. Fetch all enacted UK regional policies
-  const allRegionalPolicies = await db
-    .collection<StatePolicy>("statePolicies")
+  const allRegionalPolicies = await statePoliciesCollection(db)
     .find({ stateId: { $in: ukRegions.map((r) => r._id as string) } })
     .toArray();
   const resetPrograms =
     resetLegislationV2Enabled && resetWorldId
-      ? await db
-          .collection<ResetLawProgramDocument>("resetLawPrograms")
+      ? await resetLawProgramsCollection<ResetLawProgramDocument>(db)
           .find(
             {
-              country: "UK",
+              country: countryId,
               worldId: resetWorldId,
               scope: "regional",
               regionId: { $in: ukRegions.map((region) => String(region._id)) },
@@ -332,9 +320,7 @@ export async function processRegionalBudgets(
   //    a missing type can no longer zero a region's revenue.
   const allLegTypeIds = [...new Set(allRegionalPolicies.map((p) => p.legislationTypeId))];
 
-  const legTypes = await db
-    // full-read(legislationTypes): policyOptions tables price every state law
-    .collection<LegislationType>("legislationTypes")
+  const legTypes = await legislationTypesCollection(db)
     .find({ _id: { $in: allLegTypeIds } })
     .toArray();
   const materializedLegTypes = regionalFinanceEnabled ? withLawAdministration(legTypes) : legTypes;
@@ -344,8 +330,8 @@ export async function processRegionalBudgets(
   //    line — the enacted figure when there is one, else the authored era
   //    baseline. Live UK carries stateGrants = 0 with baselineStateGrants =
   //    £250M, so reading only the enacted line would unfund every region.
-  const nationalBudget = await db.collection<FederalBudget>("federalBudget").findOne(
-    { _id: getNationalBudgetId("UK") },
+  const nationalBudget = await federalBudgetCollection(db).findOne(
+    { _id: getNationalBudgetId(countryId) },
     {
       projection: {
         spending: 1,
@@ -381,27 +367,22 @@ export async function processRegionalBudgets(
 
   // 5. Fetch existing budget documents for all regions
   const regionIds = ukRegions.map((r) => r._id);
-  const existingBudgets = await db
-    .collection<RegionalBudget>("regionalBudgets")
+  const existingBudgets = await regionalBudgetsCollection(db)
     .find({ _id: { $in: regionIds } })
     .toArray();
   const budgetMap = new Map(existingBudgets.map((b) => [b._id, b]));
 
   // Read Chancellor allocation percentages from cabinet settings
-  const chancellorSetting = await db
-    .collection<CabinetSetting>("cabinetSettings")
-    .findOne({ _id: "UK_chancellor" });
+  const chancellorSetting = await cabinetSettingsCollection(db).findOne({
+    _id: `${countryId}_chancellor`,
+  });
   const allocationPercents = chancellorSetting?.allocationPercents ?? null;
 
   let regionsProcessed = 0;
 
-  // Batched: the per-region regionalBudgets upsert (always) and the rare
-  // forced-austerity statePolicies update used to be sequential updateOne
-  // calls inside this loop — one+ round-trip per region. Accumulate into
-  // bulkWrite arrays and commit once after the loop. Small at 12 UK regions,
-  // but this is the shape every per-country regional-budget phase shares, and
-  // it scales with region count toward the 30-50-country target.
-  const statePolicyOps: AnyBulkWriteOperation<StatePolicy>[] = [];
+  // Batch regional updates once after the loop, avoiding
+  // one round-trip per region. This shape is shared across regional-budget
+  // phases and scales with region count.
   const regionalBudgetOps: AnyBulkWriteOperation<RegionalBudget>[] = [];
 
   for (const region of ukRegions) {
@@ -409,9 +390,7 @@ export async function processRegionalBudgets(
     const regionResetPrograms = resetProgramsByRegion.get(String(region._id)) ?? [];
     const existingBudget = budgetMap.get(region._id);
 
-    // a. Use existing value bases or defaults. These are no longer a currency
-    //    amount in the revenue formula — only their ratio to baseline is read,
-    //    so the drift feedback loop survives the switch to GDP anchoring.
+    // Values feed the revenue formula only as a ratio to baseline, so drift feedback survives GDP anchoring.
     const propertyValuePerCapita =
       existingBudget?.propertyValuePerCapita ?? DEFAULT_PROPERTY_VALUE_PER_CAPITA;
     const commercialValuePerCapita =
@@ -421,7 +400,7 @@ export async function processRegionalBudgets(
     const commercialBaseline =
       existingBudget?.commercialValueBaseline ?? DEFAULT_COMMERCIAL_VALUE_PER_CAPITA;
     const chancellorAllocation = allocationPercents
-      ? ((allocationPercents[region._id] ?? 100 / UK_REGION_COUNT) / 100) * grantPool
+      ? ((allocationPercents[region._id] ?? 100 / ukRegions.length) / 100) * grantPool
       : null;
 
     // b. Calculate total budget
@@ -465,6 +444,7 @@ export async function processRegionalBudgets(
     const regionalSettlement =
       regionalFinanceEnabled || regionResetPrograms.length > 0
         ? settleRegionalBudget({
+            allowBorrowing: true,
             availableBudget: budgetResult.totalBudget,
             reservedNonProgramSpending: subsidyCosts,
             claims: [
@@ -489,53 +469,6 @@ export async function processRegionalBudgets(
     const isOverBudget = enactedBillCosts > budgetResult.totalBudget;
     const previousTurnsOver = existingBudget?.turnsOverBudget ?? 0;
     const turnsOverBudget = isOverBudget ? previousTurnsOver + 1 : 0;
-
-    // e. Forced austerity: if over budget for more than 1 turn, downgrade most expensive programme
-    if (!regionalFinanceEnabled && turnsOverBudget > 1 && spendingPolicies.length > 0) {
-      // Sort by cost descending to find the most expensive enacted programme
-      // (region-total cost so v2 and legacy laws compare on the same basis).
-      const policiesWithCost = spendingPolicies.map((p) => ({
-        policy: p,
-        cost: enactedRegionalPolicyCost(
-          p,
-          legTypeMap,
-          region,
-          nationalBudget?.programCostScaleBaseline ?? 1
-        ),
-      }));
-      policiesWithCost.sort((a, b) => b.cost - a.cost);
-
-      const mostExpensive = policiesWithCost[0];
-      if (mostExpensive && mostExpensive.cost > 0) {
-        const legType = legTypeMap.get(mostExpensive.policy.legislationTypeId);
-        if (legType?.policyOptions) {
-          const currentIndex = legType.policyOptions.findIndex(
-            (o) => o.id === mostExpensive.policy.policyOptionId
-          );
-          // Downgrade one tier (lower index = cheaper option in our spending types)
-          if (currentIndex > 0) {
-            const newOption = legType.policyOptions[currentIndex - 1] as LegislationPolicyOption;
-            statePolicyOps.push({
-              updateOne: {
-                filter: {
-                  stateId: region._id,
-                  legislationTypeId: mostExpensive.policy.legislationTypeId,
-                },
-                update: {
-                  $set: {
-                    policyOptionId: newOption.id,
-                    policyOptionIndex: currentIndex - 1,
-                    economic: newOption.economic,
-                    social: newOption.social,
-                    effectDirection: newOption.effectDirection,
-                  },
-                },
-              },
-            });
-          }
-        }
-      }
-    }
 
     // f. Drift property and commercial value bases
     const implementationByLegislationType = regionalSettlement
@@ -569,14 +502,14 @@ export async function processRegionalBudgets(
     // g. Upsert the RegionalBudget document
     const budgetDoc: RegionalBudget = {
       _id: region._id,
-      countryId: "UK",
+      countryId,
       turn: turnNumber,
       councilTaxRevenue: budgetResult.councilTaxRevenue,
       businessRatesRevenue: budgetResult.businessRatesRevenue,
       westminsterGrant: budgetResult.westminsterGrant,
       totalBudget: budgetResult.totalBudget,
       enactedBillCosts,
-      ...(regionalFinanceEnabled || regionResetPrograms.length > 0
+      ...(regionalFinanceEnabled || resetLegislationV2Enabled || regionResetPrograms.length > 0
         ? {
             fundedBillCosts,
             unfundedBillCosts,
@@ -605,17 +538,18 @@ export async function processRegionalBudgets(
     };
 
     regionalBudgetOps.push({
-      updateOne: { filter: { _id: region._id }, update: { $set: budgetDoc }, upsert: true },
+      updateOne: {
+        filter: { _id: region._id },
+        update: { $set: budgetDoc, $unset: foreignRegionalRevenueFields("UK") },
+        upsert: true,
+      },
     });
 
     regionsProcessed++;
   }
 
-  if (statePolicyOps.length > 0) {
-    await db.collection<StatePolicy>("statePolicies").bulkWrite(statePolicyOps);
-  }
   if (regionalBudgetOps.length > 0) {
-    await db.collection<RegionalBudget>("regionalBudgets").bulkWrite(regionalBudgetOps);
+    await regionalBudgetsCollection(db).bulkWrite(regionalBudgetOps);
   }
 
   return { regionsProcessed };

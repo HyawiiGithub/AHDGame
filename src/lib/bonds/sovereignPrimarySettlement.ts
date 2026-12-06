@@ -16,9 +16,18 @@ import type { CountryId } from "@/lib/constants/countries";
 import type { TransitionLeg, TransitionProjection } from "@/lib/banking/rules/boundary";
 import { computeExpiresAtSync } from "@/lib/financialTxLog/expiresAt";
 import { DEFAULT_TURN_LENGTH_MINUTES } from "@/lib/db/types/financialTxLog";
-import { MONEY_MOVE_COLLECTION } from "@/lib/banking/moneyMove";
 import { settleTransition } from "@/lib/banking/settlementJournal";
 import { sovereignPrimaryTransition, type SovereignPrimaryFunding } from "./rules/sovereignPrimary";
+import {
+  FISCAL_SCALE_STAGE,
+  fiscalScalePoolCashPerFace,
+  fiscalScaleStageActive,
+} from "@/lib/budget/rules/fiscalScale";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 export interface PrimaryAccountingContext {
   ledgerShadow: boolean;
@@ -29,6 +38,44 @@ export interface PrimaryAccountingContext {
   preset?: string;
   /** The turn whose closing snapshot holds cash settled under this context (#3022). */
   ledgerTurn?: number | null;
+  /**
+   * Real cash per unit of book face the bond pool pays a Treasury, by country.
+   * Only filled under the fiscal scale debt service split; absent means 1.
+   */
+  poolCashPerFace?: ReadonlyMap<string, number>;
+}
+
+/** Cash per unit of book face the pool pays this country's Treasury. */
+export function poolCashPerFace(
+  accounting: Pick<PrimaryAccountingContext, "poolCashPerFace">,
+  countryId: string | undefined
+): number {
+  return (countryId && accounting.poolCashPerFace?.get(countryId)) || 1;
+}
+
+/**
+ * Each country's pool cash per unit of book face for this turn, read once from
+ * the scale stored on its budget. Empty below stage 3, so the pool pays and is
+ * repaid at book face exactly as before.
+ */
+export async function loadPoolCashPerFaceByCountry(
+  db: Db,
+  stage: unknown
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!fiscalScaleStageActive(stage, FISCAL_SCALE_STAGE.DEBT_SERVICE_SPLIT)) return out;
+  const budgets = await federalBudgetCollection<{
+    _id: string;
+    countryId?: string;
+    fiscalScale?: { scale?: number };
+  }>(db)
+    .find({ "fiscalScale.scale": { $gt: 0 } }, { projection: { countryId: 1, fiscalScale: 1 } })
+    .toArray();
+  for (const budget of budgets) {
+    const k = fiscalScalePoolCashPerFace(stage, budget.fiscalScale?.scale);
+    if (k < 1) out.set(String(budget.countryId ?? budget._id), k);
+  }
+  return out;
 }
 
 /**
@@ -55,33 +102,35 @@ export function primaryFinancingRate(
 
 export async function loadPrimaryAccounting(db: Db): Promise<PrimaryAccountingContext> {
   const [config, rates, gameState, ledgerTurn] = await Promise.all([
-    db
-      .collection<{
-        _id: string;
-        ledgerShadow?: boolean;
-        turnLengthMinutes?: number;
-        treasuryCashLedgerEnabled?: boolean;
-      }>("gameConfig")
-      .findOne(
-        { _id: "default" },
-        {
-          projection: {
-            ledgerShadow: 1,
-            turnLengthMinutes: 1,
-            treasuryCashLedgerEnabled: 1,
-          },
-        }
-      ),
-    db
-      .collection<{ currencyCode: string; rate: number }>("exchangeRates")
+    gameConfigCollection<{
+      _id: string;
+      ledgerShadow?: boolean;
+      turnLengthMinutes?: number;
+      treasuryCashLedgerEnabled?: boolean;
+      fiscalScaleStage?: number;
+    }>(db).findOne(
+      { _id: "default" },
+      {
+        projection: {
+          ledgerShadow: 1,
+          turnLengthMinutes: 1,
+          treasuryCashLedgerEnabled: 1,
+          fiscalScaleStage: 1,
+        },
+      }
+    ),
+    exchangeRatesCollection<{ currencyCode: string; rate: number }>(db)
       .find({}, { projection: { currencyCode: 1, rate: 1 } })
       .toArray(),
-    db
-      .collection<{ _id: string; preset?: string }>("gameState")
-      .findOne({ _id: "current" }, { projection: { preset: 1 } }),
+    gameStateCollection<{ _id: string; preset?: string }>(db).findOne(
+      { _id: "current" },
+      { projection: { preset: 1 } }
+    ),
     resolveLedgerTurn(db),
   ]);
+  const poolScale = await loadPoolCashPerFaceByCountry(db, config?.fiscalScaleStage);
   return {
+    ...(poolScale.size > 0 ? { poolCashPerFace: poolScale } : {}),
     ledgerShadow: config?.ledgerShadow === true,
     treasuryCashLedgerEnabled: config?.treasuryCashLedgerEnabled === true,
     turnLengthMinutes: config?.turnLengthMinutes ?? DEFAULT_TURN_LENGTH_MINUTES,
@@ -97,11 +146,11 @@ export function primaryDocumentId(key: string): ObjectId {
 
 /** A recorded intent wins over any freshly recomputed quote. */
 export async function primarySettlementExists(db: Db, key: string): Promise<boolean> {
-  const record = await db
-    .collection<{ _id: string; status: string; projectionsCompletedAt?: Date }>(
-      MONEY_MOVE_COLLECTION
-    )
-    .findOne({ _id: key }, { projection: { status: 1, projectionsCompletedAt: 1 } });
+  const record = await bankMoneyMovesCollection<{
+    _id: string;
+    status: string;
+    projectionsCompletedAt?: Date;
+  }>(db).findOne({ _id: key }, { projection: { status: 1, projectionsCompletedAt: 1 } });
   if (!record) return false;
   if (record.status !== "applied" || !record.projectionsCompletedAt) {
     throw new Error(`Sovereign placement ${key} awaits settlement recovery`);
@@ -119,8 +168,7 @@ export async function existingPrimarySettlementKeys(
   keys: readonly string[]
 ): Promise<Set<string>> {
   if (keys.length === 0) return new Set();
-  const rows = await db
-    .collection<{ _id: string }>(MONEY_MOVE_COLLECTION)
+  const rows = await bankMoneyMovesCollection<{ _id: string }>(db)
     .find({ _id: { $in: [...keys] } }, { projection: { _id: 1 } })
     .toArray();
   return new Set(rows.map((row) => String(row._id)));
@@ -138,7 +186,7 @@ export async function commitSovereignPrimary(
    * The journal applies every debit before any credit, so a leg here may only
    * debit cash that already exists, never the proceeds themselves.
    */
-  route?: { routedLocal: number; legs: TransitionLeg[] }
+  route?: { routedLocal: number; legs: TransitionLeg[]; kind: "bank" | "holders" }
 ): Promise<void> {
   const transition = sovereignPrimaryTransition({
     ...input,
@@ -233,7 +281,10 @@ export async function commitSovereignPrimary(
       },
     });
   }
-  if (accounting.ledgerShadow && accounting.treasuryCashLedgerEnabled && input.poolCash > 0) {
+  // The bank follow-on already witnesses a full Treasury debit. Direct holder
+  // funding has no such offset, so its issuance witness records only excess.
+  const treasuryCashCredit = input.poolCash - (route?.kind === "holders" ? route.routedLocal : 0);
+  if (accounting.ledgerShadow && accounting.treasuryCashLedgerEnabled && treasuryCashCredit > 0) {
     const currency = input.currency as CurrencyCode;
     transition.projections.push({
       collection: "ledgerEntries",
@@ -246,16 +297,16 @@ export async function commitSovereignPrimary(
         legs: [
           {
             account: `government_cash:${input.countryId}:${currency}`,
-            amount: input.poolCash,
+            amount: treasuryCashCredit,
             currencyCode: currency,
-            anchorAmount: input.poolCash / rate,
+            anchorAmount: treasuryCashCredit / rate,
             role: "primary",
           },
           {
             account: `bond_pool:${currency}:${currency}`,
-            amount: -input.poolCash,
+            amount: -treasuryCashCredit,
             currencyCode: currency,
-            anchorAmount: -input.poolCash / rate,
+            anchorAmount: -treasuryCashCredit / rate,
             role: "contra",
           },
         ],

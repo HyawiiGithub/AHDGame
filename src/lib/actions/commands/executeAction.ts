@@ -1,24 +1,21 @@
 /**
- * Shared action-execution core.
+ * Shared action-execution core, used by both the HTTP route (human players)
+ * and the autonomous NPP brain so they share one implementation of a
+ * political action's effects and persistence.
  *
- * Extracted from `src/app/api/actions/execute/route.ts` so that the HTTP route
- * (human players) and the autonomous NPP brain (`src/lib/nppAutonomy/`) drive
- * the SAME implementation of a political action's effects + persistence, rather
- * than the route and `nppActionProcessing.ts` each re-implementing the math.
+ * The route keeps request concerns (auth, rate-limit, validation, character
+ * resolution, response shaping). This core owns state resolution, forex
+ * boundary handling, the per-count apply loop, and, only on the player path,
+ * action logging and achievement triggers. The NPP path passes
+ * `actor.userId = null` to skip the player-only bookkeeping.
  *
- * The route keeps request concerns (auth, rate-limit, batch/convert validation,
- * character resolution, response shaping). This core owns: state resolution,
- * forex boundary handling, the per-count apply loop, and — only when an actual
- * user is driving (player path) — action logging + achievement triggers. The
- * NPP path passes `actor.userId = null` to skip the player-only bookkeeping and
- * does its own.
- *
- * Currency convention (unchanged from the route): `effect.fundsChange` and
- * `effect.cashOnHandChange` are ANCHOR units; campaign/personal balances are
- * stored LOCAL. Conversion happens at the `$set` boundary via `campaignRate`
- * (the frozen world currency basis ; campaign funds never touch live forex).
+ * Currency convention: `effect.fundsChange` and `effect.cashOnHandChange` are
+ * ANCHOR units; campaign/personal balances are stored LOCAL. Conversion
+ * happens at the `$set` boundary via `campaignRate` (campaign funds never
+ * touch live forex).
  */
 
+import { loadNationalGdpPerCapita } from "@/lib/campaigns/nationalGdpBasis";
 import { loadCampaignCurrencyRates } from "@/lib/campaigns/campaignCurrency";
 
 import { ObjectId, type Db, type Filter } from "mongodb";
@@ -36,7 +33,6 @@ import {
 } from "@/lib/actions";
 import { rollDebatePrep } from "@/lib/stats/debatePrep";
 import { USE_GROWTH_INCREMENT } from "@/lib/stats/statsConstants";
-import { isRpgStatsEnabled } from "@/lib/stats/featureFlag";
 import type { ActionType, Character, State, ActionLog } from "@/lib/db/types";
 import { getGameState } from "@/lib/gameState";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
@@ -45,10 +41,14 @@ import { campaignLocalRate, getCampaignCurrency } from "@/lib/campaigns/campaign
 import { checkActionAchievements, checkFundsAchievements } from "@/lib/achievements/triggers";
 import { recordAuditBulk } from "@/lib/audit/recordAudit";
 import type { ActionAuditInput } from "@/lib/db/types/actionAuditLog";
-import type { GameConfig } from "@/lib/db/types/gameConfig";
 import { resolveCampaignPriceLevel } from "@/lib/campaigns/rules/priceLevel";
 import { fundPoliticalMediaOrder } from "@/lib/politicalMedia/journal";
 import { applySlantToAdvertise, loadStateSlant } from "@/lib/mediaEditorial/slant";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { actionLogsCollection } from "@/lib/db/repositories/actionLogs";
+import type { Document } from "mongodb";
 
 function clampAddExpression(fieldPath: string, delta: number, min: number, max: number) {
   return {
@@ -92,7 +92,7 @@ export interface ExecuteCharacterActionParams {
 
 export type ExecuteCharacterActionResult =
   | { ok: true; updatedCharacter: Character; message: string }
-  | { ok: false; error: string; status: number };
+  | { ok: false; error: string; status: number; code?: string };
 
 /**
  * Execute a political action (optionally batched) against a character and apply
@@ -145,14 +145,15 @@ async function executeCharacterActionImpl(
   } = params;
 
   const action = ACTIONS[actionType];
-  if (!action) return { ok: false, error: "Invalid action type", status: 400 };
+  if (!action)
+    return { ok: false, error: "Invalid action type", status: 400, code: "invalid_action_type" };
 
   const forexEnabled = await isForexEnabled();
   let dbStartedAt = Date.now();
   const gameState = await getGameState();
   timing.dbReadMs += Date.now() - dbStartedAt;
   dbStartedAt = Date.now();
-  const gameConfig = await db.collection<GameConfig>("gameConfig").findOne(
+  const gameConfig = await gameConfigCollection(db).findOne(
     { _id: "default" },
     {
       projection: {
@@ -178,7 +179,7 @@ async function executeCharacterActionImpl(
   // executable during a pause, letting a player mint an unbounded campaign war-chest
   // with no turns, competition, or other money flows running.
   if (gameState && gameState.isActive === false) {
-    return { ok: false, error: "The game is currently paused.", status: 409 };
+    return { ok: false, error: "The game is currently paused.", status: 409, code: "game_paused" };
   }
 
   dbStartedAt = Date.now();
@@ -200,26 +201,22 @@ async function executeCharacterActionImpl(
   const needsHomeState =
     !action.requiresState &&
     (actionType === "campaign" || actionType === "advertise" || actionType === "buildDonorBase");
+  // GDP-scaled costs measure the home region against the live national figure.
+  const nationalGdpPerCapita = needsHomeState
+    ? await loadNationalGdpPerCapita(db, character.countryId ?? "US")
+    : undefined;
 
   const stateId = action.requiresState ? targetState : needsHomeState ? character.homeState : null;
 
   let state: State | null = null;
   if (stateId) {
     dbStartedAt = Date.now();
-    state = await db
-      .collection<State>("states")
-      .findOne({ _id: stateId, countryId: character.countryId });
+    state = await statesCollection(db).findOne({ _id: stateId, countryId: character.countryId });
     timing.dbReadMs += Date.now() - dbStartedAt;
     if (action.requiresState && !state) {
-      return { ok: false, error: "Invalid state", status: 400 };
+      return { ok: false, error: "Invalid state", status: 400, code: "invalid_state" };
     }
   }
-
-  // Debate Prep eligibility needs the RPG-stats flag, which the rules cannot
-  // read themselves (async host state). Resolve once up front — the flag is
-  // world state, not per-iteration state — and hand the resolved value to both
-  // the shared validation and the gate below so all three read one source.
-  const rpgStatsEnabled = actionType === "debatePrep" ? await isRpgStatsEnabled() : undefined;
 
   let lastMessage = "";
   let updatedCharacter: Character | null = null;
@@ -228,6 +225,12 @@ async function executeCharacterActionImpl(
   // ~15ms apart). Collected here and flushed with a single `recordAuditBulk`
   // call after the loop rather than per-iteration.
   const auditEntries: ActionAuditInput[] = [];
+  // Logs are collected and written once after the loop. One insert per
+  // iteration made a count=5/10 batch an N+1 over `actionLogs` (the repeated
+  // write Sentry's N+1 detector flags on POST /api/actions/execute); the
+  // character update below stays per iteration because each one is an atomic,
+  // resource-guarded step.
+  const pendingActionLogs: Omit<ActionLog, "_id">[] = [];
 
   // Batch runs commit each iteration on its own (AP debit + payout in one
   // atomic update). If a later iteration is refused (AP or funds ran out), the
@@ -248,7 +251,7 @@ async function executeCharacterActionImpl(
         stoppedReason = "Character not found";
         break;
       }
-      return { ok: false, error: "Character not found", status: 404 };
+      return { ok: false, error: "Character not found", status: 404, code: "character_not_found" };
     }
 
     const actionCost = getActionPointCost(current, actionType);
@@ -258,14 +261,19 @@ async function executeCharacterActionImpl(
       homeFxRate: campaignRate,
       preset: gameState?.preset,
       priceLevel,
-      rpgStatsEnabled,
+      nationalGdpPerCapita,
     });
     if (!validation.canPerform) {
       if (completed > 0) {
         stoppedReason = validation.reason ?? "Action not allowed";
         break;
       }
-      return { ok: false, error: validation.reason ?? "Action not allowed", status: 400 };
+      return {
+        ok: false,
+        error: validation.reason ?? "Action not allowed",
+        status: 400,
+        code: validation.code ?? "action_not_allowed",
+      };
     }
 
     if (actionType === "convertCash") {
@@ -275,7 +283,12 @@ async function executeCharacterActionImpl(
       const homeCcy = getHomeCurrency(current);
       const cash = getPersonalBalance(current, homeCcy, forexEnabled);
       if (!convertAmount || convertAmount <= 0) {
-        return { ok: false, error: "You must specify an amount to convert.", status: 400 };
+        return {
+          ok: false,
+          error: "You must specify an amount to convert.",
+          status: 400,
+          code: "convert_amount_missing",
+        };
       }
       if (convertAmount > cash) {
         const error = `Amount exceeds liquid ${homeCcy} cash on hand. Available: ${cash.toLocaleString()}. Withdraw savings first if needed.`;
@@ -283,25 +296,25 @@ async function executeCharacterActionImpl(
           stoppedReason = error;
           break;
         }
-        return { ok: false, error, status: 400 };
+        return { ok: false, error, status: 400, code: "convert_exceeds_cash" };
       }
     }
 
-    // Debate Prep: gated behind the RPG-stats flag and requires an allocated
-    // stat block (Debate lives in stats). Single source of truth: the same
-    // rules quote canPerformAction above validates through, so the gate and
-    // the validation reject with the same reason.
+    // Debate Prep requires an allocated stat block (Debate lives in stats).
+    // Single source of truth: the same rules quote canPerformAction above
+    // validates through, so the gate and the validation reject with the same
+    // reason.
     if (actionType === "debatePrep") {
-      const quote = quoteDebatePrepAction(
-        { debate: current.stats?.debate, hasStats: !!current.stats },
-        { rpgStatsEnabled }
-      );
+      const quote = quoteDebatePrepAction({
+        debate: current.stats?.debate,
+        hasStats: !!current.stats,
+      });
       if (!quote.ok) {
         if (completed > 0) {
           stoppedReason = quote.error;
           break;
         }
-        return { ok: false, error: quote.error, status: 400 };
+        return { ok: false, error: quote.error, status: 400, code: "quote_rejected" };
       }
     }
 
@@ -332,7 +345,7 @@ async function executeCharacterActionImpl(
           stoppedReason = quote.error;
           break;
         }
-        return { ok: false, error: quote.error, status: 400 };
+        return { ok: false, error: quote.error, status: 400, code: "quote_rejected" };
       }
       const convertedLocal = quote.convertedLocal;
       const fundsChangeAnchor =
@@ -349,9 +362,10 @@ async function executeCharacterActionImpl(
       effect = action.effect(current, state || undefined, {
         formatFunds: fundsFormatter,
         // GDP-baseline era for cost math: the world's reset preset, so
-        // historical worlds price in their own denomination (issue #798).
+        // historical worlds price in their own denomination.
         preset: gameState?.preset,
         priceLevel,
+        nationalGdpPerCapita,
       });
     }
 
@@ -428,6 +442,7 @@ async function executeCharacterActionImpl(
           ok: false,
           error: "Your advertising funds or action points changed before the order was funded.",
           status: 409,
+          code: "resources_changed",
         };
       }
       effect = {
@@ -522,9 +537,11 @@ async function executeCharacterActionImpl(
     }
 
     dbStartedAt = Date.now();
-    const updated = await db
-      .collection<Character>("characters")
-      .findOneAndUpdate(updateFilter, [{ $set: pipelineSet }], { returnDocument: "after" });
+    const updated = await charactersCollection(db).findOneAndUpdate(
+      updateFilter,
+      [{ $set: pipelineSet }],
+      { returnDocument: "after" }
+    );
     timing.dbUpdateMs += Date.now() - dbStartedAt;
     if (!updated) {
       const error =
@@ -533,7 +550,7 @@ async function executeCharacterActionImpl(
         stoppedReason = error;
         break;
       }
-      return { ok: false, error, status: 409 };
+      return { ok: false, error, status: 409, code: "resources_changed" };
     }
 
     completed += 1;
@@ -572,18 +589,15 @@ async function executeCharacterActionImpl(
       // cumulative counts, so checking per iteration repeated the same
       // actionLogs scans and award lookups for every action in a batch.
       const userOid = actor.userId;
-      dbStartedAt = Date.now();
-      const actionLogResult = await db.collection("actionLogs").insertOne(actionLog);
-      timing.actionLogMs += Date.now() - dbStartedAt;
+      pendingActionLogs.push(actionLog);
       auditEntries.push({
         source: "api",
         action: `character.${actionType}`,
         category: "character",
         actor: { kind: "player", userId: userOid, characterId: current._id, name: actor.username },
         subject: { type: "character", id: current._id, name: current.name },
-        amount: actionFundsChange || undefined,
-        currencyCode: actionFundsChange !== 0 ? homeCurrency : undefined,
-        refs: { actionLogId: actionLogResult.insertedId },
+        anchorAmount: actionFundsChange || undefined,
+        refs: {},
         outcome: "ok",
         meta: {
           targetState: targetState || undefined,
@@ -596,6 +610,20 @@ async function executeCharacterActionImpl(
           politicalMediaOrderId,
         },
       });
+    }
+  }
+
+  // One actionLogs insert per request. `insertedIds` comes back in statement
+  // order, so each audit envelope still points at the log row for its own
+  // iteration. Written before the achievement pass, which counts cumulative
+  // actionLogs rows.
+  if (pendingActionLogs.length > 0) {
+    dbStartedAt = Date.now();
+    const insertedLogs = await actionLogsCollection<Document>(db).insertMany(pendingActionLogs);
+    timing.actionLogMs += Date.now() - dbStartedAt;
+    for (let i = 0; i < auditEntries.length; i++) {
+      const actionLogId = insertedLogs.insertedIds[i];
+      if (actionLogId) auditEntries[i]!.refs = { actionLogId };
     }
   }
 
@@ -625,7 +653,7 @@ async function executeCharacterActionImpl(
 
   if (!updatedCharacter) {
     // count < 1 guard — should not happen (route validates count >= 1).
-    return { ok: false, error: "No action was executed.", status: 400 };
+    return { ok: false, error: "No action was executed.", status: 400, code: "nothing_executed" };
   }
 
   let message = buildBatchResultMessage(

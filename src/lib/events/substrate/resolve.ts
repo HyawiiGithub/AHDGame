@@ -1,3 +1,4 @@
+import { withSessionDb, afterCommit, unboundDb } from "@/lib/db/sessionDb";
 import type { Db, ObjectId } from "mongodb";
 import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
 import { getEventInstancesCollection } from "@/lib/db/collections/eventInstances";
@@ -9,6 +10,7 @@ import { getEventHandler } from "./registry";
 import { pickTier } from "./tiers";
 import { statRollAdjustment } from "./rollAdjustment";
 import type { EventResolveContext, ResolveEventHooks } from "./types";
+import { charactersCollection } from "@/lib/db/repositories/characters";
 
 export class EventNotResolvableError extends Error {
   constructor(message: string) {
@@ -17,7 +19,7 @@ export class EventNotResolvableError extends Error {
   }
 }
 
-export async function resolveEvent(
+async function resolveEventInTransaction(
   db: Db,
   instanceId: ObjectId,
   optionId: string,
@@ -62,9 +64,10 @@ export async function resolveEvent(
   let statAdjustment: EventResolveContext["statAdjustment"];
 
   if (option.primaryStat && instance.scope === "character") {
-    const character = await db
-      .collection("characters")
-      .findOne({ _id: instance.scopeId }, { projection: { stats: 1 } });
+    const character = await charactersCollection(db).findOne(
+      { _id: instance.scopeId },
+      { projection: { stats: 1 } }
+    );
     const statValue =
       (character?.stats as Record<string, number> | undefined)?.[option.primaryStat] ?? 5.5;
     const delta = statRollAdjustment(statValue);
@@ -180,33 +183,63 @@ export async function resolveEvent(
     treasuryCashLedgerEnabled: useFrozenFundedPath,
   };
 
-  if (handler.applyEffects) {
-    await handler.applyEffects(ctx);
-  }
-  if (handler.onResolve) {
-    await handler.onResolve(ctx);
-  }
-
   const now = new Date();
   const terminalStatus = resolutionReason === "timeout" ? "expired" : "resolved";
-  const update = await coll.findOneAndUpdate(
-    {
-      _id: instanceId,
-      status: "pending",
-      ...(claimFundedChoice ? { "resolutionClaim.optionId": option.id } : {}),
-    },
-    {
-      $set: {
-        status: terminalStatus,
-        resolvedAt: now,
-        resolvedOptionId: option.id,
-        resolvedTierLabel: tier.label,
-        resolveReason: resolutionReason,
-        updatedAt: now,
+  const markTerminal = () =>
+    coll.findOneAndUpdate(
+      {
+        _id: instanceId,
+        status: "pending",
+        ...(claimFundedChoice ? { "resolutionClaim.optionId": option.id } : {}),
       },
-    },
-    { returnDocument: "after" }
-  );
+      {
+        $set: {
+          status: terminalStatus,
+          resolvedAt: now,
+          resolvedOptionId: option.id,
+          resolvedTierLabel: tier.label,
+          resolveReason: resolutionReason,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+  // Without a funded reservation nothing else stops two concurrent resolves,
+  // so claim the terminal status before any effect lands. A failed effect
+  // hands the event back to pending.
+  const preClaimed = claimFundedChoice ? null : await markTerminal();
+  if (!claimFundedChoice && !preClaimed) {
+    throw new EventNotResolvableError(
+      `resolveEvent: instance ${instanceId.toHexString()} was resolved concurrently`
+    );
+  }
+  try {
+    if (handler.applyEffects) {
+      await handler.applyEffects(ctx);
+    }
+    if (handler.onResolve) {
+      await handler.onResolve(ctx);
+    }
+  } catch (err) {
+    if (preClaimed) {
+      await coll.updateOne(
+        { _id: instanceId, status: terminalStatus, resolvedAt: now },
+        {
+          $set: { status: "pending", updatedAt: new Date() },
+          $unset: {
+            resolvedAt: "",
+            resolvedOptionId: "",
+            resolvedTierLabel: "",
+            resolveReason: "",
+          },
+        }
+      );
+    }
+    throw err;
+  }
+
+  const update = preClaimed ?? (await markTerminal());
 
   if (!update) {
     throw new EventNotResolvableError(
@@ -224,11 +257,26 @@ export async function resolveEvent(
   // National Wire Service. Best-effort — never let a feed failure break
   // resolution or the turn sweep.
   try {
-    await emitOutcomeNewsWire(db, update, tier);
+    await afterCommit(db, async () => {
+      try {
+        await emitOutcomeNewsWire(unboundDb(db), update, tier);
+      } catch {
+        /* Feed delivery is optional. */
+      }
+    });
   } catch {
     // swallow: the event is already resolved and that's what matters
   }
 
-  await hooks?.onResolved?.(update, ctx);
+  await afterCommit(db, async () => {
+    await hooks?.onResolved?.(update, { ...ctx, db: unboundDb(db) });
+  });
   return update;
+}
+
+export async function resolveEvent(
+  db: Db,
+  ...args: Parameters<typeof resolveEventInTransaction> extends [Db, ...infer Rest] ? Rest : never
+) {
+  return withSessionDb(db, (tx) => resolveEventInTransaction(tx, ...args));
 }

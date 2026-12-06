@@ -1,9 +1,12 @@
+import { SUPPLY_CASH_PLAN_INDEX } from "@/lib/corporations/supplyExchange/planIndexes";
 import { INCOME_TAX_INDEXES } from "@/lib/budget/incomeTaxIndexes";
+import { BANKING_TURN_READ_INDEXES } from "@/lib/banking/turnReadIndexes";
 import type { Db } from "mongodb";
 import { ensureIndex } from "./helpers";
 import { MONEY_MOVE_COLLECTION } from "@/lib/banking/moneyMove";
 import { SOVEREIGN_COUPON_CLAIMS_COLLECTION } from "@/lib/banking/fundedSovereignCoupons";
 import { POLITICAL_MEDIA_ORDER_INDEXES } from "@/lib/politicalMedia/indexes";
+import { BANK_MONEY_MOVE_OPEN_INDEX } from "@/lib/banking/bankMoneyMoveIndexes";
 
 export const BANK_TREASURY_TRADES_INDEX = {
   collection: "bankTreasuryTrades",
@@ -32,6 +35,18 @@ export const BANK_TREASURY_TRADES_INDEX = {
  */
 export async function seedBankingIndexes(db: Db, log: (msg: string) => void) {
   log("Banking money-move indexes:");
+  for (const index of BANKING_TURN_READ_INDEXES) {
+    await ensureIndex(
+      db,
+      index.collection,
+      index.key,
+      {
+        name: index.name,
+        ...("sparse" in index ? { sparse: index.sparse } : {}),
+      },
+      log
+    );
+  }
   await ensureIndex(
     db,
     "producerEconomyAccounts",
@@ -54,6 +69,13 @@ export async function seedBankingIndexes(db: Db, log: (msg: string) => void) {
     MONEY_MOVE_COLLECTION,
     { status: 1, kind: 1, createdAt: 1 },
     { name: "bankMoneyMoves_status_kind_createdAt", background: true },
+    log
+  );
+  await ensureIndex(
+    db,
+    BANK_MONEY_MOVE_OPEN_INDEX.collection,
+    BANK_MONEY_MOVE_OPEN_INDEX.keys,
+    BANK_MONEY_MOVE_OPEN_INDEX.options,
     log
   );
 
@@ -80,6 +102,14 @@ export async function seedBankingIndexes(db: Db, log: (msg: string) => void) {
       name: "bankMoneyMoves_unprojected_applied",
       partialFilterExpression: { status: "applied", "projections.0": { $exists: true } },
     },
+    log
+  );
+
+  await ensureIndex(
+    db,
+    MONEY_MOVE_COLLECTION,
+    SUPPLY_CASH_PLAN_INDEX.keys,
+    SUPPLY_CASH_PLAN_INDEX.options,
     log
   );
 
@@ -152,10 +182,8 @@ export async function seedBankingIndexes(db: Db, log: (msg: string) => void) {
     log
   );
 
-  // The authoritative savings accounts: one per owner and currency, which is
-  // the invariant the whole account model rests on, so it is a unique index
-  // rather than a rule the code has to remember. Holder lookups serve the
-  // bank liability projection ("every account this bank holds") every turn.
+  // One savings account per owner and currency is the core invariant, so it is
+  // enforced as a unique index rather than trusted to callers.
   await ensureIndex(
     db,
     "savingsAccounts",

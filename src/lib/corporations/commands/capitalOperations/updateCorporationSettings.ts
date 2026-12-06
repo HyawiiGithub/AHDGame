@@ -1,3 +1,4 @@
+import { writeParentBranding } from "@/lib/corporations/subsidiaries/parentBrandingWrite";
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
 import { requireBasicAuth } from "@/lib/api/requireAuth";
@@ -5,10 +6,14 @@ import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { parseJsonBody } from "@/lib/api/validate";
 import { updateCorporationSettingsSchema } from "@/lib/api/schemas/corporations";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
-import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
+import {
+  resolveCorporation,
+  requireCeo,
+  requireCeoOrDirectingParent,
+} from "@/lib/api/corporations/resolveQuery";
 import { getGameState } from "@/lib/gameState";
 import { evaluateCeoSalaryVote, openCeoSalaryVote } from "@/lib/corporations/ceoSalaryVote";
-import { loadFxRatesByCurrency } from "@/lib/currency/corporationCapital";
+import { loadValuationFxRates } from "@/lib/currency/corporationCapital";
 import { buildSectorCurrencyRestatement } from "@/lib/corporations/queries/corporationDetail/currencyRestatement";
 import { computeRevenueRealizationRatio } from "@/lib/corporations/queries/corporationDetail/realizationRatio";
 import { sectorDailyRevenueBasis } from "@/lib/corporations/dailyRevenueBasis";
@@ -17,13 +22,13 @@ import {
   TYPE_SWITCH_PENALTY_TURNS,
   CEO_SALARY_MAX_REVENUE_MULTIPLE,
   CORP_OVERHEAD_MAX_REVENUE_MULTIPLE,
-  operatingSectorIdentity,
   type OperatingSectorType,
 } from "@/lib/constants/corporations";
 import { migrateUnlockedTechOnPrimaryTypeSwitch } from "@/lib/corporations/techTree/migrateUnlocksOnTypeSwitch";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
 import { STARTING_YEAR, TURNS_PER_YEAR } from "@/lib/constants/turnTime";
-import type { Corporation, CorporateSector } from "@/lib/db/types";
+import type { CorporateSector } from "@/lib/db/types";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -57,9 +62,19 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
 
-    // Only CEO can modify settings
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
-    if (ceoCheck) return ceoCheck;
+    // Parent direction is limited to the banner; other settings remain CEO-only.
+    const ceoCheck = requireCeo(corporation, auth.user);
+    let directingParentId = null;
+    if (ceoCheck) {
+      if (
+        Object.keys(parsed.data).some((key) => key !== "headerImageUrl") ||
+        parsed.data.headerImageUrl === undefined
+      )
+        return ceoCheck;
+      const authorization = await requireCeoOrDirectingParent(db, corporation, auth.user);
+      if (!authorization.ok) return authorization.response;
+      directingParentId = authorization.directingParentId;
+    }
 
     if (
       corporation.imfBailoutActive &&
@@ -86,13 +101,10 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
 
     // Enforce 150% overhead cap: combined marketing + logistics + R&D + CEO salary ≤ 1.5× daily revenue.
     // Checked whenever at least one budget field is being set. The cap is $0 for a
-    // corp with no gross revenue, mirroring the Bug #0728 CEO-salary rule: a
-    // zero-revenue shell cannot commit positive overhead budgets either. Before
-    // ticket #1237 the check was skipped entirely at zero revenue, so absurd
-    // typed values (1e+278 scale) were stored and the turn engine charged the
-    // uncapped logistics/R&D legs in full, cratering liquidCapital to -1e+277.
-    // A save that does not raise total overhead above what is already stored is
-    // still allowed, so a corp that lost revenue can lower or clear its budgets.
+    // corp with no gross revenue, so a zero-revenue shell cannot commit positive
+    // overhead budgets. A save that does not raise total overhead above what is
+    // already stored is still allowed, so a corp that lost revenue can lower or
+    // clear its budgets.
     const hasBudgetUpdate =
       marketingBudget !== undefined ||
       logisticsBudget !== undefined ||
@@ -100,8 +112,7 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
       ceoSalary !== undefined;
     if (hasBudgetUpdate) {
       const [sectors, fxByCurrency] = await Promise.all([
-        db
-          .collection<CorporateSector>("corporateSectors")
+        corporateSectorsCollection(db)
           .find(
             { corporationId: corporation._id },
             {
@@ -115,7 +126,7 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
             }
           )
           .toArray(),
-        loadFxRatesByCurrency(db),
+        loadValuationFxRates(db),
       ]);
       const restatement = buildSectorCurrencyRestatement(corporation, fxByCurrency);
       const revenueRealizationRatio = await computeRevenueRealizationRatio(
@@ -136,11 +147,9 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
       const revenueForBudgetCap = Number.isFinite(totalDailyRevenue)
         ? Math.max(0, Math.round(totalDailyRevenue))
         : 0;
-      // Bug #0728: CEO salary alone cannot exceed 1.25x daily gross revenue,
-      // including when revenue is 0 (a zero-revenue shell may not set any
-      // positive salary, which closes the bond-mint → salary drain). Gross
-      // revenue excludes bond proceeds (these land in liquidCapital) and bond
-      // coupon income (a separate line).
+      // CEO salary cannot exceed 1.25x daily gross revenue, even at zero
+      // revenue (blocks bond-mint to salary drain). Gross revenue excludes
+      // bond proceeds and bond coupon income.
       if (ceoSalary !== undefined) {
         const maxCeoSalary = revenueForBudgetCap * CEO_SALARY_MAX_REVENUE_MULTIPLE;
         if (ceoSalary > maxCeoSalary) {
@@ -225,22 +234,9 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
     let techUnset: Record<string, ""> | undefined;
     let techInc: Record<string, number> | undefined;
     // Type switching (primary or secondary) — enforce cooldown and apply penalty.
-    // Both are operating lanes: picking the vehicles or entertainment lane is a
-    // switch even though the stored corporation type stays the same.
-    const currentLane = getOperatingSectorType(
-      corporation.type,
-      corporation.industryModel,
-      corporation.mediaDiscriminator
-    );
+    const currentLane = corporation.type;
     const applyPrimaryLane = (lane: OperatingSectorType) => {
-      const identity = operatingSectorIdentity(lane);
-      updates.type = identity.sectorType;
-      if (identity.industryModel) updates.industryModel = identity.industryModel;
-      else if (corporation.industryModel) techUnset = { ...(techUnset ?? {}), industryModel: "" };
-      if (identity.mediaDiscriminator) updates.mediaDiscriminator = identity.mediaDiscriminator;
-      else if (corporation.mediaDiscriminator) {
-        techUnset = { ...(techUnset ?? {}), mediaDiscriminator: "" };
-      }
+      updates.type = lane;
     };
     const isTypeChange =
       (primaryType !== undefined && primaryType !== currentLane) ||
@@ -269,7 +265,6 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
 
         // Sector research is lane-specific: drop it on switch (no remap,
         // no refund). Corporate-lane unlocks + new-type past-decade baseline keep
-        // (ticket #1040).
         if (primaryType !== currentLane) {
           const startingYear = gameState?.startingYear ?? STARTING_YEAR;
           const currentYear =
@@ -331,7 +326,20 @@ export async function updateCorporationSettings(request: Request, { params }: Ro
     if (techUnset && Object.keys(techUnset).length > 0) updateDoc.$unset = techUnset;
     if (techInc && Object.keys(techInc).length > 0) updateDoc.$inc = techInc;
 
-    await db.collection<Corporation>("corporations").updateOne({ _id: corporation._id }, updateDoc);
+    if (directingParentId) {
+      const saved = await writeParentBranding(
+        db,
+        auth.user,
+        corporation._id,
+        directingParentId,
+        { headerImageUrl: corporation.headerImageUrl ?? null },
+        { $set: updates }
+      );
+      if (!saved)
+        return errorResponse(409, "The subsidiary or parent CEO changed. Refresh and try again.");
+    } else {
+      await corporationsCollection(db).updateOne({ _id: corporation._id }, updateDoc);
+    }
 
     return NextResponse.json({
       success: true,

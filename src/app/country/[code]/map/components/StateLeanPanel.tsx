@@ -1,29 +1,13 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { fetchJson } from "@/lib/observability/fetchJson";
 import { regionUrl } from "@/lib/urls";
 import { getDisplayLean } from "@/lib/utils/demographics";
-import {
-  getEconomicPositionName,
-  getSocialPositionName,
-  interpolateLeanHex,
-} from "@/lib/utils/politics";
-import type { StateDemographicGroup } from "@/lib/db/types";
-
-interface RegionDemographicsResponse {
-  stateId: string;
-  stateName: string;
-  groups: Record<string, StateDemographicGroup>;
-  calculatedEconomicLean: number;
-  calculatedSocialLean: number;
-  categories: {
-    id: string;
-    name: string;
-    groups: { id: string; name: string; defaultTurnout?: number }[];
-  }[];
-}
+import { getEconomicPositionName, interpolateLeanHex } from "@/lib/utils/politics";
+import type { RegionLeanDisplay } from "@/lib/regionLean/scale";
 
 interface GroupRow {
   id: string;
@@ -34,12 +18,15 @@ interface GroupRow {
   turnout: number | null;
 }
 
-/**
- * Census dimensions only. Voter-group (archetype) categories are legacy and
- * share group ids across countries, so a US state's doc matches the UK and
- * Ireland catalogs too; none of them belong in this breakdown.
- */
-const CENSUS_CATEGORY_IDS = new Set(["race", "age", "education", "wealth", "ideology"]);
+interface RegionDemographicsResponse {
+  stateId: string;
+  stateName: string;
+  calculatedEconomicLean: number;
+  calculatedSocialLean: number;
+  /** Party-lean label from the main-party even split. */
+  leanDisplay?: RegionLeanDisplay;
+  sections: { id: string; name: string; rows: GroupRow[] }[];
+}
 
 const fmt = (v: number) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}`;
 
@@ -65,9 +52,8 @@ function LeanValue({
 
 /**
  * Demographic breakdown behind a state's political lean, opened by clicking a
- * state on the lean map. Groups are the same records `calculateStateLean`
- * averages (share × turnout × category weight), so the panel shows which blocs
- * pull the state where.
+ * state on the lean map. Rows are the census buckets the vote counts, so the
+ * panel shows which blocs pull the state where.
  */
 export function StateLeanPanel({
   countryCode,
@@ -100,36 +86,17 @@ export function StateLeanPanel({
     };
   }, [countryCode, stateId]);
 
-  // Per-category rows for groups this state actually carries, largest first.
+  // Census buckets this region carries, largest first.
   const sections = useMemo(() => {
     if (!data) return [];
-    return data.categories
-      .filter((cat) => CENSUS_CATEGORY_IDS.has(cat.id))
-      .map((cat) => {
-        const rows: GroupRow[] = cat.groups
-          .map((g) => {
-            const sg = data.groups[g.id];
-            if (!sg) return null;
-            const turnout =
-              typeof sg.turnout === "number"
-                ? sg.turnout
-                : typeof g.defaultTurnout === "number"
-                  ? g.defaultTurnout
-                  : null;
-            return {
-              id: g.id,
-              name: g.name,
-              population: Number(sg.population) || 0,
-              economicLean: Number(sg.economicLean) || 0,
-              socialLean: Number(sg.socialLean) || 0,
-              turnout,
-            };
-          })
-          .filter((r): r is GroupRow => r !== null && r.population > 0)
-          .sort((a, b) => b.population - a.population);
-        return { id: cat.id, name: cat.name, rows };
-      })
-      .filter((s) => s.rows.length > 0);
+    return data.sections
+      .map((section) => ({
+        ...section,
+        rows: section.rows
+          .filter((r) => r.population > 0)
+          .sort((a, b) => b.population - a.population),
+      }))
+      .filter((section) => section.rows.length > 0);
   }, [data]);
 
   // One shared colour domain across all group chips so shades are comparable.
@@ -151,29 +118,34 @@ export function StateLeanPanel({
     <div className="mt-4 rounded-xl border border-card-border bg-card p-4 sm:p-6">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-lg font-semibold truncate">
-            {data?.stateName ?? stateId} lean breakdown
+          <h2 className="text-heading font-semibold truncate">
+            {displayCanadianRegionCode(data?.stateName ?? stateId)} lean breakdown
           </h2>
           {data && (
-            <p className="mt-1 text-sm text-muted">
-              Combined {fmt(combined)} ({getEconomicPositionName(combined)}) · Economic{" "}
-              {fmt(data.calculatedEconomicLean)} (
-              {getEconomicPositionName(data.calculatedEconomicLean)}) · Social{" "}
-              {fmt(data.calculatedSocialLean)} ({getSocialPositionName(data.calculatedSocialLean)})
+            <p className="mt-1 text-body text-muted">
+              {data.leanDisplay ? (
+                <span className="font-semibold text-foreground">{data.leanDisplay.label}</span>
+              ) : (
+                <>
+                  Combined {fmt(combined)} ({getEconomicPositionName(combined)})
+                </>
+              )}{" "}
+              · Economic {fmt(data.calculatedEconomicLean)} · Social{" "}
+              {fmt(data.calculatedSocialLean)}
             </p>
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Link
             href={regionUrl(countryCode, stateId)}
-            className="rounded-lg border border-card-border bg-card-elevated px-3 py-1.5 text-xs font-medium text-muted hover:text-foreground transition-colors"
+            className="rounded-lg border border-card-border bg-card-elevated px-3 py-1.5 text-body-sm font-medium text-muted hover:text-foreground transition-colors"
           >
             Open state page →
           </Link>
           <button
             onClick={onClose}
             aria-label="Close breakdown"
-            className="rounded-lg border border-card-border px-2.5 py-1.5 text-xs text-muted hover:text-foreground transition-colors"
+            className="rounded-lg border border-card-border px-2.5 py-1.5 text-body-sm text-muted hover:text-foreground transition-colors"
           >
             ✕
           </button>
@@ -181,9 +153,9 @@ export function StateLeanPanel({
       </div>
 
       {error && (
-        <p className="mt-4 text-sm text-muted">No demographic data available for this state.</p>
+        <p className="mt-4 text-body text-muted">No demographic data available for this state.</p>
       )}
-      {!data && !error && <p className="mt-4 text-sm text-muted">Loading demographics…</p>}
+      {!data && !error && <p className="mt-4 text-body text-muted">Loading demographics…</p>}
 
       {data && sections.length > 0 && (
         <div className="mt-4 grid gap-4 md:grid-cols-2">
@@ -192,8 +164,8 @@ export function StateLeanPanel({
               key={cat.id}
               className="rounded-lg border border-card-border/60 bg-card-elevated/40 p-3"
             >
-              <h3 className="text-sm font-semibold text-muted">{cat.name}</h3>
-              <table className="mt-2 w-full text-xs">
+              <h3 className="text-body-lg font-semibold text-muted">{cat.name}</h3>
+              <table className="mt-2 w-full text-body-sm">
                 <thead>
                   <tr className="text-left text-body-sm font-medium text-muted">
                     <th className="pb-1 font-medium">Group</th>
@@ -231,9 +203,9 @@ export function StateLeanPanel({
       )}
 
       {data && (
-        <p className="mt-3 text-[10px] text-muted">
-          State lean is the turnout-weighted average of these groups (share × turnout × category
-          weight), on the −5…+5 position ruler.
+        <p className="mt-3 text-body-sm text-muted">
+          State lean is the turnout-weighted average of these census groups, on the −5…+5 position
+          ruler.
         </p>
       )}
     </div>

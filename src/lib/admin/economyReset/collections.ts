@@ -20,6 +20,7 @@ export const ECONOMY_RESET_WIPE_COLLECTIONS = Object.freeze([
   "corporationShareInvites",
   "corporationCountryHistory",
   "corporationExits",
+  "frontierRaces",
   "acquisitionOffers",
   "acquisitionSettlements",
   "mergerReviews",
@@ -80,10 +81,13 @@ export const ECONOMY_RESET_WIPE_COLLECTIONS = Object.freeze([
   "producerEconomyTurns",
   "producerEconomyTurnChunks",
   "producerMarketOutcomes",
+  "producerMarketCompanyBooks",
   "producerHouseholdSource",
+  "producerWideEconomyBaseline",
   "producerPublicCarry",
   "producerOpenings",
   "producerPathClaims",
+  "corporationTurnJournal",
   "producerMarketShadows",
   "producerMarketShadowState",
   "moneySupplySnapshots",
@@ -104,6 +108,7 @@ export const ECONOMY_RESET_WIPE_COLLECTIONS = Object.freeze([
   "unionEndorsements",
   "governmentTenders",
   "defenceContracts",
+  "defenceBoardOffers",
   "defenceProcurementAllocations",
   // Price, trade and wealth series of the deleted economy. Current prices and
   // exchange rates are reference rows, reseeded by the reseedPrices phase.
@@ -135,10 +140,7 @@ export const ECONOMY_RESET_PARTIAL_WIPE_COLLECTIONS: Readonly<Record<string, str
  * Reference or non-manifest collections the reset also clears. They are not
  * runtime collections, so the full world reset handles them separately.
  */
-export const ECONOMY_RESET_EXTRA_WIPE_COLLECTIONS = Object.freeze([
-  // Rebuilt by seedUnownedSectors with refresh after the wipe.
-  "unownedSectors",
-] as const);
+export const ECONOMY_RESET_EXTRA_WIPE_COLLECTIONS: readonly never[] = Object.freeze([]);
 
 /**
  * Runtime collections the economy-only reset leaves in place: politics,
@@ -214,6 +216,7 @@ export const ECONOMY_RESET_KEEP_COLLECTIONS: readonly string[] = Object.freeze([
   "counters",
   "countryAlignments",
   "countryGameStates",
+  "countryBriefs",
   "countryHistory",
   "countryLeaderStates",
   "countryModifiers",
@@ -224,8 +227,11 @@ export const ECONOMY_RESET_KEEP_COLLECTIONS: readonly string[] = Object.freeze([
   "cppccChairNominations",
   "crises",
   "crisisAidCommitments",
+  "crisisAlertState",
   "crisisAutoCooldowns",
+  "crisisDetectorStreaks",
   "crisisInteractions",
+  "crisisLeverUses",
   "customInternationalOrganizations",
   "debateSessions",
   "demographicFlowProjections",
@@ -294,6 +300,8 @@ export const ECONOMY_RESET_KEEP_COLLECTIONS: readonly string[] = Object.freeze([
   "hu2011ConstituencyByElections",
   "hu2011ElectoralProposals",
   "impeachments",
+  "senateExpulsions",
+  "presidentialBillRequests",
   "influenceHistory",
   "infraProjects",
   "intelligenceAgencies",
@@ -301,6 +309,7 @@ export const ECONOMY_RESET_KEEP_COLLECTIONS: readonly string[] = Object.freeze([
   "intelligenceNetworks",
   "intelligenceOpLog",
   "landeslisten",
+  "leaderLegacies",
   "leadershipElections",
   "ledgerEntries",
   "ledgerReconciliations",
@@ -326,6 +335,7 @@ export const ECONOMY_RESET_KEEP_COLLECTIONS: readonly string[] = Object.freeze([
   "nationalPartyLeadership",
   "nationalPartyVotes",
   "navairChannels",
+  "navairBasing",
   "navairEngagements",
   "newsPosts",
   "newsReactions",
@@ -364,6 +374,7 @@ export const ECONOMY_RESET_KEEP_COLLECTIONS: readonly string[] = Object.freeze([
   "partyHistory",
   "partyMembers",
   "partyPoliticalStrengthLedger",
+  "partyRenewalStates",
   "partyStrengthPressure",
   "peaceOffers",
   "pendingTreasuryTransactions",

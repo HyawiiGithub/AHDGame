@@ -2,6 +2,7 @@
  * Governments publish tenders and choose corporate bids after bidding closes.
  * Publishing holds budget or capacity; award and cancellation preserve the existing contracts' accounting.
  */
+import { withSessionDb } from "@/lib/db/sessionDb";
 import { isGovernmentContractsEnabled } from "./featureFlag";
 import { GOVERNMENT_CONTRACTS_DISABLED_MESSAGE } from "./rules/featureGate";
 import { automatedDefenceBids } from "./automatedBids";
@@ -10,7 +11,7 @@ import { requireCeo } from "@/lib/api/corporations/resolveQuery";
 import { ObjectId, type Db } from "mongodb";
 import type { AuthUserWithCharacter } from "@/lib/auth";
 import type { z } from "zod";
-import type { Corporation, ExtractionContract } from "@/lib/db/types";
+import type { ExtractionContract } from "@/lib/db/types";
 import { COUNTRY_CONFIGS } from "@/lib/constants/countries";
 import type { CountryId } from "@/lib/constants/countries";
 import { DEFENSE_POSITION_BY_COUNTRY } from "@/lib/constants/military";
@@ -47,11 +48,17 @@ import {
   tenderDeadlines,
   tenderReservationValue,
   validContractCopy,
+  defenceTenderDeliverabilityError,
 } from "./rules";
 import { validateBid, ContractError } from "./eligibility";
+import { isStateOwned } from "@/lib/nationalization/nationalCorporation";
 import { activateDefenceBid } from "./defence";
 import type { publishTenderSchema, bidSchema } from "./schemas";
 import type { GovernmentTender, ContractBid } from "./types";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { stateResourceCapacityCollection } from "@/lib/db/repositories/stateResourceCapacity";
+import type { Document } from "mongodb";
+import { extractionContractsCollection } from "@/lib/db/repositories/extractionContracts";
 
 /**
  * When live plant floors rise past a frozen open-tender maximum (yen-scale GDP drift or
@@ -62,51 +69,57 @@ export async function raiseOpenDefenceTenderToLiveFloor(
   t: GovernmentTender,
   now: Date = new Date()
 ): Promise<GovernmentTender> {
-  if (t.status !== "open" || t.terms.type !== "defence") return t;
-  const state = await getGameState(db);
-  const budget = await ensureFederalBudget(db, t.countryId, state?.preset ?? DEFAULT_SEED_PRESET);
-  if (!budget) return t;
-  const anchor = lotPrice(
-    t.countryId,
-    militaryPriceAnchor(budget.gdp, budget.militaryPriceBaselineGdp)
-  );
-  if (anchor == null || !Number.isFinite(anchor) || !(anchor > 0)) return t;
-  const liveFloor = defenceLiveLotFloor({
-    component: t.terms.component,
-    grade: t.terms.grade,
-    anchor,
-    ratios: await loadDefencePriceRatios(db),
-  });
-  if (liveFloor == null || t.terms.maximumPricePerLot >= liveFloor) return t;
-  const newMax = liveFloor;
-  const newReserved = tenderReservationValue({
-    ...t.terms,
-    maximumPricePerLot: newMax,
-  });
-  if (newReserved == null || newReserved < t.reservedAmount) return t;
-  const defenseLine = resolveDefenseLineFrom(budget);
-  if (newReserved > t.reservedAmount) {
-    if (!(await topUpDefenceTenderReservation(db, t, newReserved, defenseLine))) return t;
-  }
-  const updated = await tenders(db).findOneAndUpdate(
-    {
-      _id: t._id,
-      status: "open",
-      "terms.type": "defence",
-      "terms.maximumPricePerLot": t.terms.maximumPricePerLot,
-      reservedAmount: t.reservedAmount,
-    },
-    {
-      $set: {
-        "terms.maximumPricePerLot": newMax,
-        reservedAmount: newReserved,
-        updatedAt: now,
+  return withSessionDb(db, async (db) => {
+    const current = await tenders(db).findOne({ _id: t._id });
+    if (!current) return t;
+    t = current;
+    if (t.status !== "open" || t.terms.type !== "defence") return t;
+    const state = await getGameState(db);
+    const budget = await ensureFederalBudget(db, t.countryId, state?.preset ?? DEFAULT_SEED_PRESET);
+    if (!budget) return t;
+    const anchor = lotPrice(
+      t.countryId,
+      militaryPriceAnchor(budget.gdp, budget.militaryPriceBaselineGdp)
+    );
+    if (anchor == null || !Number.isFinite(anchor) || !(anchor > 0)) return t;
+    const liveFloor = defenceLiveLotFloor({
+      component: t.terms.component,
+      grade: t.terms.grade,
+      anchor,
+      ratios: await loadDefencePriceRatios(db),
+    });
+    if (liveFloor == null || t.terms.maximumPricePerLot >= liveFloor) return t;
+    const newMax = liveFloor;
+    const newReserved = tenderReservationValue({
+      ...t.terms,
+      maximumPricePerLot: newMax,
+    });
+    if (newReserved == null || newReserved < t.reservedAmount) return t;
+    const defenseLine = resolveDefenseLineFrom(budget);
+    if (newReserved > t.reservedAmount) {
+      if (!(await topUpDefenceTenderReservation(db, t, newReserved, defenseLine))) return t;
+    }
+    const updated = await tenders(db).findOneAndUpdate(
+      {
+        _id: t._id,
+        status: "open",
+        "terms.type": "defence",
+        "terms.maximumPricePerLot": t.terms.maximumPricePerLot,
+        reservedAmount: t.reservedAmount,
       },
-      $inc: { revision: 1 },
-    },
-    { returnDocument: "after" }
-  );
-  return updated ?? t;
+      {
+        $set: {
+          "terms.maximumPricePerLot": newMax,
+          reservedAmount: newReserved,
+          updatedAt: now,
+        },
+        $inc: { revision: 1 },
+      },
+      { returnDocument: "after" }
+    );
+    if (!updated) throw new Error("Tender changed before its reservation was published");
+    return updated;
+  });
 }
 
 /** Refresh every open defence tender whose frozen maximum sits below the live floor. */
@@ -187,13 +200,28 @@ export async function publishTender(
         400
       );
     defenseLine = resolveDefenseLineFrom(budget);
+    const procurementNotional = defenceContractLotCaps(
+      defenseLine,
+      minimumPrice
+    ).procurementNotional;
+    const domesticSuppliers = await corporationsCollection(db)
+      .find({ countryId }, { projection: { countryOwnerId: 1, ownershipState: 1 } })
+      .toArray();
+    const undeliverable = defenceTenderDeliverabilityError({
+      lots: input.terms.lots,
+      floorPricePerLot: minimumPrice,
+      procurementNotional,
+      stateOwnedEligible: domesticSuppliers.some((c) => isStateOwned(c)),
+    });
+    if (undeliverable) throw new ContractError(undeliverable, 400);
   } else {
     const config = await loadContractIssuanceSettings(db);
     if (!config.contractIssuanceEnabled)
       throw new ContractError("Extraction contract issuance is disabled.");
-    const capacity = await db
-      .collection("stateResourceCapacity")
-      .findOne({ stateId: input.terms.stateId, countryId });
+    const capacity = await stateResourceCapacityCollection<Document>(db).findOne({
+      stateId: input.terms.stateId,
+      countryId,
+    });
     if (!(capacity?.resources?.[input.terms.resource] > 0))
       throw new ContractError("This resource is not available in this country's selected state.");
   }
@@ -296,11 +324,9 @@ export async function submitBid(
     userId: user.userId,
   };
   const withdrawingCorp = input.withdraw
-    ? await db
-        .collection<Corporation>("corporations")
-        .findOne({ _id: new ObjectId(input.corporationId) })
+    ? await corporationsCollection(db).findOne({ _id: new ObjectId(input.corporationId) })
     : null;
-  if (input.withdraw && (!withdrawingCorp || requireCeo(withdrawingCorp, user.userId)))
+  if (input.withdraw && (!withdrawingCorp || requireCeo(withdrawingCorp, user)))
     throw new ContractError("Only the CEO may withdraw this bid.", 403);
   const validated =
     input.withdraw && withdrawingCorp
@@ -471,7 +497,7 @@ async function awardLocked(
     await activateDefenceBid(db, t, bid, user, turn, now);
   } else {
     const settings = await loadContractIssuanceSettings(db);
-    const col = db.collection<ExtractionContract>("extractionContracts");
+    const col = extractionContractsCollection(db);
     let contract = await col.findOne({ _id: new ObjectId(t.contractId) });
     if (!contractsEnabled && !contract)
       throw new ContractError(GOVERNMENT_CONTRACTS_DISABLED_MESSAGE, 503);
@@ -509,11 +535,39 @@ async function awardLocked(
       throw new ContractError(
         "A different award attempt owns this payment. Refresh before retrying."
       );
+    const offered = contract;
+    const reopenFailedAward = async () => {
+      const removed = await col.deleteOne({
+        _id: offered._id,
+        status: "offered",
+        signingFeeAttemptKey: t.awardAttemptId,
+        signingFeeSettled: { $ne: true },
+      });
+      const remaining = removed.deletedCount
+        ? null
+        : await col.findOne({ _id: offered._id }, { projection: { _id: 1 } });
+      if (!remaining)
+        await tenders(db).updateOne(
+          { _id: t._id, status: "awarding", awardLeaseKey: t.awardLeaseKey },
+          {
+            $set: { status: "open" },
+            $unset: {
+              winningCorporationId: "",
+              awardReason: "",
+              awardedBy: "",
+              awardedTurn: "",
+              awardAttemptId: "",
+              awardSelfDealing: "",
+            },
+          }
+        );
+    };
     if (!contract.signingFeeSettled || contract.status !== "active") {
-      const corp = await db
-        .collection<Corporation>("corporations")
-        .findOne({ _id: contract.corporationId });
-      if (!corp) throw new ContractError("The selected corporation no longer exists.");
+      const corp = await corporationsCollection(db).findOne({ _id: contract.corporationId });
+      if (!corp) {
+        await reopenFailedAward();
+        throw new ContractError("The selected corporation no longer exists.");
+      }
       const result = await settleTenderSigningFee(
         db,
         contract,
@@ -524,30 +578,7 @@ async function awardLocked(
         settings.contractIssuanceEnabled === true && contractsEnabled
       );
       if (!result.ok) {
-        const removed = await col.deleteOne({
-          _id: contract._id,
-          status: "offered",
-          signingFeeAttemptKey: t.awardAttemptId,
-          signingFeeSettled: { $ne: true },
-        });
-        const remaining = removed.deletedCount
-          ? null
-          : await col.findOne({ _id: contract._id }, { projection: { _id: 1 } });
-        if (!remaining)
-          await tenders(db).updateOne(
-            { _id: t._id, status: "awarding", awardLeaseKey: t.awardLeaseKey },
-            {
-              $set: { status: "open" },
-              $unset: {
-                winningCorporationId: "",
-                awardReason: "",
-                awardedBy: "",
-                awardedTurn: "",
-                awardAttemptId: "",
-                awardSelfDealing: "",
-              },
-            }
-          );
+        await reopenFailedAward();
         throw new ContractError(result.error ?? "The signing fee was refused.", 402);
       }
     }

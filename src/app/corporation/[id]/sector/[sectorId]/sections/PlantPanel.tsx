@@ -1,5 +1,9 @@
 "use client";
 
+import {
+  plantBuildProgress,
+  wholeBuiltPlantCount,
+} from "@/lib/corporations/rules/plantBuildProgress";
 import { useTranslations } from "next-intl";
 import { COLD_CAPACITY_UPKEEP_FRACTION } from "@/lib/corporations/investment/rules";
 import CapacityRecovery from "../components/CapacityRecovery";
@@ -12,10 +16,6 @@ import { useCurrency } from "@/contexts/CurrencyContext";
 import { Factory, Hammer, PauseCircle, PlayCircle, ShieldCheck, X } from "lucide-react";
 import type { CommodityFlow, PlantsData } from "../types";
 import type { OperatingSectorType } from "@/lib/constants/corporationsClient";
-import type {
-  ManufacturingIndustryModel,
-  MediaDiscriminator,
-} from "@/lib/constants/corporationsClient";
 import {
   capitalizeFacility,
   facilityPlural,
@@ -23,16 +23,16 @@ import {
   facilityVocabulary,
 } from "@/lib/constants/facilityVocabulary";
 import RunMeter from "../components/RunMeter";
-import StateLabourPool from "../components/StateLabourPool";
+import RunReport from "../components/RunReport";
+import StateLabourPool, { poolOversubscribed } from "../components/StateLabourPool";
 import type { StateLabourPoolView } from "@/lib/labour/rules/stateLabourPool";
 import DetailsDisclosure from "../components/DetailsDisclosure";
-import { fmtUnits, fmtPct } from "../lib/plants";
+import { fmtUnits, fmtPct, fmtTeuEstimate, buildOrderMoney, withAnchorAmount } from "../lib/plants";
+import { plantSizeForSector, sectorPlantCount } from "@/lib/constants/facilityQuantum";
 import {
-  plantSizeForSector,
-  plantsFromUnitsForSector,
-  sectorPlantCount,
-} from "@/lib/constants/facilityQuantum";
-import { estimateSectorFullCapacityOneHopFreightTeu } from "@/lib/logistics/freightVisibility";
+  estimateSectorFullCapacityOneHopFreightTeu,
+  freightLoadStatus,
+} from "@/lib/logistics/freightVisibility";
 
 interface PlantPanelProps {
   plants: PlantsData;
@@ -41,9 +41,6 @@ interface PlantPanelProps {
   freightState?: { observedLoad: number; capacity: number; turn: number | null };
   /** Drives the facility noun. A retail sector says "stores", not "plants". */
   sectorType: OperatingSectorType;
-  /** Manufacturing production model, e.g. "vehicles", which sets the facility size. */
-  industryModel?: ManufacturingIndustryModel | null;
-  mediaDiscriminator?: MediaDiscriminator | null;
   mediaAdvertisingCampaignFactor?: number;
   /** The national industry union covering this workforce, vacant or led. */
   unionId?: string | null;
@@ -60,6 +57,8 @@ interface PlantPanelProps {
   message: string;
   onOpenBuild: () => void;
   onCancelOrder: (orderIndex: number) => void;
+  /** Current production policy level, to explain output above capacity. */
+  productionPolicyLevel?: number;
   onMothball: () => void;
   onReactivate: () => void;
   onResize?: (activePercent: number) => void;
@@ -67,25 +66,17 @@ interface PlantPanelProps {
 
 /**
  * The plant panel. Replaces the capital panel under `marketSystemMode >=
- * "plants"`, where capacity is not a haircut on a revenue nameplate but THE
- * thing the sector is.
+ * "plants"`, where capacity is THE thing the sector is, not a haircut on a
+ * revenue nameplate.
  *
- * Design plan (two-pass, per the design-system skill):
- *   Palette   dominant card neutrals; `primary` spent in exactly one place (the
- *             Build CTA). success/warning/muted carry the run meter.
- *   Type      one display-scale number: the plant count. Everything else
- *             is body scale. The number IS the game object.
- *   Layout    hero number + run meter across the full width, then a 2-column
- *             grid of workforce / depreciation / queue.
- *   Signature the run meter with named idle causes.
+ * Signature: the run meter with named idle causes. Exactly one primary accent
+ * (the Build CTA); the plant count is the single display-scale number.
  */
 export default function PlantPanel({
   plants,
   marketSupplies = [],
   freightState,
   sectorType,
-  industryModel,
-  mediaDiscriminator,
   mediaAdvertisingCampaignFactor = 1,
   unionId,
   unionName,
@@ -97,6 +88,7 @@ export default function PlantPanel({
   message,
   onOpenBuild,
   onCancelOrder,
+  productionPolicyLevel = 0,
   onMothball,
   onReactivate,
   onResize,
@@ -106,28 +98,30 @@ export default function PlantPanel({
   // dialog and the persisted ledger, so a vehicle recipe counts vehicle plants.
   const plantSizing = {
     sectorType,
-    industryModel,
-    mediaDiscriminator,
     strategyId: plants.strategyId,
   };
   const unitsPerPlant = plantSizeForSector(plantSizing);
-  const ownedPlantCount = sectorPlantCount({
-    ...plantSizing,
-    plantCount: plants.plantCount,
-    capacityUnits: plants.capacityUnits,
-  });
+  // Whole plants only, so the header agrees with "N of M built" in the build list.
+  const ownedPlantCount = wholeBuiltPlantCount(
+    sectorPlantCount({
+      ...plantSizing,
+      plantCount: plants.plantCount,
+      capacityUnits: plants.capacityUnits,
+    }),
+    plants.buildQueue,
+    unitsPerPlant
+  );
   // Per order: plants ordered, plants finished (whole ones only, so a plant
   // a third built is not counted as built), and the rest still being built.
-  const orderPlants = (o: { unitsOrdered: number; unitsDelivered: number }) => {
-    const ordered = plantsFromUnitsForSector(plantSizing, o.unitsOrdered);
-    const built = Math.min(ordered, Math.floor(Math.max(0, o.unitsDelivered) / unitsPerPlant));
-    return { ordered, built, building: ordered - built };
-  };
+  const orderPlants = (o: { unitsOrdered: number; unitsDelivered: number }) =>
+    plantBuildProgress([o], unitsPerPlant);
   const plantsBeingBuilt = plants.buildQueue.reduce((s, o) => s + orderPlants(o).building, 0);
   const { formatAmount } = useCurrency();
   const vocab = facilityVocabulary(sectorType);
   const sites = facilityPlural(sectorType);
   const money = (anchor: number) => formatAmount(anchor);
+  // Anchor-stored amounts shift with the exchange rate; show the fixed figure beside them.
+  const moneyWithAnchor = (anchor: number) => withAnchorAmount(money(anchor), anchor);
   const mothballed = plants.mothballed;
   const idleRetirement = plants.idleRetirement;
   const hasRun = plants.producedUnits != null;
@@ -138,7 +132,7 @@ export default function PlantPanel({
   const staffingShortfall =
     workersDesired > 0 && plants.workers < workersDesired ? 1 - plants.workers / workersDesired : 0;
   const mediaAdvertisingSupply =
-    sectorType === "media" && mediaDiscriminator !== "entertainment"
+    sectorType === "media"
       ? marketSupplies.find((supply) => supply.commodity === "advertising")
       : undefined;
   const primaryMediaSupply =
@@ -157,10 +151,11 @@ export default function PlantPanel({
       marketSupplies.map((supply) => [supply.commodity, supply.units])
     ),
   });
+  const freightStatus = freightState
+    ? freightLoadStatus(freightState.observedLoad, freightState.capacity)
+    : null;
   const countedCampaigns =
-    sectorType === "media" && mediaDiscriminator !== "entertainment" && hasRun
-      ? (mediaAdvertisingSupply?.units ?? 0)
-      : null;
+    sectorType === "media" && hasRun ? (mediaAdvertisingSupply?.units ?? 0) : null;
 
   return (
     <div
@@ -171,7 +166,7 @@ export default function PlantPanel({
       {/* Header ─────────────────────────────────────────────────────────────*/}
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="flex items-center gap-2 text-heading-sm font-bold text-foreground">
+          <h2 className="flex items-center gap-2 text-heading font-bold text-foreground">
             <Factory className="h-4 w-4 text-muted" aria-hidden />
             Your {sites}
           </h2>
@@ -193,11 +188,30 @@ export default function PlantPanel({
                   })}
                 </p>
               )}
+              {freightStatus && freightStatus.status !== "normal" && (
+                <p
+                  role="status"
+                  className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-body-sm text-foreground"
+                >
+                  {freightStatus.status === "congested"
+                    ? t("freightCongested", {
+                        share: Math.round((freightStatus.share ?? 0) * 100),
+                        surcharge: Math.round(freightStatus.surcharge * 100),
+                        limit: fmtUnits(freightStatus.limit),
+                      })
+                    : t("freightBlocked", {
+                        share: Math.round((freightStatus.share ?? 0) * 100),
+                        limit: fmtUnits(freightStatus.limit),
+                      })}
+                </p>
+              )}
               {fullCapacityFreightEstimate != null && (
                 <p>
-                  {t("freightOneHopEstimate", {
-                    estimate: fmtUnits(fullCapacityFreightEstimate),
-                  })}
+                  {fullCapacityFreightEstimate > 0
+                    ? t("freightOneHopEstimate", {
+                        estimate: fmtTeuEstimate(fullCapacityFreightEstimate),
+                      })
+                    : t("freightNoneEstimate")}
                 </p>
               )}
             </div>
@@ -205,7 +219,7 @@ export default function PlantPanel({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {mothballed && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-muted/40 bg-muted/10 px-2.5 py-1 text-body-xs font-semibold uppercase tracking-wide text-muted">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-muted/40 bg-muted/10 px-2.5 py-1 text-body-sm font-semibold uppercase tracking-wide text-muted">
               <PauseCircle className="h-3 w-3" aria-hidden /> Mothballed
             </span>
           )}
@@ -213,7 +227,7 @@ export default function PlantPanel({
             <InfoTooltip
               width={280}
               trigger={
-                <span className="inline-flex cursor-help items-center gap-1.5 rounded-full border border-info/30 bg-info/10 px-2.5 py-1 text-body-xs font-semibold uppercase tracking-wide text-info">
+                <span className="inline-flex cursor-help items-center gap-1.5 rounded-full border border-info/30 bg-info/10 px-2.5 py-1 text-body-sm font-semibold uppercase tracking-wide text-info">
                   <ShieldCheck className="h-3 w-3" aria-hidden /> Market support ·{" "}
                   {plants.governor.turnsRemaining}
                 </span>
@@ -237,7 +251,7 @@ export default function PlantPanel({
         }`}
       >
         <p className="text-body-sm font-medium text-muted">
-          {capitalizeFacility(sites)} {mothballed ? "in cold storage" : "running"}
+          {capitalizeFacility(sites)} {mothballed ? "in cold storage" : "built"}
         </p>
         <p className="mt-1 flex items-baseline gap-2">
           <span className="text-display font-bold tabular-nums text-foreground">
@@ -258,7 +272,7 @@ export default function PlantPanel({
           </InfoTooltip>
           {plantsBeingBuilt > 0 && (
             <span className="text-body-sm text-muted">
-              · {fmtUnits(plantsBeingBuilt)} more being built
+              · {fmtUnits(plantsBeingBuilt)} more still being built, not counted here
             </span>
           )}
         </p>
@@ -266,31 +280,40 @@ export default function PlantPanel({
         <p className="mb-2 mt-5 text-body-sm font-medium text-muted">Today&apos;s run</p>
         {hasRun ? (
           <>
+            {plants.runReport && (
+              <RunReport
+                report={plants.runReport}
+                capacityUnits={plants.capacityUnits ?? 0}
+                producedUnits={plants.producedUnits ?? 0}
+                idleCauses={plants.idleCauses}
+                sectorType={sectorType}
+                mothballed={mothballed}
+                productionPolicyLevel={productionPolicyLevel}
+              />
+            )}
             <RunMeter
               capacityUnits={plants.capacityUnits ?? 0}
               producedUnits={plants.producedUnits ?? 0}
               soldUnits={plants.soldUnits ?? 0}
+              ownSiteUnits={plants.ownSiteUnits ?? 0}
               idleCauses={plants.idleCauses}
               sectorType={sectorType}
               localMarketOutputs={plants.localMarketOutputs}
               dimmed={mothballed}
+              productionPolicyLevel={productionPolicyLevel}
             />
             {primaryMediaSupply && (
-              <div className="mt-3 rounded-lg border border-info/30 bg-info/10 px-3 py-2 text-body-xs text-foreground">
+              <div className="mt-3 rounded-lg border border-info/30 bg-info/10 px-3 py-2 text-body-sm text-foreground">
                 <p className="font-semibold">
                   Commodity ledger output: {primaryMediaSupply.label}{" "}
                   {fmtUnits(primaryMediaSupply.units)} {primaryMediaSupply.unit}/day
                   {mediaLedgerShare != null ? ` (${fmtPct(mediaLedgerShare)} of today's run)` : ""}
                 </p>
-                <p className="mt-1 text-muted">
-                  {mediaDiscriminator === "entertainment"
-                    ? t("mediaEntertainmentExplanation")
-                    : t("mediaAdvertisingExplanation")}
-                </p>
+                <p className="mt-1 text-muted">{t("mediaAdvertisingExplanation")}</p>
               </div>
             )}
             {countedCampaigns != null && (
-              <p className="mt-2 text-body-xs text-muted">
+              <p className="mt-2 text-body-sm text-muted">
                 {t("advertisingCampaignsCounted", {
                   units: fmtUnits(countedCampaigns),
                   factor: fmtPct(mediaAdvertisingCampaignFactor),
@@ -304,6 +327,13 @@ export default function PlantPanel({
           </p>
         )}
       </div>
+
+      {isCeo && !mothballed && plants.autopilotHoldUntilTurn != null && (
+        <div className="mt-4 rounded-lg border border-card-border bg-muted/10 px-3 py-2 text-body-sm text-foreground">
+          Autopilot will leave this sector running until turn {plants.autopilotHoldUntilTurn}. You
+          restarted it, so autopilot will not park it before then. You can still park it yourself.
+        </div>
+      )}
 
       {isCeo && !mothballed && idleRetirement && (
         <div className="mt-4 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-body-sm text-foreground">
@@ -392,7 +422,7 @@ export default function PlantPanel({
           value={fmtUnits(plantsBeingBuilt)}
           sub={
             plants.constructionInProgressAnchor > 0
-              ? `${money(plants.constructionInProgressAnchor)} paid`
+              ? `${moneyWithAnchor(plants.constructionInProgressAnchor)}, for what is still to arrive`
               : "nothing on order"
           }
           help={`${vocab.plural.charAt(0).toUpperCase()}${vocab.plural.slice(1)} you have paid for that are still under construction. They arrive a few at a time and are finished on the turn shown in the build list.`}
@@ -402,7 +432,13 @@ export default function PlantPanel({
       {staffingShortfall > 0.001 &&
         (stateLabourMarket ? (
           <div className="mt-3 rounded-lg border border-warning/30 bg-warning/10 p-3 text-body-sm text-foreground">
-            <p className="mb-2 font-semibold">Local worker shortage is limiting this run.</p>
+            {/* Only call it a shortage when the state's pool really is short; with
+                enough workers about, the gap is staffing still catching up. */}
+            <p className="mb-2 font-semibold">
+              {poolOversubscribed(stateLabourMarket)
+                ? "Local worker shortage is limiting this run."
+                : "Staffing is still catching up with your jobs, which limits this run."}
+            </p>
             <StateLabourPool pool={stateLabourMarket} stateName={stateName ?? "this state"} />
           </div>
         ) : (
@@ -416,20 +452,23 @@ export default function PlantPanel({
       {/* Build queue ───────────────────────────────────────────────────────*/}
       {plants.buildQueue.length > 0 && (
         <div className="mt-4">
-          <p className="mb-2 text-body-sm font-medium text-muted">Under construction</p>
+          <p className="mb-2 text-body-sm font-medium text-muted">
+            Under construction
+            {plants.buildQueue.length > 1 ? ` · ${plants.buildQueue.length} separate orders` : ""}
+          </p>
           <ul className="space-y-2">
             {plants.buildQueue.map((o) => {
-              // Smooth orders deliver a linear slice of capacity every turn
-              // across [startTurn, onlineTurn] (buildDelivery.ts). Show the
-              // rate so the queue reads as a ramp, not a binary wait.
-              const buildWindow = o.onlineTurn - o.startTurn;
-              const unitsPerTurn =
-                o.smooth && buildWindow > 0 ? o.unitsOrdered / buildWindow : null;
+              // Smooth orders deliver capacity every turn across
+              // [startTurn, onlineTurn] (buildDelivery.ts), so show the rate and
+              // the queue reads as a ramp. A whole-plant order that lands in
+              // steps has no rate; it names the turn its next plant lands.
+              const unitsPerTurn = o.unitsPerTurn > 0 ? o.unitsPerTurn : null;
               // Everything a player orders is a FACILITY. Capacity units are the
               // engine's internal measure of what a facility produces, and
               // quoting the queue in them read as though you were buying units
               // of output directly.
               const { ordered: sitesOrdered, built: sitesDelivered } = orderPlants(o);
+              const orderMoney = buildOrderMoney(o);
               const sitesPerTurn = unitsPerTurn != null ? unitsPerTurn / unitsPerPlant : null;
               const orderedNoun = sitesOrdered === 1 ? vocab.singular : vocab.plural;
               return (
@@ -440,16 +479,21 @@ export default function PlantPanel({
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-body-sm font-semibold text-foreground">
-                        {o.smooth && o.turnsRemaining > 0
-                          ? `${fmtUnits(sitesDelivered)} of ${fmtUnits(sitesOrdered)} ${orderedNoun} built`
+                        {o.turnsRemaining > 0
+                          ? `${fmtUnits(Math.floor(sitesDelivered + 1e-9))} of ${fmtUnits(sitesOrdered)} ${orderedNoun} finished`
                           : `${fmtUnits(sitesOrdered)} ${orderedNoun}`}
                       </p>
-                      <p className="text-body-xs text-muted">
+                      <p className="text-body-sm text-muted">
+                        {plants.buildQueue.length > 1 ? `Ordered turn ${o.startTurn} · ` : ""}
                         {o.turnsRemaining > 0
                           ? sitesPerTurn != null
-                            ? `about ${fmtUnits(sitesPerTurn, sitesPerTurn < 10 ? 1 : 0)} ${sitesPerTurn === 1 ? vocab.singular : vocab.plural} arriving each turn · done on turn ${o.onlineTurn} (${o.turnsRemaining} to go) · ${money(o.costPaidAnchor)} paid`
-                            : `ready on turn ${o.onlineTurn} (${o.turnsRemaining} to go) · ${money(o.costPaidAnchor)} paid`
-                          : `arrives next turn · ${money(o.costPaidAnchor)} paid`}
+                            ? `${
+                                sitesPerTurn < 1
+                                  ? `1 ${vocab.singular} arriving every ${Math.max(2, Math.round(1 / sitesPerTurn))} turns`
+                                  : `about ${fmtUnits(sitesPerTurn, sitesPerTurn < 10 ? 1 : 0)} ${sitesPerTurn === 1 ? vocab.singular : vocab.plural} arriving each turn`
+                              } · done on turn ${o.onlineTurn} (${o.turnsRemaining} to go) · only finished ${vocab.plural} run · paid ${moneyWithAnchor(orderMoney.paid)}`
+                            : `ready on turn ${o.onlineTurn} (${o.turnsRemaining} to go) · only finished ${vocab.plural} run · paid ${moneyWithAnchor(orderMoney.paid)}`
+                          : `arrives next turn · paid ${moneyWithAnchor(orderMoney.paid)}`}
                       </p>
                     </div>
                     {isCeo && o.turnsRemaining > 0 && (
@@ -457,24 +501,37 @@ export default function PlantPanel({
                         type="button"
                         onClick={() => onCancelOrder(o.orderIndex)}
                         disabled={busy}
-                        title="Cancel this build. You keep what is already built and get 75% of what you paid for the unbuilt part back."
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-card-border px-2 py-1 text-body-xs font-medium text-muted transition-colors hover:border-error/40 hover:text-error disabled:opacity-40"
+                        title={`Cancel the order placed on turn ${o.startTurn}. You keep what is already built and get 75% of what you paid for the unbuilt part back: ${moneyWithAnchor(orderMoney.refund)}.`}
+                        aria-label={`Cancel the order placed on turn ${o.startTurn}`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-card-border px-2 py-1 text-body-sm font-medium text-muted transition-colors hover:border-error/40 hover:text-error disabled:opacity-40"
                       >
                         <X className="h-3 w-3" aria-hidden /> Cancel
                       </button>
                     )}
                   </div>
-                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-track">
+                  <div
+                    className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-track"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(o.progress * 100)}
+                    aria-label={`${Math.round(o.progress * 100)}% of the ordered capacity has arrived`}
+                  >
                     <div
                       className="h-full bg-info transition-[width] duration-500"
                       style={{ width: `${o.progress * 100}%` }}
                     />
                   </div>
+                  <p className="mt-1 text-body-sm text-muted">
+                    Bar: {Math.round(o.progress * 100)}% of the ordered capacity has arrived. A{" "}
+                    {vocab.singular} only runs once it is finished, and the bar is not the share
+                    paid.
+                  </p>
                 </li>
               );
             })}
           </ul>
-          <p className="mt-2 text-body-xs text-muted">{t("cancelHelp")}</p>
+          <p className="mt-2 text-body-sm text-muted">{t("cancelHelp")}</p>
         </div>
       )}
 
@@ -487,7 +544,7 @@ export default function PlantPanel({
       {/* Actions ───────────────────────────────────────────────────────────*/}
       {isCeo && (
         <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-card-border pt-4">
-          <Button variant="primary" onClick={onOpenBuild} disabled={busy}>
+          <Button variant="secondary" onClick={onOpenBuild} disabled={busy}>
             <Hammer className="mr-1.5 h-4 w-4" aria-hidden /> {capitalizeFacility(vocab.buildVerb)}{" "}
             more {sites}
           </Button>
@@ -496,7 +553,7 @@ export default function PlantPanel({
               <PauseCircle className="mr-1.5 h-4 w-4" aria-hidden /> Mothball
             </Button>
           )}
-          <p className="w-full text-body-xs text-muted sm:w-auto sm:flex-1">
+          <p className="w-full text-body-sm text-muted sm:w-auto sm:flex-1">
             {t("mothballHelp", { percent: COLD_CAPACITY_UPKEEP_FRACTION * 100 })}
           </p>
         </div>
@@ -516,13 +573,9 @@ export default function PlantPanel({
         <dl className="space-y-1.5 text-body-sm">
           <DetailRow label="Made this turn" value={`${fmtUnits(plants.producedUnits)} units`} />
           <DetailRow label="Sold this turn" value={`${fmtUnits(plants.soldUnits)} units`} />
-          <DetailRow label="Share that sold" value={fmtPct(plants.fillRate)} />
+          <DetailRow label="Share of units offered that sold" value={fmtPct(plants.fillRate)} />
           <DetailRow label="Idle capacity" value={`${fmtUnits(plants.idleUnits)} units`} />
           <DetailRow label="Staff per unit of capacity" value={plants.laborIntensity.toFixed(3)} />
-          <DetailRow
-            label="Untapped demand here"
-            value={`${fmtUnits(plants.headroomUnits)} units/day`}
-          />
           <DetailRow label="Turn" value={`${plants.currentTurn}`} />
         </dl>
       </DetailsDisclosure>
@@ -546,7 +599,7 @@ function Stat({
       <InfoTooltip
         width={260}
         trigger={
-          <span className="cursor-help border-b border-dotted border-muted/40 text-sm font-semibold text-foreground">
+          <span className="cursor-help border-b border-dotted border-muted/40 text-body font-semibold text-foreground">
             {label}
           </span>
         }
@@ -555,7 +608,7 @@ function Stat({
         <p className="text-muted">{help}</p>
       </InfoTooltip>
       <p className="mt-1 text-body-lg font-bold tabular-nums text-foreground">{value}</p>
-      <div className="text-body-xs text-muted">{sub}</div>
+      <div className="text-body-sm text-muted">{sub}</div>
     </div>
   );
 }

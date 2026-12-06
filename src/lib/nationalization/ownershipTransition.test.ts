@@ -1,15 +1,18 @@
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
-import { createInMemoryDb } from "@/lib/test-utils/inMemoryDb";
-import { unownedHeadroomUnitsPerAnchor } from "@/lib/market/unownedHeadroom";
 
 vi.mock("@/lib/currency/corporationCapital", () => ({
   getCorpFxRate: vi.fn().mockResolvedValue(1),
   anchorToCorpLiquidCapital: vi.fn((v: number) => v),
   corpLiquidCapitalToAnchor: vi.fn((v: number) => v),
   loadFxRatesByCurrency: vi.fn().mockResolvedValue(new Map()),
+  loadValuationFxRates: vi.fn().mockResolvedValue(new Map()),
   resolveCorpLiquidCurrencyCode: vi.fn(() => "CNY"),
   resolveSectorHostCurrencyCode: vi.fn(() => "CNY"),
   fxRateForSectorHostFromMap: vi.fn(() => 1),
@@ -43,6 +46,7 @@ vi.mock("./consequences/apply", () => ({
     legitimacyDelta: 0,
     approvalMetricNudges: [],
     foreignOwnerRecorded: null,
+    tensionDelta: 0,
   }),
 }));
 
@@ -114,6 +118,8 @@ describe("nationalizeSector", () => {
       stateId: "CN-HD",
       sectorType: "energy",
       revenue: 6_000_000,
+      // Plants compensate on replacement-cost book, not earning power.
+      capacityBookAnchor: 20_000,
       profitMargin: 35,
       workers: 500,
       currentGrowthCost: 0,
@@ -159,7 +165,7 @@ describe("nationalizeSector", () => {
     expect(sectorUpdate[1].$set.revenue).toBe(5_100_000);
     expect(sectorUpdate[1].$set.nationalizedAtTurn).toBe(1);
 
-    // Valuation 4000 × fair (1.0) × buyout premium (5) = 20000.
+    // Book 20000 × fair (1.0) × book premium (1) = 20000.
     expect(result.compensationPaid).toBe(20000);
     const donorUpdate = db.collectionMocks.corporations.updateOne.mock.calls.find(
       (c) => JSON.stringify(c[0]) === JSON.stringify({ _id: donorId })
@@ -318,7 +324,7 @@ describe("nationalizeSector", () => {
     expect(debitTreasuryCompensation).toHaveBeenCalledWith(
       db,
       "CN",
-      20000, // valuation 4000 × fair × buyout premium (5)
+      20000, // book 20000 × fair × book premium (1)
       expect.anything(),
       expect.any(Date),
       expect.objectContaining({ flow: "nationalization_compensation" })
@@ -483,7 +489,7 @@ describe("nationalizeWholeCorp", () => {
         tier: "fair",
         consequence: CONSEQ,
       })
-    ).rejects.toThrow(/secured construction/);
+    ).rejects.toThrow(/ownership change/);
     expect(debitTreasuryCompensation).not.toHaveBeenCalled();
     expect(db.collectionMocks.corporations.deleteOne).not.toHaveBeenCalled();
   });
@@ -491,6 +497,45 @@ describe("nationalizeWholeCorp", () => {
   // Bug #0775 follow-up: the dissolved shell's liquidCapital used to vanish. It must
   // be conserved — the state recoups cash up to the compensation it paid, and any
   // cash beyond the buyout goes to the CEO. seizure / vacant ⇒ all to the treasury.
+
+  it("includes refunded corporate orders before freezing closing cash", async () => {
+    const primaryId = new ObjectId(),
+      targetId = new ObjectId();
+    await setupTarget({ primaryId, targetId });
+    const target = {
+      _id: targetId,
+      name: "Refunded Co",
+      countryId: "CN",
+      liquidCurrencyCode: "CNY",
+      liquidCapital: 500,
+      totalShares: 1000,
+      shareholders: [],
+    };
+    db.collectionMocks.corporations.findOne.mockImplementation(async () => target);
+    db.collectionMocks.corporateSectors.find.mockReturnValue(findCursor([]));
+    db.collectionMocks.bonds.find.mockReturnValue(findCursor([]));
+    const { cleanupShareMarketActivityForCorporations } =
+      await import("@/lib/corporations/cleanupShareMarketActivity");
+    vi.mocked(cleanupShareMarketActivityForCorporations).mockImplementationOnce(async () => {
+      target.liquidCapital += 250;
+      return { ordersCancelled: 1, listingsCancelled: 0, offersCancelled: 0 };
+    });
+    const { nationalizeWholeCorp } = await import("./ownershipTransition");
+    await nationalizeWholeCorp(db as unknown as Db, {
+      countryId: "CN",
+      corporationId: targetId,
+      tier: "fair",
+      consequence: CONSEQ,
+    });
+    const { creditTreasuryProceedsFromAnchor } = await import("./treasury");
+    expect(creditTreasuryProceedsFromAnchor).toHaveBeenCalledWith(
+      db,
+      "CN",
+      750,
+      expect.any(Date),
+      expect.objectContaining({ flow: "corporation_liquidation" })
+    );
+  });
   it("recoups the dissolved corp's cash to the treasury when it is within the buyout (no CEO surplus)", async () => {
     const primaryId = new ObjectId();
     const targetId = new ObjectId();
@@ -562,16 +607,17 @@ describe("nationalizeWholeCorp", () => {
       consequence: CONSEQ,
     });
 
-    // valuation = max(0, 10000+0) − 9000 = 1000; payout = 1000 × 5 = 5000.
-    // CEO surplus = 10000 − 5000 = 5000; treasury recoups the remaining 5000.
+    // Plants: cash is taken at face, debt nets off it first. valuation = 10000 − 9000 = 1000;
+    // payout = 1000 × 1 (no premium on cash). CEO surplus = 10000 − 1000 = 9000; treasury
+    // recoups the 1000 it paid.
     const ceoPay = db.collectionMocks.characters.updateOne.mock.calls.find(
       (c) => c[0]._id?.toString() === ceoId.toString()
     );
-    expect(ceoPay?.[1].$inc.cashOnHand).toBe(5000);
+    expect(ceoPay?.[1].$inc.cashOnHand).toBe(9000);
     expect(vi.mocked(creditTreasuryProceedsFromAnchor)).toHaveBeenCalledWith(
       db,
       "CN",
-      5000,
+      1000,
       expect.any(Date),
       expect.objectContaining({ flow: "corporation_liquidation" })
     );
@@ -681,19 +727,29 @@ describe("nationalizeWholeCorp", () => {
     expect(led.shareholdersSettled).toBe(2);
   });
 
-  it("releases the corp's FOREIGN sectors to the unowned market instead of absorbing them", async () => {
+  async function foreignSectorTaking(opts: { hostEnterpriseId: ObjectId | null }) {
     const primaryId = new ObjectId();
     const targetId = new ObjectId();
     const domesticSectorId = new ObjectId();
     const foreignSectorId = new ObjectId();
     await setupTarget({ primaryId, targetId });
+    const target = await db.collectionMocks.corporations.findOne({});
+    // Host-country enterprise lookups carry a countryOwnerId; everything else is the target.
+    db.collectionMocks.corporations.findOne.mockImplementation(
+      async (q: { countryOwnerId?: string }) =>
+        q?.countryOwnerId === "JP"
+          ? opts.hostEnterpriseId
+            ? { _id: opts.hostEnterpriseId, countryOwnerId: "JP" }
+            : null
+          : target
+    );
 
     db.collectionMocks.corporateSectors.find.mockReturnValue(
       findCursor([
         {
           _id: domesticSectorId,
           corporationId: targetId,
-          countryId: "CN", // home country — absorbed
+          countryId: "CN",
           stateId: "CN-HD",
           sectorType: "energy",
           revenue: 6_000_000,
@@ -703,7 +759,7 @@ describe("nationalizeWholeCorp", () => {
         {
           _id: foreignSectorId,
           corporationId: targetId,
-          countryId: "JP", // foreign — released to unowned, not absorbed
+          countryId: "JP",
           stateId: "JP-13",
           sectorType: "technology",
           revenue: 2_000_000,
@@ -716,12 +772,6 @@ describe("nationalizeWholeCorp", () => {
     const { resolveNationalCorporationForSector } = await import("./nationalCorporation");
     vi.mocked(resolveNationalCorporationForSector).mockResolvedValue({ _id: primaryId } as never);
 
-    // The released sector's region has changed hands: its stored country still
-    // says JP, the state says PL.
-    db.collection("states");
-    db.collection("unownedSectors");
-    db.collectionMocks.states.findOne.mockResolvedValue({ _id: "JP-13", countryId: "PL" });
-    db.collectionMocks.unownedSectors.findOneAndUpdate.mockResolvedValue({ _id: new ObjectId() });
     const { nationalizeWholeCorp } = await import("./ownershipTransition");
     const result = await nationalizeWholeCorp(db as unknown as Db, {
       countryId: "CN",
@@ -729,50 +779,33 @@ describe("nationalizeWholeCorp", () => {
       tier: "fair",
       consequence: CONSEQ,
     });
+    return { result, domesticSectorId, foreignSectorId, targetId };
+  }
 
-    // Domestic sector re-parented into the NatCorp.
-    const sectorUpdate = db.collectionMocks.corporateSectors.updateOne.mock.calls.find(
+  it("hands the corp's FOREIGN sectors to the host country's state enterprise", async () => {
+    const hostEnterpriseId = new ObjectId();
+    const { result, domesticSectorId, foreignSectorId } = await foreignSectorTaking({
+      hostEnterpriseId,
+    });
+
+    const reparents = db.collectionMocks.corporateSectors.updateOne.mock.calls.filter(
       (c) => c[1]?.$set?.corporationId != null
     );
-    expect(sectorUpdate![0]).toMatchObject({
-      _id: domesticSectorId,
+    const domestic = reparents.find((c) => String(c[0]._id) === String(domesticSectorId));
+    const foreign = reparents.find((c) => String(c[0]._id) === String(foreignSectorId));
+    expect(domestic).toBeDefined();
+    expect(foreign![1].$set.corporationId).toEqual(hostEnterpriseId);
+    expect(foreign![0]).toMatchObject({
       "constructionPropertyTransition.key": expect.stringContaining("nationalize:"),
     });
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
+    expect(result.sectorsAbsorbed).toBe(1);
+    expect(db.collectionMocks.corporations.deleteOne).toHaveBeenCalled();
+  });
 
-    // Foreign sector merged into the unowned market (₳-converted, by state+type)
-    // and removed. This is an AGGREGATION PIPELINE update, not $inc +
-    // $setOnInsert: the derived `headroomUnits` must be recomputed from the
-    // POST-increment revenue in the same write, and $inc on a doc predating the
-    // headroom backfill would start the field from 0 and understate the pool
-    // permanently. $setOnInsert is unavailable inside a pipeline, hence the
-    // $ifNull identity seeding.
-    const unownedUpsert = db.collectionMocks.unownedSectors.findOneAndUpdate.mock.calls[0];
-    expect(unownedUpsert[0]).toEqual({
-      stateId: "JP-13",
-      sectorType: "technology",
-      mediaDiscriminator: null,
-    });
-    expect(unownedUpsert[2]).toEqual({ upsert: true, returnDocument: "before" });
+  it("dissolves a FOREIGN sector when the host country has no state enterprise", async () => {
+    const { result, foreignSectorId } = await foreignSectorTaking({ hostEnterpriseId: null });
 
-    const pipeline = unownedUpsert[1] as Array<{ $set: Record<string, unknown> }>;
-    expect(Array.isArray(pipeline)).toBe(true);
-    // Stage 1 records an idempotency receipt with the revenue delta. A retry
-    // recognizes the pending token and leaves the pool's current value alone.
-    expect(JSON.stringify(pipeline[0].$set.revenue)).toContain("2000000");
-    expect(JSON.stringify(pipeline[0].$set.recentCorporateSectorRestores)).toContain(
-      "pendingSourceDelete"
-    );
-    expect(pipeline[0].$set.stateId).toEqual({ $ifNull: ["$stateId", "JP-13"] });
-    // Ticket #1271: the pool row's country comes from the STATE, not from
-    // whatever the released sector last stored. The state below says the region
-    // is Polish while the sector still says JP, so this fails on the old code,
-    // which read `sector.countryId` directly.
-    expect(pipeline[0].$set.countryId).toEqual({ $ifNull: ["$countryId", "PL"] });
-    // Stage 2 derives headroomUnits from the revenue stage 1 settled on, so a
-    // pool with a missing/stale value heals rather than drifting further.
-    const headroom = pipeline[1].$set.headroomUnits as { $multiply: [string, number] };
-    expect(headroom.$multiply[0]).toBe("$revenue");
-    expect(headroom.$multiply[1]).toBeCloseTo(unownedHeadroomUnitsPerAnchor("technology", 1), 10);
     const foreignDelete = db.collectionMocks.corporateSectors.deleteOne.mock.calls.find(
       ([query]) => query?._id === foreignSectorId
     );
@@ -780,12 +813,13 @@ describe("nationalizeWholeCorp", () => {
       _id: foreignSectorId,
       "constructionPropertyTransition.key": expect.stringContaining("nationalize:"),
     });
-    expect(db.collectionMocks.unownedSectors.findOneAndUpdate).toHaveBeenCalledTimes(2);
-
-    // Only the domestic sector counts as absorbed; the foreign one was divested.
+    expect(
+      db.collectionMocks.corporateSectors.updateOne.mock.calls.some(
+        (c) => String(c[0]._id) === String(foreignSectorId) && c[1]?.$set?.corporationId != null
+      )
+    ).toBe(false);
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
     expect(result.sectorsAbsorbed).toBe(1);
-    // Shell still dissolved.
-    expect(db.collectionMocks.corporations.deleteOne).toHaveBeenCalledWith({ _id: targetId });
   });
 
   it("fans sectors of different types into different NatCorps", async () => {
@@ -916,6 +950,76 @@ describe("nationalizeWholeCorp", () => {
     expect(blindReparent).toBeUndefined();
   });
 
+  it("keeps the earlier taking on the holding it merges a second taking into", async () => {
+    const firstOwnerId = new ObjectId();
+    const primaryId = new ObjectId();
+    const targetId = new ObjectId();
+    const donorSectorId = new ObjectId();
+    const existingNatSectorId = new ObjectId();
+    await setupTarget({ primaryId, targetId });
+
+    db.collectionMocks.corporateSectors.find.mockReturnValue(
+      findCursor([
+        {
+          _id: donorSectorId,
+          corporationId: targetId,
+          countryId: "CN",
+          stateId: "CN-HD",
+          sectorType: "energy",
+          revenue: 6_000_000,
+          workers: 500,
+          currentGrowthCost: 100,
+          profitMargin: 35,
+        },
+      ])
+    );
+    db.collectionMocks.bonds.find.mockReturnValue(findCursor([]));
+    // The NatCorp ALREADY holds energy @ CN-HD — the merge-check finds it.
+    db.collectionMocks.corporateSectors.findOne.mockResolvedValue({
+      _id: existingNatSectorId,
+      corporationId: primaryId,
+      countryId: "CN",
+      stateId: "CN-HD",
+      sectorType: "energy",
+      revenue: 1_000_000,
+      workers: 100,
+      currentGrowthCost: 50,
+      nationalizationProvenance: {
+        formerCorporationId: firstOwnerId,
+        takenAtTurn: 0,
+        compensationAnchor: 400,
+        compensationCountryId: "CN",
+      },
+    });
+    const { resolveNationalCorporationForSector } = await import("./nationalCorporation");
+    vi.mocked(resolveNationalCorporationForSector).mockResolvedValue({ _id: primaryId } as never);
+
+    const { nationalizeWholeCorp } = await import("./ownershipTransition");
+    await nationalizeWholeCorp(db as unknown as Db, {
+      countryId: "CN",
+      corporationId: targetId,
+      tier: "seizure",
+      consequence: CONSEQ,
+    });
+
+    // The donor's capacity is folded into the EXISTING NatCorp sector ($inc)…
+    const merge = db.collectionMocks.corporateSectors.updateOne.mock.calls.find((c) =>
+      (c[0]?._id as ObjectId)?.equals?.(existingNatSectorId)
+    );
+    expect(merge).toBeTruthy();
+    // Folded-in chunk takes the 15% transition haircut (6M × 0.85).
+    expect(merge![1].$inc.revenue).toBe(5_100_000);
+    expect(merge![1].$set.nationalizedAtTurn).toBe(1);
+    expect(merge![1].$inc.workers).toBe(500);
+    const stamped = merge![1].$set.nationalizationProvenance;
+    expect(stamped.mergedIntoExisting).toBe(true);
+    expect(stamped.foldedRevenue).toBe(5_100_000);
+    expect(stamped.earlierTakings).toEqual([
+      expect.objectContaining({ formerCorporationId: firstOwnerId, compensationAnchor: 400 }),
+    ]);
+    expect(stamped.earlierTakings[0].earlierTakings).toBeUndefined();
+  });
+
   it("blocks nationalizing a state-owned corporation", async () => {
     const targetId = new ObjectId();
     db.collectionMocks.corporations.findOne.mockResolvedValue({
@@ -1014,23 +1118,12 @@ describe("nationalizeWholeCorp", () => {
       consequence: CONSEQ,
     });
 
-    // Verify that BYD's shares in Baowu were removed
-    const removeCall = db.collectionMocks.corporations.updateOne.mock.calls.find(
-      (c) => c[1]?.$pull?.shareholders != null
-    );
-    expect(removeCall).toBeTruthy();
-    expect(removeCall![1].$pull.shareholders).toEqual({ corporationId: targetId });
-
-    // Verify that the National Corporation received the shares in Baowu
-    const addCall = db.collectionMocks.corporations.updateOne.mock.calls.find(
-      (c) => c[1]?.$push?.shareholders != null && (c[0]?._id as ObjectId)?.equals(baowuCorpId)
-    );
-    expect(addCall).toBeTruthy();
-    expect(addCall![1].$push.shareholders).toEqual({
-      corporationId: nationalCorpId,
-      shares: 100,
-      avgCostPerShare: 150,
-    });
+    const transfer = db.collectionMocks.corporations.bulkWrite.mock.calls
+      .flatMap((c) => c[0])
+      .find((op) => op.updateOne?.filter?._id?.equals(baowuCorpId));
+    expect(transfer?.updateOne.update.$set.shareholders).toEqual([
+      { corporationId: nationalCorpId, shares: 100, avgCostPerShare: 150 },
+    ]);
 
     // Shares only: the buyout pays the holders for them, so crediting their value
     // to the National Corporation as cash too would create money (#3041).
@@ -1041,93 +1134,16 @@ describe("nationalizeWholeCorp", () => {
   });
 });
 
-describe("foreign sector release retry receipts", () => {
-  it("retains an owned pool receipt past seven days across another pool write and does not double-credit", async () => {
-    const memory = createInMemoryDb();
-    const now = new Date("2026-10-04T12:00:00.000Z");
-    const sectorId = new ObjectId();
-    const transitionKey = "nationalize:foreign-release:stable-operation";
-    const poolId = new ObjectId();
-    const sector = {
-      _id: sectorId,
-      corporationId: new ObjectId(),
-      countryId: "JP",
-      stateId: "JP-13",
-      sectorType: "technology",
-      revenue: 5,
-      constructionPropertyTransition: { key: transitionKey, kind: "nationalization" },
-    };
-    await memory.collection("states").insertOne({
-      _id: "JP-13",
-      countryId: "PL",
-    });
-    await memory.collection("corporateSectors").insertOne(sector);
-    await memory.collection("unownedSectors").insertOne({
-      _id: poolId,
-      stateId: "JP-13",
-      countryId: "PL",
-      sectorType: "technology",
-      revenue: 100,
-      headroomUnits: 100,
-      recentCorporateSectorRestores: [],
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    const corporateSectors = memory.collection("corporateSectors");
-    const deleteOne = vi
-      .spyOn(corporateSectors, "deleteOne")
-      .mockRejectedValueOnce(new Error("simulated interruption after pool credit"));
-    const { releaseForeignSectorToUnowned } = await import("./ownershipTransition");
-
-    await expect(
-      releaseForeignSectorToUnowned(
-        memory as unknown as Db,
-        sector as never,
-        "USD",
-        1,
-        now,
-        false,
-        1,
-        transitionKey
-      )
-    ).rejects.toThrow("simulated interruption");
-    const pool = memory.collection("unownedSectors");
-    const afterFirstAttempt = await pool.findOne({ _id: poolId });
-    expect(afterFirstAttempt?.revenue).toBe(105);
-    expect(afterFirstAttempt?.recentCorporateSectorRestores).toMatchObject([
-      {
-        sectorId: sectorId.toHexString(),
-        operationKey: transitionKey,
-        pendingSourceDelete: true,
-      },
-    ]);
-
-    // A separate market writer changes the same pool before this operation is
-    // retried after the regular receipt window has elapsed.
-    await pool.updateOne({ _id: poolId }, { $inc: { revenue: 17 } });
-    const retryAt = new Date(now.getTime() + 9 * 24 * 60 * 60 * 1000);
-    await releaseForeignSectorToUnowned(
-      memory as unknown as Db,
-      sector as never,
-      "USD",
-      1,
-      retryAt,
-      false,
-      1,
-      transitionKey
-    );
-
-    const afterRetry = await pool.findOne({ _id: poolId });
-    expect(afterRetry?.revenue).toBe(122);
-    expect(afterRetry?.recentCorporateSectorRestores).toMatchObject([
-      {
-        sectorId: sectorId.toHexString(),
-        operationKey: transitionKey,
-        pendingSourceDelete: false,
-      },
-    ]);
-    expect(await corporateSectors.findOne({ _id: sectorId })).toBeNull();
-    expect(deleteOne).toHaveBeenCalledTimes(2);
-  });
+// Memory fixtures exercise orchestration; isolated replica-set tests prove transaction rollback.
+vi.mock("@/lib/db/runRequiredTransaction", async (load) => {
+  const real = await load<typeof import("@/lib/db/runRequiredTransaction")>();
+  return {
+    ...real,
+    runRequiredTransaction: vi.fn(
+      async (
+        body: import("@/lib/db/runRequiredTransaction").RequiredTransactionBody<unknown>,
+        options?: import("@/lib/db/runRequiredTransaction").RequiredTransactionOptions
+      ) => (options?.client ? real.runRequiredTransaction(body, options) : body(undefined as never))
+    ),
+  };
 });

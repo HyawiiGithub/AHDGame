@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { beforeAll, describe, it, expect } from "vitest";
 import { readdirSync, readFileSync, statSync } from "fs";
 import { join, sep } from "path";
 
@@ -46,14 +46,14 @@ const REVENUE_KEY = /\brevenue\s*:/;
  * to the writer.
  *
  * There is no way to follow the variable back to its shape with a grep, so this
- * rule does not try. It keys on the COLLECTION NAME being named right at the
- * insert, and treats any such indirect insert as a revenue writer that must be
+ * rule does not try. It keys on the collection (by name or its typed getter)
+ * being named right at the insert, and treats any such indirect insert as a revenue writer that must be
  * registered and attested. The cost of being wrong is one registry entry
  * explaining that the docs carry no `revenue`; the cost of not having the rule
  * is a silent, unreviewed writer, which is what this file exists to prevent.
  */
 const INDIRECT_INSERT =
-  /\.collection\s*(?:<[^>]*>)?\s*\(\s*["'`]corporateSectors["'`]\s*\)\s*\.insert(?:One|Many)\s*\(\s*[A-Za-z_$]/;
+  /(?:\.collection\s*(?:<[^>]*>)?\s*\(\s*["'`]corporateSectors["'`]\s*\)|getCorporateSectorsCollection\s*\([^)]*\)\s*\)|\bcorporateSectorsCollection\s*(?:<[^>]*>)?\s*\([^)]*\))\s*\.insert(?:One|Many)\s*\(\s*[A-Za-z_$]/;
 
 /**
  * Return the source text of the object literal that begins at `open` (the index
@@ -164,12 +164,14 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
   },
   // ─── Reviewed and gated (this sweep) ─────────────────────────────────────
   "src/lib/nationalization/reverseNationalization.ts": {
-    writeSites: 1,
+    writeSites: 4,
     status: "plants-gated",
     reason:
       "Hand-back restores formerCapitalStock alongside formerRevenue, so under " +
       "plants the nameplate is restated from the restored capacity next turn and " +
-      "the revenue write is the legacy view, not the quantity.",
+      "the revenue write is the legacy view, not the quantity. A merged holding " +
+      "splits revenue and capitalStock together in the same write, on the survivor " +
+      "and on the returned row.",
   },
   "src/lib/turn/corporation/rdInnovation.ts": {
     writeSites: 1,
@@ -187,11 +189,6 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
     reason:
       "Whole-plant split (player route and NPP attacks) is plants-only; a new row starts at zero revenue and the turn derives its revenue from transferred whole plants.",
   },
-  "src/app/api/country/[code]/region/[id]/economy/attack/route.ts": {
-    writeSites: 5,
-    status: "plants-gated",
-    reason: "Unowned split draws headroomUnits down and grants capacity under plants.",
-  },
   "src/lib/turn/nppCorporateAttacks.ts": {
     writeSites: 4,
     status: "plants-gated",
@@ -205,46 +202,30 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
   },
 
   // ─── Reviewed by the concurrent plants sweeps (already plants-aware) ─────
-  "src/lib/turn/unownedSectorGrowth.ts": {
-    writeSites: 2,
-    status: "plants-gated",
-    reason:
-      "GREP FALSE POSITIVE, registered to keep the sweep green: its revenue writes " +
-      "target unownedSectors, not corporateSectors. It only READS corporateSectors " +
-      "(line 64), which is enough to satisfy the collection filter above. Its pool " +
-      "handling is plants-aware regardless.",
-  },
-  "src/lib/turn/autoSectorSeed.ts": {
-    writeSites: 2,
-    status: "plants-gated",
-    reason: "World seeding of sectors; seeds capacity under plants.",
-  },
-  "src/lib/corporations/commands/sectorOperations/expandSector.ts": {
+  "src/lib/corporations/siteCashMutation.ts": {
     writeSites: 1,
     status: "plants-gated",
     reason:
-      "Founding build; creates capacity under plants. The single remaining write is the " +
-      "new sector's own doc (legacy nameplate, restated from capacity next tick) — the " +
-      "pool drawdown's revenue leg is now the shared `unownedPoolTrailingSet` stage.",
+      "Atomic insertion of the existing plants-aware founding image from expandSector or strategyBuildSite. Capacity and construction queues determine plants revenue on the next turn; this boundary changes no nameplate arithmetic.",
   },
   "src/lib/admin/spawnNppCorporation.ts": {
-    writeSites: 2,
+    writeSites: 1,
     status: "plants-gated",
     reason: "NPP corp spawn; plants-aware sector creation.",
   },
-  "src/lib/nationalization/ownershipTransition.ts": {
+  "src/lib/nationalization/siteAbsorption.ts": {
     writeSites: 2,
     status: "plants-gated",
     reason: "Nationalization ownership transfer; plants-aware.",
   },
   "src/lib/nationalization/nationalizeSectorWide.ts": {
-    writeSites: 5,
+    writeSites: 3,
     status: "plants-gated",
     reason:
-      "Sector-wide nationalization. Both revenue writers are plants-gated off `plantsEnabled`: the carve into the NatCorp moves the donor's sliced plant state (capitalStock haircut by NATIONALIZATION_REVENUE_HAIRCUT, CIP and build orders at full value) and the donor keeps the 1−f complement, so capacity is conserved; the unowned-headroom capture increments capitalStock from the same ₳ figure as revenue.",
+      "Sector-wide nationalization. The revenue writer is plants-gated off `plantsEnabled`: the carve into the NatCorp moves the donor's sliced plant state (capitalStock haircut by NATIONALIZATION_REVENUE_HAIRCUT, CIP and build orders at full value) and the donor keeps the 1−f complement, so capacity is conserved.",
   },
   "src/lib/nationalization/privatizeAsset.ts": {
-    writeSites: 2,
+    writeSites: 1,
     status: "plants-gated",
     reason: "Privatization; plants-aware.",
   },
@@ -259,7 +240,7 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
 
   // ─── Reviewed by the ownership/transfer sweep ────────────────────────────
   "src/lib/corporations/commands/sectorOperations/buyListedSector.ts": {
-    writeSites: 4,
+    writeSites: 2,
     status: "plants-gated",
     reason:
       "Marketplace purchase; merge path folds capitalStock/buildQueue/CIP via mergeSectorPlantFields.",
@@ -283,9 +264,10 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
       "Duplicate-row heal is a MERGE; folds plant state via mergeSectorPlantFields before deleting.",
   },
   "src/lib/nationalization/seedToNatCorp.ts": {
-    writeSites: 2,
+    writeSites: 3,
     status: "plants-gated",
-    reason: "Natcorp seed grants capitalStock units under plants; revenue written in lockstep.",
+    reason:
+      "NatCorp seeds grant capitalStock with nameplate revenue. Captured-site absorption merges the complete plant ledger before adding the donor nameplate and deleting the donor; funded sites use their settlement-aware transfer.",
   },
   "src/lib/remediation/defects/AHD-1271-merged-state-extraction.ts": {
     writeSites: 1,
@@ -310,16 +292,8 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
       "revenue is restated by the turn processor in the sector's host currency, so " +
       "rescaling it here would be overwritten anyway. Gated at the write.",
   },
-  // NOTE — `src/lib/turn/nppCorporationBehavior.ts` was registered here while its
-  // founding drawdown wrote `unownedSectors.revenue` from a literal `$set`. That
-  // write is gone: the drawdown now moves `headroomUnits` and lets the shared
-  // `unownedPoolTrailingSet` stage restate revenue, so the detector no longer
-  // sees a revenue write in the file and a registry entry would be STALE. The
-  // sector docs it builds are still covered — they are inserted by
-  // `src/lib/turn/corporation/index.ts`, registered below.
-
   // ─── Found only once the detector learned about indirect inserts ─────────
-  "src/lib/turn/corporation/index.ts": {
+  "src/lib/turn/corporation/corporationTurnPayouts.ts": {
     writeSites: 1,
     status: "plants-gated",
     reason:
@@ -337,11 +311,6 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
       "One-off historical heal, outside the deploy chain. Pre-dates plants and is not " +
       "re-runnable against a plants world; retained for the audit trail only.",
   },
-  "scripts/migrations/heal-dropped-sector-unowned-loss.ts": {
-    writeSites: 1,
-    status: "plants-gated",
-    reason: "One-off historical heal, outside the deploy chain. Pre-dates plants.",
-  },
   "scripts/migrations/heal-sector-revenue-anchor-bug.ts": {
     writeSites: 1,
     status: "plants-gated",
@@ -357,14 +326,6 @@ const ALLOWED_WRITERS: Record<string, WriterEntry> = {
       "(revenue is derived there and restated in host currency every turn), and any " +
       "individual row with `plantsStartTurn` stamped is skipped by the planner.",
   },
-  "src/lib/banking/constructionBuildEffects.ts": {
-    writeSites: 1,
-    status: "plants-gated",
-    reason:
-      "GREP FALSE POSITIVE: the detected revenue literal initializes an `unownedSectors` " +
-      "construction market bucket at zero. The corporateSectors projection only marks " +
-      "construction financing effects as paid and does not write sector revenue.",
-  },
 };
 
 /** Writers in this sweep's territory: these MUST carry a documented plants gate. */
@@ -372,7 +333,6 @@ const MUST_BE_PLANTS_AWARE = [
   "src/lib/turn/corporation/rdInnovation.ts",
   "src/lib/turn/corporation/corporationSectorShed.ts",
   "src/lib/corporations/commands/plantSectorSplitAttempt.ts",
-  "src/app/api/country/[code]/region/[id]/economy/attack/route.ts",
   "src/lib/turn/nppCorporateAttacks.ts",
   "src/lib/corporations/moveSector.ts",
   // Converted by the ownership/transfer sweep and the P3b audit sweep. Once a
@@ -383,14 +343,14 @@ const MUST_BE_PLANTS_AWARE = [
   "src/lib/corporations/subsidiaries/commands/spinOff.ts",
   "src/lib/corporations/repairDuplicateSectors.ts",
   "src/lib/nationalization/seedToNatCorp.ts",
-  "src/lib/nationalization/ownershipTransition.ts",
+  "src/lib/nationalization/siteAbsorption.ts",
   // Surfaced only when the detector stopped being a regex — both were writing
   // the field in shapes the old pattern could not see.
   "src/lib/corporations/convertCorpCurrency.ts",
   // (`nppCorporationBehavior.ts` was here too — see the note in ALLOWED_WRITERS
   // for why it no longer writes the field at all.)
   // Surfaced by the indirect-insert rule.
-  "src/lib/turn/corporation/index.ts",
+  "src/lib/turn/corporation/corporationTurnPayouts.ts",
   // The two nationalization writers. These were the guard's own worked example
   // of the failure it exists to prevent (see the attestation note below):
   // `nationalizeSectorWide` sat in ALLOWED_WRITERS, registered green, while BOTH
@@ -437,8 +397,12 @@ function findRevenueWriters(): string[] {
 }
 
 describe("corporateSectors.revenue writer registry", () => {
+  let writers: string[];
+  beforeAll(() => {
+    writers = findRevenueWriters();
+  }, 60_000);
   it("has no unregistered writer", () => {
-    const unregistered = findRevenueWriters().filter((f) => !(f in ALLOWED_WRITERS));
+    const unregistered = writers.filter((f) => !(f in ALLOWED_WRITERS));
     expect(
       unregistered,
       "New write site(s) to corporateSectors.revenue.\n" +
@@ -451,7 +415,7 @@ describe("corporateSectors.revenue writer registry", () => {
   });
 
   it("has no stale registry entry", () => {
-    const actual = new Set(findRevenueWriters());
+    const actual = new Set(writers);
     const stale = Object.keys(ALLOWED_WRITERS).filter((f) => !actual.has(f));
     expect(
       stale,

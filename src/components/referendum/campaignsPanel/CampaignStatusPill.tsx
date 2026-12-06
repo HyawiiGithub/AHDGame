@@ -3,7 +3,7 @@ import type { ReferendumStatus } from "@/lib/db/types/referendum";
 export type CampaignStatus = ReferendumStatus;
 
 const META: Record<CampaignStatus, { label: string; tone: "yes" | "no" | "amber" | "muted" }> = {
-  requested: { label: "Awaiting PM", tone: "amber" },
+  requested: { label: "Awaiting decision", tone: "amber" },
   granted: { label: "Opening", tone: "amber" },
   campaigning: { label: "Live", tone: "amber" },
   polling: { label: "Counting", tone: "amber" },
@@ -30,7 +30,7 @@ export function CampaignStatusPill({ status }: { status: CampaignStatus }) {
   const m = statusMeta(status);
   return (
     <span
-      className={`inline-flex items-center rounded-full px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide ${TONE[m.tone]}`}
+      className={`inline-flex items-center rounded-full px-2.5 py-1 text-body-sm font-bold uppercase tracking-wide ${TONE[m.tone]}`}
     >
       {m.label}
     </span>

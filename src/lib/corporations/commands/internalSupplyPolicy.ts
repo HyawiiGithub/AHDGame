@@ -1,6 +1,8 @@
 /**
  * Internal supply policy settings. The CEO chooses market, own-plant or wholly
  * owned group priority. Changes take effect in the next plants-tier clearing.
+ * In a funded world own sites come first unless the company explicitly chose
+ * the open market, and the read reports what own sites sent each other.
  */
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -13,16 +15,27 @@ import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { getMarketSystemMode, marketAtLeast } from "@/lib/market/featureFlag";
 import {
   DEFAULT_INTERNAL_SUPPLY_POLICY,
+  FUNDED_DEFAULT_SUPPLY_POLICY,
+  type InternalSupplyPolicy,
   ownRouteIdentity,
   resolveSupplyPolicies,
 } from "@/lib/market/internalSupply/rules";
 import type { SourcingNetworkDoc } from "@/lib/logistics/sourcingLedger";
-import type { Corporation, CorporateSector, GameConfig, GameState } from "@/lib/db/types";
+import { TURNS_PER_DAY } from "@/lib/constants/corporations";
+import { ownSiteSupplySummary } from "@/lib/corporations/rules/ownSiteSupplySummary";
+import type { CorporateSector, GameConfig, GameState } from "@/lib/db/types";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { sourcingNetworkLoadCollection } from "@/lib/db/repositories/sourcingNetworkLoad";
+import { logEconomicAction } from "@/lib/corporations/economicActionLog";
 
 export const internalSupplyPolicySchema = z
   .object({
     priority: z.enum(["market", "own", "group"]),
     discount: z.number().finite().min(0).max(0.2),
+    transferPricing: z.enum(["free", "cost", "market"]).optional(),
     ownFirstAcrossStates: z.boolean().optional(),
   })
   .strict();
@@ -42,33 +55,25 @@ export async function internalSupplyPolicy(request: Request, { params }: Params)
     const resolved = await resolveCorporation(db, (await params).id);
     if (!resolved.ok) return resolved.response;
     const corporation = resolved.corporation;
-    const denied = requireCeo(corporation, auth.user.userId);
+    const denied = requireCeo(corporation, auth.user);
     if (denied) return denied;
     const mode = await getMarketSystemMode();
     const [config, world] = await Promise.all([
-      db.collection<GameConfig>("gameConfig").findOne(
+      gameConfigCollection(db).findOne(
         { _id: "default" },
         {
           projection: { groupSupplyCoordinationEnabled: 1, producerMarketLiveFromTurn: 1 },
         }
       ),
-      db
-        .collection<GameState>("gameState")
-        .findOne(
-          { _id: "current" },
-          { projection: { subsidiaryCorporationsEnabled: 1, currentTurn: 1 } }
-        ),
+      gameStateCollection(db).findOne({ _id: "current" }, { projection: { currentTurn: 1 } }),
     ]);
     const groupCoordinationActive =
-      mode === "plants" &&
-      config?.groupSupplyCoordinationEnabled === true &&
-      world?.subsidiaryCorporationsEnabled === true;
+      mode === "plants" && config?.groupSupplyCoordinationEnabled === true;
     // Funded worlds settle own-company fills as free transfers, so a discount has nothing to act on.
     const liveFrom = config?.producerMarketLiveFromTurn;
     const fundedMarket = typeof liveFrom === "number" && (world?.currentTurn ?? 0) >= liveFrom;
     const available = marketAtLeast(mode, "plants") && !groupCoordinationActive;
-    const owners = await db
-      .collection<Corporation>("corporations")
+    const owners = await corporationsCollection(db)
       .find(
         {},
         { projection: { _id: 1, totalShares: 1, shareholders: 1, internalSupplyPolicy: 1 } }
@@ -87,33 +92,64 @@ export async function internalSupplyPolicy(request: Request, { params }: Params)
     ).get(corporation._id.toString());
     const inherited =
       effective?.root !== undefined && effective.root !== corporation._id.toString();
+    // Funded worlds send own output to own sites first unless the company
+    // explicitly chose the open market, so an unset policy reads
+    // as own sites first there. Elsewhere the unset default stays the market.
+    const unsetPolicy: InternalSupplyPolicy = fundedMarket
+      ? FUNDED_DEFAULT_SUPPLY_POLICY
+      : DEFAULT_INTERNAL_SUPPLY_POLICY;
+    const effectivePolicy =
+      !effective || effective.policy === DEFAULT_INTERNAL_SUPPLY_POLICY
+        ? unsetPolicy
+        : effective.policy;
     if (request.method === "GET") {
-      const sectors = await db
-        .collection<CorporateSector>("corporateSectors")
+      const sectors = await corporateSectorsCollection(db)
         .find(
           { corporationId: corporation._id },
           {
-            projection: {
-              internalSupplyReceipt: 1,
-            },
+            projection: fundedMarket
+              ? {
+                  "producerSettlement.turn": 1,
+                  "producerSettlement.products.commodity": 1,
+                  "producerSettlement.products.producedUnits": 1,
+                  "producerSettlement.products.soldUnits": 1,
+                  "producerSettlement.products.internalDeliveredUnits": 1,
+                  "producerSettlement.products.askingUnitPrice": 1,
+                  "producerSettlement.products.captiveUnitValue": 1,
+                }
+              : {
+                  internalSupplyReceipt: 1,
+                },
           }
         )
         .toArray();
-      const lastTurn = Math.max(0, ...sectors.map((s) => s.internalSupplyReceipt?.turn ?? 0));
+      // Funded worlds never write the legacy reservation record; the settled
+      // receipts say what each site sent the company's other sites.
+      const ownSites = fundedMarket
+        ? ownSiteSupplySummary(
+            sectors.map((s) => s.producerSettlement),
+            world?.currentTurn ?? 0,
+            TURNS_PER_DAY
+          )
+        : null;
+      const lastTurn = fundedMarket
+        ? 0
+        : Math.max(0, ...sectors.map((s) => s.internalSupplyReceipt?.turn ?? 0));
       const received: Record<string, number> = {};
       const reserved: Record<string, number> = {};
       let discountCostAnchor = 0;
       for (const s of sectors) {
-        if (s.internalSupplyReceipt?.turn !== lastTurn) continue;
+        if (!lastTurn || s.internalSupplyReceipt?.turn !== lastTurn) continue;
         for (const [key, units] of Object.entries(s.internalSupplyReceipt.received))
           received[key] = (received[key] ?? 0) + (units ?? 0);
         for (const [key, units] of Object.entries(s.internalSupplyReceipt.reserved))
           reserved[key] = (reserved[key] ?? 0) + (units ?? 0);
         discountCostAnchor += s.internalSupplyReceipt.discountCostAnchor ?? 0;
       }
-      const network = await db
-        .collection<SourcingNetworkDoc>("sourcingNetworkLoad")
-        .findOne({}, { sort: { turn: -1 }, projection: { turn: 1, ownRouteDelivered: 1 } });
+      const network = await sourcingNetworkLoadCollection<SourcingNetworkDoc>(db).findOne(
+        {},
+        { sort: { turn: -1 }, projection: { turn: 1, ownRouteDelivered: 1 } }
+      );
       const routeIdentity = ownRouteIdentity(corporation._id.toString(), effective);
       const ownHauls = (network?.ownRouteDelivered ?? [])
         .filter(
@@ -132,14 +168,15 @@ export async function internalSupplyPolicy(request: Request, { params }: Params)
         {
           ownHaulTurn: network?.turn ?? null,
           ownHauls,
-          policy: corporation.internalSupplyPolicy ?? DEFAULT_INTERNAL_SUPPLY_POLICY,
-          effectivePolicy: effective?.policy ?? DEFAULT_INTERNAL_SUPPLY_POLICY,
+          policy: corporation.internalSupplyPolicy ?? unsetPolicy,
+          effectivePolicy,
           inherited,
           parentId: inherited ? effective?.root : null,
           available,
           groupCoordinationActive,
           fundedMarket,
-          lastTurn: lastTurn || null,
+          lastTurn: (ownSites ? ownSites.turn : lastTurn) || null,
+          ownSites,
           received,
           reserved,
           discountCostAnchor,
@@ -157,14 +194,27 @@ export async function internalSupplyPolicy(request: Request, { params }: Params)
       return errorResponse(409, "The wholly owning parent sets this group's supply policy");
     const parsed = await parseJsonBody(request, internalSupplyPolicySchema);
     if (!parsed.success) return errorResponse(parsed.status, parsed.error);
-    const write = await db
-      .collection<Corporation>("corporations")
-      .updateOne(
-        { _id: corporation._id, userId: corporation.userId, ceoVacant: { $ne: true } },
-        { $set: { internalSupplyPolicy: parsed.data, updatedAt: new Date() } }
-      );
+    const write = await corporationsCollection(db).updateOne(
+      { _id: corporation._id, userId: corporation.userId, ceoVacant: { $ne: true } },
+      { $set: { internalSupplyPolicy: parsed.data, updatedAt: new Date() } }
+    );
     if (write.matchedCount !== 1)
       return errorResponse(409, "CEO authority changed; reload before saving");
+    // Support needs to see when a company switched supply priority: it moves input costs.
+    if (corporation.ceoId)
+      void logEconomicAction(db, {
+        characterId: corporation.ceoId,
+        userId: auth.user.userId,
+        actionType: "setInternalSupplyPolicy",
+        turn: world?.currentTurn ?? 0,
+        countryId: corporation.countryId,
+        result: {
+          success: true,
+          message: `${corporation._id.toHexString()} supply priority ${
+            corporation.internalSupplyPolicy?.priority ?? "unset"
+          } -> ${parsed.data.priority}`,
+        },
+      });
     return NextResponse.json(
       { success: true, policy: parsed.data },
       { headers: { "Cache-Control": "private, no-store" } }

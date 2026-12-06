@@ -21,7 +21,8 @@ import { ceoArchetypeModifiers } from "./ceoArchetype";
 import { SECTOR_STRATEGIES, STRATEGY_COOLDOWN_TURNS } from "@/lib/constants/sectorStrategies";
 import { capacityRescaleRatio } from "@/lib/constants/capacityEconomy";
 import type { CommodityType } from "@/lib/constants/commodities";
-import type { Corporation, CorporateSector, UnownedSector } from "@/lib/db/types";
+import type { Corporation, CorporateSector } from "@/lib/db/types";
+import type { MarketCandidate } from "./npp/marketCandidates";
 import type { NppPlantsContext } from "./nppCorporationBehavior";
 
 const noState = new Set<string>();
@@ -81,7 +82,7 @@ function decide(
       now: new Date(),
       modifiers: ceoArchetypeModifiers("cautious"),
     },
-    new Map<string, UnownedSector[]>(),
+    new Map<string, MarketCandidate[]>(),
     noState,
     ratios,
     plants
@@ -147,7 +148,6 @@ describe("NPP input-squeeze strategy shift (section 2e)", () => {
   it("does not start a corrective retool on a sector mothballed by this decision", () => {
     const cold = sector({
       sectorType: "media",
-      mediaDiscriminator: "entertainment",
       strategyId: "legacy_broadcast",
       soldFraction: 1,
       pnlLossTurns: 12,
@@ -170,53 +170,6 @@ describe("NPP input-squeeze strategy shift (section 2e)", () => {
       update: { $set: { mothballed: true, updatedAt: expect.any(Date) } },
     });
     expect(strategySets(d)).toHaveLength(0);
-  });
-
-  it("can correct another running sector when one sector is mothballed", () => {
-    const cold = sector({
-      sectorType: "media",
-      mediaDiscriminator: "entertainment",
-      strategyId: "legacy_broadcast",
-      soldFraction: 1,
-      pnlLossTurns: 12,
-    });
-    const running = sector({
-      sectorType: "media",
-      mediaDiscriminator: "entertainment",
-      strategyId: "legacy_broadcast",
-      soldFraction: 1,
-      pnlLossTurns: 0,
-    });
-    const d = decide(corp(), [cold, running], () => 1, enabledPlants);
-    expect(d.sectorUpdates).toContainEqual({
-      filter: { _id: cold._id },
-      update: { $set: { mothballed: true, updatedAt: expect.any(Date) } },
-    });
-    expect(strategySets(d)).toHaveLength(1);
-    expect(strategySets(d)[0].filter._id).toEqual(running._id);
-  });
-
-  it("corrects one obsolete recipe only in the corporation's normal cohort", () => {
-    const a = sector({
-      sectorType: "media",
-      mediaDiscriminator: "entertainment",
-      strategyId: "legacy_broadcast",
-    });
-    const b = sector({ ...a, _id: new ObjectId() });
-    const eligible = corp();
-    const sets = strategySets(decide(eligible, [a, b], () => null));
-    expect(sets).toHaveLength(1);
-    expect(sets[0].update.$set).toMatchObject({
-      strategyId: "standard",
-      transitionFromStrategyId: "legacy_broadcast",
-      transitionStartTurn: TURN,
-    });
-    expect(
-      strategySets(decide(corp({ _id: idWithEligibility(false) }), [a, b], () => null))
-    ).toHaveLength(0);
-    expect(strategySets(decide(corp({ countryOwnerId: "US" }), [a, b], () => null))).toHaveLength(
-      0
-    );
   });
 
   it("switches a bleeding chemical sector onto the fertilizer recipe with transition + cooldown", () => {

@@ -61,7 +61,6 @@ function makeDb(opts: {
   exchangeRates?: unknown[];
   centralBanks?: unknown[];
   enactedLaws?: unknown[];
-  unownedSectors?: unknown[];
   counts?: Record<string, number>;
   countByFilter?: Array<{ name: string; match: (filter: unknown) => boolean; count: number }>;
   failCollections?: string[];
@@ -107,7 +106,6 @@ function makeDb(opts: {
   getColl("exchangeRates").find.mockReturnValue(cursorOf(opts.exchangeRates ?? []));
   getColl("centralBanks").find.mockReturnValue(cursorOf(opts.centralBanks ?? []));
   getColl("enactedLaws").find.mockReturnValue(cursorOf(opts.enactedLaws ?? []));
-  getColl("unownedSectors").find.mockReturnValue(cursorOf(opts.unownedSectors ?? []));
   getColl("seedDiagnostics").find.mockReturnValue(cursorOf([]));
 
   const db = {
@@ -155,11 +153,15 @@ describe("era-derived expectations", () => {
     expect(checks.find((check) => check.id === "config.maintenanceMode")?.severity).toBe("ok");
   });
 
-  it("checks forex fallback rates for included 2027 countries", async () => {
+  it("checks a real exchange row for every 2027 roster country and none for absent ones", async () => {
     const { db } = makeDb({});
     const { checks } = await runConformanceChecks(db, { preset: "2027-default" });
-    expect(checks.some((check) => check.id === "forex.HU.eraRate")).toBe(true);
-    expect(checks.some((check) => check.id === "forex.PL.eraRate")).toBe(true);
+    // HU, PL and RO trade in 2027, so they are checked as rows, not fallbacks.
+    for (const countryId of ["HU", "PL", "RO"]) {
+      expect(checks.some((check) => check.id === `forex.${countryId}.exists`)).toBe(true);
+      expect(checks.some((check) => check.id === `forex.${countryId}.eraRate`)).toBe(false);
+    }
+    expect(checks.some((check) => check.id.startsWith("forex.DD."))).toBe(false);
     expect(checks.some((check) => check.id === "forex.YU.eraRate")).toBe(false);
   });
 
@@ -190,6 +192,9 @@ describe("era-derived expectations", () => {
 
   it("derives DE/JP/BR region counts from 1953 seed bundles, not modern readiness", () => {
     expect(expectedRegionCount("DE", "1953-default")).toBe(11);
+    expect(expectedRegionCount("RU", "1953-default", true)).toBe(19);
+    expect(expectedRegionCount("RU", "1979-default", true)).toBe(19);
+    expect(expectedRegionCount("RU", "1953-default")).toBe(14);
     expect(expectedRegionCount("JP", "1953-default")).toBe(8);
     expect(expectedRegionCount("BR", "1953-default")).toBe(5);
     expect(expectedRegionCount("DE", "2019-default")).toBe(16);
@@ -218,12 +223,17 @@ describe("Supreme Court seed conformance", () => {
     ]);
   });
 
-  it("does not impose the court contract on an older unsupported preset", async () => {
+  it("requires the newly supported 2023 court to be seeded", async () => {
     const { db } = makeDb({});
 
     const checks = await checkScotusSeed(db, "2023-default");
 
-    expect(checks).toEqual([]);
+    expect(checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "institutions.US.scotus.roster", severity: "critical" }),
+        expect.objectContaining({ id: "institutions.US.scotus.docket", severity: "critical" }),
+      ])
+    );
   });
 
   it("accepts the explicit 2027 procedural-only docket fallback", async () => {
@@ -289,6 +299,18 @@ describe("classifyPopulationSumCheck", () => {
     expect(classifyPopulationSumCheck("JP", 100, 8, 130).severity).toBe("critical"); // 30%
     expect(classifyPopulationSumCheck("US", 100, 0, 0).severity).toBe("critical");
     expect(classifyPopulationSumCheck("US", 100, 10, 0).severity).toBe("critical");
+  });
+});
+
+describe("classifyNationalPolicyCount", () => {
+  it("passes a 1991 country with its 16 core laws plus later tiers and laws, and fails one that did not seed", async () => {
+    const { classifyNationalPolicyCount } = await import("./conformance");
+    // 16 core laws, 6 income-tax tier rows and 3 backfilled mechanical laws.
+    expect(classifyNationalPolicyCount("pl", 25).severity).toBe("ok");
+    expect(classifyNationalPolicyCount("pl", 16).severity).toBe("ok");
+    expect(classifyNationalPolicyCount("pl", 15).severity).toBe("critical");
+    expect(classifyNationalPolicyCount("pl", 0).severity).toBe("critical");
+    expect(classifyNationalPolicyCount("pl", 25).id).toBe("policies.pl.national");
   });
 });
 
@@ -431,7 +453,7 @@ describe("runConformanceChecks", () => {
     const { checks } = await runConformanceChecks(db, { preset: "1953-default" });
     expect(checks.find((c) => c.id === "budget.BLR.exists")).toBeUndefined();
     expect(checks.find((c) => c.id === "budget.BAL.exists")).toBeUndefined();
-    expect(checks.find((c) => c.id === "sectors.BLR.unowned")).toBeUndefined();
+    expect(checks.find((c) => c.id === "sectors.BLR.openingSize")).toBeUndefined();
   });
 
   // Regression guard for #3875: FR spawns founding elections under
@@ -489,70 +511,12 @@ describe("runConformanceChecks", () => {
     expect(fr?.severity).toBe("ok");
   });
 
-  it("marks weightDist ok when shares sum to 1 and max ≤ 0.6", async () => {
-    const { db, collections } = makeDb({
-      gameState: {
-        _id: "current",
-        preset: "1953-default",
-        startingYear: 1953,
-        currentTurn: 1,
-        currentYear: 1953,
-        iteration: { type: "Alpha", number: 1 },
-      },
-      gameConfig: { _id: "default", maintenanceMode: true },
-      unownedSectors: [
-        { sectorType: "manufacturing", revenue: 400 },
-        { sectorType: "agriculture", revenue: 600 },
-      ],
-    });
-    collections.unownedSectors!.countDocuments.mockResolvedValue(2);
-    collections.strategicSectorDesignations = collections.unownedSectors!;
-    // strategic countDocuments also needs a collection — ensure lazy create returns 1
-    const strat = {
-      findOne: vi.fn().mockResolvedValue(null),
-      find: vi.fn().mockReturnValue(cursorOf([])),
-      countDocuments: vi.fn().mockResolvedValue(1),
-      insertOne: vi.fn(),
-      deleteMany: vi.fn(),
-      distinct: vi.fn().mockResolvedValue([]),
-    };
-    (db.collection as ReturnType<typeof vi.fn>).mockImplementation((name: string) => {
-      if (name === "unownedSectors") return collections.unownedSectors!;
-      if (name === "strategicSectorDesignations") return strat;
-      if (name === "gameState") return collections.gameState!;
-      if (name === "gameConfig") return collections.gameConfig!;
-      if (name === "federalBudget") return collections.federalBudget!;
-      if (name === "states") return collections.states!;
-      if (name === "exchangeRates") return collections.exchangeRates!;
-      if (name === "centralBanks") return collections.centralBanks!;
-      if (name === "enactedLaws") return collections.enactedLaws!;
-      if (name === "seedDiagnostics") return collections.seedDiagnostics!;
-      return {
-        findOne: vi.fn().mockResolvedValue(null),
-        find: vi.fn().mockReturnValue(cursorOf([])),
-        countDocuments: vi.fn().mockResolvedValue(0),
-        insertOne: vi.fn(),
-        deleteMany: vi.fn(),
-        distinct: vi.fn().mockResolvedValue([]),
-        // The readiness report sums seats instead of counting rows; this
-        // catch-all has to answer that too or it throws before the sector
-        // checks this case is actually about.
-        aggregate: vi.fn().mockReturnValue({ toArray: async () => [{ seats: 0 }] }),
-      };
-    });
-
-    const { checks } = await runConformanceChecks(db, { preset: "1953-default" });
-    const weight = checks.find((c) => c.id === "sectors.US.weightDist");
-    expect(weight?.severity).toBe("ok");
-    expect(String(weight?.expected)).toMatch(/sum≈1/);
-  });
-
   it("detects stale gdpCostFraction when seed law does not define it", async () => {
     const { generateDefaultEnactedLaws } = await import("@/lib/seeds/reference/budgets");
     const laws = generateDefaultEnactedLaws("2019-default");
     const candidate = laws.find(
       (l) =>
-        l.countryId === "US" && (l as { gdpCostFraction?: number }).gdpCostFraction === undefined
+        l.countryId === "FR" && (l as { gdpCostFraction?: number }).gdpCostFraction === undefined
     );
     expect(candidate).toBeDefined();
 

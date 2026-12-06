@@ -3,14 +3,14 @@
 // bill detail view. Keeping the estimate in one place stops the editor preview,
 // the bill view, and the engine from drifting apart (e.g. the re-nationalization
 // cooldown skip — see spec §13.4).
-import { operatingSectorFilter, type OperatingSectorType } from "@/lib/constants/corporations";
+import { type OperatingSectorType } from "@/lib/constants/corporations";
 import type { Db, ObjectId } from "mongodb";
-import type { CentralBank, Character, Corporation, CorporateSector, State } from "@/lib/db/types";
-import type { UnownedSector } from "@/lib/db/types/unownedSector";
+import type { Corporation, CorporateSector, State } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 
 import { COUNTRY_CURRENCY_MAP, type CurrencyCode } from "@/lib/constants/currencies";
-import { loadFxRatesByCurrency } from "@/lib/currency/corporationCapital";
+import { loadFxRatesByCurrency, loadValuationFxRates } from "@/lib/currency/corporationCapital";
+import { sectorMoneyInCorpCurrency } from "@/lib/corporations/sectorRevenueScale";
 import { writeGovBudgetLocal } from "@/lib/currency/govBudgetFields";
 import { buildPrimeRateMap, computeSectorNpvSum } from "@/lib/bonds/corporateBondDefault";
 import { applyTier, sectorCompensationValuationAnchor } from "./compensation";
@@ -21,6 +21,11 @@ import { isWithinRenationalizeCooldown } from "./privatizationShares";
 import { resolveCorpEligibility } from "./targetEligibility";
 import type { SectorScope } from "./nationalizeSectorWide";
 import { loadWorldEraUnitScale } from "@/lib/currency/gdpAnchorRate";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 export interface SectorPreviewAffectedCorp {
   corporationId: string;
@@ -38,13 +43,12 @@ export interface SectorNationalizationPreview {
   affectedCorps: SectorPreviewAffectedCorp[];
   affectedCount: number;
   totalCompensationLocal: number;
-  unownedSliceRevenuePerTurn: number;
 }
 
 /**
  * Estimate an industry-wide sector taking: the affected (non-state-owned, not
  * cooldown-locked) corporations and their treasury compensation in country
- * currency, plus the free unowned-market slice. Mirrors the skips
+ * currency. Mirrors the skips
  * `nationalizeSectorWide` applies so the estimate matches what is actually taken.
  */
 export async function computeSectorNationalizationPreview(
@@ -59,12 +63,12 @@ export async function computeSectorNationalizationPreview(
   }
 ): Promise<SectorNationalizationPreview> {
   const { countryId, sectorType, scope, currentTurn } = params;
-  const laneFilter = operatingSectorFilter(sectorType);
+  const laneFilter = { sectorType: sectorType };
   const f = Math.min(1, Math.max(0, params.carveFraction));
   const countryCurrency = (COUNTRY_CURRENCY_MAP[countryId] ?? "USD") as CurrencyCode;
 
   const [centralBanks, fxByCurrency, marketMode, previewGameState] = await Promise.all([
-    db.collection<CentralBank>("centralBanks").find({}).toArray(),
+    centralBanksCollection(db).find({}).toArray(),
     loadFxRatesByCurrency(db),
     getMarketSystemModeForDb(db),
     getGameState(db),
@@ -81,12 +85,9 @@ export async function computeSectorNationalizationPreview(
 
   const affectedCorps: SectorPreviewAffectedCorp[] = [];
   let totalCompensationAnchor = 0;
-  let unownedSliceRevenue = 0;
 
-  // ── Corp-held pool ──
   if (scope !== "unowned" && f > 0) {
-    const sectors = await db
-      .collection<CorporateSector>("corporateSectors")
+    const sectors = await corporateSectorsCollection(db)
       .find({ countryId, ...laneFilter })
       .toArray();
     const byCorp = new Map<string, CorporateSector[]>();
@@ -96,8 +97,7 @@ export async function computeSectorNationalizationPreview(
     }
     // One fetch for every corp holding a sector in this pool; this was a
     // findOne per corp inside the loop below.
-    const corpDocs = await db
-      .collection<Corporation>("corporations")
+    const corpDocs = await corporationsCollection(db)
       .find({ _id: { $in: [...byCorp.values()].map((s) => s[0].corporationId) } })
       .toArray();
     const corpById = new Map(corpDocs.map((c) => [String(c._id), c]));
@@ -146,15 +146,6 @@ export async function computeSectorNationalizationPreview(
     affectedCorps.sort((a, b) => b.estCompensationLocal - a.estCompensationLocal);
   }
 
-  // ── Unowned market pool (free) ──
-  if (scope !== "corporations" && f > 0) {
-    const unowned = await db
-      .collection<UnownedSector>("unownedSectors")
-      .find({ countryId, ...laneFilter })
-      .toArray();
-    for (const u of unowned) unownedSliceRevenue += Math.round((u.revenue ?? 0) * f);
-  }
-
   return {
     sectorType,
     carveFraction: f,
@@ -163,7 +154,6 @@ export async function computeSectorNationalizationPreview(
     affectedCorps,
     affectedCount: affectedCorps.length,
     totalCompensationLocal: toCountryLocal(totalCompensationAnchor),
-    unownedSliceRevenuePerTurn: unownedSliceRevenue,
   };
 }
 
@@ -207,17 +197,28 @@ export async function computeNationalizationTargetDetail(
 ): Promise<NationalizationTargetDetail> {
   const elig = await resolveCorpEligibility(db, countryId, corp, currentTurn);
 
-  const sectors = await db
-    .collection<CorporateSector>("corporateSectors")
+  const sectors = await corporateSectorsCollection(db)
     .find({ corporationId: corp._id })
     .project<{
       sectorType: CorporateSector["sectorType"];
       stateId: string;
+      countryId?: string;
       revenue: number;
       currentGrowthRate?: number;
       productionPolicyLevel?: number;
-    }>({ sectorType: 1, stateId: 1, revenue: 1, currentGrowthRate: 1, productionPolicyLevel: 1 })
+    }>({
+      sectorType: 1,
+      stateId: 1,
+      countryId: 1,
+      revenue: 1,
+      currentGrowthRate: 1,
+      productionPolicyLevel: 1,
+    })
     .toArray();
+  // Each site's revenue is stored in its host currency; show every figure in the corp's own.
+  const fx = await loadValuationFxRates(db);
+  const revenueInCorpCurrency = (s: (typeof sectors)[number]) =>
+    Math.round(sectorMoneyInCorpCurrency(s.revenue ?? 0, s, corp, fx));
 
   const round1 = (n: number) => Math.round(n * 10) / 10;
   const avgGrowthPct = sectors.length
@@ -230,8 +231,7 @@ export async function computeNationalizationTargetDetail(
   const stateIds = [...new Set(sectors.map((s) => s.stateId).concat(corp.headquartersState))];
   const stateDocs =
     stateIds.length > 0
-      ? await db
-          .collection<State>("states")
+      ? await statesCollection(db)
           .find({ _id: { $in: stateIds } }, { projection: { _id: 1, name: 1 } })
           .toArray()
       : [];
@@ -240,9 +240,10 @@ export async function computeNationalizationTargetDetail(
 
   let ceoName: string | null = null;
   if (!corp.ceoVacant && corp.ceoId) {
-    const ceo = await db
-      .collection<Character>("characters")
-      .findOne({ _id: corp.ceoId }, { projection: { name: 1 } });
+    const ceo = await charactersCollection(db).findOne(
+      { _id: corp.ceoId },
+      { projection: { name: 1 } }
+    );
     ceoName = ceo?.name ?? null;
   }
 
@@ -260,13 +261,13 @@ export async function computeNationalizationTargetDetail(
     hqStateName: regionName(corp.headquartersState),
     sectorCount: sectors.length,
     regionCount: new Set(sectors.map((s) => s.stateId)).size,
-    totalRevenuePerTurn: sectors.reduce((sum, s) => sum + Math.round(s.revenue ?? 0), 0),
+    totalRevenuePerTurn: sectors.reduce((sum, s) => sum + revenueInCorpCurrency(s), 0),
     avgGrowthPct,
     avgProductionPct,
     sectors: sectors.map((s) => ({
       sectorType: s.sectorType,
       stateName: regionName(s.stateId),
-      revenuePerTurn: Math.round(s.revenue ?? 0),
+      revenuePerTurn: revenueInCorpCurrency(s),
     })),
     marketCapLocal: Math.max(0, Math.round((corp.sharePrice ?? 0) * (corp.totalShares ?? 0))),
     liquidCapitalLocal: Math.round(corp.liquidCapital ?? 0),
@@ -334,9 +335,7 @@ export async function computeNationalizationProvisionDetail(
     return { kind: "sector", sector };
   }
   if (provision.targetCorporationId) {
-    const corp = await db
-      .collection<Corporation>("corporations")
-      .findOne({ _id: provision.targetCorporationId });
+    const corp = await corporationsCollection(db).findOne({ _id: provision.targetCorporationId });
     if (corp && corp.countryId === countryId && !isStateOwned(corp)) {
       const corpDetail = await computeNationalizationTargetDetail(db, countryId, corp, currentTurn);
       return { kind: "corp", corp: corpDetail };

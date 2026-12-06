@@ -1,6 +1,8 @@
+import { NationalImpeachmentAction } from "@/components/legislation/NationalImpeachmentAction";
 import { NationalPartyBillAction } from "@/components/legislation/NationalPartyBillAction";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
+import { CHAMBER_HERO } from "@/app/congress/components/CongressConstants";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { getDb } from "@/lib/mongodb";
 import { getGameStatePreset } from "@/lib/db/collections/gameState";
@@ -8,29 +10,31 @@ import { getLiveLowerChamberSeats } from "@/lib/legislature/lowerChamberSeats";
 import { bgAssemblyName } from "@/lib/countries/bg/rules/assemblyTransition";
 import { getCountryConfigForRuntime } from "@/lib/constants/countries";
 import LegislatureClient from "./LegislatureClient";
+import { USLegislatureClient } from "./USLegislatureClient";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { countryGameStatesCollection } from "@/lib/db/repositories/countryGameStates";
 
 export const dynamic = "force-dynamic";
 
 interface PageProps {
   params: Promise<{ code: string }>;
+  searchParams: Promise<{ chamber?: string | string[] }>;
 }
 
 async function bgLegislaturePresentation(): Promise<{ name: string; seats: number }> {
   const db = await getDb();
   const [preset, country, seats] = await Promise.all([
     getGameStatePreset(db),
-    db
-      .collection<{
-        _id: string;
-        bgOrdinaryAssemblySinceTurn?: number;
-        bgGrandAssemblyContinuationSinceTurn?: number;
-        bgConstitution1991SinceTurn?: number;
-        bgGrandAssemblyDissolutionSinceTurn?: number;
-      }>("countryGameStates")
-      .findOne(
-        { _id: "BG" },
-        { projection: { bgOrdinaryAssemblySinceTurn: 1, bgGrandAssemblyContinuationSinceTurn: 1 } }
-      ),
+    countryGameStatesCollection<{
+      _id: string;
+      bgOrdinaryAssemblySinceTurn?: number;
+      bgGrandAssemblyContinuationSinceTurn?: number;
+      bgConstitution1991SinceTurn?: number;
+      bgGrandAssemblyDissolutionSinceTurn?: number;
+    }>(db).findOne(
+      { _id: "BG" },
+      { projection: { bgOrdinaryAssemblySinceTurn: 1, bgGrandAssemblyContinuationSinceTurn: 1 } }
+    ),
     getLiveLowerChamberSeats(db, "BG"),
   ]);
   return {
@@ -43,27 +47,34 @@ async function ruLegislaturePresentation(): Promise<{
   name: string;
   seats: number;
   generic: boolean;
+  ruColdWarRepublicRegions: boolean;
 }> {
   const db = await getDb();
   const [preset, country] = await Promise.all([
     getGameStatePreset(db),
-    db
-      .collection<{
-        _id: string;
-        ruSovietSuccessionSinceTurn?: number;
-        ruProvisionalCongressSeats?: number;
-        ruPresidencySinceTurn?: number;
-        ruCongressDissolvedSinceTurn?: number;
-        ruFederalAssemblySinceTurn?: number;
-      }>("countryGameStates")
-      .findOne({ _id: "RU" }),
+    countryGameStatesCollection<{
+      _id: string;
+      ruColdWarRepublicRegions?: boolean;
+      ruSovietSuccessionSinceTurn?: number;
+      ruProvisionalCongressSeats?: number;
+      ruPresidencySinceTurn?: number;
+      ruCongressDissolvedSinceTurn?: number;
+      ruFederalAssemblySinceTurn?: number;
+    }>(db).findOne({ _id: "RU" }),
   ]);
   const config = getCountryConfigForRuntime("RU", preset, country);
   const generic = preset === "1991-default";
   const seats = generic
     ? await getLiveLowerChamberSeats(db, "RU")
     : config.legislature.lowerChamber.seats;
-  return { name: config.legislature.name, seats, generic };
+  return {
+    name: config.legislature.name,
+    seats,
+    generic,
+    ruColdWarRepublicRegions:
+      country?.ruColdWarRepublicRegions === true &&
+      (preset === "1953-default" || preset === "1979-default"),
+  };
 }
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
@@ -71,14 +82,14 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   const id = code.toUpperCase() as CountryId;
   const config = COUNTRY_CONFIGS[id];
   if (!config) return { title: "Legislature not found | A House Divided" };
-  if (id === "BG") {
+  if (countryHasFeature("bgUi", id)) {
     const { name, seats } = await bgLegislaturePresentation();
     return {
       title: `${name} | A House Divided`,
       description: `Bulgaria ${name}, ${seats} deputies`,
     };
   }
-  if (id === "RU") {
+  if (countryHasFeature("ruUi", id)) {
     const { name, seats } = await ruLegislaturePresentation();
     return {
       title: `${name} | A House Divided`,
@@ -91,29 +102,44 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   };
 }
 
-export default async function LegislaturePage({ params }: PageProps) {
+export default async function LegislaturePage({ params, searchParams }: PageProps) {
   const { code } = await params;
   const id = code.toUpperCase() as CountryId;
   if (!COUNTRY_CONFIGS[id]) notFound();
-  const bgName = id === "BG" ? (await bgLegislaturePresentation()).name : undefined;
-  const ru = id === "RU" ? await ruLegislaturePresentation() : undefined;
+  const bgName = countryHasFeature("bgUi", id)
+    ? (await bgLegislaturePresentation()).name
+    : undefined;
+  const ru = countryHasFeature("ruUi", id) ? await ruLegislaturePresentation() : undefined;
   const hungarianElectoralDecisions =
-    id === "HU" && (await getGameStatePreset(await getDb())) === "1991-default";
+    countryHasFeature("huUi", id) && (await getGameStatePreset(await getDb())) === "1991-default";
+  const showUsCongress = countryHasFeature("usUi", id);
+  const requestedChamber = showUsCongress ? (await searchParams).chamber : undefined;
+  const initialChamber = Array.isArray(requestedChamber) ? requestedChamber[0] : requestedChamber;
+  const photo = CHAMBER_HERO[initialChamber === "house" ? "house" : "senate"].image;
   return (
     <>
+      {showUsCongress && <link rel="preload" href={photo} as="image" fetchPriority="high" />}
       <NationalPartyBillAction countryId={id} />
-      <LegislatureClient
-        countryId={id}
-        legislatureName={ru?.name ?? bgName}
-        generic={ru?.generic}
-        hungarianElectoralDecisions={hungarianElectoralDecisions}
-        bulgarianConstitutionalDecision={
-          id === "BG" && (await getGameStatePreset(await getDb())) === "1991-default"
-        }
-        romanianElectoralDecision={
-          id === "RO" && (await getGameStatePreset(await getDb())) === "1991-default"
-        }
-      />
+      <NationalImpeachmentAction countryId={id} />
+      {showUsCongress ? (
+        <USLegislatureClient />
+      ) : (
+        <LegislatureClient
+          countryId={id}
+          legislatureName={ru?.name ?? bgName}
+          ruColdWarSeats={ru?.ruColdWarRepublicRegions ? ru.seats : undefined}
+          generic={ru?.generic}
+          hungarianElectoralDecisions={hungarianElectoralDecisions}
+          bulgarianConstitutionalDecision={
+            countryHasFeature("bgUi", id) &&
+            (await getGameStatePreset(await getDb())) === "1991-default"
+          }
+          romanianElectoralDecision={
+            countryHasFeature("roUi", id) &&
+            (await getGameStatePreset(await getDb())) === "1991-default"
+          }
+        />
+      )}
     </>
   );
 }

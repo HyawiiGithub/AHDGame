@@ -1,6 +1,6 @@
 export const coreSystemsContent = `# Core Systems
 
-Every move you make is limited by the same three things: how fast the clock runs, how many actions you have left, and which of two money pools pays. A turn happens every real hour, each turn gives you actions to spend, and campaign money and personal money never mix. Learn these three and the rest of the game is detail.
+Every move you make is limited by the same three things: how fast the clock runs, how many actions you have left, and which of two money pools pays. A turn happens every real hour, each turn gives you actions to spend, and campaign money and personal money are separate pools, linked only by one costly donation action. Learn these three and the rest of the game is detail.
 
 ## The clock
 
@@ -53,7 +53,7 @@ Actions are your activity budget. Campaigning, ads, polls, sponsored news posts 
 action-stockpile-hoarding
 \`\`\`
 
-**Office pools.** Ministerial, Vice President, justice and gubernatorial actions are separate pools, not part of your main balance. Ministerial actions return 1 every 6 turns up to 4. Vice President and Supreme Court actions return 1 every 12 turns up to 2. A governor holds up to 3. Once per turn per pool, you can pay **10 main actions to buy 1 office action**, up to that pool's cap.
+**Office pools.** Ministerial, Vice President, justice and gubernatorial actions are separate pools, not part of your main balance. Ministerial actions refill to 4 at midnight Eastern Time. Vice President and Supreme Court actions return 1 every 12 turns up to 2. A governor holds up to 3. Once per turn per pool, you can pay **10 main actions to buy 1 office action**, up to that pool's cap.
 
 ## Two pools of money
 
@@ -78,11 +78,11 @@ Cash on Hand grows from dividends, CEO salary, bond coupons, share sales and wir
 | Number | Value |
 | --- | --- |
 | Base actions per turn | 4 |
-| Starting actions | 25 |
+| Starting actions | 25 (a world setting) |
 | Action cap | 200 (Energy 1) to 250 (Energy 10) |
 | Hoard threshold, penalty | 100 (Energy 1) to 125 (Energy 10), 4 actions per turn |
 | Office pool top-up | 10 main actions for 1 office action, once per turn per pool |
-| Starting Campaign Funds | ₳250,000 |
+| Starting Campaign Funds | ₳250,000 at 2019 prices, scaled to the world's era: about ₳345,000 in a 2027 world, less in earlier eras |
 | Starting Cash on Hand | ₳1,000,000, ₳2,500,000 or ₳5,000,000 by wealth background, lower in earlier eras |
 
 ## What happens inside a turn
@@ -90,7 +90,7 @@ Cash on Hand grows from dividends, CEO salary, bond coupons, share sales and wir
 \`\`\`flowchart-turn
 \`\`\`
 
-The list above is a simplified view of the election-facing steps. Actions and funds refresh first, then party elections, non-player politicians, bills, campaigns and election resolution, then policy effects, national numbers and history. Each step finishes before the next reads its results. A Campaign you spend at 03:59 raises your Political Influence at once, but it only feeds your income, polls and vote share when the 04:00 turn runs. The full order is on [Reference: Turn Order](/wiki/reference-turn-order).
+The list above is a simplified view of the election-facing steps. A few housekeeping steps run first (shareholder releases, tax bases, Cold War tension), then actions and funds refresh alongside corporations, then party elections, non-player politicians, bills, campaigns and election resolution, then policy effects, national numbers and history. Most steps finish before the next reads its results, but actions, funds and corporations run side by side. A Campaign you spend at 03:59 raises your Political Influence at once, but it only feeds your income, polls and vote share when the 04:00 turn runs. The full order is on [Reference: Turn Order](/wiki/reference-turn-order).
 
 ## A day in a large state
 
@@ -109,7 +109,7 @@ Tips: spend before you hit the hoard threshold, keep Campaign Funds and Cash on 
 
 **Cabinets.** Presidents and Prime Ministers appoint cabinets. In the US the President nominates any player or NPP politician of the country to the principal posts (Secretary of State, Treasury, Defense, Attorney General and the others). Senators vote For, Against or Abstain over a 24-hour window, and a simple majority confirms. The White House Chief of Staff needs no Senate vote. A President can fire any confirmed member and can bridge one vacancy with a 24-turn acting appointment per office per term. The +1 action a minister gets comes from the [Cabinet](/wiki/cabinet). Parliamentary countries follow their own conventions, on the country hubs.
 
-**Campaign page.** Every candidacy has a Campaign page. The owner sees budget, operations and manager assignment, the party sees an intelligence snapshot, and the public sees a basic summary. It is where you spend a separate budget on Fundraising, Ground Game, Media Spending and Opposition Research, each a branch tree rather than a flat ladder. Its budget draws on your funds. See [Campaign Manager](/wiki/campaign-manager) and [Campaign Strategy](/wiki/campaign-strategy).
+**Campaign page.** Every presidential candidacy has a Campaign page; other races are fought with your character's own actions. The owner sees budget, operations and manager assignment, the party sees an intelligence snapshot, and the public sees a basic summary. It is where you spend a separate budget on Fundraising, Ground Game, Media Spending and Opposition Research, each a branch tree rather than a flat ladder. Its budget is its own pool, separate from your personal funds. See [Campaign Manager](/wiki/campaign-manager) and [Campaign Strategy](/wiki/campaign-strategy).
 
-Applies in every world and era; office tables, term lengths and which offices exist differ by country, some countries are open only in some eras, and speeds can differ in single-player worlds. Last checked 2026-10-29, version 1.18.0. Exact rules: [Core Systems (design)](https://docs.lakesidegames.net/design/core-systems.html)
+Applies in most worlds and eras (the full Campaign page is used only for some races, such as US, UK and Japanese ones, while German and Irish races use a lighter election page); office tables, term lengths and which offices exist differ by country, some countries are open only in some eras, and speeds can differ in single-player worlds. Last checked 2026-10-29, version 1.18.0. Exact rules: [Core Systems (design)](https://docs.lakesidegames.net/design/core-systems.html)
 `;

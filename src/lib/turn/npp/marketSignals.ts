@@ -9,17 +9,12 @@
  */
 
 import type { Corporation, CorporateSector } from "@/lib/db/types";
-import type { UnownedSector } from "@/lib/db/types/unownedSector";
-import type {
-  CorporationType,
-  OperatingSectorType,
-  ManufacturingIndustryModel,
-} from "@/lib/constants/corporations";
+import type { MarketCandidate } from "@/lib/turn/npp/marketCandidates";
+import type { CorporationType, OperatingSectorType } from "@/lib/constants/corporations";
 import type { CountryId } from "@/lib/constants/countries";
 import { adjacentStates } from "@/lib/constants/stateAdjacency";
-import { unownedHeadroomUnitsOf } from "@/lib/corporations/marketShare";
 import { foundingStarterUnits } from "@/lib/corporations/foundingPlant";
-import { bucketKey } from "@/lib/nationalization/stateControlledBuckets";
+import { bucketKey } from "@/lib/market/marketBuckets";
 import {
   isMarketSaturated,
   isPhysicallyShort,
@@ -32,10 +27,14 @@ import {
   type CommodityType,
   type ExtractableResource,
 } from "@/lib/constants/commodities";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
 import { clampProductionPolicy } from "@/lib/utils/productionPolicy";
 import { isInputStarved } from "@/lib/turn/npp/rules/inputAvailability";
 import { isStateShortfallCommodity } from "@/lib/turn/npp/rules/stateShortfallSignal";
+import {
+  peakOutputShortage,
+  plantOutputFlows,
+  weightedOutputShortage,
+} from "@/lib/turn/npp/rules/plantOutputShortage";
 
 // Macro-aware production policy (SP5). A +33% price premium saturates to the
 // +25 policy bound; sub-5% moves are ignored so the policy does not churn on
@@ -44,40 +43,31 @@ const PRODUCTION_POLICY_SENSITIVITY = 75;
 const PRODUCTION_POLICY_DEADBAND = 0.05;
 
 /**
- * Shortage score (weighted output price ratio) at or above which a commodity
- * is treated as CRITICALLY short — its producer sector jumps the founding type
- * cascade so any cash-healthy NPP can build it, regardless of the corp's own
- * primary/secondary type.
- *
- * Why: a commodity produced by a SINGLE sector type has no builder pool unless
- * an NPP happens to be that type. Freight ← logistics is the archetype: freight
- * is a recipe input to six sector classes (the whole physical economy) yet only
- * logistics makes it, so when logistics is seeded thin the shortage is
- * structurally unanswerable — the type tiers below never surface logistics for
- * an agriculture/manufacturing corp, no matter how far freight has spiked
- * (observed on prod 2026-08-16: freight 2.0x base, 19% US coverage, and no NPP
- * founding it). 1.6 clears genuine multi-turn shortages without firing on a
- * mild 1.1x premium, and self-disarms: as capacity lands the ratio falls back
- * under the bar. Both ordinary and exceptional entry remain paced and bounded
- * by the corporation's logistics-supported footprint.
+ * Shortage score at or above which a commodity is CRITICALLY short and its
+ * producer sector jumps the founding-type cascade for any cash-healthy NPP.
+ * Needed because single-sector commodities (e.g. freight ← logistics) have
+ * no builder pool otherwise: freight feeds six sector classes yet only
+ * logistics makes it, and type tiers never surface it for other corps. Set
+ * at 1.6 to clear genuine shortages without firing on mild premiums; it
+ * self-disarms as capacity lands. Output remains bounded by the corp's
+ * logistics-supported footprint.
  */
 export const ESSENTIAL_SHORTAGE_SCORE = 1.6;
 
 /**
- * Markets selected for the bounded supply-breadth treatment. These are not a
- * general concentration rule: each has a measured shortage and a known supply
+ * Markets selected for the bounded supply-breadth treatment. Not a general
+ * concentration rule: each has a measured shortage and a known supply
  * response path. Advertising and freight need more producer breadth,
- * fertilizers need dedicated chemical capacity, and rare earths need focused
- * extraction in states with deposit headroom. Healthcare and entertainment
- * services (#2088) are produced only by their own sector types, so a chronic
- * all-NPP shortage there has no other builder pool; each sector lists every
- * commodity it answers, scanned in order.
+ * fertilizers need dedicated chemical capacity, and rare earths need
+ * focused extraction in states with deposit headroom. Healthcare
+ * services are produced only by their own sector type, so a
+ * chronic all-NPP shortage has no other builder pool; each sector lists
+ * every commodity it answers, scanned in order.
  */
 export const FRAGILE_MARKET_COMMODITIES_BY_SECTOR: Readonly<
   Partial<Record<OperatingSectorType, readonly CommodityType[]>>
 > = {
   media: ["advertising"],
-  media_entertainment: ["advertising"],
   healthcare: ["healthcare_services"],
   chemical_industries: ["fertilizers"],
   logistics: ["freight"],
@@ -225,8 +215,6 @@ export interface PlacementSignals {
     cell: {
       stateId: string;
       sectorType: string;
-      industryModel?: string | null;
-      mediaDiscriminator?: string | null;
     },
     excluding?: SaturationSectorLike
   ) => number | null;
@@ -239,11 +227,56 @@ export interface PlacementSignals {
       stateId: string;
       countryId: string;
       sectorType: string;
-      industryModel?: string | null;
-      mediaDiscriminator?: string | null;
     },
     options?: { strategyId?: string | null; aggregate?: "mean" | "max" }
   ) => number | null;
+  /**
+   * Record units a founding or growth order claims in a cell this pass, so the
+   * unmet demand later corporations read is net of it. Two corporations must
+   * not both found into a gap that fits one plant.
+   */
+  claimDemandUnits?: (
+    cell: {
+      stateId: string;
+      countryId: string;
+      sectorType: string;
+      strategyId?: string | null;
+    },
+    units: number
+  ) => void;
+  /**
+   * Units of new capacity NPP corporations may still order in a cell this turn
+   * (rules/buildPacing). `pending` is what the deciding corporation has already
+   * ordered in this decision but the pass has not yet claimed. Unwired (isolated
+   * callers) never caps.
+   */
+  paceRoomUnitsOf?: (
+    cell: {
+      stateId: string;
+      countryId: string;
+      sectorType: string;
+    },
+    pending: readonly {
+      stateId: string;
+      countryId: string;
+      sectorType: string;
+      strategyId?: string | null;
+      units: number;
+    }[],
+    options?: { strategyId?: string | null; aggregate?: "mean" | "max" }
+  ) => number;
+  /**
+   * Whether the cell's price signal has held above base on the last two
+   * snapshots, which a new founding requires. Unwired never blocks.
+   */
+  priceSignalPersistedOf?: (
+    cell: {
+      stateId: string;
+      countryId: string;
+      sectorType: string;
+    },
+    options?: { strategyId?: string | null }
+  ) => boolean;
   /** Turn-scoped memo of per-candidate facts that do not move during the pass. */
   sectorFacts?: PlacementSectorFacts;
   /**
@@ -257,7 +290,7 @@ export interface PlacementSignals {
    * when not gated. A starved cell is never founded into: the plant could not
    * run, whatever its output sells for (rules/inputAvailability).
    */
-  foundingInputAvailabilityOf?: (candidate: UnownedSector) => number | null;
+  foundingInputAvailabilityOf?: (candidate: MarketCandidate) => number | null;
   /**
    * Whether an NPP corp whose primary or secondary type is `sectorType`
    * operates in `countryId`. Gates the essential-shortage valve: it crosses a
@@ -267,23 +300,52 @@ export interface PlacementSignals {
 }
 
 /**
+ * Room a demand-side bucket still has, in capacity units: unmet demand net of
+ * capacity already ordered or claimed this pass. A bucket whose demand cannot
+ * be read has no room. Without a demand signal wired at all (isolated callers)
+ * every bucket reads as open, so the price-based shortage score ranks alone.
+ */
+export function marketRoomUnits(
+  signals: PlacementSignals | undefined,
+  cell: MarketCandidate,
+  options?: { strategyId?: string | null; aggregate?: "mean" | "max" }
+): number {
+  if (!signals?.unmetDemandUnitsOf) return 1;
+  const exhausted = options === undefined ? signals.sectorFacts?.exhaustedMarketRoom : undefined;
+  if (exhausted?.has(cell)) return 0;
+  const room = Math.max(0, signals.unmetDemandUnitsOf(cell, options) ?? 0);
+  // Only new claims change the turn's opening demand, so exhausted room stays exhausted.
+  if (room === 0) exhausted?.add(cell);
+  return room;
+}
+
+/**
  * Candidate facts that depend only on the turn's snapshot: the two shortage
  * scores behind the ranking. Every NPP corp ranks the same pool, so re-deriving
  * them per corp spent a handful of price reads on each candidate a few hundred
  * times a turn.
  *
  * Market SIZE and the fragile score are deliberately NOT here: both read the
- * pool's live headroom, which founding draws move between corporations in the
+ * bucket's live room, which founding claims move between corporations in the
  * same pass. Remembering them would hand a later corp the market an earlier one
  * already built into.
  */
 export interface PlacementSectorFacts {
+  exhaustedMarketRoom: WeakSet<MarketCandidate>;
   shortage: Map<string, number>;
   peakShortage: Map<string, number>;
+  inputAvailability: Map<string, number | null>;
+  fragileTarget: Map<string, { commodity: CommodityType; ratio: number } | null>;
 }
 
 export function createPlacementSectorFacts(): PlacementSectorFacts {
-  return { shortage: new Map(), peakShortage: new Map() };
+  return {
+    exhaustedMarketRoom: new WeakSet(),
+    shortage: new Map(),
+    peakShortage: new Map(),
+    inputAvailability: new Map(),
+    fragileTarget: new Map(),
+  };
 }
 
 /** Read a remembered value, or compute and remember it. */
@@ -300,30 +362,16 @@ export function buildActiveMarketBuckets(sectors: readonly CorporateSector[]): S
   return new Set(
     sectors
       .filter((sector) => sector.mothballed !== true)
-      .map((sector) =>
-        bucketKey(
-          sector.stateId,
-          sector.sectorType,
-          sector.industryModel,
-          sector.mediaDiscriminator
-        )
-      )
+      .map((sector) => bucketKey(sector.stateId, sector.sectorType))
   );
 }
 
 export function markMarketsActive(
   signals: PlacementSignals,
-  sectors:
-    | readonly Pick<
-        CorporateSector,
-        "stateId" | "sectorType" | "industryModel" | "mediaDiscriminator"
-      >[]
-    | undefined
+  sectors: readonly Pick<CorporateSector, "stateId" | "sectorType">[] | undefined
 ): void {
   for (const sector of sectors ?? []) {
-    signals.activeMarketBuckets?.add(
-      bucketKey(sector.stateId, sector.sectorType, sector.industryModel, sector.mediaDiscriminator)
-    );
+    signals.activeMarketBuckets?.add(bucketKey(sector.stateId, sector.sectorType));
   }
 }
 
@@ -367,45 +415,46 @@ export const HQ_STATE_SCORE_BONUS = 1.3;
 /**
  * Is there any bucket this corp could actually enter? The strategy loop needs
  * to tell "healthy and boxed in" (defend) from "healthy with somewhere to go"
- * (expand), and headroom is the difference. Reuses the same ranking the
+ * (expand), and unmet demand is the difference. Reuses the same ranking the
  * expansion path spends against, so the signal and the action agree.
  */
 export function hasEnterableHeadroom(
   corp: Corporation,
   sectors: CorporateSector[],
-  unownedByCountry: Map<string, UnownedSector[]>,
+  candidatesByCountry: Map<string, MarketCandidate[]>,
   stateControlled: ReadonlySet<string>,
-  plantsEnabled: boolean,
-  eraUnitScale: number
+  _plantsEnabled: boolean,
+  _eraUnitScale: number,
+  signals?: PlacementSignals
 ): boolean {
-  const frontier = expansionFrontierStates(corp.countryId, corp.headquartersState, sectors);
-  return (
-    findBestUnownedSector(
-      corp.countryId,
-      corp.headquartersState,
-      corp.type,
-      corp.secondaryType,
-      new Set(
-        sectors.map((sec) =>
-          bucketKey(sec.stateId, sec.sectorType, sec.industryModel, sec.mediaDiscriminator)
-        )
-      ),
-      unownedByCountry,
-      stateControlled,
-      () => null,
-      plantsEnabled,
-      eraUnitScale,
-      undefined,
-      frontier,
-      undefined,
-      corp.industryModel,
-      true
-    ) !== null
-  );
+  const countryCandidates = candidatesByCountry.get(corp.countryId);
+  if (!countryCandidates || countryCandidates.length === 0) return false;
+  const existingBuckets = new Set(sectors.map((sec) => bucketKey(sec.stateId, sec.sectorType)));
+  const facts = signals?.sectorFacts;
+  const inputAvailabilityOf = (us: MarketCandidate): number | null | undefined => {
+    if (!signals?.foundingInputAvailabilityOf) return undefined;
+    if (!facts) return signals.foundingInputAvailabilityOf(us);
+    const cached = facts.inputAvailability.get(us.key);
+    if (cached !== undefined) return cached;
+    const val = signals.foundingInputAvailabilityOf(us);
+    facts.inputAvailability.set(us.key, val);
+    return val;
+  };
+  for (const us of countryCandidates) {
+    if (existingBuckets.has(us.key)) continue;
+    if (us.sectorType === "extraction" && !((signals?.extractionHeadroomOf?.(us.stateId) ?? 0) > 0))
+      continue;
+    if (!(marketRoomUnits(signals, us) > 0)) continue;
+    if (stateControlled.has(us.key)) continue;
+    if (isMarketSaturated(signals?.marketSaturationOf?.(us))) continue;
+    if (isInputStarved(inputAvailabilityOf(us))) continue;
+    return true;
+  }
+  return false;
 }
 
 /**
- * Find the best unowned sector for expansion, prioritizing sectors that
+ * Find the best candidate market for expansion, prioritizing sectors that
  * match the corp's primary type, then secondary type; only a physically
  * confirmed critical shortage crosses types.
  *
@@ -417,100 +466,86 @@ export function hasEnterableHeadroom(
  * shortage fills, so the herd self-disperses.
  */
 /**
- * Per-filter exclusion counts for one `findBestUnownedSector` scan. Passed by
+ * Per-filter exclusion counts for one `findBestMarketCandidate` scan. Passed by
  * the caller and mutated in place, so the entry funnel can report WHICH
  * filter bound when no candidate survives instead of a bare miss.
  */
 export interface CandidateExclusionStats {
   occupiedExcluded?: number;
-  emptyPoolExcluded?: number;
+  noRoomExcluded?: number;
   stateControlledExcluded?: number;
   depositExcluded?: number;
   saturatedExcluded?: number;
   inputStarvedExcluded?: number;
 }
 
-export function findBestUnownedSector(
+export function findBestMarketCandidate(
   countryId: CountryId,
   hqState: string,
   primaryType: string,
   secondaryType: string | null | undefined,
   existingBuckets: ReadonlySet<string>,
-  unownedByCountry: Map<string, UnownedSector[]>,
+  candidatesByCountry: Map<string, MarketCandidate[]>,
   stateControlled: ReadonlySet<string>,
   priceRatioOf: CommodityPriceRatioFn,
   plantsEnabled: boolean = false,
-  eraUnitScale: number = 1,
+  _eraUnitScale: number = 1,
   signals?: PlacementSignals,
   preferredStateIds?: ReadonlySet<string>,
   stats?: CandidateExclusionStats,
-  primaryIndustryModel?: string | null,
   openMarketFallback: boolean = false
-): UnownedSector | null {
-  const countryUnowned = unownedByCountry.get(countryId);
-  if (!countryUnowned || countryUnowned.length === 0) return null;
+): MarketCandidate | null {
+  const countryCandidates = candidatesByCountry.get(countryId);
+  if (!countryCandidates || countryCandidates.length === 0) return null;
 
-  // Under plants a market's size IS its headroom in capacity units, and that is
-  // also what the founding build is sized and priced off — so rank on the same
-  // quantity the decision spends against. Ranking on ₳ revenue there would sort
-  // markets by a nameplate the plants engine no longer treats as authoritative,
-  // and would mis-order two markets whose commodity mixes price differently.
-  const sizeOf = (us: UnownedSector) =>
-    plantsEnabled
-      ? unownedHeadroomUnitsOf(
-          us.sectorType as CorporationType,
-          us.headroomUnits,
-          us.revenue,
-          eraUnitScale,
-          us.industryModel
-        )
-      : us.revenue;
+  // Candidates are every region x lane of the country; none is stored. A
+  // bucket the corp already occupies or a state controls is out. "Market size"
+  // for ranking and candidacy is the room the goods market still has: unmet
+  // demand net of capacity already ordered or founded this pass. EXTRACTION
+  // reads the same room for the resources its state can mine, and additionally
+  // needs an unclaimed deposit (`extractionHeadroomOf`): a deposit caps a mine,
+  // it never justifies one. Without a demand signal wired (isolated callers) a
+  // bucket reads as open and the shortage score alone ranks it.
+  const hasDeposit = (us: MarketCandidate) =>
+    us.sectorType !== "extraction" || (signals?.extractionHeadroomOf?.(us.stateId) ?? 0) > 0;
+  const roomByCandidate = new Map<MarketCandidate, number>();
+  const marketSizeOf = (candidate: MarketCandidate) => roomByCandidate.get(candidate)!;
 
-  // Filter to unoccupied buckets with a positive pool, excluding buckets a
-  // National Corporation controls (don't expand into a nationalized sector) and
-  // extraction buckets whose state has zero unclaimed deposit capacity.
-  // "Market size" for ranking and candidacy. For a demand-side sector it is the
-  // unmet local-demand headroom. For EXTRACTION it is the state's unclaimed
-  // DEPOSIT instead: a mine's output is a traded commodity, so its founding
-  // value is deposit richness x how short that commodity is, NOT local
-  // consumption — which is ~0 in an export-oriented deposit and would otherwise
-  // exclude every rich deposit from candidacy (all extraction pools carry zero
-  // demand headroom). The deposit signal is `extractionHeadroomOf`.
-  const marketSizeOf = (us: UnownedSector) =>
-    us.sectorType === "extraction"
-      ? (signals?.extractionHeadroomOf?.(us.stateId) ?? 0)
-      : sizeOf(us);
-
-  const candidates: UnownedSector[] = [];
+  const facts = signals?.sectorFacts;
+  const inputAvailabilityOf = (us: MarketCandidate): number | null | undefined => {
+    if (!signals?.foundingInputAvailabilityOf) return undefined;
+    if (!facts) return signals.foundingInputAvailabilityOf(us);
+    const cached = facts.inputAvailability.get(us.key);
+    if (cached !== undefined) return cached;
+    const val = signals.foundingInputAvailabilityOf(us);
+    facts.inputAvailability.set(us.key, val);
+    return val;
+  };
+  const candidates: MarketCandidate[] = [];
+  const frontierCandidates: MarketCandidate[] = [];
   if (stats) {
     stats.occupiedExcluded = 0;
-    stats.emptyPoolExcluded = 0;
+    stats.noRoomExcluded = 0;
     stats.stateControlledExcluded = 0;
     stats.depositExcluded = 0;
     stats.saturatedExcluded = 0;
     stats.inputStarvedExcluded = 0;
   }
-  for (const us of countryUnowned) {
-    if (
-      existingBuckets.has(
-        bucketKey(us.stateId, us.sectorType, us.industryModel, us.mediaDiscriminator)
-      )
-    ) {
+  for (const us of countryCandidates) {
+    if (existingBuckets.has(us.key)) {
       if (stats) stats.occupiedExcluded! += 1;
       continue;
     }
-    if (!(marketSizeOf(us) > 0)) {
+    const deposit = hasDeposit(us);
+    const room = deposit ? marketRoomUnits(signals, us) : 0;
+    if (!(room > 0)) {
       if (stats) {
-        if (us.sectorType === "extraction") stats.depositExcluded! += 1;
-        else stats.emptyPoolExcluded! += 1;
+        if (!deposit) stats.depositExcluded! += 1;
+        else stats.noRoomExcluded! += 1;
       }
       continue;
     }
-    if (
-      stateControlled.has(
-        bucketKey(us.stateId, us.sectorType, us.industryModel, us.mediaDiscriminator)
-      )
-    ) {
+    if (stateControlled.has(us.key)) {
       if (stats) stats.stateControlledExcluded! += 1;
       continue;
     }
@@ -522,11 +557,13 @@ export function findBestUnownedSector(
     }
     // A plant whose scarcest input the state cannot deliver runs a fraction of
     // nameplate and deepens the shortage starving it.
-    if (isInputStarved(signals?.foundingInputAvailabilityOf?.(us))) {
+    if (isInputStarved(inputAvailabilityOf(us))) {
       if (stats) stats.inputStarvedExcluded! += 1;
       continue;
     }
+    roomByCandidate.set(us, room);
     candidates.push(us);
+    if (preferredStateIds?.has(us.stateId)) frontierCandidates.push(us);
   }
 
   if (candidates.length === 0) return null;
@@ -535,36 +572,18 @@ export function findBestUnownedSector(
   // data is absent, an island has no open neighbor, or every neighboring pool
   // is blocked, fall back to the country pool so geography does not become a
   // permanent ceiling.
-  const frontierCandidates =
-    preferredStateIds && preferredStateIds.size > 0
-      ? candidates.filter((candidate) => preferredStateIds.has(candidate.stateId))
-      : [];
   const rankedCandidates = frontierCandidates.length > 0 ? frontierCandidates : candidates;
   const activeMarketBuckets = signals?.activeMarketBuckets;
   // Coverage treatment: within a list, prefer markets no active firm serves yet.
   // Applied per type tier below, so an uncovered market of the wrong type never
   // hides an enterable market of the corp's own type.
-  const preferUncovered = (list: UnownedSector[]): UnownedSector[] => {
+  const preferUncovered = (list: MarketCandidate[]): MarketCandidate[] => {
     if (!signals?.preferEmptyMarkets || !activeMarketBuckets) return list;
     const uncovered = list.filter(
       (candidate) =>
-        !activeMarketBuckets.has(
-          bucketKey(
-            candidate.stateId,
-            candidate.sectorType,
-            candidate.industryModel,
-            candidate.mediaDiscriminator
-          )
-        ) &&
-        // Extraction is deposit-gated (candidacy above), not unit-sized, so
-        // it bypasses the demand-headroom facility-size floor.
-        (candidate.sectorType === "extraction" ||
-          !plantsEnabled ||
-          sizeOf(candidate) >=
-            foundingStarterUnits(
-              candidate.sectorType as CorporationType,
-              candidate.industryModel as ManufacturingIndustryModel | null | undefined
-            ))
+        !activeMarketBuckets.has(candidate.key) &&
+        (!plantsEnabled ||
+          marketSizeOf(candidate) >= foundingStarterUnits(candidate.sectorType as CorporationType))
     );
     return uncovered.length > 0 ? uncovered : list;
   };
@@ -573,12 +592,11 @@ export function findBestUnownedSector(
   // Shortage at the candidate's own state when a state price exists, country
   // otherwise. This is what routes a founding to the state that is actually
   // starved instead of treating every state in the country as one market.
-  const facts = signals?.sectorFacts;
-  const factKey = (c: UnownedSector) => `${c._id ? String(c._id) : ""}|${countryId}`;
-  const shortageOf = (c: UnownedSector) =>
+  const factKey = (c: MarketCandidate) => `${c.key}|${countryId}`;
+  const shortageOf = (c: MarketCandidate) =>
     remembered(facts?.shortage, factKey(c), () =>
       sectorShortageScore(
-        getOperatingSectorType(c.sectorType, c.industryModel, c.mediaDiscriminator),
+        c.sectorType,
         countryId,
         depositAwarePriceRatioOf(c.sectorType, c.stateId, signals, (commodity, cid) => {
           const stateRatio = signals?.statePriceRatioOf?.(commodity, c.stateId);
@@ -586,49 +604,53 @@ export function findBestUnownedSector(
         })
       )
     );
-  const score = (c: UnownedSector) => {
-    // Extraction ranks on deposit x shortage (via marketSizeOf); demand-side
-    // sectors on demand-headroom x shortage.
+  const score = (c: MarketCandidate) => {
+    // Every sector ranks on demand-room x shortage.
     let s = marketSizeOf(c) * shortageOf(c);
     if (c.stateId === hqState) s *= HQ_STATE_SCORE_BONUS;
     return s;
   };
-  // Every tier below ranks the same candidate list again, and a sort compares
-  // pairs, so calling these straight from a comparator re-derived a candidate's
-  // market size, shortage score and deposit headroom O(n log n) times per tier
-  // for values that depend only on the candidate. One value each, per scan.
-  const memoOf = <T>(compute: (candidate: UnownedSector) => T) => {
-    const cache = new Map<UnownedSector, T>();
-    return (candidate: UnownedSector): T => {
+  // The tier checks share scores within a scan. A new scan reads live demand claims.
+  const memoOf = <T>(compute: (candidate: MarketCandidate) => T) => {
+    const cache = new Map<MarketCandidate, T>();
+    return (candidate: MarketCandidate): T => {
       if (cache.has(candidate)) return cache.get(candidate)!;
       const value = compute(candidate);
       cache.set(candidate, value);
       return value;
     };
   };
-  const candidateScore = memoOf(score);
-  const byScore = (a: UnownedSector, b: UnownedSector) => candidateScore(b) - candidateScore(a);
   const candidatePriceRatioOf =
-    (c: UnownedSector): CommodityPriceRatioFn =>
+    (c: MarketCandidate): CommodityPriceRatioFn =>
     (commodity, cid) =>
       signals?.statePriceRatioOf?.(commodity, c.stateId) ?? priceRatioOf(commodity, cid);
-  const fragileScore = (c: UnownedSector): number => {
-    if (signals?.fragileMarketCountryEligible?.(c.countryId) === false) return 0;
+  const resolveFragileTarget = (
+    c: MarketCandidate
+  ): { commodity: CommodityType; ratio: number } | null => {
+    if (signals?.fragileMarketCountryEligible?.(c.countryId) === false) return null;
+    const fKey = factKey(c);
+    if (facts && facts.fragileTarget.has(fKey)) return facts.fragileTarget.get(fKey)!;
+    const priceFn = candidatePriceRatioOf(c);
     const commodity = fragileMarketCommodityForSector(
-      getOperatingSectorType(c.sectorType, c.industryModel, c.mediaDiscriminator),
+      c.sectorType,
       c.countryId,
-      candidatePriceRatioOf(c),
+      priceFn,
       fragileSupplyGate(c.sectorType, c.stateId, signals)
     );
-    if (!commodity) return 0;
-    const ratio = candidatePriceRatioOf(c)(commodity, c.countryId) ?? 0;
+    const result = commodity ? { commodity, ratio: priceFn(commodity, c.countryId) ?? 0 } : null;
+    facts?.fragileTarget.set(fKey, result);
+    return result;
+  };
+  const fragileScore = (c: MarketCandidate): number => {
+    const target = resolveFragileTarget(c);
+    if (!target) return 0;
     // A mine is sized by the deposit of the resource it is founded to extract,
     // not by the state's other deposits: a timber state has no rare earth room.
     const size =
       c.sectorType === "extraction" && signals?.extractionResourceHeadroomOf
-        ? fragileDepositHeadroom(signals, c.stateId, commodity)
+        ? fragileDepositHeadroom(signals, c.stateId, target.commodity)
         : marketSizeOf(c);
-    let result = size * ratio;
+    let result = size * target.ratio;
     if (c.stateId === hqState) result *= HQ_STATE_SCORE_BONUS;
     return result;
   };
@@ -640,10 +662,10 @@ export function findBestUnownedSector(
   // though consulting is at base.
   // Freight reads its own state: a national average of 107% hid states that
   // were 9% supplied, and freight cannot be shipped in from the surplus ones.
-  const peakShortageOf = (c: UnownedSector): number =>
+  const peakShortageOf = (c: MarketCandidate): number =>
     remembered(facts?.peakShortage, factKey(c), () =>
       sectorPeakShortageScore(
-        getOperatingSectorType(c.sectorType, c.industryModel, c.mediaDiscriminator),
+        c.sectorType,
         countryId,
         depositAwarePriceRatioOf(c.sectorType, c.stateId, signals, (commodity, cid) =>
           isStateShortfallCommodity(commodity)
@@ -654,21 +676,32 @@ export function findBestUnownedSector(
     );
   const candidatePeakShortage = memoOf(peakShortageOf);
   const candidateFragileScore = memoOf(fragileScore);
-  const byFragileScore = (a: UnownedSector, b: UnownedSector) =>
-    candidateFragileScore(b) - candidateFragileScore(a);
   // Highest market-weighted score wins; the HQ state gets a score bonus, not
-  // the old unconditional first pick (see HQ_STATE_SCORE_BONUS).
-  const best = (list: UnownedSector[]) => list.sort(byScore)[0];
+  // the old unconditional first pick (see HQ_STATE_SCORE_BONUS). Strictly `>`
+  // preserves the first-element tie-break of stable sort in O(n) without sorting.
+  const bestBy = (list: MarketCandidate[], scoreFn: (c: MarketCandidate) => number) => {
+    let winner = list[0];
+    let winnerScore = scoreFn(winner);
+    for (let i = 1; i < list.length; i++) {
+      const candidate = list[i];
+      const s = scoreFn(candidate);
+      if (s > winnerScore) {
+        winner = candidate;
+        winnerScore = s;
+      }
+    }
+    return winner;
+  };
+  const best = (list: MarketCandidate[]) => bestBy(list, score);
 
-  const physicallyShort = memoOf((c: UnownedSector) =>
+  const physicallyShort = memoOf((c: MarketCandidate) =>
     isPhysicallyShort(signals?.unmetDemandUnitsOf, () =>
       signals!.unmetDemandUnitsOf!(c, { aggregate: "max" })
     )
   );
 
-  const isPrimary = (c: UnownedSector) =>
-    c.sectorType === primaryType && (c.industryModel ?? null) === (primaryIndustryModel ?? null);
-  const inType = (c: UnownedSector) =>
+  const isPrimary = (c: MarketCandidate) => c.sectorType === primaryType;
+  const inType = (c: MarketCandidate) =>
     isPrimary(c) || (secondaryType != null && c.sectorType === secondaryType);
 
   // The governed fragile-market treatment keeps its priority (it reallocates an
@@ -676,10 +709,10 @@ export function findBestUnownedSector(
   // bypass), but crossing types needs a physical shortage.
   if (signals?.preferFragileMarketSupply) {
     const fragileCandidates = entryCandidates.filter(
-      (c) => fragileScore(c) > 0 && (inType(c) || physicallyShort(c))
+      (c) => candidateFragileScore(c) > 0 && (inType(c) || physicallyShort(c))
     );
     if (fragileCandidates.length > 0) {
-      return fragileCandidates.sort(byFragileScore)[0];
+      return bestBy(fragileCandidates, candidateFragileScore);
     }
   }
 
@@ -689,15 +722,15 @@ export function findBestUnownedSector(
   // case this valve was made for). Needs a physical shortage; a high price
   // alone is not one (price memory held most prices above the bar). Without
   // the signal (isolated callers) the valve keeps its old reach.
-  const noSameTypeBuilder = (c: UnownedSector) =>
+  const noSameTypeBuilder = (c: MarketCandidate) =>
     signals?.hasSameTypeNppIn ? !signals.hasSameTypeNppIn(c.countryId, c.sectorType) : true;
   const critical = entryCandidates.filter(
     (c) =>
-      physicallyShort(c) &&
+      noSameTypeBuilder(c) &&
       candidatePeakShortage(c) >= ESSENTIAL_SHORTAGE_SCORE &&
-      noSameTypeBuilder(c)
+      physicallyShort(c)
   );
-  if (critical.length > 0) return critical.sort(byScore)[0];
+  if (critical.length > 0) return best(critical);
 
   // Then the corp's own field. A sector outside the primary or secondary type
   // carries SECTOR_TYPE_MISMATCH_PENALTY (-15pp) for as long as it runs: on
@@ -715,9 +748,9 @@ export function findBestUnownedSector(
   // A corp with no market in its own field may still fill another essential
   // shortage, physically confirmed.
   const otherCritical = entryCandidates.filter(
-    (c) => physicallyShort(c) && candidatePeakShortage(c) >= ESSENTIAL_SHORTAGE_SCORE
+    (c) => candidatePeakShortage(c) >= ESSENTIAL_SHORTAGE_SCORE && physicallyShort(c)
   );
-  if (otherCritical.length > 0) return otherCritical.sort(byScore)[0];
+  if (otherCritical.length > 0) return best(otherCritical);
 
   // No open-market tier for founding: a sector outside the corp's primary or
   // secondary type carries SECTOR_TYPE_MISMATCH_PENALTY (-15pp) for as long as
@@ -738,9 +771,9 @@ export function findBestUnownedSector(
  * Elevated price (shortage/premium) → positive policy (ramp output to capture
  * the premium and add supply). Depressed price (glut) → 0, not negative:
  * productionPolicy's intentional lean-ops asymmetry cuts input demand (−15% at
- * −25) harder than output (−10%), so economy-wide NPP contraction *worsens*
- * gluts and permanently pins sectors at max contraction (1953-default audit,
- * GH #3370). Glut capacity is reduced via targetGrowthRate instead (section 2a).
+ * −25) harder than output (−10%), so economy-wide NPP contraction worsens
+ * gluts and pins sectors at max contraction. Glut capacity is reduced via
+ * targetGrowthRate instead.
  */
 export function computeMacroProductionPolicy(
   sectorType: OperatingSectorType,
@@ -785,15 +818,35 @@ export function sectorShortageScore(
 ): number {
   const supply = SECTOR_SUPPLY[sectorType];
   if (!supply || supply.length === 0) return 1;
-  let weighted = 0;
-  let totalWeight = 0;
-  for (const { commodity, rate } of supply) {
-    const ratio = priceRatioOf(commodity, countryId);
-    if (ratio == null || !Number.isFinite(ratio)) continue;
-    weighted += rate * ratio;
-    totalWeight += rate;
-  }
-  return totalWeight > 0 ? weighted / totalWeight : 1;
+  return weightedOutputShortage(supply, countryId, priceRatioOf);
+}
+
+/**
+ * Shortage score of what one existing plant sells: a mine running a focused
+ * recipe is scored on that recipe's outputs, not the broad extraction mix
+ * (rules/plantOutputShortage). Other plants read sectorShortageScore.
+ */
+export function plantShortageScore(
+  sector: { sectorType: string; strategyId?: string | null },
+  countryId: string,
+  priceRatioOf: CommodityPriceRatioFn
+): number {
+  const flows = plantOutputFlows(sector.sectorType, sector.strategyId);
+  if (flows.length === 0) return 1;
+  return weightedOutputShortage(flows, countryId, priceRatioOf);
+}
+
+/** Peak output shortage of one existing plant, read like plantShortageScore. */
+export function plantPeakShortageScore(
+  sector: { sectorType: string; strategyId?: string | null },
+  countryId: string,
+  priceRatioOf: CommodityPriceRatioFn
+): number {
+  return peakOutputShortage(
+    plantOutputFlows(sector.sectorType, sector.strategyId),
+    countryId,
+    priceRatioOf
+  );
 }
 
 /**
@@ -826,10 +879,5 @@ export function sectorPeakShortageScore(
 ): number {
   const supply = SECTOR_SUPPLY[sectorType];
   if (!supply || supply.length === 0) return 0;
-  let peak = 0;
-  for (const { commodity } of supply) {
-    const ratio = priceRatioOf(commodity, countryId);
-    if (ratio != null && Number.isFinite(ratio) && ratio > peak) peak = ratio;
-  }
-  return peak;
+  return peakOutputShortage(supply, countryId, priceRatioOf);
 }

@@ -17,7 +17,7 @@ A trade deal, a sanction or a call to arms only happens here if enough other cou
 
 ## Organizations and their ballots
 
-Every organization has members, a leader, a charter, a category and a treasury. Which actions it can take depends on its category. Members vote on each action in a ballot that stays open for **24 turns**.
+Every organization has a charter, a category and a leadership office, and it gains members as countries are admitted. Which actions it can take depends on its category. Voting members vote on each action in a ballot that stays open for **24 turns**.
 
 ### Built-in organizations
 
@@ -81,7 +81,7 @@ Five countries sit in an Economic organization: A, B, C, D, E. A and B want an F
 
 ### Joint statements, aid and trade
 
-A joint statement about a country shifts its approval for 24 turns, and aid and statements change a member's approval and growth (see [Government Approval](/wiki/government-approval)). Shared membership multiplies trade affinity by 1.25 and a free trade agreement by 1.6, so organizations feed directly into [International Trade](/wiki/trade-system). An FTA also sets the tariff between its parties to zero; see [Tariffs](/wiki/tariffs).
+A joint statement about a country shifts its approval for 24 turns, and aid changes a member's approval and growth (see [Government Approval](/wiki/government-approval)). Shared membership multiplies trade affinity by 1.25 and a free trade agreement by 1.6, so organizations feed directly into [International Trade](/wiki/trade-system). An FTA also sets the tariff between its parties to zero; see [Tariffs](/wiki/tariffs).
 
 ### Leadership
 
@@ -111,10 +111,14 @@ When a binding organization's member is declared on, every other member with a g
 
 The foreign minister of a country can found a new organization with a name, short name, id, description, charter, leadership title and category, at no fee. A Bloc also creates a new alignment pole in the founder's chosen colour, which the founder starts committed to. Bloc members can spend the pooled fund on influence, use aid to hold members, and risk defections when a member's alignment slips. Custom organizations vote, lead and legislate exactly like built-in ones.
 
+## Treaty terms and trade
+
+Some newer treaty organizations pass **terms** as a directive. The terms last 240 turns and are renewed by passing them again. The Critical Minerals Club and the Arctic Agreement terms also change trade between their members on the goods they name: more of the surplus flows between members and imports cost slightly less. See [International Trade](/wiki/trade-system) for the numbers.
+
 ## Using it as foreign minister
 
 - **Open the page.** World, then International Organizations, then pick an organization to see members, leader, charter, active resolutions with live tallies, and history.
-- **Table a resolution** as your country's foreign minister (see [Cabinet](/wiki/cabinet); the trade minister sets embargoes). It costs 1 diplomatic action, or 1 agenda action if you head that organization.
+- **Table a resolution** as your country's foreign minister or head of government, or as the head of that organization (see [Cabinet](/wiki/cabinet); the trade minister sets embargoes). It costs 1 diplomatic action, or 1 agenda action if you head that organization.
 - **Vote** as foreign minister. Voting is free, on any open ballot your country is entitled to.
 - **Apply to join or propose to leave** as foreign minister. Your legislature must also pass the bill.
 - **Nominate a leadership candidate** as foreign minister when the term ends.
@@ -126,5 +130,5 @@ Tips:
 - An FTA needs only its two parties, so you do not need the whole organization to agree.
 - Lead an organization to get the influence and agenda actions even when you hold no other international office.
 
-Live in every world. Which organizations exist depends on the era: the EU is founded in 1993, the Warsaw Pact runs from 1952 to 1991, COMECON from 1949 to 1991, and the Non-Aligned Movement from 1961. NATO and the Warsaw Pact act as Blocs only in worlds that begin in the Cold War, and tribute from non-voting clients applies only in worlds that begin in 1953. Last checked 2026-10-29, version 1.18.0. Exact rules: [Bloc Alignment and Spheres (design)](https://docs.lakesidegames.net/design/bloc-alignment-and-spheres.html). Ballot and ratification rules are described on this page and on [Declaring War](/wiki/declaring-war).
+Live in every world. Which organizations exist depends on the era: the EU is founded in 1993, the Warsaw Pact runs from 1952 to 1991, COMECON from 1949 to 1991, and the Non-Aligned Movement from 1961. NATO and the Warsaw Pact act as Blocs only in worlds that begin in the Cold War, and tribute from non-voting clients applies only in worlds that begin in 1953. Last checked 2026-11-10, version 1.20.0. Exact rules: [Bloc Alignment and Spheres (design)](https://docs.lakesidegames.net/design/bloc-alignment-and-spheres.html). Ballot and ratification rules are described on this page and on [Declaring War](/wiki/declaring-war).
 `;

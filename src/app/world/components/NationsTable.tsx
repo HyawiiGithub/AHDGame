@@ -6,7 +6,7 @@ import { Avatar } from "@/components/Avatar";
 import { PartyLogo } from "@/components/PartyLogo";
 import { CountryFlag } from "@/components/CountryFlag";
 import { type CountryId } from "@/lib/constants/countriesCore";
-import { getCountryFlagUrlForEra } from "@/lib/constants";
+import { getCountryFlagUrlForEra } from "@/lib/constants/flags";
 import { bypassNextImageOptimization } from "@/lib/images/bypassImageOptimization";
 import { useActivePreset, useCountryDisplayName } from "@/contexts/RegisteredCountriesContext";
 import type { CountryAvailability, CountryAvailabilityState } from "@/lib/countryAvailability";
@@ -111,9 +111,14 @@ export function NationsTable({ rows }: { rows: NationRow[] }) {
             const party = snapshot.legislatureParty;
             const name = countryName(row.id);
             const highlight = highlights.get(row.id) ?? null;
+            const worldRank = worldMetricCtx?.rankFor(row.id) ?? null;
             const href = row.availability.isClickable ? row.availability.preferredPath : null;
             const isPlayable = row.availability.accessMode === "full";
-            const executiveName = executive.isVacant ? "Vacant" : executive.name;
+            const executiveName = executive.isVacant
+              ? row.availability.displayState === "econ-only"
+                ? "Not tracked"
+                : "Vacant"
+              : executive.name;
             return (
               <tr
                 key={row.id}
@@ -150,7 +155,12 @@ export function NationsTable({ rows }: { rows: NationRow[] }) {
                     {highlight && (
                       <p>
                         {highlight.label}:{" "}
-                        <span className="tabular-nums text-foreground">{highlight.value}</span>
+                        <span className="tabular-nums text-foreground">
+                          {highlight.value}
+                          {worldRank !== null && (
+                            <span className="ml-1 text-muted">#{worldRank}</span>
+                          )}
+                        </span>
                       </p>
                     )}
                   </div>
@@ -165,14 +175,21 @@ export function NationsTable({ rows }: { rows: NationRow[] }) {
                 </td>
                 <td className={`${TD} hidden md:table-cell`}>
                   <div className="flex items-center gap-2">
-                    <Avatar
-                      url={executive.isVacant ? undefined : executive.avatarUrl}
-                      name={executiveName}
-                      size="h-7 w-7"
-                      borderKey={executive.borderKey}
-                      tintColor={executive.tintColor}
-                      className={executive.isVacant ? "opacity-60" : ""}
-                    />
+                    {executive.isVacant ? (
+                      // An empty seat, not a person whose name starts with V.
+                      <span
+                        aria-hidden
+                        className="h-7 w-7 shrink-0 rounded-full border border-dashed border-card-border"
+                      />
+                    ) : (
+                      <Avatar
+                        url={executive.avatarUrl}
+                        name={executiveName}
+                        size="h-7 w-7"
+                        borderKey={executive.borderKey}
+                        tintColor={executive.tintColor}
+                      />
+                    )}
                     <div className="min-w-0">
                       <p
                         className={`truncate font-medium ${
@@ -204,7 +221,14 @@ export function NationsTable({ rows }: { rows: NationRow[] }) {
                 {highlightLabel && (
                   <td className={`${TD} hidden text-right tabular-nums md:table-cell`}>
                     {highlight ? (
-                      <span className="font-semibold text-foreground">{highlight.value}</span>
+                      <span className="font-semibold text-foreground">
+                        {highlight.value}
+                        {worldRank !== null && (
+                          <span className="ml-1.5 text-body-sm font-normal text-muted">
+                            #{worldRank}
+                          </span>
+                        )}
+                      </span>
                     ) : (
                       <span className="text-muted">No data</span>
                     )}

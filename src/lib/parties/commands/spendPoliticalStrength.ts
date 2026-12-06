@@ -1,18 +1,19 @@
+import { boundSession } from "@/lib/db/sessionDb";
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import { getDb } from "@/lib/mongodb";
-import type {
-  PartyPoliticalStrengthLedgerRow,
-  PartyStrengthPressure,
-  PoliticalParty,
-  StatePartyOrg,
-} from "@/lib/db/types";
+import type { PartyPoliticalStrengthLedgerRow } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import {
   PRESSURE_LADDER_INCREMENT,
   PRESSURE_LADDER_MAX_VALUE,
   effectivePsCost,
 } from "@/lib/turn/politicalStrength/strengthConstants";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
+import { partyStrengthPressureCollection } from "@/lib/db/repositories/partyStrengthPressure";
+import { partyPoliticalStrengthLedgerCollection } from "@/lib/db/repositories/partyPoliticalStrengthLedger";
 
 /**
  * Shared command that debits Political Strength for a party action and
@@ -37,11 +38,8 @@ import {
  *    Phase 3, but the slot exists for future. Pressure on a sentinel
  *    "all-national" geography.
  *
- * Atomicity: PS debit uses MongoDB's atomic `findOneAndUpdate` with a
- * conditional `$gte` predicate, so concurrent spend attempts that would
- * overdraw fail cleanly. Pressure is updated via separate upsert; a tight
- * race could double-credit pressure (acceptable — pressure overshooting
- * is bounded by the cost ladder cap).
+ * PS, geography pressure and its ledger settle together. The conditional
+ * balance debit rejects an overdraw; a retried transaction reloads pressure.
  *
  * Returns the spend outcome including the effective cost paid (after
  * pressure escalation) so callers can show players what they paid.
@@ -56,6 +54,10 @@ export interface SpendPoliticalStrengthInput {
   scope: SpendScope;
   /** Required for `state` and `national-targeted`. Sentinel `"__national__"` for pure national. */
   stateId: string;
+  /** Require the state chair to remain in office when the state balance is debited. */
+  stateChairId?: ObjectId;
+  /** Require elected state-party offices to remain vacant at the debit. */
+  requireVacantStateOffices?: boolean;
   /** Base PS cost before pressure escalation. */
   baseCost: number;
   /** Action key for ledger (`build-org`, `influence:endorse`, etc.). */
@@ -72,10 +74,11 @@ export type SpendPoliticalStrengthResult =
       effectiveCost: number;
       newPoliticalStrength: number;
       newPressure: number;
+      statePartyOrgId?: string;
     }
   | {
       ok: false;
-      reason: "insufficient-ps" | "missing-row" | "invalid-scope";
+      reason: "insufficient-ps" | "missing-row" | "invalid-scope" | "vacancy-changed";
       effectiveCost: number;
       currentPoliticalStrength: number;
     };
@@ -88,8 +91,19 @@ export async function spendPoliticalStrength(
   injectedDb?: Db
 ): Promise<SpendPoliticalStrengthResult> {
   const db = injectedDb ?? (await getDb());
+  if (boundSession(db)) return applyPoliticalStrengthSpend(db, input);
+  return withAtomicResult(db, (db) => applyPoliticalStrengthSpend(db, input));
+}
 
-  if ((input.scope === "state" || input.scope === "national-targeted") && !input.stateId) {
+async function applyPoliticalStrengthSpend(
+  db: Db,
+  input: SpendPoliticalStrengthInput
+): Promise<SpendPoliticalStrengthResult> {
+  if (
+    ((input.scope === "state" || input.scope === "national-targeted") && !input.stateId) ||
+    ((input.stateChairId != null || input.requireVacantStateOffices) && input.scope !== "state") ||
+    (input.stateChairId != null && input.requireVacantStateOffices)
+  ) {
     return {
       ok: false,
       reason: "invalid-scope",
@@ -104,7 +118,7 @@ export async function spendPoliticalStrength(
   const pressureRowId = `${input.countryId}_${input.partyId}_${pressureStateId}`;
 
   // Read current pressure (one extra read; tolerable for action paths).
-  const pressureCol = db.collection<PartyStrengthPressure>("partyStrengthPressure");
+  const pressureCol = partyStrengthPressureCollection(db);
   const existingPressure = await pressureCol.findOne({ _id: pressureRowId });
   const currentPressure = existingPressure?.value ?? 0;
   const cost = effectivePsCost(input.baseCost, currentPressure);
@@ -113,12 +127,17 @@ export async function spendPoliticalStrength(
   // national-targeted scope writes to politicalParties.
   let updatedPS: number | null = null;
   let currentPS = 0;
+  let statePartyOrgId: string | undefined;
   if (input.scope === "state") {
-    const spoCol = db.collection<StatePartyOrg>("statePartyOrg");
+    const spoCol = statePartyOrgCollection(db);
     const spoFilter = {
       countryId: input.countryId,
       partyId: input.partyId,
       stateId: input.stateId,
+      ...(input.stateChairId ? { chairId: input.stateChairId } : {}),
+      ...(input.requireVacantStateOffices
+        ? { chairId: null, viceChairId: null, treasurerId: null }
+        : {}),
       politicalStrength: { $gte: cost },
     };
     const updated = await spoCol.findOneAndUpdate(
@@ -140,6 +159,17 @@ export async function spendPoliticalStrength(
           currentPoliticalStrength: 0,
         };
       }
+      if (
+        input.requireVacantStateOffices &&
+        (existing.chairId || existing.viceChairId || existing.treasurerId)
+      ) {
+        return {
+          ok: false,
+          reason: "vacancy-changed",
+          effectiveCost: cost,
+          currentPoliticalStrength: existing.politicalStrength ?? 0,
+        };
+      }
       return {
         ok: false,
         reason: "insufficient-ps",
@@ -148,9 +178,10 @@ export async function spendPoliticalStrength(
       };
     }
     updatedPS = updated.politicalStrength;
+    statePartyOrgId = updated._id;
     currentPS = updatedPS;
   } else {
-    const partyCol = db.collection<PoliticalParty>("politicalParties");
+    const partyCol = politicalPartiesCollection(db);
     const partyFilter = {
       countryId: input.countryId,
       sequentialId: Number(input.partyId),
@@ -185,15 +216,11 @@ export async function spendPoliticalStrength(
     currentPS = updatedPS;
   }
 
-  // Increment pressure (upsert — first spend in this geography creates the row),
-  // clamped to `PRESSURE_LADDER_MAX_VALUE`. Pressure beyond that ceiling has no
-  // effect on cost (which already saturates at `PRESSURE_LADDER_MAX_COST`) but,
-  // if allowed to accumulate unbounded via a raw `$inc`, keeps the cost pinned
-  // at max for dozens of turns after the party stops spending, since decay is
-  // only a few PS/turn — the runaway behind ticket #945. We compute the clamped
-  // value and `$set` it; the tiny concurrency window (two simultaneous spends
-  // each reading the same `currentPressure`) can at worst under-count by one
-  // increment, which is harmless given the value is capped anyway.
+  // Increment pressure (upsert: first spend here creates the row), clamped to
+  // `PRESSURE_LADDER_MAX_VALUE`. Unclamped accumulation keeps cost pinned at
+  // max for dozens of turns after spending stops, since decay is only a few
+  // PS/turn. The tiny concurrency window can at worst under-count by one
+  // increment, harmless given the value is capped.
   const newPressureValue = Math.min(
     currentPressure + PRESSURE_LADDER_INCREMENT,
     PRESSURE_LADDER_MAX_VALUE
@@ -212,7 +239,7 @@ export async function spendPoliticalStrength(
   );
 
   // Audit ledger row. Geography is the (potentially sentinel) state.
-  await db.collection<PartyPoliticalStrengthLedgerRow>("partyPoliticalStrengthLedger").insertOne({
+  await partyPoliticalStrengthLedgerCollection(db).insertOne({
     _id: new ObjectId(),
     countryId: input.countryId,
     partyId: input.partyId,
@@ -231,5 +258,6 @@ export async function spendPoliticalStrength(
     effectiveCost: cost,
     newPoliticalStrength: currentPS,
     newPressure: newPressureValue,
+    ...(statePartyOrgId ? { statePartyOrgId } : {}),
   };
 }

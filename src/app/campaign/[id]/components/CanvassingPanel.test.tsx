@@ -1,18 +1,15 @@
 /** @vitest-environment happy-dom */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextIntlClientProvider } from "next-intl";
 import messages from "../../../../../messages/en/elections.json";
 import { CanvassingPanel } from "./CanvassingPanel";
-vi.mock("@/contexts/CurrencyContext", () => ({
-  useCurrency: () => ({ formatFull: (n: number) => `₳${n}` }),
-}));
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
-it("preserves a selected US ideology category when the census preview arrives", async () => {
+it("keeps a selected category when the census preview arrives", async () => {
   let finishPreview!: (response: unknown) => void;
   const pending = new Promise((resolve) => {
     finishPreview = resolve;
@@ -33,27 +30,37 @@ it("preserves a selected US ideology category when the census preview arrives", 
       <CanvassingPanel countryId="US" />
     </NextIntlClientProvider>
   );
-  const category = (await screen.findByRole("combobox")) as HTMLSelectElement;
-  fireEvent.change(category, { target: { value: "ideology" } });
+  await screen.findByRole("combobox");
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: /Canvass Voters.*Loading price/i })
+      .disabled
+  ).toBe(true);
   finishPreview({
     ok: true,
     json: async () => ({
       stateId: "GA",
+      fundsCost: 134,
+      currency: "USD",
       targets: [
         { dimension: "race", bucket: "white" },
-        { dimension: "income", bucket: "middle" },
+        { dimension: "education", bucket: "college" },
       ],
       preview: null,
     }),
   });
-  await screen.findByRole("option", { name: "income" });
-  expect(category.value).toBe("ideology");
-  expect([...category.options].map((option) => option.value)).toContain("ideology");
+  await screen.findByRole("option", { name: "Education" });
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: /Canvass Voters.*\$134\.00/i }).disabled
+  ).toBe(true);
+  const category = screen.getByRole("combobox") as HTMLSelectElement;
+  fireEvent.change(category, { target: { value: "education" } });
+  expect(category.value).toBe("education");
+  expect([...category.options].map((option) => option.value)).not.toContain("ideology");
 });
 
 describe("country target vocabulary", () => {
   it.each(["UK", "JP", "DE", "IE", "CN", "BR", "DD"])(
-    "unions %s voter groups with native census dimensions",
+    "offers only %s census buckets",
     async (countryId) => {
       vi.stubGlobal(
         "fetch",
@@ -74,12 +81,46 @@ describe("country target vocabulary", () => {
           <CanvassingPanel countryId={countryId} />
         </NextIntlClientProvider>
       );
-      await screen.findByRole("option", { name: "education" });
-      const categories = screen.getAllByRole("combobox")[0] as HTMLSelectElement;
-      expect([...categories.options].map((option) => option.value)).toContain(
-        `${countryId.toLowerCase()}_voterGroups`
+      const categories = (await screen.findAllByRole("combobox"))[0] as HTMLSelectElement;
+      await waitFor(() =>
+        expect([...categories.options].map((option) => option.value).filter(Boolean)).toEqual([
+          "education",
+        ])
       );
-      expect([...categories.options].map((option) => option.value)).toContain("education");
     }
+  );
+});
+
+it("names the state and leads the preview with the turnout change", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) =>
+      Promise.resolve({
+        ok: true,
+        json: async () =>
+          url.endsWith("/eligibility")
+            ? { ok: true, stateId: "OH", source: "home" }
+            : {
+                stateId: "OH",
+                fundsCost: 134,
+                currency: "USD",
+                targets: [{ dimension: "race", bucket: "white" }],
+                preview: { bucketBoost: 0.519, turnoutBefore: 54.61, turnoutAfter: 54.79 },
+              },
+      })
+    )
+  );
+  const { container } = render(
+    <NextIntlClientProvider locale="en" messages={messages}>
+      <CanvassingPanel countryId="US" />
+    </NextIntlClientProvider>
+  );
+  await screen.findByRole("combobox");
+  const text = container.textContent ?? "";
+  expect(text).toContain("Canvassing in Ohio.");
+  await waitFor(() =>
+    expect(container.textContent).toContain(
+      "Expected effect: target turnout 54.61% to 54.79% (+0.18 points). Group boost applied: +0.52."
+    )
   );
 });

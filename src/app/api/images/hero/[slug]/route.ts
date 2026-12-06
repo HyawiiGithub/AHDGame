@@ -14,6 +14,27 @@ const HERO_URLS: Record<string, string> = {
     "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b1/Palace_of_Westminster%2C_London_-_Feb_2007.jpg/1280px-Palace_of_Westminster%2C_London_-_Feb_2007.jpg",
   "downing-street":
     "https://upload.wikimedia.org/wikipedia/commons/thumb/d/d8/Larry_the_Cat_walking_towards_the_door_of_no10_downing_st.jpg/1280px-Larry_the_Cat_walking_towards_the_door_of_no10_downing_st.jpg",
+  // Parliament Hill, Ottawa: the CA executive and Commons.
+  "parliament-hill":
+    "https://commons.wikimedia.org/wiki/Special:FilePath/Parliament_Hill,_Ottawa.jpg?width=1280",
+  // Bank of Canada head office, Wellington Street, Ottawa.
+  "bank-of-canada":
+    "https://commons.wikimedia.org/wiki/Special:FilePath/Bank_of_Canada.jpg?width=1280",
+  // Parliament Building (Hotel du Parlement), Quebec City: the QC executive and Assembly.
+  "quebec-parliament":
+    "https://commons.wikimedia.org/wiki/Special:FilePath/H%C3%B4tel_du_Parlement_du_Qu%C3%A9bec.jpg?width=1280",
+  // Alberta Legislature Building, Edmonton: the AB executive and Assembly.
+  "alberta-legislature":
+    "https://commons.wikimedia.org/wiki/Special:FilePath/Alberta_Legislature_Building.jpg?width=1280",
+  // Texas State Capitol, Austin: the Texas executive and House.
+  "texas-capitol":
+    "https://commons.wikimedia.org/wiki/Special:FilePath/Texas_State_Capitol.jpg?width=1280",
+  // Massachusetts State House, Boston: the New England executive and Assembly.
+  "new-england-statehouse":
+    "https://commons.wikimedia.org/wiki/Special:FilePath/Massachusetts_State_House.jpg?width=1280",
+  // California State Capitol, Sacramento: the California executive and Assembly.
+  "california-capitol":
+    "https://commons.wikimedia.org/wiki/Special:FilePath/California_State_Capitol.jpg?width=1280",
   // First Minister's official residence, 6 Charlotte Square, Edinburgh.
   "bute-house": "https://commons.wikimedia.org/wiki/Special:FilePath/Bute_House.jpg?width=1280",
   // Senedd, home of the Welsh Government / Welsh Parliament, Cardiff Bay.
@@ -50,8 +71,11 @@ const HERO_URLS: Record<string, string> = {
     "https://commons.wikimedia.org/wiki/Special:FilePath/Valtioneuvoston_linna.jpg?width=1280",
   "federal-reserve":
     "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f4/Federal_Reserve.jpg/960px-Federal_Reserve.jpg",
+  // A wide view from Highway 244 (National Park Service, public domain): the
+  // overview banner is about 8:1, and a close-up of the faces could only ever
+  // show them sliced through the eyes. Focus point in HERO_OBJECT_POSITION.
   "us-overview-mount-rushmore":
-    "https://upload.wikimedia.org/wikipedia/commons/thumb/0/0f/HDR_Mount_Rushmore.jpg/1280px-HDR_Mount_Rushmore.jpg",
+    "https://upload.wikimedia.org/wikipedia/commons/thumb/6/67/Mount_Rushmore_from_Highway_244_%28fa5fad5a-1dd8-b71b-0b01-bc9070a06fb7%29.JPG/1280px-Mount_Rushmore_from_Highway_244_%28fa5fad5a-1dd8-b71b-0b01-bc9070a06fb7%29.JPG",
   changelog:
     "https://upload.wikimedia.org/wikipedia/commons/thumb/9/99/DEC_VT100_terminal.jpg/1280px-DEC_VT100_terminal.jpg",
   "national-diet":
@@ -110,7 +134,7 @@ const HERO_URLS: Record<string, string> = {
     "https://upload.wikimedia.org/wikipedia/commons/thumb/1/12/Broadway_and_Times_Square_by_night.jpg/1280px-Broadway_and_Times_Square_by_night.jpg",
   "commodity-vehicles":
     "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f1/Hyundai_car_assembly_line.jpg/1280px-Hyundai_car_assembly_line.jpg",
-  "commodity-retail":
+  "commodity-consumer-goods":
     "https://upload.wikimedia.org/wikipedia/commons/thumb/4/4e/Macys_dep_store.JPG/1280px-Macys_dep_store.JPG",
   "commodity-freight":
     "https://upload.wikimedia.org/wikipedia/commons/thumb/0/02/Maersk_container_ship_002.JPG/1280px-Maersk_container_ship_002.JPG",

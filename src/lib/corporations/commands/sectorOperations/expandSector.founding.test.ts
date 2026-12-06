@@ -1,3 +1,8 @@
+vi.mock("./foundingStrategies", () => ({ loadFoundingStrategies: vi.fn() }));
+vi.mock("@/lib/db/sessionDb", () => ({
+  boundSession: () => undefined,
+  withSessionDb: async (db: Db, work: (tx: Db) => Promise<unknown>) => work(db),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
@@ -21,7 +26,7 @@ import { foundingStarterUnits, sectorEntryFeeAnchor } from "@/lib/corporations/f
  * Under plants capacity is bought, so founding charges an era-scaled entry fee
  * PLUS a one-facility starter build priced through `computeBuildCost` at
  * CAPACITY_FOUNDING_DISCOUNT. The capacity arrives on a queue rather than
- * existing, and it is drawn out of the unowned pool instead of being minted.
+ * existing.
  *
  * The non-plants path must be untouched (modern fee still applies when the
  * world preset is modern / default).
@@ -56,9 +61,6 @@ vi.mock("@/lib/currency/sectorFxSpread", () => ({
 }));
 vi.mock("@/lib/currency/marketMaker", () => ({
   safeDistributeConversionSpread: vi.fn().mockResolvedValue(undefined),
-}));
-vi.mock("@/lib/corporations/techTree/featureFlag", () => ({
-  isSectorTechTreesEnabled: vi.fn().mockResolvedValue(false),
 }));
 vi.mock("@/lib/corporations/sectorGrowthCost", () => ({
   resolveCountryPrimeRate: vi.fn().mockResolvedValue(0),
@@ -116,10 +118,6 @@ async function wireMocks(plants: boolean) {
     matchedCount: 1,
     modifiedCount: 1,
   });
-  db.collectionMocks.unownedSectors.updateOne.mockResolvedValue({
-    matchedCount: 1,
-    modifiedCount: 1,
-  });
   db.collectionMocks.characters.findOne.mockResolvedValue(null);
   db.collectionMocks.stateMetrics.findOne.mockResolvedValue(null);
   db.collectionMocks.gameState.findOne.mockResolvedValue({
@@ -163,7 +161,6 @@ beforeEach(() => {
   db = createMockDb();
   db.collection("corporations");
   db.collection("corporateSectors");
-  db.collection("unownedSectors");
   db.collection("states");
   db.collection("characters");
   db.collection("stateMetrics");
@@ -232,12 +229,8 @@ describe("expandSector — founding build (plants)", () => {
     expect(insertedSector().sectorType).toBe("agriculture");
     const queue = insertedSector().buildQueue as Array<Record<string, number>>;
     expect(queue[0].unitsOrdered).toBe(foundingStarterUnits("agriculture"));
-    expect(db.collectionMocks.unownedSectors.updateOne.mock.calls[0][0]).toEqual({
-      stateId: STATE_ID,
-      sectorType: "agriculture",
-      industryModel: null,
-      mediaDiscriminator: null,
-    });
+    expect(queue[0].deliveryBaseFraction).toBe(0);
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
   });
 
   it("writes a starter-quantum nameplate, not the ₳1M legacy grant (ticket #1027)", async () => {
@@ -333,30 +326,10 @@ describe("expandSector — founding build (plants)", () => {
     expect(queue[0].onlineTurn - CURRENT_TURN).toBe(36);
   });
 
-  it("draws the starter capacity DOWN from the unowned pool", async () => {
+  it("founds without reading or writing any market pool", async () => {
     await wireMocks(true);
     await expandSector(request(), { params });
-
-    const call = db.collectionMocks.unownedSectors.updateOne.mock.calls[0];
-    expect(call[0]).toEqual({
-      stateId: STATE_ID,
-      sectorType: "manufacturing",
-      industryModel: null,
-      mediaDiscriminator: null,
-    });
-    // Pipeline update, TWO stages. Units are the authoritative leg and are drawn
-    // down (clamped >= 0) in stage 1; `revenue` is then RESTATED from the
-    // post-draw units in stage 2 via the shared `unownedPoolTrailingSet`, rather
-    // than being subtracted from independently — two separately-clamped legs
-    // drift apart permanently once either bottoms out.
-    const stages = call[1] as Array<{ $set: Record<string, unknown> }>;
-    const drawStage = stages[0].$set;
-    expect(JSON.stringify(drawStage.headroomUnits)).toContain(String(STARTER_UNITS));
-    expect(JSON.stringify(drawStage.headroomUnits)).toContain("$max");
-    expect(drawStage.revenue).toBeUndefined();
-
-    const trailingStage = stages[1].$set;
-    expect(JSON.stringify(trailingStage.revenue)).toContain("$headroomUnits");
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
   });
 
   it("emits a capex build leg for the starter build only (not the entry fee)", async () => {
@@ -395,27 +368,6 @@ describe("expandSector — cross-border founding", () => {
     expect(res.status).toBe(201);
     expect(insertedSector().countryId).toBe("UK");
   });
-
-  it("files the unowned pool row it creates under the HOST country too", async () => {
-    // Ticket #1271. The pool row is an upsert and its `countryId` is stamped
-    // from this bucket, so taking the founder's domicile minted a row on a
-    // foreign state under the founder's own country: unreachable to the country
-    // the capacity is physically in, and counted as the founder's headroom.
-    await wireMocks(true);
-    db.collectionMocks.states.findOne.mockResolvedValue({
-      _id: STATE_ID,
-      name: "England",
-      countryId: "UK",
-    });
-    await expandSector(request(), { params });
-
-    const stages = db.collectionMocks.unownedSectors.updateOne.mock.calls[0][1] as Array<{
-      $set: Record<string, unknown>;
-    }>;
-    const stamped = JSON.stringify(stages[0].$set.countryId);
-    expect(stamped).toContain("UK");
-    expect(stamped).not.toContain('"US"');
-  });
 });
 
 describe("expandSector — non-plants path is unchanged", () => {
@@ -433,12 +385,65 @@ describe("expandSector — non-plants path is unchanged", () => {
     expect(doc.revenue).toBe(DEFAULT_SECTOR_STARTING_REVENUE);
   });
 
-  it("does not touch the unowned pool or the capex ledger", async () => {
+  it("does not touch the capex ledger", async () => {
     await wireMocks(false);
     const { emitBuildCapexTx } = await import("@/lib/corporations/capexTxLog");
     await expandSector(request(), { params });
 
-    expect(db.collectionMocks.unownedSectors.updateOne).not.toHaveBeenCalled();
     expect(emitBuildCapexTx).not.toHaveBeenCalled();
+  });
+});
+
+describe("selected founding strategy", () => {
+  it("quotes and builds one selected plant at the same price", async () => {
+    await wireMocks(true);
+    const { loadFoundingStrategies } = await import("./foundingStrategies");
+    vi.mocked(loadFoundingStrategies).mockResolvedValue([
+      { id: "vehicle_assembly", name: "Vehicles", description: "", locked: false, reason: null },
+    ]);
+    const body = { stateId: STATE_ID, sectorType: "manufacturing", strategyId: "vehicle_assembly" };
+    const createRequest = (extra: object) =>
+      new Request("http://localhost/api/corporations/1/sectors", {
+        method: "POST",
+        body: JSON.stringify({ ...body, ...extra }),
+      });
+    const preview = await expandSector(createRequest({ preview: true }), { params });
+    expect(preview.status).toBe(200);
+    const quote = await preview.json();
+    expect(quote.starterUnits).toBe(1);
+    expect(db.collectionMocks.corporateSectors.insertOne).not.toHaveBeenCalled();
+    const built = await expandSector(createRequest({ maximumCostLocal: quote.totalCostLocal }), {
+      params,
+    });
+    expect(built.status).toBe(201);
+    const sector = insertedSector();
+    expect(sector.strategyId).toBe("vehicle_assembly");
+    expect(sector.buildQueue).toEqual([
+      expect.objectContaining({
+        strategyId: "vehicle_assembly",
+        unitsOrdered: 1,
+        costPaidAnchor: quote.starterBuildLocal,
+      }),
+    ]);
+    expect(chargedAnchor()).toBeCloseTo(quote.totalCostLocal);
+  });
+  it("rejects unavailable strategies and a stale price before charging", async () => {
+    await wireMocks(true);
+    const { loadFoundingStrategies } = await import("./foundingStrategies");
+    vi.mocked(loadFoundingStrategies).mockResolvedValue([
+      { id: "locked", name: "Locked", description: "", locked: true, reason: "Research required" },
+    ]);
+    const createRequest = (strategyId: string, maximumCostLocal: number) =>
+      new Request("http://localhost/api/corporations/1/sectors", {
+        method: "POST",
+        body: JSON.stringify({ stateId: STATE_ID, strategyId, maximumCostLocal }),
+      });
+    expect((await expandSector(createRequest("unknown", 1000000), { params })).status).toBe(400);
+    expect((await expandSector(createRequest("locked", 1000000), { params })).status).toBe(400);
+    vi.mocked(loadFoundingStrategies).mockResolvedValue([
+      { id: "vehicle_assembly", name: "Vehicles", description: "", locked: false, reason: null },
+    ]);
+    expect((await expandSector(createRequest("vehicle_assembly", 0), { params })).status).toBe(409);
+    expect(db.collectionMocks.corporateSectors.insertOne).not.toHaveBeenCalled();
   });
 });

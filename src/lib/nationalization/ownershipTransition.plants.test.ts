@@ -1,3 +1,7 @@
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
 /**
  * Plants-tier capacity conservation for the single-sector / whole-corp taking.
  *
@@ -38,6 +42,7 @@ vi.mock("@/lib/currency/corporationCapital", () => ({
   anchorToCorpLiquidCapital: (v: number) => v,
   corpLiquidCapitalToAnchor: (v: number) => v,
   loadFxRatesByCurrency: vi.fn().mockResolvedValue(new Map([["USD", 1]])),
+  loadValuationFxRates: vi.fn().mockResolvedValue(new Map([["USD", 1]])),
   resolveCorpLiquidCurrencyCode: () => "USD",
   resolveSectorHostCurrencyCode: () => "USD",
   fxRateForSectorHostFromMap: () => 1,

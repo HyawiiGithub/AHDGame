@@ -31,6 +31,8 @@ vi.mock("@/lib/db/collections", () => ({
   getGameStateCollection: vi.fn(),
 }));
 
+vi.mock("@/lib/freeAccess", () => ({ isFreeAccessOn: vi.fn(async () => false) }));
+
 vi.mock("@/lib/currency/featureFlag", () => ({
   isForexEnabled: vi.fn(async () => true),
 }));
@@ -89,13 +91,12 @@ describe("GET /api/client-nav", () => {
   });
 
   it.each([
-    { singleplayer: false, enabled: true, hasGroup: true },
-    { singleplayer: true, enabled: true, hasGroup: true },
-    { singleplayer: false, enabled: true, hasGroup: false },
-    { singleplayer: false, enabled: false, hasGroup: false },
+    { singleplayer: false, hasGroup: true },
+    { singleplayer: true, hasGroup: true },
+    { singleplayer: false, hasGroup: false },
   ])(
-    "includes country links and Group visibility ($singleplayer, $enabled, $hasGroup)",
-    async ({ singleplayer, enabled, hasGroup }) => {
+    "includes country links and Group visibility ($singleplayer, $hasGroup)",
+    async ({ singleplayer, hasGroup }) => {
       vi.mocked(resolveMySubsidiaryGroupNav).mockResolvedValue(hasGroup);
       vi.stubEnv("SINGLEPLAYER", singleplayer ? "1" : "0");
       vi.stubEnv("MONGODB_URI", "mongodb://127.0.0.1:27099/test");
@@ -120,12 +121,16 @@ describe("GET /api/client-nav", () => {
       const userId = new ObjectId("507f1f77bcf86cd799439011");
       const characterId = new ObjectId("507f191e810c19729de860ea");
 
+      const stateFindOne = vi.fn().mockResolvedValue({ _id: "WMI", name: "West Midlands" });
+
       const db = {
         collection: vi.fn().mockImplementation((name: string) => {
           if (name === "elections") {
             return {
               findOne: vi.fn().mockResolvedValue(null),
               find: vi.fn().mockReturnValue({
+                // Active-character scope lookup: one character means no scoping.
+                limit: () => ({ toArray: vi.fn().mockResolvedValue([]) }),
                 project: vi.fn().mockReturnValue({
                   toArray: vi.fn().mockResolvedValue([]),
                 }),
@@ -166,6 +171,8 @@ describe("GET /api/client-nav", () => {
               // owned by the userId, then counts charters where any of them
               // is a founder. Test stub: one character, zero charters.
               find: vi.fn().mockReturnValue({
+                // Active-character scope lookup: one character means no scoping.
+                limit: () => ({ toArray: vi.fn().mockResolvedValue([]) }),
                 project: () => ({
                   toArray: vi.fn().mockResolvedValue([{ _id: characterId }]),
                 }),
@@ -187,7 +194,7 @@ describe("GET /api/client-nav", () => {
           }
           if (name === "states") {
             return {
-              findOne: vi.fn().mockResolvedValue({ _id: "WMI", name: "West Midlands" }),
+              findOne: stateFindOne,
             };
           }
 
@@ -230,12 +237,7 @@ describe("GET /api/client-nav", () => {
 
       const { getGameStateCollection } = await import("@/lib/db/collections");
       vi.mocked(getGameStateCollection).mockResolvedValue({
-        // rpgStatsEnabled gates needsStatAllocation — on here so the flag surfaces.
-        findOne: vi.fn().mockResolvedValue({
-          wikiDisabled: false,
-          rpgStatsEnabled: true,
-          subsidiaryCorporationsEnabled: enabled,
-        }),
+        findOne: vi.fn().mockResolvedValue({ wikiDisabled: false }),
       } as never);
 
       const { GET } = await import("./route");
@@ -248,6 +250,10 @@ describe("GET /api/client-nav", () => {
         name: "Labour Party",
         countryId: "UK",
       });
+      expect(stateFindOne).toHaveBeenCalledWith(
+        { _id: "WMI", countryId: "UK" },
+        { projection: { name: 1 } }
+      );
       expect(json.homeState).toEqual({
         id: "WMI",
         name: "West Midlands",
@@ -257,8 +263,7 @@ describe("GET /api/client-nav", () => {
       expect(json.myCorporationId).toBe(42);
       expect(resolveMySubsidiaryGroupNav).toHaveBeenCalledWith(
         db,
-        new ObjectId("100000000000000000000001"),
-        enabled
+        new ObjectId("100000000000000000000001")
       );
       expect(json.myCorporationType).toBeNull();
       expect(json.myCorporationCountryId).toBeNull();
@@ -311,6 +316,8 @@ describe("GET /api/client-nav", () => {
           return {
             findOne: vi.fn().mockResolvedValue(null),
             find: vi.fn().mockReturnValue({
+              // Active-character scope lookup: one character means no scoping.
+              limit: () => ({ toArray: vi.fn().mockResolvedValue([]) }),
               project: vi.fn().mockReturnValue({
                 toArray: vi.fn().mockResolvedValue([]),
               }),
@@ -345,6 +352,8 @@ describe("GET /api/client-nav", () => {
             }),
             // Phase 6 — see note in earlier test stub.
             find: vi.fn().mockReturnValue({
+              // Active-character scope lookup: one character means no scoping.
+              limit: () => ({ toArray: vi.fn().mockResolvedValue([]) }),
               project: () => ({
                 toArray: vi
                   .fn()
@@ -400,8 +409,7 @@ describe("GET /api/client-nav", () => {
 
     const { getGameStateCollection } = await import("@/lib/db/collections");
     vi.mocked(getGameStateCollection).mockResolvedValue({
-      // rpgStatsEnabled gates needsStatAllocation — on here so the flag surfaces.
-      findOne: vi.fn().mockResolvedValue({ wikiDisabled: false, rpgStatsEnabled: true }),
+      findOne: vi.fn().mockResolvedValue({ wikiDisabled: false }),
     } as never);
 
     const { GET } = await import("./route");
@@ -534,6 +542,8 @@ async function stubClientNavDb(userId: ObjectId) {
         return {
           findOne: vi.fn().mockResolvedValue(null),
           find: vi.fn().mockReturnValue({
+            // Active-character scope lookup: one character means no scoping.
+            limit: () => ({ toArray: vi.fn().mockResolvedValue([]) }),
             project: vi.fn().mockReturnValue({
               toArray: vi.fn().mockResolvedValue([]),
             }),
@@ -566,6 +576,8 @@ async function stubClientNavDb(userId: ObjectId) {
             funds: 5000,
           }),
           find: vi.fn().mockReturnValue({
+            // Active-character scope lookup: one character means no scoping.
+            limit: () => ({ toArray: vi.fn().mockResolvedValue([]) }),
             project: () => ({
               toArray: vi.fn().mockResolvedValue([{ _id: characterId }]),
             }),
@@ -597,6 +609,6 @@ async function stubClientNavDb(userId: ObjectId) {
   vi.mocked(getDb).mockResolvedValue(db as never);
   const { getGameStateCollection } = await import("@/lib/db/collections");
   vi.mocked(getGameStateCollection).mockResolvedValue({
-    findOne: vi.fn().mockResolvedValue({ wikiDisabled: false, rpgStatsEnabled: true }),
+    findOne: vi.fn().mockResolvedValue({ wikiDisabled: false }),
   } as never);
 }

@@ -14,7 +14,8 @@ vi.mock("@/lib/mongodb", () => ({
 }));
 
 beforeAll(async () => {
-  const { createInMemoryDb } = await import("@/lib/test-utils/inMemoryDb");
+  const { createTransactionalMemoryDb } = await import("@/lib/test-utils/transactionalMemoryDb");
+  const createInMemoryDb = () => createTransactionalMemoryDb().memory;
   db = createInMemoryDb() as unknown as Db;
   const { bootstrapGameWorld } = await import("@/lib/admin/bootstrapGameWorld");
   const log: string[] = [];
@@ -126,11 +127,7 @@ describe("1991 reset economic acceptance", () => {
 
   it("refills a missing competitor without skipping or duplicating the rest of its country", async () => {
     const before = await db.collection("corporations").countDocuments({ ceoType: "npp" });
-    for (const market of [
-      { type: "retail" },
-      { type: "manufacturing", industryModel: "vehicles" },
-      { type: "media", mediaDiscriminator: "entertainment" },
-    ]) {
+    for (const market of [{ type: "retail" }, { type: "manufacturing" }, { type: "media" }]) {
       const missing = await db
         .collection("corporations")
         .findOne({ countryId: "US", ceoType: "npp", ...market });

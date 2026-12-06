@@ -5,7 +5,7 @@ import { SVG_W, SVG_H, WORLD_GEO_URL } from "@/app/world/worldConstants";
 import { isoNumericToCountryId } from "@/lib/constants/countryIso";
 import { type CountryId } from "@/lib/constants/countriesCore";
 import { isCountryId } from "@/lib/country/countryIds";
-import { REGION_SHARDS } from "@/lib/maps/regionManifest";
+import { REGION_SHARDS, SOVIET_REPUBLIC_LOOKUP_SHARD } from "@/lib/maps/regionManifest";
 import { computeRegionBlobs } from "@/lib/maps/regionOverlay";
 import { WORLD_OVERLAY_OWNER_FOLD } from "@/lib/maps/germanyGeometry";
 import { VIETNAM_BASE_FEATURE_ID, VIETNAM_GEO_URL } from "@/lib/maps/vietnamGeometry";
@@ -22,18 +22,11 @@ import { OrgCountryCard } from "./OrgCountryCard";
 const BLOB_PREFIX = "bi:";
 
 /**
- * Flat (equal-area) world map for the IntOrg index. Pick an organization from the
- * selector to shade its member countries in the org's accent; click a country to
- * see which organizations it belongs to. Static projection — no globe/rotation.
+ * Equal-area world map for the IntOrg index: pick an org to shade member
+ * countries; click a country to see its orgs. Static, no globe or rotation.
  *
- * The base `countries-110m` features are the present-day world, which is the
- * wrong world for a Cold War game: it has no Soviet Union, no Czechoslovakia, no
- * Yugoslavia and no East Germany. So this map draws the same region overlay the
- * /world map and the situation boards draw — `computeRegionBlobs` unions each
- * shard's regions by their LIVE owner, and the base features an overlay now
- * covers are skipped. Nothing here is era-aware: a 1953 map shows the USSR
- * because the union republics are owned by RU in that world, and a 2019 map
- * shows Russia because they are not.
+ * Base `countries-110m` are present-day, so Cold War eras draw a region blob
+ * overlay from live ownership (same as /world) and skip covered base features.
  */
 export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(orgs[0]?.id ?? null);
@@ -69,12 +62,19 @@ export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
         // A shard whose regions don't union cleanly keeps its base polygon, and
         // the East Berlin shard is nation-map only (the BE→BB fold covers Berlin
         // on a world map).
-        const shards = REGION_SHARDS.filter((s) => s.worldOverlay !== false);
-        const [pcMod, ownResp, shardGeos] = await Promise.all([
+        const [pcMod, ownResp] = await Promise.all([
           import("polygon-clipping"),
           fetch("/api/maps/region-ownership", { cache: "no-store" }).then((r) => r.json()),
-          Promise.all(shards.map((s) => fetch(s.url, { cache: "no-store" }).then((r) => r.json()))),
         ]);
+        const ownership = ownResp?.ownership ?? {};
+        const republicsPresent = SOVIET_REPUBLIC_LOOKUP_SHARD.codes.every((id) => ownership[id]);
+        const shards = [
+          ...REGION_SHARDS,
+          ...(republicsPresent ? [SOVIET_REPUBLIC_LOOKUP_SHARD] : []),
+        ].filter((s) => s.worldOverlay !== false);
+        const shardGeos = await Promise.all(
+          shards.map((s) => fetch(s.url, { cache: "no-store" }).then((r) => r.json()))
+        );
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const pc: any = (pcMod as any).default ?? pcMod;
         return computeRegionBlobs(
@@ -86,9 +86,8 @@ export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
           ownResp?.ownership ?? {},
           WORLD_OVERLAY_OWNER_FOLD,
           pc,
-          // Single-owner shards included, exactly as the /world map does. Without
-          // it the USSR would never draw: every one of its regions belongs to RU,
-          // so the shard has one owner and a splits-only overlay skips it.
+          // Include single-owner shards, as the /world map does: every USSR
+          // region belongs to RU, so a splits-only overlay would never draw it.
           true
         );
       } catch {
@@ -215,7 +214,7 @@ export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
 
   if (orgs.length === 0) {
     return (
-      <section className="rounded-xl border border-card-border bg-card p-8 text-center text-sm text-muted">
+      <section className="rounded-xl border border-card-border bg-card p-8 text-center text-body text-muted">
         No organizations to map.
       </section>
     );
@@ -237,12 +236,11 @@ export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
   function fillFor(key: string): { fill: string; interactive: boolean } {
     const owner = blobOwners.get(key);
     const countryId = countryIdFor(key);
-    // Membership is resolved by map feature for base polygons and by OWNER for
-    // overlay blobs: an entity-wide roster includes background nations that have
-    // geometry but no CountryId, and a blob is identified by the country holding
-    // its regions rather than by any ISO code. Non-modelled members still shade;
-    // they stay non-interactive, since the country card behind a click only
-    // exists for modelled countries.
+    // Membership resolves by map feature for base polygons and by owner for
+    // overlay blobs: entity rosters include background nations with geometry
+    // but no CountryId, and a blob is identified by its owning country, not an
+    // ISO code. Non-modelled members shade but stay non-interactive, since the
+    // country card behind a click only exists for modelled countries.
     const isMember = owner ? memberEntityIds.has(owner) : memberFeatureIds.has(key);
     if (isMember && selectedOrg) {
       return { fill: selectedOrg.identity.accent, interactive: countryId != null };
@@ -279,7 +277,7 @@ export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
                 setSelectedOrgId(org.id);
                 setSelected(null);
               }}
-              className={`whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+              className={`whitespace-nowrap rounded-full border px-3 py-1 text-body-sm font-medium transition-colors ${
                 active
                   ? "border-transparent bg-primary text-primary-foreground"
                   : "border-card-border bg-card text-muted hover:text-foreground"
@@ -293,7 +291,7 @@ export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
 
       {/* Legend */}
       {selectedOrg && (
-        <div className="flex items-center gap-4 text-[11px] text-muted">
+        <div className="flex items-center gap-4 text-body-sm text-muted">
           <span className="flex items-center gap-1.5">
             <span
               className="inline-block h-3 w-3 rounded-sm"
@@ -312,14 +310,14 @@ export function OrgWorldMap({ orgs }: { orgs: OrgSummary[] }) {
       <div className="relative overflow-visible rounded-xl border border-card-border bg-card shadow-card">
         {error ? (
           <div
-            className="flex w-full items-center justify-center text-sm text-muted"
+            className="flex w-full items-center justify-center text-body text-muted"
             style={{ aspectRatio: `${SVG_W}/${SVG_H}` }}
           >
             Map unavailable.
           </div>
         ) : !loaded ? (
           <div
-            className="flex w-full items-center justify-center text-sm text-muted"
+            className="flex w-full items-center justify-center text-body text-muted"
             style={{ aspectRatio: `${SVG_W}/${SVG_H}` }}
           >
             Loading map…

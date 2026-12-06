@@ -174,6 +174,204 @@ describe("portfolioSnapshot", () => {
       expect(row.shortTermStockValue).toBe(row.stockValue);
       expect(row.longTermStockValue).toBe(0);
     });
+    describe("look-through of stakes held by a character's corporations", () => {
+      type Row = {
+        characterId: ObjectId;
+        totalValue: number;
+        netValue: number;
+        stockValue: number;
+        shortTermStockValue?: number;
+        longTermStockValue?: number;
+      };
+      async function snapshot(
+        characters: Array<Record<string, unknown>>,
+        corporations: Array<Record<string, unknown>>,
+        stockHoldingTaxStartTurn?: number
+      ): Promise<Row[]> {
+        mockCollection.mockReturnValueOnce(createMockChain(characters));
+        mockCollection.mockReturnValueOnce(createMockChain([])); // imperialCharacters
+        mockCollection.mockReturnValueOnce(createMockChain(corporations));
+        mockCollection.mockReturnValueOnce(createMockChain([])); // bonds
+        await snapshotPortfolioValues(147, stockHoldingTaxStartTurn);
+        return mockInsertMany.mock.calls[0][0] as Row[];
+      }
+      const owner = (characterId: ObjectId, shares: number) => ({ characterId, shares });
+      const stake = (corporationId: ObjectId, shares: number) => ({ corporationId, shares });
+
+      it("counts a subsidiary held only through the character's corporation", async () => {
+        const char = new ObjectId();
+        const parentId = new ObjectId();
+        const subId = new ObjectId();
+        const rows = await snapshot(
+          [{ _id: char, cashOnHand: 1_000 }],
+          [
+            { _id: parentId, sharePrice: 50, totalShares: 100, shareholders: [owner(char, 100)] },
+            {
+              _id: subId,
+              sharePrice: 10,
+              totalShares: 1000,
+              shareholders: [stake(parentId, 1000)],
+            },
+          ]
+        );
+        // direct 100 x 50, plus the parent's 1,000 x 10 subsidiary shares, plus cash
+        expect(rows[0]).toMatchObject({
+          stockValue: 15_000,
+          totalValue: 16_000,
+          netValue: 16_000,
+        });
+      });
+
+      it("attributes only the character's share of a partly owned parent", async () => {
+        const char = new ObjectId();
+        const other = new ObjectId();
+        const parentId = new ObjectId();
+        const subId = new ObjectId();
+        const rows = await snapshot(
+          [{ _id: char }, { _id: other }],
+          [
+            {
+              _id: parentId,
+              sharePrice: 50,
+              totalShares: 100,
+              shareholders: [owner(char, 40), owner(other, 60)],
+            },
+            {
+              _id: subId,
+              sharePrice: 10,
+              totalShares: 1000,
+              shareholders: [stake(parentId, 1000)],
+            },
+          ]
+        );
+        expect(rows.find((r) => r.characterId.equals(char))?.stockValue).toBe(2_000 + 4_000);
+        expect(rows.find((r) => r.characterId.equals(other))?.stockValue).toBe(3_000 + 6_000);
+      });
+
+      it("follows a chain from parent to subsidiary to sub-subsidiary", async () => {
+        const char = new ObjectId();
+        const pId = new ObjectId();
+        const sId = new ObjectId();
+        const tId = new ObjectId();
+        const rows = await snapshot(
+          [{ _id: char }],
+          [
+            { _id: pId, sharePrice: 1, totalShares: 100, shareholders: [owner(char, 100)] },
+            { _id: sId, sharePrice: 10, totalShares: 100, shareholders: [stake(pId, 50)] },
+            { _id: tId, sharePrice: 20, totalShares: 100, shareholders: [stake(sId, 100)] },
+          ]
+        );
+        // P direct 100; P's 50 of S = 500; S's whole of T = 2,000, half of it P's via S
+        expect(rows[0].stockValue).toBe(100 + 500 + 1_000);
+      });
+
+      it("terminates on a cross-holding loop", async () => {
+        const char = new ObjectId();
+        const aId = new ObjectId();
+        const bId = new ObjectId();
+        const rows = await snapshot(
+          [{ _id: char }],
+          [
+            {
+              _id: aId,
+              sharePrice: 10,
+              totalShares: 100,
+              shareholders: [owner(char, 100), stake(bId, 50)],
+            },
+            { _id: bId, sharePrice: 10, totalShares: 100, shareholders: [stake(aId, 50)] },
+          ]
+        );
+        expect(Number.isFinite(rows[0].stockValue)).toBe(true);
+        expect(rows[0].stockValue).toBeGreaterThan(1_000);
+        expect(rows[0].netValue).toBe(rows[0].totalValue);
+      });
+
+      it("leaves the history unchanged when no corporation holds a stake", async () => {
+        const char = new ObjectId();
+        const rows = await snapshot(
+          [{ _id: char, cashOnHand: 5 }],
+          [
+            {
+              _id: new ObjectId(),
+              sharePrice: 10,
+              totalShares: 100,
+              shareholders: [owner(char, 10)],
+            },
+          ]
+        );
+        expect(rows[0]).toMatchObject({ stockValue: 100, totalValue: 105 });
+      });
+
+      it("puts look-through value in the long-term bucket and keeps the split consistent", async () => {
+        const char = new ObjectId();
+        const parentId = new ObjectId();
+        const subId = new ObjectId();
+        const rows = await snapshot(
+          [{ _id: char }],
+          [
+            {
+              _id: parentId,
+              sharePrice: 50,
+              totalShares: 100,
+              shareholders: [
+                {
+                  characterId: char,
+                  shares: 100,
+                  holdingTerms: {
+                    longTermShares: 0,
+                    longTermCostBasisAnchor: 0,
+                    shortTermLots: [{ shares: 100, acquiredTurn: 100, costBasisAnchor: 0 }],
+                  },
+                },
+              ],
+            },
+            {
+              _id: subId,
+              sharePrice: 10,
+              totalShares: 1000,
+              shareholders: [stake(parentId, 1000)],
+            },
+          ],
+          100
+        );
+        expect(rows[0]).toMatchObject({
+          stockValue: 15_000,
+          shortTermStockValue: 5_000,
+          longTermStockValue: 10_000,
+        });
+      });
+
+      it("matches the wealth ranking's stock value for the same corporations", async () => {
+        const { sumStockValueByCharacter } = await import("@/lib/wealth/computeCharacterWealth");
+        const char = new ObjectId();
+        const pId = new ObjectId();
+        const sId = new ObjectId();
+        const tId = new ObjectId();
+        const corporations = [
+          { _id: pId, sharePrice: 3, totalShares: 200, shareholders: [owner(char, 80)] },
+          {
+            _id: sId,
+            sharePrice: 12,
+            totalShares: 500,
+            shareholders: [stake(pId, 120), owner(char, 7)],
+          },
+          {
+            _id: tId,
+            sharePrice: 4,
+            totalShares: 90,
+            shareholders: [stake(sId, 30), stake(pId, 10)],
+          },
+        ];
+        const ranked = sumStockValueByCharacter(
+          corporations as never,
+          new Set([char.toString()]),
+          new Map()
+        ).get(char.toString());
+        const rows = await snapshot([{ _id: char }], corporations);
+        expect(rows[0].stockValue).toBeCloseTo(ranked ?? NaN, 2);
+      });
+    });
+
     it("returns 0 when no corporations have shareholders", async () => {
       mockCollection.mockReturnValueOnce(createMockChain([])); // characters
       mockCollection.mockReturnValueOnce(createMockChain([])); // imperialCharacters
@@ -237,6 +435,7 @@ describe("portfolioSnapshot", () => {
       mockCollection.mockReturnValueOnce(createMockChain([])); // imperialCharacters
       mockCollection.mockReturnValueOnce(createMockChain([])); // corps
       mockCollection.mockReturnValueOnce(createMockChain([])); // bonds
+      mockCollection.mockReturnValueOnce(createMockChain([])); // gameState cache epoch
       mockCollection.mockReturnValueOnce(createMockChain([])); // exchangeRates (loadValuationFxRates)
       mockCollection.mockReturnValueOnce(createMockChain([])); // gameState preset (loadValuationFxRates)
       mockCollection.mockReturnValueOnce(
@@ -331,7 +530,7 @@ describe("portfolioSnapshot", () => {
       expect(insertedDocs[0].totalValue).toBe(expectedValue);
     });
 
-    it("snapshots loc debt separately and net value after debt", async () => {
+    it.each([500, 3000])("snapshots loc debt %s and permits negative net value", async (debt) => {
       const charId = new ObjectId("507f1f77bcf86cd799439011");
       const { isForexEnabled } = await import("@/lib/currency/featureFlag");
       vi.mocked(isForexEnabled).mockResolvedValue(true);
@@ -347,7 +546,7 @@ describe("portfolioSnapshot", () => {
             },
             countryId: "US",
             lineOfCredit: {
-              balances: { USD: 400 },
+              balances: { USD: debt - 100 },
               arrears: { USD: 100 },
             },
           },
@@ -367,9 +566,9 @@ describe("portfolioSnapshot", () => {
 
       const [doc] = mockInsertMany.mock.calls[0][0];
       expect(doc.cashValue).toBe(2500);
-      expect(doc.locDebtValue).toBe(500);
+      expect(doc.locDebtValue).toBe(debt);
       expect(doc.totalValue).toBe(2500);
-      expect(doc.netValue).toBe(2000);
+      expect(doc.netValue).toBe(2500 - debt);
     });
 
     it("skips matured bonds", async () => {
@@ -557,12 +756,72 @@ describe("portfolioSnapshot", () => {
   });
 
   describe("snapshotCorporationPortfolioValues", () => {
+    it("preserves unfilled sale ownership, fund NAV and issued debt in one batched snapshot", async () => {
+      const owner = new ObjectId(),
+        target = new ObjectId(),
+        fund = new ObjectId();
+      const rows: Record<string, unknown[]> = {
+        corporations: [
+          { _id: owner, liquidCapital: 1000, countryId: "US", liquidCurrencyCode: "USD" },
+          {
+            _id: target,
+            liquidCapital: 0,
+            sharePrice: 200,
+            countryId: "US",
+            liquidCurrencyCode: "JPY",
+            shareholders: [{ corporationId: owner, shares: 5 }],
+          },
+        ],
+        bonds: [
+          {
+            _id: new ObjectId(),
+            corporationId: owner,
+            totalIssued: 100,
+            currencyCode: "USD",
+            matured: false,
+            holders: [],
+          },
+        ],
+        exchangeRates: [
+          { currencyCode: "USD", rate: 1 },
+          { currencyCode: "JPY", rate: 100 },
+        ],
+        shareOrders: [
+          {
+            corporationId: target,
+            placerCorporationId: owner,
+            type: "sell",
+            status: "open",
+            sharesRemaining: 20,
+          },
+        ],
+        shareListings: [],
+        indexFundPositions: [{ corporationId: owner, fundId: fund, units: 10 }],
+        indexFunds: [{ _id: fund, quotedNav: 25, status: "active" }],
+      };
+      mockCollection.mockImplementation((name: string) => createMockChain(rows[name] ?? []));
+      await snapshotCorporationPortfolioValues(100);
+      const inserted = mockInsertMany.mock.calls[0][0];
+      const doc = inserted.find((d: { corporationId: ObjectId }) => d.corporationId.equals(owner));
+      expect(doc).toMatchObject({
+        cashValue: 1000,
+        stockValue: 50,
+        fundValue: 250,
+        totalValue: 1300,
+        liabilityValue: 100,
+        netValue: 1200,
+      });
+      expect(mockCollection.mock.calls.filter(([name]) => name === "corporations")).toHaveLength(1);
+      expect(
+        mockCollection.mock.calls.filter(([name]) => name === "indexFundPositions")
+      ).toHaveLength(1);
+    });
+
     it("records liquidCapital as cashValue for cash-only corps", async () => {
       const corpId = new ObjectId();
       const allCorps = [{ _id: corpId, liquidCapital: 750_000 }];
 
       mockCollection.mockReturnValueOnce(createMockChain(allCorps)); // all corps
-      mockCollection.mockReturnValueOnce(createMockChain([])); // corps with shareholders
       mockCollection.mockReturnValueOnce(createMockChain([])); // bonds
       // Catch-all: reads that come after the queued ones (index-fund positions)
       // must still answer find/toArray, not only insertMany.
@@ -589,13 +848,11 @@ describe("portfolioSnapshot", () => {
 
       const allCorps = [
         { _id: holderCorpId, liquidCapital: 100_000 },
-        { _id: heldCorpId, liquidCapital: 0 },
-      ];
-      const heldCorps = [
         {
           _id: heldCorpId,
-          shareholders: [{ corporationId: holderCorpId, shares: 10 }],
+          liquidCapital: 0,
           sharePrice: 50,
+          shareholders: [{ corporationId: holderCorpId, shares: 10 }],
         },
       ];
       const bonds = [
@@ -608,7 +865,6 @@ describe("portfolioSnapshot", () => {
       ];
 
       mockCollection.mockReturnValueOnce(createMockChain(allCorps));
-      mockCollection.mockReturnValueOnce(createMockChain(heldCorps));
       mockCollection.mockReturnValueOnce(createMockChain(bonds));
       // Catch-all: reads that come after the queued ones (index-fund positions)
       // must still answer find/toArray, not only insertMany.
@@ -654,7 +910,6 @@ describe("portfolioSnapshot", () => {
       ];
 
       mockCollection.mockReturnValueOnce(createMockChain(allCorps));
-      mockCollection.mockReturnValueOnce(createMockChain([]));
       mockCollection.mockReturnValueOnce(createMockChain(bonds));
       // Catch-all: reads that come after the queued ones (index-fund positions)
       // must still answer find/toArray, not only insertMany.
@@ -687,7 +942,6 @@ describe("portfolioSnapshot", () => {
       ];
 
       mockCollection.mockReturnValueOnce(createMockChain(allCorps));
-      mockCollection.mockReturnValueOnce(createMockChain([]));
       mockCollection.mockReturnValueOnce(createMockChain([]));
       // Catch-all: reads that come after the queued ones (index-fund positions)
       // must still answer find/toArray, not only insertMany.

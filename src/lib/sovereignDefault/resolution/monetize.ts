@@ -1,3 +1,5 @@
+import { fundSovereignResolution } from "./funding";
+import { afterCommit, withSessionDb } from "@/lib/db/sessionDb";
 /**
  * Monetize resolution path — Phase 6.
  *
@@ -11,7 +13,7 @@
 
 import type { Db, ObjectId } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
-import type { FederalBudget, SovereignCrisisState } from "@/lib/db/types/budget";
+import type { SovereignCrisisState } from "@/lib/db/types/budget";
 import type { SovereignCrisisDecision } from "@/lib/db/types/sovereignCrisisDecision";
 import { getNationalBudgetId, calculateSovereignRolloverAmount } from "@/lib/bonds/sovereign";
 import { applyExchangeRateDepreciation } from "../sideEffects/fxDepreciation";
@@ -20,6 +22,8 @@ import { applyExecutivePoliticalImpact } from "../political/executivePoliticalIm
 import { triggerSystemNoConfidence } from "../political/triggerSystemNoConfidence";
 import { emitCivilUnrestEvents } from "../political/civilUnrestEvents";
 import { MONETIZE_GATE_INFLATION, INFLATION_SHOCK_MULTIPLIER } from "../constants";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { sovereignCrisisDecisionsCollection } from "@/lib/db/repositories/sovereignCrisisDecisions";
 
 const MONETIZE_FX_COUPLING = 0.4;
 
@@ -50,10 +54,17 @@ export async function applyMonetizeResolution(
   db: Db,
   input: MonetizeResolutionInput
 ): Promise<MonetizeResolutionResult> {
+  return withSessionDb(db, (db) => applyMonetizeResolutionInTransaction(db, input));
+}
+
+async function applyMonetizeResolutionInTransaction(
+  db: Db,
+  input: MonetizeResolutionInput
+): Promise<MonetizeResolutionResult> {
   const { countryCode, currentTurn, realtimeMs, decisionId } = input;
 
   const budgetId = getNationalBudgetId(countryCode);
-  const budget = await db.collection<FederalBudget>("federalBudget").findOne({ _id: budgetId });
+  const budget = await federalBudgetCollection(db).findOne({ _id: budgetId });
   if (!budget) return { ok: false, reason: "no-budget" };
 
   const state: SovereignCrisisState = budget.sovereignCrisisState ?? "normal";
@@ -71,6 +82,16 @@ export async function applyMonetizeResolution(
   const rollover = await calculateSovereignRolloverAmount(db, countryCode, currentTurn);
   const annualDeficit = Math.max(0, -(budget.surplus ?? 0));
   const printedAmount = rollover + annualDeficit;
+
+  await fundSovereignResolution(db, {
+    kind: "monetize",
+    budget,
+    countryId: countryCode,
+    decisionKey: decisionId.toHexString(),
+    turn: currentTurn,
+    now: new Date(realtimeMs),
+    amountLocal: printedAmount,
+  });
 
   const gdp = budget.gdp ?? 0;
   const inflationShockFraction = gdp > 0 ? (printedAmount / gdp) * INFLATION_SHOCK_MULTIPLIER : 0;
@@ -103,9 +124,7 @@ export async function applyMonetizeResolution(
     crisisLegislativeDeadlineAt: null,
   };
 
-  await db
-    .collection<FederalBudget>("federalBudget")
-    .updateOne({ _id: budgetId }, { $set: update });
+  await federalBudgetCollection(db).updateOne({ _id: budgetId }, { $set: update });
 
   if (!input.skipDecisionUpdate) {
     const decisionUpdate: Partial<SovereignCrisisDecision> = {
@@ -115,38 +134,31 @@ export async function applyMonetizeResolution(
       resolvedAt: new Date(realtimeMs),
       resolvedReason: "Sovereign debt monetized (phase 6 auto-ratify)",
     };
-    await db
-      .collection<SovereignCrisisDecision>("sovereignCrisisDecisions")
-      .updateOne({ _id: decisionId }, { $set: decisionUpdate });
+    await sovereignCrisisDecisionsCollection(db).updateOne(
+      { _id: decisionId },
+      { $set: decisionUpdate }
+    );
   }
 
-  await emitMonetizedNews(countryCode, currentTurn, printedAmount, inflationShockPp);
+  await afterCommit(db, () =>
+    emitMonetizedNews(countryCode, currentTurn, printedAmount, inflationShockPp)
+  );
 
   // Phase 11b: executive personal political impact (inflation always wrecks
   // incumbents).
-  const decision = await db
-    .collection<SovereignCrisisDecision>("sovereignCrisisDecisions")
-    .findOne({ _id: decisionId });
+  const decision = await sovereignCrisisDecisionsCollection(db).findOne({ _id: decisionId });
   await applyExecutivePoliticalImpact(db, decision?.proposingCharacterId ?? null, "monetize");
 
   // Phase 11b: parliamentary countries auto-trigger no-confidence after Monetize.
-  try {
-    await triggerSystemNoConfidence(
-      db,
-      countryCode,
-      "Sovereign-debt monetization (inflation shock)",
-      currentTurn
-    );
-  } catch (err) {
-    console.error("triggerSystemNoConfidence (monetize) failed", err);
-  }
+  await triggerSystemNoConfidence(
+    db,
+    countryCode,
+    "Sovereign-debt monetization (inflation shock)",
+    currentTurn
+  );
 
   // Phase 11b: civil-unrest events (2 for monetize — inflation shock).
-  try {
-    await emitCivilUnrestEvents(db, countryCode, "monetize");
-  } catch (err) {
-    console.error("emitCivilUnrestEvents (monetize) failed", err);
-  }
+  await emitCivilUnrestEvents(db, countryCode, "monetize");
 
   return { ok: true, printedAmount, inflationShockPp };
 }

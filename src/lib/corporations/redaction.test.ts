@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { ObjectId } from "mongodb";
 import {
   shouldRedactCorporation,
+  isAdminOnlyView,
   redactPrivateCorporation,
   redactPrivateSectorRow,
   redactPrivateBondRow,
@@ -69,7 +70,7 @@ describe("redactPrivateCorporation", () => {
     expect((redacted as Record<string, unknown>).creditRatingSnapshot).toBe("BBB");
     expect("liquidCapital" in redacted).toBe(false);
     // Public sector profit is denominated in this code; strip it and the UI
-    // treats local yen as anchor (ticket #1612).
+    // treats local yen as anchor.
     expect((redacted as Record<string, unknown>).liquidCurrencyCode).toBe("USD");
     expect("sharePrice" in redacted).toBe(false);
     expect("marketingBudget" in redacted).toBe(false);
@@ -176,6 +177,7 @@ describe("redaction covers the plants-tier physical book", () => {
     stateId: "US-CA",
     revenue: 1000,
     financialRevenue: 1000,
+    siteStatement: { revenue: 1234, profit: 100 },
     realizedRevenue: 990,
     profitMargin: 12,
     currentGrowthCost: 5,
@@ -237,5 +239,37 @@ describe("redaction covers the plants-tier physical book", () => {
     expect(r.name).toBe("Acme");
     expect("physical" in r).toBe(false);
     expect("liquidCapital" in r).toBe(false);
+  });
+});
+
+it("strips the complete site statement from private outsider rows", () => {
+  const redacted = redactPrivateSectorRow({
+    profit: 20,
+    siteStatement: { revenue: 100, totalCost: 80, profit: 20 },
+  });
+  expect(redacted).not.toHaveProperty("siteStatement");
+});
+
+describe("isAdminOnlyView", () => {
+  const owner = new ObjectId();
+  const admin = { userId: "admin", isAdmin: true };
+  it("flags an admin viewing a private corporation they do not run", () => {
+    expect(isAdminOnlyView({ isPrivate: true, userId: owner } as never, admin)).toBe(true);
+  });
+  it("flags an admin viewing a public corporation's live figures", () => {
+    expect(isAdminOnlyView({ isPrivate: false, userId: owner } as never, admin)).toBe(true);
+  });
+  it("does not flag the CEO, a parent CEO, exposed books, natcorps or non-admins", () => {
+    const corp = { isPrivate: true, userId: owner };
+    expect(isAdminOnlyView(corp as never, { userId: owner.toString(), isAdmin: true })).toBe(false);
+    expect(isAdminOnlyView(corp as never, admin, { isParentCeo: true })).toBe(false);
+    expect(
+      isAdminOnlyView({ isPrivate: false, userId: owner } as never, admin, { booksExposed: true })
+    ).toBe(false);
+    expect(
+      isAdminOnlyView({ isPrivate: false, userId: owner, countryOwnerId: "x" } as never, admin)
+    ).toBe(false);
+    expect(isAdminOnlyView(corp as never, { userId: "p", isAdmin: false })).toBe(false);
+    expect(isAdminOnlyView(corp as never, null)).toBe(false);
   });
 });

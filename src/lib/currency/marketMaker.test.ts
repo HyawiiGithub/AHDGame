@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
+import type { CurrencyCode } from "@/lib/constants/currencies";
 import {
   executeMarketMakerTrade,
   getCountryForCurrency,
@@ -11,6 +12,9 @@ import {
 } from "./marketMaker";
 
 vi.mock("@/lib/mongodb", () => ({ getDb: vi.fn() }));
+
+/** A code no country issues, so no central bank can receive its spread. */
+const UNKNOWN_CURRENCY = "ZZZ" as CurrencyCode;
 
 describe("distributeConversionSpread", () => {
   let db: MockDb;
@@ -35,7 +39,7 @@ describe("distributeConversionSpread", () => {
   it("no-ops on a non-positive fee, same-currency, or unknown source currency", async () => {
     await distributeConversionSpread(db as unknown as Db, 0, "GBP", "USD");
     await distributeConversionSpread(db as unknown as Db, 100, "USD", "USD");
-    await distributeConversionSpread(db as unknown as Db, 100, "CAD", "USD"); // CAD has no CB
+    await distributeConversionSpread(db as unknown as Db, 100, UNKNOWN_CURRENCY, "USD");
     expect(db.collectionMocks.centralBanks.updateOne).not.toHaveBeenCalled();
   });
 });
@@ -92,7 +96,7 @@ describe("distributeConversionSpreadsBatch", () => {
     await distributeConversionSpreadsBatch(db as unknown as Db, [
       { fee: 0, fromCurrency: "GBP", toCurrency: "USD" },
       { fee: 10, fromCurrency: "USD", toCurrency: "USD" },
-      { fee: 10, fromCurrency: "CAD", toCurrency: "USD" },
+      { fee: 10, fromCurrency: UNKNOWN_CURRENCY, toCurrency: "USD" },
     ]);
     expect(bulkWrite).not.toHaveBeenCalled();
   });
@@ -109,10 +113,20 @@ describe("getCountryForCurrency", () => {
     expect(getCountryForCurrency("CNY")).toBe("CN");
   });
 
-  it("returns null for a currency no country uses (CAD), keeping the trade guard", () => {
-    // CAD only has a USD-parity fallback in the anchor map; no country's home
-    // currency is CAD, so a CAD trade must still be rejected as invalid.
-    expect(getCountryForCurrency("CAD")).toBeNull();
+  it("resolves CAD to Canada, its only home country", () => {
+    expect(getCountryForCurrency("CAD")).toBe("CA");
+  });
+
+  it("resolves modern currencies to the anchor shared with their predecessor", () => {
+    expect(getCountryForCurrency("RUB")).toBe("RU");
+    expect(getCountryForCurrency("TRY")).toBe("TR");
+    expect(getCountryForCurrency("PLN")).toBe("PL");
+    expect(getCountryForCurrency("RON")).toBe("RO");
+    expect(getCountryForCurrency("BGN")).toBe("BG");
+  });
+
+  it("returns null for a currency no country uses, keeping the trade guard", () => {
+    expect(getCountryForCurrency(UNKNOWN_CURRENCY)).toBeNull();
   });
 });
 
@@ -163,10 +177,10 @@ describe("executeMarketMakerTrade", () => {
 
     expect(result.success).toBe(true);
     expect(result.fromAmount).toBe(1000);
-    // Spread: Math.round(1000 * 0.01) = 10
-    expect(result.spreadCharged).toBe(10);
-    // Net: 1000 - 10 = 990, toAmount: Math.round(990 * 106.0) = 104940
-    expect(result.toAmount).toBe(104940);
+    // Spread: Math.round(1000 * 0.004) = 4
+    expect(result.spreadCharged).toBe(4);
+    // Net: 1000 - 4 = 996, toAmount: Math.round(996 * 106.0) = 105576
+    expect(result.toAmount).toBe(105576);
     expect(result.effectiveRate).toBeCloseTo(106.0);
 
     // Verify character balance updates were called
@@ -187,7 +201,7 @@ describe("executeMarketMakerTrade", () => {
       currencyBalances: { personal: { USD: 5000 } },
     });
     db.collectionMocks.characters.updateOne.mockResolvedValue({ modifiedCount: 1 });
-    // US chair set spread strength to 1.5× → fee = round(1000 × 0.01 × 1.5) = 15.
+    // US chair set spread strength to 1.5× → fee = round(1000 × 0.004 × 1.5) = 6.
     db.collectionMocks.exchangeRates.findOne
       .mockResolvedValueOnce({
         _id: "US",
@@ -209,7 +223,7 @@ describe("executeMarketMakerTrade", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(result.spreadCharged).toBe(15); // 1.5× the base 10
+    expect(result.spreadCharged).toBe(6); // 1.5× the base 4
   });
 
   describe("player size and liquidity fee (FX loop, ticket 1364)", () => {
@@ -262,7 +276,7 @@ describe("executeMarketMakerTrade", () => {
       });
       expect(result.success).toBe(true);
       const feeRate = result.spreadCharged / 400_000_000_000;
-      expect(feeRate).toBeGreaterThan(0.28);
+      expect(feeRate).toBeGreaterThan(0.27);
       expect(feeRate).toBeLessThanOrEqual(0.3);
       // The trade's ₳ size is recorded so later trades in the lookback see it.
       expect(db.collectionMocks.tradeHistory.insertOne).toHaveBeenCalledWith(
@@ -283,7 +297,7 @@ describe("executeMarketMakerTrade", () => {
         source: "auto_dividend",
       });
       expect(result.success).toBe(true);
-      expect(result.spreadCharged).toBe(4_000_000_000);
+      expect(result.spreadCharged).toBe(1_600_000_000);
     });
 
     it("prices a trade after the trader's earlier conversions in the lookback", async () => {

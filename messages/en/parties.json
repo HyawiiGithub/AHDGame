@@ -1,5 +1,29 @@
 {
   "parties": {
+    "memberRoster": {
+      "economic": "Economic",
+      "social": "Social",
+      "sortLabel": "Sort by",
+      "sortDefault": "Default order",
+      "sortEconomic": "Economic: low to high",
+      "sortSocial": "Social: low to high",
+      "sortCaucus": "Caucus: A to Z"
+    },
+    "publicCaucus": {
+      "description": "Description",
+      "membership": "Membership",
+      "membershipCount": "{count, plural, one {# member} other {# members}} ({players, plural, one {# player} other {# players}}, {npps, plural, one {# NPP} other {# NPPs}})",
+      "share": "{percent} of {total} visible caucus-aligned party members",
+      "noAligned": "No visible caucus-aligned party members.",
+      "members": "Members",
+      "signIn": "Sign in to see the member list.",
+      "empty": "No visible members."
+    },
+    "characterCreation": {
+      "currentOrg": "Current Org: {percent}%",
+      "orgUnavailable": "Current Org: unavailable",
+      "orgHint": "Party organization in {region}"
+    },
     "registrationPresence": {
       "description": "Fund voter registration to grow your party's registered base. Spending is divided equally only across regions with a local player, active NPP or regional officeholder.",
       "allocated": "Allocated spending",
@@ -13,9 +37,18 @@
       "confirm": "Leave party",
       "cancel": "Cancel"
     },
+    "buildOrganization": {
+      "stateQuote": "State pool: {strength} PS and {cash} from the state treasury.",
+      "stateQuoteUnavailable": "State pool quote unavailable.",
+      "stateQuoteError": "State pool: {error}",
+      "nationalPoolDefault": "Building organization uses the national party’s Political Strength by default.",
+      "nationalPoolWithState": "Building organization uses national Political Strength by default. Choose the state pool to use state Political Strength and treasury funds."
+    },
     "whips": {
       "nominationsTab": "Nominations",
-      "noActiveNominations": "No active nominations to whip."
+      "noActiveNominations": "No active nominations to whip.",
+      "billPlayerWhipExplanation": "Player whips send suggestions only and never cast votes. NPP whips can still be hard.",
+      "playerWhipExplanation": "Player whips send an in-game suggestion only. They never cast or overwrite a player vote. Each target can receive one advisory player whip."
     }
   }
 }

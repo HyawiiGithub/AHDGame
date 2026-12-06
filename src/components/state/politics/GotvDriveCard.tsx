@@ -4,19 +4,9 @@ import Link from "next/link";
 import { regionPartyUrl } from "@/lib/urls";
 
 /**
- * Read-only summary of the viewer-party's GOTV budget for this state.
- *
- * Phase 2 surfaces the *current* percentage; mutation lives canonically
- * on the State Party page (`/country/[code]/region/[id]/party/[partyId]`).
- * Per Phase 2 D2, Phase 2 deep-links to that page rather than duplicating
- * the budget form.
- *
- * Renders an "Adjust on State Party page" CTA when the viewer is a member
- * of a party with a state-party row here; renders nothing else if they're
- * unaffiliated or have no row in this state (the card hides per the
- * orchestrator's render guard).
- *
- * See plan §"Phase 2 — Task 2.1" + Phase 2 D2.
+ * Read-only summary of the viewer party's GOTV budget for this state.
+ * Mutation lives on the State Party page; this card deep-links there instead
+ * of duplicating the budget form.
  */
 export function GotvDriveCard({
   countryCode,
@@ -41,15 +31,15 @@ export function GotvDriveCard({
 
   return (
     <div className="rounded-xl border border-card-border bg-card p-5">
-      <h3 className="text-body text-muted">GOTV drive</h3>
+      <h3 className="text-body-lg text-muted">GOTV drive</h3>
       <div className="mt-2 flex items-baseline gap-2">
-        <span className="text-heading-lg font-semibold tabular-nums">
+        <span className="text-heading font-semibold tabular-nums">
           {budgetPercent != null ? `${budgetPercent.toFixed(1)}%` : "—"}
         </span>
         <span className="text-body-sm text-muted">of hourly revenue</span>
       </div>
       {hasBudget && targetCategory && (
-        <p className="mt-1 text-xs">
+        <p className="mt-1 text-body-sm">
           Targeting{" "}
           <span className="font-semibold">
             {targetGroup ? `${targetGroup} (${targetCategory})` : targetCategory}
@@ -61,7 +51,7 @@ export function GotvDriveCard({
       )}
       <Link
         href={url}
-        className="mt-3 inline-block text-xs font-medium underline opacity-80 hover:opacity-100"
+        className="mt-3 inline-block text-body-sm font-medium underline opacity-80 hover:opacity-100"
       >
         Adjust on state party page →
       </Link>

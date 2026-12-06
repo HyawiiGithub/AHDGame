@@ -10,6 +10,7 @@ import type { Db } from "mongodb";
 import type { BankLoan } from "@/lib/db/types/bank";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { corpCapitalToAnchor } from "@/lib/currency/corporationCapital";
+import { bankLoansCollection } from "@/lib/db/repositories/bankLoans";
 
 export const HONEST_LOANS_STAGE = 1;
 /** Stage 3 caps escrow buybacks by the issuer's cash. */
@@ -18,22 +19,30 @@ export const HONEST_BUYBACK_CAP_STAGE = 3;
 /** Live loan states whose principal is still owed. */
 const LIVE_LOAN_STATUSES: BankLoan["status"][] = ["current", "arrears", "defaulted"];
 
-/** Outstanding construction-loan principal per borrowing corporation, in anchor units. */
-export async function loadConstructionLoanDebtAnchorByCorpId(
+/** Outstanding bank-loan principal per borrowing corporation, in anchor units. */
+export async function loadCorporateLoanDebtAnchorByCorpId(
   db: Db,
   fxByCurrency: ReadonlyMap<CurrencyCode, number>
 ): Promise<Map<string, number>> {
-  const loans = await db
-    .collection<BankLoan>("bankLoans")
+  return corporateLoanDebtAnchorByCorpId(await loadCorporateLoanDebtRows(db), fxByCurrency);
+}
+
+export function loadCorporateLoanDebtRows(db: Db) {
+  return bankLoansCollection(db)
     .find(
       {
         borrowerType: "corporation",
-        constructionCollateral: { $exists: true },
         status: { $in: LIVE_LOAN_STATUSES },
       },
       { projection: { borrowerId: 1, outstanding: 1, currency: 1 } }
     )
     .toArray();
+}
+
+export function corporateLoanDebtAnchorByCorpId(
+  loans: Awaited<ReturnType<typeof loadCorporateLoanDebtRows>>,
+  fxByCurrency: ReadonlyMap<CurrencyCode, number>
+): Map<string, number> {
   const byCorp = new Map<string, number>();
   for (const loan of loans) {
     if (!loan.borrowerId || !(loan.outstanding > 0)) continue;

@@ -1,19 +1,41 @@
+import { compareElectricity } from "@/lib/electricityNetwork/comparison";
+import type { ElectricityReport } from "@/lib/electricityNetwork/rules/report";
+import type { ElectricityNetwork } from "@/lib/electricityNetwork/rules/types";
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { recordPhaseSubstep, substepMarker } from "@/lib/observability/phaseSubsteps";
 import { ZOD_CURRENCY_ENUM } from "@/lib/constants/currencies";
 import { accountId } from "@/lib/ledger/accounts";
 import type { LedgerEntry } from "@/lib/ledger/types";
 /** Freeze a complete turn before moving cash, then publish replayable absolute receipts. */
 import { ObjectId, type Db } from "mongodb";
-import type { Corporation, CorporateSector } from "@/lib/db/types/corporation";
+import type { CorporateSector } from "@/lib/db/types/corporation";
 import { settleTransition } from "@/lib/banking/settlementJournal";
-import { encodeReceipt, decodeReceipt, stageReceiptChunks } from "./receiptStorage";
+import { encodeReceiptAsync, decodeReceipt, stageReceiptChunks } from "./receiptStorage";
+import { addStageTiming, roundStageTimings, stageClock, type StageTimings } from "./stageTimings";
 import { verifyOpeningProducerPayables, publishProducerPayables } from "./payablesSettlement";
 import { producerPayableReceiptKeys, type ProducerPayable } from "./payablesRules";
 import { advanceProducerCapacity, type ProducerCapacityState } from "./capacityRules";
 import { seedPlantLedger } from "@/lib/corporations/plantLedger";
+import { logger } from "@/lib/observability/logger";
+import { runInLanes } from "@/lib/turn/settlementLanes";
 import { advanceProducerEconomy } from "./production";
+import { producerPlanningWarnings } from "./planningRules";
 import { scopeNeutralBook } from "./shadowCarryRules";
-import { producerCashTransition, type ProducerCashBinding } from "./cashSettlementRules";
+import {
+  producerCashTransition,
+  ProducerCashOverdrawError,
+  type ProducerCashBinding,
+} from "./cashSettlementRules";
+import {
+  closingProducerCash,
+  ProducerCashChanges,
+  producerCashChangeMap,
+} from "./cashChangesRules";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { producerEconomyTurnsCollection } from "@/lib/db/repositories/producerEconomyTurns";
 
 type EconomyInput = Parameters<typeof advanceProducerEconomy>[0];
 export type EconomyResult = ReturnType<typeof advanceProducerEconomy>;
@@ -29,10 +51,7 @@ export interface ProducerSectorTarget {
   capacity: ProducerCapacityState;
   operatingRecipeRatio: number;
   recessionCapacityFactor: number;
-  plantType: Pick<
-    CorporateSector,
-    "sectorType" | "industryModel" | "mediaDiscriminator" | "strategyId"
-  >;
+  plantType: Pick<CorporateSector, "sectorType" | "strategyId">;
 }
 
 interface FrozenProducerTurn {
@@ -44,9 +63,12 @@ interface FrozenProducerTurn {
   targets: readonly ProducerSectorTarget[];
   capacities: Array<{ producerId: string; closing: ReturnType<typeof advanceProducerCapacity> }>;
   result: SettledEconomyResult;
+  sectorTailFields?: Record<string, Record<string, unknown>>;
 }
 
 interface ProducerTurnRecord {
+  electricityNetwork?: ElectricityNetwork;
+  electricityReport?: ElectricityReport;
   _id: string;
   worldEpoch: string;
   turn: number;
@@ -54,10 +76,12 @@ interface ProducerTurnRecord {
   payload: string;
   status: "frozen" | "settled";
   /**
-   * Turn warnings observed while settling (ownership drift). Stored beside the
+   * Turn warnings observed while settling (planning limits and ownership drift). Stored beside the
    * receipt so a retry after the turn is marked settled returns the same list.
    */
   settlementWarnings?: string[];
+  /** Timing diagnostics (ms) for the call that froze the turn; outside the hashed payload. */
+  stageTimingsMs?: StageTimings;
 }
 
 async function readFrozen(db: Db, record: ProducerTurnRecord): Promise<FrozenProducerTurn> {
@@ -77,16 +101,22 @@ function cashWithLedger(payload: FrozenProducerTurn, receiptDigest: string) {
     turn: payload.request.turn,
     opening: payload.request.accounts,
     closing: payload.result.accounts,
+    cashChanges: payload.result.cashChanges,
     bindings: payload.bindings,
     receiptDigest,
   });
   const opening = new Map(payload.request.accounts.map((account) => [account.id, account.cash]));
   const closing = new Map(payload.result.accounts.map((account) => [account.id, account.cash]));
+  const changes = payload.result.cashChanges
+    ? producerCashChangeMap(payload.result.cashChanges)
+    : null;
   const ledgerLegs: LedgerEntry["legs"] = [];
   for (const binding of payload.bindings) {
     const currency = ZOD_CURRENCY_ENUM.find((code) => code === binding.currency);
     if (!currency) throw new Error("Producer settlement requires a native ledger currency");
-    const change = closing.get(binding.accountId)! - opening.get(binding.accountId)!;
+    const change =
+      changes?.get(binding.accountId) ??
+      closing.get(binding.accountId)! - opening.get(binding.accountId)!;
     if (change === 0) continue;
     ledgerLegs.push({
       account:
@@ -179,11 +209,35 @@ function physicalImage(state: ProducerCapacityState) {
   };
 }
 
+function sameBuildQueue(
+  left: unknown,
+  right: readonly ProducerCapacityState["buildQueue"][number][]
+): boolean {
+  if (!Array.isArray(left) || left.length !== right.length) return false;
+  return left.every((raw, index) => {
+    const a = raw as ProducerCapacityState["buildQueue"][number];
+    const b = right[index];
+    return (
+      a.unitsOrdered === b.unitsOrdered &&
+      a.strategyId === b.strategyId &&
+      a.costPaidAnchor === b.costPaidAnchor &&
+      a.startTurn === b.startTurn &&
+      a.onlineTurn === b.onlineTurn &&
+      a.accelerated === b.accelerated &&
+      a.smooth === b.smooth &&
+      a.plantUnits === b.plantUnits &&
+      a.deliveryBaseFraction === b.deliveryBaseFraction &&
+      a.constructionLoanId === b.constructionLoanId &&
+      a.constructionClaimId === b.constructionClaimId
+    );
+  });
+}
+
 function samePhysicalImage(sector: CorporateSector, state: ProducerCapacityState): boolean {
   return (
     sector.capitalStock === state.ownedDailyUnits &&
     sector.capacityBookAnchor === state.paidBookAnchor &&
-    JSON.stringify(sector.buildQueue) === JSON.stringify(state.buildQueue)
+    sameBuildQueue(sector.buildQueue, state.buildQueue)
   );
 }
 
@@ -225,15 +279,88 @@ function inventoryImages(frozen: FrozenProducerTurn, closing: boolean) {
   );
 }
 
-/** An inventory image as JSON, with country-scoped books made comparable (scopeNeutralBook). */
-function comparableInventory(image: unknown): string {
-  return JSON.stringify(image, (key, value) =>
-    key === "book" || !value || typeof value !== "object" || Array.isArray(value)
-      ? value
-      : typeof value.book === "string" && typeof value.commodity === "string"
-        ? { ...value, book: scopeNeutralBook(value.book, value.commodity) }
-        : value
+/** A stock row that holds no units and no value: nothing to carry or settle. */
+function isEmptyStockRow(row: unknown): boolean {
+  if (!row || typeof row !== "object") return false;
+  const { units, value } = row as { units?: unknown; value?: unknown };
+  return units === 0 && (value === undefined || value === 0);
+}
+
+/**
+ * Compare inventory images with country-scoped books made comparable
+ * (scopeNeutralBook) and empty stock rows left out. A plan drops a zero-unit
+ * row for a good the plant no longer handles (a store carries no output
+ * stock), so the stored image may still list it. Leaving it out changes no
+ * units and no value; any row that holds stock still has to match.
+ */
+type StockImage = {
+  commodity: string;
+  book?: string;
+  units: number;
+  value?: number;
+  quoteUnitCost?: number;
+};
+type InventoryImage = {
+  worldEpoch?: string;
+  turn?: number;
+  inputStock?: StockImage[];
+  outputStock?: StockImage[];
+};
+
+function sameStock(left: unknown, right: unknown, equivalent: boolean): boolean {
+  if (!Array.isArray(left) || !Array.isArray(right)) return left === right;
+  let a = 0;
+  let b = 0;
+  while (true) {
+    if (equivalent) {
+      while (a < left.length && isEmptyStockRow(left[a])) a++;
+      while (b < right.length && isEmptyStockRow(right[b])) b++;
+    }
+    if (a === left.length || b === right.length) return a === left.length && b === right.length;
+    const x = left[a++] as StockImage;
+    const y = right[b++] as StockImage;
+    if (
+      !x ||
+      !y ||
+      x.commodity !== y.commodity ||
+      x.units !== y.units ||
+      x.value !== y.value ||
+      x.quoteUnitCost !== y.quoteUnitCost
+    )
+      return false;
+    if (
+      x.book !== y.book &&
+      (!equivalent ||
+        !x.book ||
+        !y.book ||
+        scopeNeutralBook(x.book, x.commodity) !== scopeNeutralBook(y.book, y.commodity))
+    )
+      return false;
+  }
+}
+
+function sameInventory(left: unknown, right: unknown, equivalent: boolean): boolean {
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  const a = left as InventoryImage;
+  const b = right as InventoryImage;
+  return (
+    a.worldEpoch === b.worldEpoch &&
+    a.turn === b.turn &&
+    sameStock(a.inputStock, b.inputStock, equivalent) &&
+    sameStock(a.outputStock, b.outputStock, equivalent)
   );
+}
+
+export function compareProducerInventory(
+  storedInventory: unknown,
+  expectedInventory: unknown
+): "exact" | "equivalent" | "different" {
+  if (
+    Object.is(storedInventory, expectedInventory) ||
+    sameInventory(storedInventory, expectedInventory, false)
+  )
+    return "exact";
+  return sameInventory(storedInventory, expectedInventory, true) ? "equivalent" : "different";
 }
 
 interface PhysicalVerification {
@@ -246,6 +373,9 @@ interface PhysicalVerification {
    * only after scopeNeutralBook. The receipt write must match what is stored.
    */
   storedOpeningInventory: Map<string, unknown>;
+  openingInventories: ReturnType<typeof inventoryImages>;
+  closingInventories: ReturnType<typeof inventoryImages>;
+  openingSectors: Map<string, CorporateSector>;
 }
 
 async function verifyPhysicalTargets(
@@ -253,45 +383,52 @@ async function verifyPhysicalTargets(
   frozen: FrozenProducerTurn
 ): Promise<PhysicalVerification> {
   const turn = frozen.request.turn;
-  // Projected reads verify all sectors and the corporations that own them now
-  // before any cash lands. The ownership read follows the sector read because
-  // a mid-turn transfer can name a corporation the plan never saw.
-  const sectors = db.collection<CorporateSector>("corporateSectors");
-  const existing = await sectors
-    .find(
-      { _id: { $in: frozen.targets.map((t) => new ObjectId(t.sectorId)) } },
-      {
-        projection: {
-          _id: 1,
-          corporationId: 1,
-          "producerSettlement.worldEpoch": 1,
-          "producerSettlement.turn": 1,
-          capitalStock: 1,
-          capacityBookAnchor: 1,
-          buildQueue: 1,
-          producerCapacity: 1,
-          sectorType: 1,
-          industryModel: 1,
-          mediaDiscriminator: 1,
-          producerInventory: 1,
+  // Projected reads verify sectors and frozen owners before any cash lands.
+  const sectors = corporateSectorsCollection(db);
+  const [existing, corporations] = await Promise.all([
+    sectors
+      .find(
+        { _id: { $in: frozen.targets.map((t) => new ObjectId(t.sectorId)) } },
+        {
+          projection: {
+            _id: 1,
+            corporationId: 1,
+            "producerSettlement.worldEpoch": 1,
+            "producerSettlement.turn": 1,
+            capitalStock: 1,
+            capacityBookAnchor: 1,
+            buildQueue: 1,
+            producerCapacity: 1,
+            sectorType: 1,
+            producerInventory: 1,
+            producerZeroSalesTurns: 1,
+            fundedLowSaleTurns: 1,
+            mothballed: 1,
+            strategyId: 1,
+          },
+          batchSize: 10000,
+        }
+      )
+      .toArray(),
+    corporationsCollection(db)
+      .find(
+        {
+          _id: {
+            $in: [
+              ...new Set([
+                ...frozen.targets.map((target) => target.corporationId),
+                ...frozen.bindings.flatMap((binding) =>
+                  binding.kind === "corporation" ? [binding.corporationId] : []
+                ),
+              ]),
+            ].map((id) => new ObjectId(id)),
+          },
         },
-      }
-    )
-    .toArray();
+        { projection: { _id: 1 }, batchSize: 5000 }
+      )
+      .toArray(),
+  ]);
   const byId = new Map(existing.map((sector) => [sector._id.toHexString(), sector]));
-  const corporationIds = [
-    ...new Set([
-      ...frozen.targets.map((target) => target.corporationId),
-      ...existing.map((sector) => sector.corporationId.toHexString()),
-    ]),
-  ];
-  const corporations = await db
-    .collection<Corporation>("corporations")
-    .find(
-      { _id: { $in: corporationIds.map((id) => new ObjectId(id)) } },
-      { projection: { _id: 1 } }
-    )
-    .toArray();
   const existingCorporations = new Set(corporations.map((corp) => corp._id.toHexString()));
   const capacities = new Map(frozen.capacities.map((row) => [row.producerId, row.closing]));
   const openingInventories = inventoryImages(frozen, false);
@@ -315,11 +452,7 @@ async function verifyPhysicalTargets(
     owners.add(currentOwner);
     ownersByFrozenOwner.set(target.corporationId, owners);
     if (currentOwner !== target.corporationId) {
-      // Ownership drift is not a settlement error. The plan froze this turn's
-      // cash with the corporation that owned the sector then, and the physical
-      // receipt belongs to the sector document, which is keyed by id. The new
-      // owner takes over from the next turn, so spin-offs, sales and takeovers
-      // never block the turn.
+      // Ownership drift is not a settlement error. The plan froze this turn's cash with the then-owner, and the physical receipt belongs to the sector document keyed by id. The new owner takes over next turn, so spin-offs, sales and takeovers never block the turn.
       turnWarnings.push(
         `producer settlement booked sector ${target.sectorId} for frozen owner ${target.corporationId}, now owned by ${currentOwner}`
       );
@@ -330,36 +463,37 @@ async function verifyPhysicalTargets(
       sector.producerCapacity.turn !== state.completedTurn ||
       !samePhysicalImage(sector, state)
     )
-      throw new Error("Producer physical opening changed or was not reconciled");
-    if (
-      comparableInventory(sector.producerInventory) !==
-      comparableInventory(
-        (prior?.turn === turn ? closingInventories : openingInventories).get(target.producerId)
-      )
-    )
-      throw new Error("Producer inventory opening changed or was not reconciled");
-    if (
-      prior?.turn !== turn &&
-      JSON.stringify(sector.producerInventory) !==
-        JSON.stringify(openingInventories.get(target.producerId))
-    )
-      storedOpeningInventory.set(target.producerId, sector.producerInventory);
-    if (
-      sector.sectorType !== target.plantType.sectorType ||
-      (sector.industryModel ?? null) !== (target.plantType.industryModel ?? null) ||
-      (sector.mediaDiscriminator ?? null) !== (target.plantType.mediaDiscriminator ?? null)
-    )
+      throw new Error(
+        `Producer physical opening changed or was not reconciled: sector ${target.sectorId} (capacity ${sector.producerCapacity?.worldEpoch === frozen.worldEpoch ? `turn ${sector.producerCapacity?.turn} vs ${state.completedTurn}` : "other world"}, stock ${sector.capitalStock} vs ${state.ownedDailyUnits}, queue ${(sector.buildQueue ?? []).length} vs ${(state.buildQueue ?? []).length})`
+      );
+    // A store plans with no output stock (it sells nothing of its own), so a
+    // leftover output row on a store must not stop the turn. The check ignores
+    // it; the receipt write still matches the stored image and then clears it.
+    const storedInventory = sector.producerInventory;
+    const storeLeftover =
+      target.plantType.sectorType === "retail" && (storedInventory?.outputStock?.length ?? 0) > 0;
+    const comparableInventory =
+      storeLeftover && storedInventory ? { ...storedInventory, outputStock: [] } : storedInventory;
+    const expectedInventory = (prior?.turn === turn ? closingInventories : openingInventories).get(
+      target.producerId
+    );
+    const inventoryMatch = compareProducerInventory(comparableInventory, expectedInventory);
+    if (inventoryMatch === "different")
+      throw new Error(
+        `Producer inventory opening changed or was not reconciled: sector ${target.sectorId}`
+      );
+    if ((inventoryMatch === "equivalent" || storeLeftover) && prior?.turn !== turn)
+      storedOpeningInventory.set(target.producerId, storedInventory);
+    if (sector.sectorType !== target.plantType.sectorType)
       throw new Error("Producer physical plant type changed");
   }
   const cashRedirect = new Map<string, string>();
   for (const [frozenOwner, currentOwners] of ownersByFrozenOwner) {
     if (existingCorporations.has(frozenOwner)) continue;
-    // The frozen owner is gone, so its credit has no account to land in. The
-    // producer market has no treasury or write-off fallback for a dissolved
-    // owner, so book the turn's cash to the corporation that holds the sectors
-    // now. That only works when every one of its sectors moved to one
-    // corporation that is already settling this turn; otherwise the cash has
-    // nowhere to go and the turn must still stop.
+    // A dissolved owner's credit has no account to land in and the producer market
+    // has no treasury or write-off fallback, so book it to the corporation that
+    // took over its sectors. Only valid when every sector moved to one corporation
+    // already settling this turn; otherwise the cash has nowhere to go.
     if (currentOwners.size !== 1)
       throw new Error(`Dissolved producer owner ${frozenOwner} has no single cash target`);
     const currentOwner = [...currentOwners][0];
@@ -373,7 +507,14 @@ async function verifyPhysicalTargets(
       throw new Error(`Dissolved producer owner ${frozenOwner} has nowhere to book its cash`);
     if (frozenBinding) cashRedirect.set(frozenBinding.accountId, currentBinding.accountId);
   }
-  return { turnWarnings, cashRedirect, storedOpeningInventory };
+  return {
+    turnWarnings,
+    cashRedirect,
+    storedOpeningInventory,
+    openingInventories,
+    closingInventories,
+    openingSectors: byId,
+  };
 }
 
 /**
@@ -390,8 +531,11 @@ function redirectFrozenOwnerCash(
   const opening = new Map(frozen.request.accounts.map((account) => [account.id, account.cash]));
   const closing = new Map(frozen.result.accounts.map((account) => [account.id, account.cash]));
   const changes = new Map<string, number>();
+  const witnessed = frozen.result.cashChanges
+    ? producerCashChangeMap(frozen.result.cashChanges)
+    : null;
   for (const [from, to] of cashRedirect) {
-    const change = closing.get(from)! - opening.get(from)!;
+    const change = witnessed?.get(from) ?? closing.get(from)! - opening.get(from)!;
     changes.set(to, (changes.get(to) ?? 0) + change);
   }
   const accounts = (
@@ -409,17 +553,28 @@ function redirectFrozenOwnerCash(
         ? { ...claim, debtorAccountId: cashRedirect.get(claim.debtorAccountId)! }
         : claim
     );
+  const redirected = witnessed
+    ? new ProducerCashChanges([...opening.keys()].filter((id) => !cashRedirect.has(id)))
+    : null;
+  if (redirected)
+    for (const [id, change] of witnessed!) redirected.add(cashRedirect.get(id) ?? id, change);
+  const redirectedOpening = accounts(frozen.request.accounts, false);
+  const redirectedClosing = accounts(frozen.result.accounts, true);
+  const redirectedChanges = redirected?.rows();
   return {
     ...frozen,
     bindings: frozen.bindings.filter((binding) => !cashRedirect.has(binding.accountId)),
     request: {
       ...frozen.request,
-      accounts: accounts(frozen.request.accounts, false),
+      accounts: redirectedOpening,
       payables: claims(frozen.request.payables ?? []),
     },
     result: {
       ...frozen.result,
-      accounts: accounts(frozen.result.accounts, true),
+      ...(redirectedChanges ? { cashChanges: redirectedChanges } : {}),
+      accounts: redirectedChanges
+        ? closingProducerCash(redirectedOpening, redirectedChanges, redirectedClosing)
+        : redirectedClosing,
       payables: claims(frozen.result.payables),
       payablePayments: frozen.result.payablePayments.map((payment) =>
         cashRedirect.has(payment.debtorAccountId)
@@ -438,27 +593,25 @@ export async function assertProducerTurnFence(
   worldEpoch: string,
   turn: number
 ): Promise<void> {
-  const state = await db
-    .collection<{
-      _id: string;
-      worldEpochId?: string;
-      isActive?: boolean;
-      isProcessing?: boolean;
-      processingKind?: string | null;
-      processingTargetTurn?: number;
-    }>("gameState")
-    .findOne(
-      { _id: "current" },
-      {
-        projection: {
-          worldEpochId: 1,
-          isActive: 1,
-          isProcessing: 1,
-          processingKind: 1,
-          processingTargetTurn: 1,
-        },
-      }
-    );
+  const state = await gameStateCollection<{
+    _id: string;
+    worldEpochId?: string;
+    isActive?: boolean;
+    isProcessing?: boolean;
+    processingKind?: string | null;
+    processingTargetTurn?: number;
+  }>(db).findOne(
+    { _id: "current" },
+    {
+      projection: {
+        worldEpochId: 1,
+        isActive: 1,
+        isProcessing: 1,
+        processingKind: 1,
+        processingTargetTurn: 1,
+      },
+    }
+  );
   if (
     state?.worldEpochId !== worldEpoch ||
     state.isActive !== true ||
@@ -490,12 +643,26 @@ export interface SettlementClose {
 
 export type SettledEconomyResult = EconomyResult & {
   close?: SettlementClose;
+  sectorTailCoalesced?: boolean;
+  publishedSectors?: CorporateSector[];
   /**
-   * Deterministic warnings for sectors that settled with their frozen owner,
+   * Frozen planning-limit and ownership warnings,
    * for the corporation host to forward to the turn warning channel.
    */
   turnWarnings?: string[];
 };
+
+function withPublicationMetadata(
+  result: SettledEconomyResult,
+  coalesced: boolean,
+  sectors?: CorporateSector[]
+): SettledEconomyResult {
+  Object.defineProperties(result, {
+    sectorTailCoalesced: { value: coalesced },
+    ...(sectors ? { publishedSectors: { value: sectors } } : {}),
+  });
+  return result;
+}
 
 /**
  * Apply closing transfers to the settled account balances before the receipt
@@ -510,6 +677,10 @@ export function applySettlementClose(
   boundAccountIds: ReadonlySet<string>
 ): SettledEconomyResult {
   const cash = new Map(result.accounts.map((a) => [a.id, a.cash]));
+  const changes = result.cashChanges
+    ? new ProducerCashChanges(cash.keys(), result.cashChanges)
+    : null;
+  const closeChanges = changes ? new ProducerCashChanges(cash.keys()) : null;
   for (const t of close.transfers) {
     if (!Number.isFinite(t.amountAnchor) || t.amountAnchor < 0)
       throw new Error(`Invalid closing transfer ${t.reason}`);
@@ -518,14 +689,46 @@ export function applySettlementClose(
     if (!cash.has(t.fromAccountId)) throw new Error("Closing transfer source has no balance");
     cash.set(t.fromAccountId, cash.get(t.fromAccountId)! - t.amountAnchor);
     cash.set(t.toAccountId, (cash.get(t.toAccountId) ?? 0) + t.amountAnchor);
+    changes?.transfer(t.fromAccountId, t.toAccountId, t.amountAnchor);
+    closeChanges?.transfer(t.fromAccountId, t.toAccountId, t.amountAnchor);
   }
   for (const [id, value] of cash)
     if (value < -1e-6) throw new Error(`Closing transfers overdraw ${id}`);
+  const reported = [...cash].map(([id, value]) => ({ id, cash: Math.max(0, value) }));
   return {
     ...result,
-    accounts: [...cash].map(([id, value]) => ({ id, cash: Math.max(0, value) })),
+    accounts: closeChanges
+      ? closingProducerCash(result.accounts, closeChanges.rows(), reported)
+      : reported,
+    ...(changes ? { cashChanges: changes.rows() } : {}),
     close,
   };
+}
+
+/**
+ * Parts of the economy step, named as pieces of `producerMarket.advanceEconomy`
+ * so a slow turn shows which pass or the final clearing took the time.
+ */
+function recordEconomyBreakdown(timings: StageTimings): void {
+  const part = (key: string) => (typeof timings[key] === "number" ? (timings[key] as number) : 0);
+  recordPhaseSubstep("producerMarket.advanceEconomy.setup", part("economySetupMs"));
+  recordPhaseSubstep("producerMarket.advanceEconomy.finalClearing", part("finalClearingMs"));
+  recordPhaseSubstep("producerMarket.advanceEconomy.planningPasses", 0, part("planningPasses"));
+  const passes = Array.isArray(timings.planningPassMs) ? timings.planningPassMs : [];
+  passes.forEach((ms, i) =>
+    recordPhaseSubstep(`producerMarket.advanceEconomy.pass${String(i + 1).padStart(2, "0")}`, ms)
+  );
+  const changed = Array.isArray(timings.planningPassChangedSites)
+    ? timings.planningPassChangedSites
+    : [];
+  // Sites still moving per pass, kept in the call count of a zero-time step.
+  changed.forEach((sites, i) =>
+    recordPhaseSubstep(
+      `producerMarket.advanceEconomy.pass${String(i + 1).padStart(2, "0")}.changedSites`,
+      0,
+      sites
+    )
+  );
 }
 
 export async function settleProducerTurn(
@@ -533,25 +736,56 @@ export async function settleProducerTurn(
   input: {
     worldEpoch: string;
     production: ProducerTurnProduction;
+    /** Cooperative market budget; a clearing pass and final settlement are never interrupted. */
+    planningBudgetMs?: number;
+    /** Compute and receipt-preparation ceiling; expiry stops before claiming or moving cash. */
+    executionBudgetMs?: number;
     bindings: readonly ProducerCashBinding[];
     targets: readonly ProducerSectorTarget[];
     /** Closing transfers computed from the settled market, frozen with it. */
     close?: (result: EconomyResult) => SettlementClose;
+    sectorTailFields?: (
+      result: SettledEconomyResult,
+      openingSectors: ReadonlyMap<string, CorporateSector>,
+      targets: readonly ProducerSectorTarget[]
+    ) => Record<string, Record<string, unknown>>;
+    /** Timing-only sink the caller may read afterwards; never part of the receipt or digest. */
+    stageTimingsMs?: StageTimings;
   }
 ): Promise<SettledEconomyResult> {
+  const timings: StageTimings = input.stageTimingsMs ?? {};
+  const phaseSteps = substepMarker();
+  const startedAt = performance.now();
+  const clock = stageClock(timings);
   const turn = input.production.turn;
   const key = JSON.stringify([input.worldEpoch, turn]);
   await assertProducerTurnFence(db, input.worldEpoch, turn);
-  const turns = db.collection<ProducerTurnRecord>("producerEconomyTurns");
+  const turns = producerEconomyTurnsCollection<ProducerTurnRecord>(db);
   let record = await turns.findOne({ _id: key });
+  clock.lap("fenceAndLookupMs");
   let claimedPayload: FrozenProducerTurn | undefined;
+  let claimedVerification: Awaited<ReturnType<typeof verifyPhysicalTargets>> | undefined;
+  let claimedCash: ReturnType<typeof cashWithLedger> | undefined;
   if (!record) {
+    const started = performance.now();
+    if (
+      input.executionBudgetMs != null &&
+      (!Number.isFinite(input.executionBudgetMs) || input.executionBudgetMs <= 0)
+    )
+      throw new Error("Invalid producer execution budget");
+    const checkBudget = () => {
+      if (input.executionBudgetMs != null && performance.now() - started >= input.executionBudgetMs)
+        throw new Error(
+          `Producer market execution deadline exceeded before settlement (stage timings ms: ${JSON.stringify(roundStageTimings(timings))})`
+        );
+    };
     await verifyOpeningProducerPayables(db, {
       worldEpoch: input.worldEpoch,
       turn,
       bindings: input.bindings,
       payables: input.production.payables ?? [],
     });
+    clock.lap("verifyOpeningPayablesMs");
     const plans = new Map(input.production.producers.map((plan) => [plan.id, plan]));
     const capacities = input.targets.map((target) => {
       const plan = plans.get(target.producerId);
@@ -575,50 +809,163 @@ export async function settleProducerTurn(
         capacityUnits: capacityByProducer.get(plan.id)?.capacityUnits ?? NaN,
       })),
     };
-    const payload: FrozenProducerTurn = {
-      version: 1,
-      createdAt: new Date().toISOString(),
-      worldEpoch: input.worldEpoch,
-      request: production,
-      bindings: input.bindings,
-      targets: input.targets,
-      capacities,
-      result: (() => {
-        const market = advanceProducerEconomy(production);
-        return input.close
-          ? applySettlementClose(
-              market,
-              input.close(market),
-              new Set(input.bindings.map((b) => b.accountId))
-            )
-          : market;
-      })(),
+    clock.lap("capacityMs");
+    const electricityPassLimit = production.maximumPlanningPasses;
+    // Freeze one market run. Runs again at most once, below, with the
+    // companies a first run would overdraw kept out of buying.
+    const freeze = async () => {
+      const runStarted = performance.now();
+      // Recovery needs opening balances, producer stocks, payables, and host background orders.
+      const frozenRequest: EconomyInput = {
+        turn: production.turn,
+        accounts: production.accounts,
+        payables: production.payables,
+        producers: production.producers,
+        externalOffers: production.externalOffers,
+        externalOrders: production.externalOrders,
+        maximumPlanningPasses: production.maximumPlanningPasses,
+      };
+      const payload: FrozenProducerTurn = {
+        version: 1,
+        createdAt: new Date().toISOString(),
+        worldEpoch: input.worldEpoch,
+        request: frozenRequest,
+        bindings: input.bindings,
+        targets: input.targets,
+        capacities,
+        result: (() => {
+          phaseSteps.mark("producerMarket.prepare");
+          const market = advanceProducerEconomy(
+            production,
+            input.planningBudgetMs == null && input.executionBudgetMs == null
+              ? undefined
+              : {
+                  maximumElapsedMs: input.planningBudgetMs ?? Number.MAX_VALUE,
+                  elapsedMs: () => performance.now() - runStarted,
+                  checkBudget,
+                },
+            timings
+          );
+          phaseSteps.mark("producerMarket.advanceEconomy");
+          recordEconomyBreakdown(timings);
+          clock.lap("advanceEconomyMs"); // total; the economy's own stages are itemised by advanceProducerEconomy
+          // Freeze the actual pass count so offline replay does not need a clock.
+          // The requested ceiling and stop reason remain in the diagnostics.
+          if (market.planning) {
+            production.maximumPlanningPasses = market.planning.passes;
+            frozenRequest.maximumPlanningPasses = market.planning.passes;
+          }
+          return input.close
+            ? applySettlementClose(
+                market,
+                input.close(market),
+                new Set(input.bindings.map((b) => b.accountId))
+              )
+            : market;
+        })(),
+      };
+      clock.lap("closeMs");
+      phaseSteps.mark("producerMarket.close");
+      const electricityReport = compareElectricity(
+        production,
+        payload.result,
+        input.targets,
+        electricityPassLimit
+      );
+      clock.lap("electricityComparisonMs");
+      phaseSteps.mark("producerMarket.electricityComparison");
+      validateTargets(payload);
+      clock.lap("validateTargetsMs");
+      phaseSteps.mark("producerMarket.validateTargets");
+      // The market is fully computed here. The execution deadline guards the
+      // expensive clearing only: encoding and staging a finished receipt must not
+      // discard it, because a retry recomputes the same market against the same
+      // ceiling. The phase timeout still bounds this tail and keeps late completion.
+      const verificationPromise = verifyPhysicalTargets(db, payload);
+      void verificationPromise.catch(() => {});
+      const verification = await verificationPromise;
+      if (input.sectorTailFields)
+        payload.sectorTailFields = input.sectorTailFields(
+          payload.result,
+          verification.openingSectors,
+          payload.targets
+        );
+      let stageMs = 0;
+      const encoded = await encodeReceiptAsync(payload, undefined, {
+        trustedPlain: true,
+        onCompressedBatch: async (chunks) => {
+          const started = performance.now();
+          await stageReceiptChunks(db, chunks);
+          stageMs += performance.now() - started;
+        },
+      });
+      phaseSteps.mark("producerMarket.encodeReceipt");
+      clock.lap("encodeReceiptMs");
+      const candidate: ProducerTurnRecord = {
+        _id: key,
+        worldEpoch: input.worldEpoch,
+        turn,
+        status: "frozen",
+        ...(production.electricityNetwork
+          ? { electricityNetwork: production.electricityNetwork }
+          : {}),
+        ...(electricityReport ? { electricityReport } : {}),
+        digest: encoded.digest,
+        payload: encoded.payload,
+      };
+      // Validate native balances and restricted cash targets before claiming any receipt.
+      return { payload, candidate, verification, stageMs };
     };
-    validateTargets(payload);
-    const encoded = encodeReceipt(payload);
-    const candidate: ProducerTurnRecord = {
-      _id: key,
-      worldEpoch: input.worldEpoch,
-      turn,
-      status: "frozen",
-      digest: encoded.digest,
-      payload: encoded.payload,
-    };
-    // Validate native balances and restricted cash targets before claiming any receipt.
-    const verification = await verifyPhysicalTargets(db, payload);
-    cashWithLedger(redirectFrozenOwnerCash(payload, verification.cashRedirect), candidate.digest);
-    candidate.settlementWarnings = verification.turnWarnings;
-    await stageReceiptChunks(db, encoded.chunks);
+    let frozenRun = await freeze();
+    let isolationWarnings: string[] = [];
+    let precomputedCash: ReturnType<typeof cashWithLedger>;
+    try {
+      precomputedCash = cashWithLedger(
+        redirectFrozenOwnerCash(frozenRun.payload, frozenRun.verification.cashRedirect),
+        frozenRun.candidate.digest
+      );
+    } catch (error) {
+      if (!(error instanceof ProducerCashOverdrawError)) throw error;
+      // One company's bad cash result must not stop every player's turn. Keep
+      // the accounts it names (and any dissolved owners booked onto them) out
+      // of buying and clear again; a second failure stops the turn as before.
+      const named = new Set(error.overdrawn.map((o) => o.accountId));
+      for (const [from, to] of frozenRun.verification.cashRedirect)
+        if (named.has(to)) named.add(from);
+      production.excludedBuyerAccounts = [...named].sort();
+      production.maximumPlanningPasses = electricityPassLimit;
+      isolationWarnings = [
+        `producer settlement isolated ${named.size} account(s) after a cash overdraw; they bought nothing this turn and need review: ${error.message}`,
+      ];
+      logger.warn("Producer Settlement", `turn ${turn}: ${isolationWarnings[0]}`);
+      frozenRun = await freeze();
+      precomputedCash = cashWithLedger(
+        redirectFrozenOwnerCash(frozenRun.payload, frozenRun.verification.cashRedirect),
+        frozenRun.candidate.digest
+      );
+    }
+    const { payload, candidate, verification } = frozenRun;
+    candidate.settlementWarnings = [
+      ...isolationWarnings,
+      ...verification.turnWarnings,
+      ...producerPlanningWarnings(payload.result.planning),
+    ];
+    clock.lap("verifyPhysicalAndCashMs");
+    addStageTiming(timings, "stageChunksMs", frozenRun.stageMs);
     try {
       await turns.insertOne(candidate);
       record = candidate;
       claimedPayload = payload;
+      claimedVerification = verification;
+      claimedCash = precomputedCash;
     } catch (error) {
       if (!(error && typeof error === "object" && "code" in error && error.code === 11000))
         throw error;
       record = await turns.findOne({ _id: key });
       if (!record) throw new Error("Missing claimed producer receipt");
     }
+    clock.lap("insertReceiptMs");
+    phaseSteps.mark("producerMarket.verifyStageClaim");
   }
   const frozen = claimedPayload ?? (await readFrozen(db, record));
   if (
@@ -628,95 +975,174 @@ export async function settleProducerTurn(
   )
     throw new Error("Invalid frozen producer turn");
   if (record.status === "settled")
-    return { ...frozen.result, turnWarnings: record.settlementWarnings ?? [] };
-  validateTargets(frozen);
-  const verification = await verifyPhysicalTargets(db, frozen);
+    return withPublicationMetadata(
+      { ...frozen.result, turnWarnings: record.settlementWarnings ?? [] },
+      frozen.sectorTailFields !== undefined
+    );
+  if (!claimedPayload) validateTargets(frozen);
+  clock.lap("validateTargetsMs");
+  const verification = claimedVerification ?? (await verifyPhysicalTargets(db, frozen));
+  clock.lap("verifyPhysicalAgainMs");
   const prepared = redirectFrozenOwnerCash(frozen, verification.cashRedirect);
-  const sectors = db.collection<CorporateSector>("corporateSectors");
+  const sectors = corporateSectorsCollection(db);
   const capacities = new Map(frozen.capacities.map((row) => [row.producerId, row.closing]));
-  const openingInventories = inventoryImages(frozen, false);
-  const closingInventories = inventoryImages(frozen, true);
-  const cash = cashWithLedger(prepared, record.digest);
-  await assertProducerTurnFence(db, frozen.worldEpoch, turn);
+  const { closingInventories } = verification;
+  const cash = claimedCash ?? cashWithLedger(prepared, record.digest);
+  clock.lap("settlePrepMs");
   const settled = await settleTransition(db, cash);
+  clock.lap("settleTransitionMs");
   if (settled.status !== "applied" && settled.status !== "replayed")
     throw new Error(settled.error ?? "Producer cash settlement is incomplete");
-  await publishProducerPayables(db, {
+  const publishStarted = performance.now();
+  const payablesPublished = publishProducerPayables(db, {
     worldEpoch: frozen.worldEpoch,
     turn,
     bindings: prepared.bindings,
     openingPayables: prepared.request.payables ?? [],
     closingPayables: prepared.result.payables,
-  });
-  const results = new Map(frozen.result.producers.map((p) => [p.id, p]));
-  // Only turn-owned absolute receipt fields are published here. Replaying a
-  // completed batch changes no cash, stock quantity or user command field.
-  // One bulk write for every target; the driver splits it into server batches.
-  {
-    const targets = frozen.targets;
-    const published = await sectors.bulkWrite(
-      targets.map((target) => ({
-        updateOne: {
-          filter: {
-            // Keyed by sector id only: a sector sold or spun off mid-turn keeps
-            // its physical receipt. Cash still settled with the frozen owner.
-            _id: new ObjectId(target.sectorId),
+  }).then(() => addStageTiming(timings, "publishPayablesMs", performance.now() - publishStarted));
+  const sectorsPublished = (async () => {
+    const results = new Map(frozen.result.producers.map((p) => [p.id, p]));
+    // Only turn-owned absolute receipt fields are published here. Replaying a
+    // completed batch changes no cash, stock quantity or user command field.
+    // Targets have distinct sector _ids, so split large cohorts into bounded
+    // concurrent bulk writes to overlap server and network time.
+    {
+      const targets = frozen.targets;
+      const SECTOR_WRITE_BATCH = 250;
+      const batches: (typeof targets)[number][][] = [];
+      for (let i = 0; i < targets.length; i += SECTOR_WRITE_BATCH)
+        batches.push(targets.slice(i, i + SECTOR_WRITE_BATCH));
+      let matchedCount = 0;
+      await runInLanes(batches, 8, async (batch) => {
+        const ops = batch.map((target) => {
+          const closing = capacities.get(target.producerId)!;
+          const settled = {
+            "producerSettlement.worldEpoch": frozen.worldEpoch,
+            "producerSettlement.turn": turn,
+            "producerCapacity.worldEpoch": frozen.worldEpoch,
+            "producerCapacity.turn": turn,
+            capitalStock: closing.state.ownedDailyUnits,
+            capacityBookAnchor: closing.state.paidBookAnchor,
+            "producerInventory.worldEpoch": frozen.worldEpoch,
+            "producerInventory.turn": turn,
+          };
+          const opening = {
+            "producerCapacity.worldEpoch": frozen.worldEpoch,
+            "producerCapacity.turn": target.capacity.completedTurn,
+            capitalStock: target.capacity.ownedDailyUnits,
+            capacityBookAnchor: target.capacity.paidBookAnchor,
+            "producerInventory.worldEpoch": frozen.worldEpoch,
+            "producerInventory.turn": target.capacity.completedTurn,
             $or: [
+              { producerSettlement: { $exists: false } },
               {
                 "producerSettlement.worldEpoch": frozen.worldEpoch,
-                "producerSettlement.turn": turn,
-                "producerCapacity.worldEpoch": frozen.worldEpoch,
-                "producerCapacity.turn": turn,
-                ...physicalImage(capacities.get(target.producerId)!.state),
-                producerInventory: closingInventories.get(target.producerId),
-              },
-              {
-                "producerCapacity.worldEpoch": frozen.worldEpoch,
-                "producerCapacity.turn": target.capacity.completedTurn,
-                ...physicalImage(target.capacity),
-                producerInventory:
-                  verification.storedOpeningInventory.get(target.producerId) ??
-                  openingInventories.get(target.producerId),
-                $or: [
-                  { producerSettlement: { $exists: false } },
-                  {
-                    "producerSettlement.worldEpoch": frozen.worldEpoch,
-                    "producerSettlement.turn": { $lt: turn },
-                  },
-                ],
+                "producerSettlement.turn": { $lt: turn },
               },
             ],
-          },
-          update: {
-            $set: {
-              ...physicalWrite(target, capacities.get(target.producerId)!),
-              producerCapacity: { worldEpoch: frozen.worldEpoch, turn },
-              producerInventory: closingInventories.get(target.producerId),
-              producerSettlement: {
-                ...results.get(target.producerId)!,
-                worldEpoch: frozen.worldEpoch,
-                turn,
+          };
+          return {
+            updateOne: {
+              filter: {
+                _id: new ObjectId(target.sectorId),
+                $or: claimedPayload ? [opening, settled] : [settled, opening],
+              },
+              update: {
+                $set: {
+                  ...physicalWrite(target, closing),
+                  producerCapacity: { worldEpoch: frozen.worldEpoch, turn },
+                  producerInventory: closingInventories.get(target.producerId),
+                  producerSettlement: {
+                    ...results.get(target.producerId)!,
+                    worldEpoch: frozen.worldEpoch,
+                    turn,
+                    ...(frozen.sectorTailFields?.[target.sectorId]?.[
+                      "producerSettlement.zeroSalesCounted"
+                    ] === true
+                      ? { zeroSalesCounted: true }
+                      : {}),
+                  },
+                  ...Object.fromEntries(
+                    Object.entries(frozen.sectorTailFields?.[target.sectorId] ?? {}).filter(
+                      ([field]) => field !== "producerSettlement.zeroSalesCounted"
+                    )
+                  ),
+                },
               },
             },
-          },
-        },
-      })),
-      { ordered: false }
-    );
-    if (published.matchedCount !== targets.length)
-      throw new Error("Producer receipt publication lost its target");
-  }
+          };
+        });
+        const published = await sectors.bulkWrite(ops, { ordered: false });
+        matchedCount += published.matchedCount;
+      });
+      if (matchedCount !== targets.length)
+        throw new Error("Producer receipt publication lost its target");
+    }
+  })().then(() => addStageTiming(timings, "sectorBulkWriteMs", performance.now() - publishStarted));
+  await Promise.all([payablesPublished, sectorsPublished]);
+  clock.lap("publishMs");
+  // Only the call that froze this turn records timings; replays and resumes skip them.
+  const stageTimingsMs = claimedPayload
+    ? { ...roundStageTimings(timings), settleTotalMs: Math.round(performance.now() - startedAt) }
+    : undefined;
   await turns.updateOne(
     { _id: key, digest: record.digest, status: "frozen" },
-    { $set: { status: "settled", settlementWarnings: verification.turnWarnings } }
+    {
+      $set: {
+        status: "settled",
+        ...(stageTimingsMs ? { stageTimingsMs } : {}),
+        settlementWarnings: [
+          ...verification.turnWarnings,
+          ...producerPlanningWarnings(frozen.result.planning),
+        ],
+      },
+    }
   );
-  return { ...frozen.result, turnWarnings: verification.turnWarnings };
+  phaseSteps.mark("producerMarket.publish");
+  const publishedByProducer = claimedPayload
+    ? new Map(frozen.result.producers.map((producer) => [producer.id, producer]))
+    : undefined;
+  const result: SettledEconomyResult = {
+    ...frozen.result,
+    turnWarnings: [
+      ...verification.turnWarnings,
+      ...producerPlanningWarnings(frozen.result.planning),
+    ],
+  };
+  const publishedSectors = claimedPayload
+    ? frozen.targets.map((target) => {
+        const opening = verification.openingSectors.get(target.sectorId)!;
+        const closing = capacities.get(target.producerId)!;
+        const tail = frozen.sectorTailFields?.[target.sectorId] ?? {};
+        return {
+          ...opening,
+          ...physicalWrite(target, closing),
+          producerCapacity: { worldEpoch: frozen.worldEpoch, turn },
+          producerInventory: closingInventories.get(target.producerId),
+          producerSettlement: {
+            ...publishedByProducer!.get(target.producerId)!,
+            worldEpoch: frozen.worldEpoch,
+            turn,
+            ...(tail["producerSettlement.zeroSalesCounted"] === true
+              ? { zeroSalesCounted: true }
+              : {}),
+          },
+          ...Object.fromEntries(
+            Object.entries(tail).filter(
+              ([field]) => field !== "producerSettlement.zeroSalesCounted"
+            )
+          ),
+        } as CorporateSector;
+      })
+    : undefined;
+  return withPublicationMetadata(result, frozen.sectorTailFields !== undefined, publishedSectors);
 }
 
 /** Recover before preparing a new turn from sectors that may already have advanced. */
 export async function resumeProducerTurn(db: Db, input: { worldEpoch: string; turn: number }) {
   await assertProducerTurnFence(db, input.worldEpoch, input.turn);
-  const record = await db.collection<ProducerTurnRecord>("producerEconomyTurns").findOne({
+  const record = await producerEconomyTurnsCollection<ProducerTurnRecord>(db).findOne({
     _id: JSON.stringify([input.worldEpoch, input.turn]),
   });
   if (!record) return null;
@@ -732,5 +1158,6 @@ export async function resumeProducerTurn(db: Db, input: { worldEpoch: string; tu
     bindings: frozen.bindings,
     targets: frozen.targets,
     openingAccounts: frozen.request.accounts,
+    request: frozen.request,
   };
 }

@@ -3,8 +3,8 @@
  * to destroy.
  *
  * These pin a constant rather than driving `runSeed` against a mock database:
- * the function reaches `getDb()` through `isLayer1PositionsEnabled` and
- * `loadEraFullOverride`, so it cannot run without a live connection. The
+ * the function reaches `getDb()` through `loadEraFullOverride`, so it cannot
+ * run without a live connection. The
  * constant is the whole contract, and it is the thing that regresses.
  */
 import fs from "fs";
@@ -24,8 +24,8 @@ describe("runSeed reset drops", () => {
   it("does not drop gameConfig, which holds operational state no seeder restores", () => {
     // `gameConfig` is a singleton whose ~113 fields are ~10 seeded reference
     // defaults and ~100 pieces of live operational state: maintenance mode, the
-    // Discord webhook URLs, every admin feature gate (labourSystemMode,
-    // marketSystemMode, indexFundsMode, moneySupplyEnabled, …). Dropping it
+    // Discord webhook URLs, every admin feature gate
+    // (marketSystemMode, moneySupplyEnabled, …). Dropping it
     // re-seeds the ten and silently discards the hundred — nothing anywhere
     // restores them, and `DEFAULT_GAME_STATE_FLAGS` covers `gameState`, not this
     // collection.
@@ -57,6 +57,8 @@ describe("runSeed reset drops", () => {
         "retailDemandTransitionTurns",
         "commodityNominalPriceIndex",
         "commodityNominalPriceIndexTurn",
+        // Era baseline tech mode: absent means off, which is what a fresh world needs.
+        "legacyTechMode",
       ])
     );
   });
@@ -193,7 +195,7 @@ describe("gameConfig write ordering", () => {
       "utf8"
     );
     const seedCall = src.indexOf(
-      "await seedAllCountryData(db, resetReference, log, preset, options.run);"
+      "await seedAllCountryData(db, resetReference, log, preset, options.run, includeColdWarRepublics);"
     );
     const gateWrite = src.indexOf('commandEconomyEnabledBy: "system:bootstrap"');
     expect(seedCall).toBeGreaterThan(-1);
@@ -211,7 +213,7 @@ describe("region-derived catch-up coverage", () => {
   // regressed (24 -> 18) when the ordering was wrong.
   it("the bloc six are the reason the stage is ordered where it is", () => {
     const src = fs.readFileSync(
-      path.resolve(process.cwd(), "src/lib/admin/bootstrapGameWorld.ts"),
+      path.resolve(process.cwd(), "src/lib/admin/seedCountryData.ts"),
       "utf8"
     );
     // Documented, so the next person to move this call knows what it costs.
@@ -227,7 +229,7 @@ describe("region-derived stage placement", () => {
   // 65/6. `runSeed` seeds only the US states bundle and then called them, and
   // each reads `states` for its roster.
   const bootstrapSrc = () =>
-    fs.readFileSync(path.resolve(process.cwd(), "src/lib/admin/bootstrapGameWorld.ts"), "utf8");
+    fs.readFileSync(path.resolve(process.cwd(), "src/lib/admin/seedCountryData.ts"), "utf8");
   const coreSrc = () =>
     fs.readFileSync(path.resolve(process.cwd(), "src/lib/admin/seed/runCoreSeed.ts"), "utf8");
 
@@ -334,12 +336,7 @@ describe("reset drop scoping", () => {
 
   it("leaves only genuinely global reference data unscoped", () => {
     const global = RESET_DROP_COLLECTIONS.filter((e) => e.scope === "global").map((e) => e.name);
-    expect(global.sort()).toEqual([
-      "demographicCategories",
-      "formulaGrants",
-      "legislationTypes",
-      "policies",
-    ]);
+    expect(global.sort()).toEqual(["formulaGrants", "legislationTypes", "policies"]);
   });
 
   it("explains every entry that is not scoped by countryId", () => {
@@ -406,7 +403,9 @@ describe("per-country seeder roster", () => {
   // including BLR and BAL, which have no `states` rows at all and are not in the
   // 1953 roster. Both are gone; these pin them shut.
   const bootstrapSrc = () =>
-    fs.readFileSync(path.resolve(process.cwd(), "src/lib/admin/bootstrapGameWorld.ts"), "utf8");
+    ["src/lib/admin/bootstrapGameWorld.ts", "src/lib/admin/seedCountryData.ts"]
+      .map((file) => fs.readFileSync(path.resolve(process.cwd(), file), "utf8"))
+      .join("\n");
 
   const countriesWith = (re: RegExp, src: string) =>
     [...new Set([...src.matchAll(re)].map((m) => m[1].toUpperCase()))].sort();
@@ -417,21 +416,40 @@ describe("per-country seeder roster", () => {
     // a country may have regions and no authored budget.
     const src = bootstrapSrc();
     const budgets = countriesWith(/await\s+seed([A-Z][a-z])Budgets\(/g, src);
-    const regions = countriesWith(/await\s+seed([A-Z]{2})Regions\(/g, src);
+    // A one-era world seeder (seedCA2027) writes its country's regions itself;
+    // it counts only if its module really writes the states collection.
+    const worldSeeders = [...src.matchAll(/await\s+seed([A-Z]{2})(\d{4})\(/g)].filter(
+      ([, cc, year]) =>
+        fs
+          .readFileSync(
+            path.resolve(process.cwd(), `src/lib/admin/seed/seed${cc}${year}.ts`),
+            "utf8"
+          )
+          .includes("statesCollection")
+    );
+    const regions = [
+      ...countriesWith(/await\s+seed([A-Z]{2})Regions\(/g, src),
+      ...worldSeeders.map(([, cc]) => cc),
+    ];
     for (const c of budgets) {
       expect(regions, `${c} has a budget seeder but no region seeder`).toContain(c);
     }
   });
 
-  it("seeds an Eastern-Bloc budget for exactly the countries that have regions", () => {
-    // The hazard this pins is a budget loop naming a country id with zero
-    // `states` rows, which produced orphan federalBudget + enactedLaws docs.
-    // UKR/BLR/BAL used to be that case; they now seed their own regions, so
-    // they belong in the loop and the guard is the region seeder, not the id.
-    const src = bootstrapSrc();
-    const loop = src.slice(src.indexOf('for (const cid of ["HU"'));
-    const ids = [...new Set([...loop.slice(0, 300).matchAll(/"([A-Z]{2,3})"/g)].map((m) => m[1]))];
-    expect(ids.sort()).toEqual(["BAL", "BG", "BLR", "CS", "HU", "PL", "RO", "UKR", "YU"]);
+  it("selects Eastern-Bloc budgets according to the regional topology", async () => {
+    const { easternBlocCountryIds } = await import("./seedEasternBloc");
+    expect(easternBlocCountryIds(true).sort()).toEqual(["BG", "CS", "HU", "PL", "RO", "YU"]);
+    expect(easternBlocCountryIds(false).sort()).toEqual([
+      "BAL",
+      "BG",
+      "BLR",
+      "CS",
+      "HU",
+      "PL",
+      "RO",
+      "UKR",
+      "YU",
+    ]);
   });
 
   it("keeps the reset path out of the seeding business entirely", () => {

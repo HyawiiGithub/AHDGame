@@ -42,7 +42,7 @@ export const STATE_METRIC_PER_METRIC_CAP = 0.75;
 export const STATE_METRIC_PER_CHANNEL_CAP = 2;
 export const STATE_METRIC_TOTAL_CAP = 8;
 
-export const SECTOR_METRIC_MARGIN_CHANNELS: readonly SectorMetricMarginChannel[] = [
+const SECTOR_METRIC_MARGIN_CHANNELS: readonly SectorMetricMarginChannel[] = [
   "laborCost",
   "laborQuality",
   "consumerDemand",
@@ -72,7 +72,38 @@ interface ResolvedMetricSignal {
   rawValue: number;
   baseModifier: number;
   channelWeights: Array<[SectorMetricMarginChannel, number]>;
+  channelIndices: Uint8Array;
+  channelWeightValues: Float64Array;
   rationale: string;
+}
+
+const CHANNEL_INDEX = new Map(
+  SECTOR_METRIC_MARGIN_CHANNELS.map((channel, index) => [channel, index])
+);
+const packProfile = (profile: ChannelWeights) => {
+  const weights = new Float64Array(SECTOR_METRIC_MARGIN_CHANNELS.length);
+  weights.fill(Number.NaN);
+  for (const [channel, weight] of Object.entries(profile))
+    weights[CHANNEL_INDEX.get(channel as SectorMetricMarginChannel)!] = weight;
+  return weights;
+};
+let marginValues = new Float64Array(256);
+let marginChannels = new Uint8Array(256);
+let marginMetrics = new Uint16Array(256);
+const channelTotalsScratch = new Float64Array(SECTOR_METRIC_MARGIN_CHANNELS.length);
+let metricTotalsScratch = new Float64Array(256);
+
+function ensureMarginCapacity(length: number): void {
+  if (length <= marginValues.length) return;
+  const capacity = Math.max(length, marginValues.length * 2);
+  marginValues = new Float64Array(capacity);
+  marginChannels = new Uint8Array(capacity);
+  marginMetrics = new Uint16Array(capacity);
+}
+
+function ensureMetricCapacity(length: number): void {
+  if (length > metricTotalsScratch.length)
+    metricTotalsScratch = new Float64Array(Math.max(length, metricTotalsScratch.length * 2));
 }
 
 const ZERO_PROFILE: Record<SectorMetricMarginChannel, number> =
@@ -161,16 +192,6 @@ const SECTOR_CHANNEL_PROFILES: Record<OperatingSectorType, ChannelWeights> = {
     mediaTrust: 0.35,
     demographics: 0.6,
   },
-  manufacturing_vehicles: {
-    ...COMMON_PROFILE,
-    laborCost: 0.75,
-    laborQuality: 0.8,
-    consumerDemand: 0.6,
-    physicalLogistics: 0.9,
-    gridReliability: 0.85,
-    environmentalCompliance: 0.9,
-    innovation: 0.65,
-  },
   technology: {
     ...COMMON_PROFILE,
     laborQuality: 1,
@@ -239,15 +260,6 @@ const SECTOR_CHANNEL_PROFILES: Record<OperatingSectorType, ChannelWeights> = {
     innovation: 0.75,
     publicProcurement: 0.35,
   },
-  media_entertainment: {
-    ...COMMON_PROFILE,
-    laborCost: 0.55,
-    consumerDemand: 0.85,
-    digitalInfrastructure: 0.55,
-    publicSafety: 0.65,
-    mediaTrust: 0.8,
-    demographics: 0.6,
-  },
   logistics: {
     ...COMMON_PROFILE,
     laborCost: 0.65,
@@ -307,12 +319,31 @@ const STRATEGY_CHANNEL_OVERRIDES: Record<string, ChannelWeights> = {
     environmentalCompliance: 0.7,
     innovation: 0.85,
   },
-  "energy.renewables": {
+  "energy.wind": {
     environmentalCompliance: 1.15,
     gridReliability: 1.1,
-    physicalLogistics: 0.8,
-    innovation: 0.75,
+    physicalLogistics: 0.85,
+    innovation: 0.7,
     publicProcurement: 0.55,
+  },
+  "energy.solar": {
+    environmentalCompliance: 1.15,
+    gridReliability: 1.1,
+    physicalLogistics: 0.7,
+    innovation: 0.85,
+    publicProcurement: 0.55,
+  },
+  "energy.hydroelectric": {
+    environmentalCompliance: 1.1,
+    gridReliability: 0.9,
+    physicalLogistics: 0.75,
+    publicProcurement: 0.7,
+  },
+  "energy.gas_fired": {
+    environmentalCompliance: 0.95,
+    gridReliability: 1,
+    physicalLogistics: 0.9,
+    publicProcurement: 0.5,
   },
   "energy.nuclear": {
     environmentalCompliance: 1.05,
@@ -378,18 +409,6 @@ const STRATEGY_CHANNEL_OVERRIDES: Record<string, ChannelWeights> = {
     gridReliability: 0.7,
     healthCapacity: 0.8,
     publicProcurement: 0.65,
-  },
-  "manufacturing_vehicles.ev": {
-    digitalInfrastructure: 0.55,
-    gridReliability: 1,
-    environmentalCompliance: 1.05,
-    innovation: 0.95,
-  },
-  "manufacturing_vehicles.heavy_machinery": {
-    physicalLogistics: 1,
-    gridReliability: 0.9,
-    publicProcurement: 0.55,
-    consumerDemand: 0.4,
   },
   "financial.fintech": {
     laborQuality: 0.95,
@@ -472,18 +491,6 @@ const STRATEGY_CHANNEL_OVERRIDES: Record<string, ChannelWeights> = {
     gridReliability: 1.15,
     innovation: 0.9,
   },
-  "media_entertainment.streaming": {
-    digitalInfrastructure: 1,
-    consumerDemand: 0.8,
-    mediaTrust: 0.95,
-    publicSafety: 0.15,
-  },
-  "media_entertainment.live_venue": {
-    consumerDemand: 0.95,
-    publicSafety: 0.9,
-    physicalLogistics: 0.55,
-    mediaTrust: 0.65,
-  },
   "logistics.automated": {
     laborCost: 0.45,
     laborQuality: 0.75,
@@ -503,6 +510,13 @@ const STRATEGY_CHANNEL_OVERRIDES: Record<string, ChannelWeights> = {
     environmentalCompliance: 0.95,
   },
   "extraction.oil_gas": {
+    physicalLogistics: 0.95,
+    gridReliability: 0.95,
+    regulatoryTrust: 0.8,
+    environmentalCompliance: 1.15,
+    mediaTrust: 0.35,
+  },
+  "extraction.natural_gas_drilling": {
     physicalLogistics: 0.95,
     gridReliability: 0.95,
     regulatoryTrust: 0.8,
@@ -617,22 +631,19 @@ function valueForMetric(
 /**
  * Exported for the non-playable political-board derivation (spec step 4),
  * which inverts legacy stateMetrics values into 0-100 family scores. Kept here
- * rather than moved so the corp margin path — its original and hottest caller —
+ * rather than moved so the corp margin path : its original and hottest caller :
  * keeps its local definition and there is one normalization behavior.
  */
 /**
  * The REALISTIC operating range a metric's quality is normalized over.
  *
- * THRESHOLDS encodes best/worst (the realistic span) — that is what a quality
- * signal wants. `minValue`/`maxValue` are clamp guards (S1 widened several to
- * headroom ceilings, e.g. educationSpending [0, 10M]), so using them here would
- * pin every realistic value to an extreme. Direction is NOT applied here; the
- * `isHigherBetter` flip happens at the caller, so best/worst are simply ordered
- * into [min, max].
+ * THRESHOLDS encodes best/worst (the realistic span). `minValue`/`maxValue` are
+ * clamp guards (some widened to headroom ceilings), so using them would pin
+ * realistic values to an extreme. Direction is not applied here; the caller
+ * applies `isHigherBetter`, so best/worst are ordered into [min, max].
  *
- * Exported because the INVERSE (legacyValueFromPoliticalScore) has to normalize
- * over the identical range or the round trip drifts. One definition, two
- * directions — never re-derive this span locally.
+ * Exported because `legacyValueFromPoliticalScore` normalizes over the identical
+ * range or the round trip drifts. Never re-derive this span locally.
  */
 export function metricQualityRange(
   definition: MetricDefinition,
@@ -815,6 +826,23 @@ function legacyStateMetricTotal(
  * treat the result as read-only.
  */
 const MARGIN_MEMO = new WeakMap<object, Map<object | null, Map<string, StateMetricMarginResult>>>();
+const TOTALS_MEMO = new WeakMap<
+  object,
+  Map<object | null, Map<string, { cappedTotal: number; legacyTotal: number }>>
+>();
+const EMPTY_METRIC_TOTALS = Object.freeze({ cappedTotal: 0, legacyTotal: 0 });
+const STRATEGY_IDS_BY_SECTOR = new Map(
+  Object.entries(SECTOR_STRATEGIES).map(([sectorType, strategies]) => [
+    sectorType,
+    new Set(strategies.map((strategy) => strategy.id)),
+  ])
+);
+const PACKED_SECTOR_PROFILES = new Map(
+  Object.entries(SECTOR_CHANNEL_PROFILES).map(([key, profile]) => [key, packProfile(profile)])
+);
+const PACKED_STRATEGY_OVERRIDES = new Map(
+  Object.entries(STRATEGY_CHANNEL_OVERRIDES).map(([key, profile]) => [key, packProfile(profile)])
+);
 
 // The metric value and its normalized base modifier are identical for every
 // sector in a state during one turn. Cache that state-only work separately from
@@ -882,6 +910,9 @@ function resolveStateMetricSignals(input: StateMetricMarginInput): ResolvedMetri
           : overlay!.modifier;
       if (baseModifier === 0) continue;
 
+      const channelWeights = Object.entries(signal.channels) as Array<
+        [SectorMetricMarginChannel, number]
+      >;
       signals.push({
         metricKey: key,
         category: category.id,
@@ -889,9 +920,9 @@ function resolveStateMetricSignals(input: StateMetricMarginInput): ResolvedMetri
         label: definition.shortName ?? definition.name,
         rawValue: storedValue ?? overlay!.rawValue,
         baseModifier,
-        channelWeights: Object.entries(signal.channels) as Array<
-          [SectorMetricMarginChannel, number]
-        >,
+        channelWeights,
+        channelIndices: Uint8Array.from(channelWeights, ([channel]) => CHANNEL_INDEX.get(channel)!),
+        channelWeightValues: Float64Array.from(channelWeights, ([, weight]) => weight),
         rationale: signal.rationale,
       });
     }
@@ -901,14 +932,118 @@ function resolveStateMetricSignals(input: StateMetricMarginInput): ResolvedMetri
 }
 
 function memoKey(input: StateMetricMarginInput): string {
-  return [
-    input.sectorType,
-    input.strategyId,
-    input.transitionFromStrategyId ?? "",
-    input.transitionProgress ?? 0,
-    input.countryId ?? "",
-    input.year ?? "",
-  ].join("|");
+  return `${input.sectorType}|${input.strategyId}|${input.transitionFromStrategyId ?? ""}|${input.transitionProgress ?? 0}|${input.countryId ?? ""}|${input.year ?? ""}`;
+}
+
+export function computeStateMetricMarginTotals(
+  input: StateMetricMarginInput,
+  skipLegacyTotal = false
+): {
+  cappedTotal: number;
+  legacyTotal: number;
+} {
+  const metrics = input.stateMetrics;
+  if (!metrics) return EMPTY_METRIC_TOTALS;
+  const overlay = input.politicalBaseModifiers ?? null;
+  const key = `${memoKey(input)}|${skipLegacyTotal ? 1 : 0}`;
+  const cached = metrics ? TOTALS_MEMO.get(metrics)?.get(overlay)?.get(key) : undefined;
+  if (cached) return cached;
+
+  const baseProfile = PACKED_SECTOR_PROFILES.get(input.sectorType);
+  const targetStrategy = input.strategyId ?? "standard";
+  const targetExists = STRATEGY_IDS_BY_SECTOR.get(input.sectorType)?.has(targetStrategy);
+  const targetOverride = PACKED_STRATEGY_OVERRIDES.get(
+    `${input.sectorType}.${targetExists ? targetStrategy : "standard"}`
+  );
+  const transition = !!input.transitionFromStrategyId && input.transitionProgress != null;
+  const sourceStrategy = input.transitionFromStrategyId ?? "standard";
+  const sourceExists =
+    transition && STRATEGY_IDS_BY_SECTOR.get(input.sectorType)?.has(sourceStrategy);
+  const sourceOverride = transition
+    ? PACKED_STRATEGY_OVERRIDES.get(
+        `${input.sectorType}.${sourceExists ? sourceStrategy : "standard"}`
+      )
+    : undefined;
+  const progress = clamp(input.transitionProgress ?? 0, 0, 1);
+  const signals = resolveStateMetricSignals(input);
+  ensureMetricCapacity(signals.length);
+  metricTotalsScratch.fill(0, 0, signals.length);
+  let count = 0;
+  for (let metricIndex = 0; metricIndex < signals.length; metricIndex++) {
+    const signal = signals[metricIndex];
+    for (let row = 0; row < signal.channelIndices.length; row++) {
+      const channel = signal.channelIndices[row];
+      const channelWeight = signal.channelWeightValues[row];
+      const target = targetOverride?.[channel];
+      const source = sourceOverride?.[channel];
+      const base = baseProfile?.[channel];
+      const targetWeight =
+        target !== undefined && !Number.isNaN(target)
+          ? target
+          : base !== undefined && !Number.isNaN(base)
+            ? base
+            : 0;
+      const sourceWeight =
+        source !== undefined && !Number.isNaN(source)
+          ? source
+          : base !== undefined && !Number.isNaN(base)
+            ? base
+            : 0;
+      const strategyWeight = transition
+        ? sourceWeight * (1 - progress) + targetWeight * progress
+        : targetWeight;
+      if (strategyWeight === 0 || channelWeight === 0) continue;
+      const value = signal.baseModifier * channelWeight * strategyWeight;
+      ensureMarginCapacity(count + 1);
+      marginValues[count] = value;
+      marginChannels[count] = channel;
+      marginMetrics[count] = metricIndex;
+      count++;
+      metricTotalsScratch[metricIndex] += value;
+    }
+  }
+  channelTotalsScratch.fill(0);
+  for (let i = 0; i < count; i++) {
+    const total = metricTotalsScratch[marginMetrics[i]];
+    const scaled =
+      marginValues[i] *
+      (Math.abs(total) > STATE_METRIC_PER_METRIC_CAP
+        ? STATE_METRIC_PER_METRIC_CAP / Math.abs(total)
+        : 1);
+    marginValues[i] = scaled;
+    channelTotalsScratch[marginChannels[i]] += scaled;
+  }
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    const channelTotal = channelTotalsScratch[marginChannels[i]];
+    marginValues[i] *=
+      Math.abs(channelTotal) > STATE_METRIC_PER_CHANNEL_CAP
+        ? STATE_METRIC_PER_CHANNEL_CAP / Math.abs(channelTotal)
+        : 1;
+    total += marginValues[i];
+  }
+  const scale =
+    Math.abs(total) > STATE_METRIC_TOTAL_CAP ? STATE_METRIC_TOTAL_CAP / Math.abs(total) : 1;
+  let capped = 0;
+  for (let i = 0; i < count; i++) capped += marginValues[i] * scale;
+  const result = {
+    cappedTotal: round(clamp(capped, -STATE_METRIC_TOTAL_CAP, STATE_METRIC_TOTAL_CAP)),
+    legacyTotal: skipLegacyTotal ? 0 : round(legacyStateMetricTotal(input.sectorType, metrics)),
+  };
+  if (metrics) {
+    let byOverlay = TOTALS_MEMO.get(metrics);
+    if (!byOverlay) {
+      byOverlay = new Map();
+      TOTALS_MEMO.set(metrics, byOverlay);
+    }
+    let byKey = byOverlay.get(overlay);
+    if (!byKey) {
+      byKey = new Map();
+      byOverlay.set(overlay, byKey);
+    }
+    byKey.set(key, result);
+  }
+  return result;
 }
 
 export function computeStateMetricMarginModifier(
@@ -1020,18 +1155,4 @@ export function getMetricStrategyCoverage(
     effect: false,
     rationale: `This strategy does not materially depend on ${Object.keys(signal.channels).join(", ")}.`,
   };
-}
-
-export function getNeutralMetricMappings(): Array<{
-  category: MetricCategoryId;
-  metricId: string;
-  rationale: string;
-}> {
-  return METRIC_MARGIN_SIGNALS.filter((signal) => Object.keys(signal.channels).length === 0).map(
-    (signal) => ({
-      category: signal.category,
-      metricId: signal.metricId,
-      rationale: signal.neutralRationale ?? signal.rationale,
-    })
-  );
 }

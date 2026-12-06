@@ -105,56 +105,6 @@ describe("isEligibleIndexFundConstituent", () => {
       })
     ).toBe(true);
   });
-
-  it("keeps canonical entertainment corporations in their legacy fund without double counting them as media", () => {
-    const entertainmentCorp = corp({ type: "media", mediaDiscriminator: "entertainment" });
-    expect(
-      isEligibleIndexFundConstituent(entertainmentCorp, {
-        scope: "global",
-        kind: "sector",
-        sectorType: "media_entertainment",
-      })
-    ).toBe(true);
-    expect(
-      isEligibleIndexFundConstituent(entertainmentCorp, {
-        scope: "global",
-        kind: "sector",
-        sectorType: "media",
-      })
-    ).toBe(false);
-    expect(
-      isEligibleIndexFundConstituent(corp({ type: "media" }), {
-        scope: "global",
-        kind: "sector",
-        sectorType: "media",
-      })
-    ).toBe(true);
-  });
-
-  it("keeps vehicle-model corporations in the automobile fund, not generic manufacturing", () => {
-    const vehicleCorp = corp({ type: "manufacturing", industryModel: "vehicles" });
-    expect(
-      isEligibleIndexFundConstituent(vehicleCorp, {
-        scope: "global",
-        kind: "sector",
-        sectorType: "manufacturing_vehicles",
-      })
-    ).toBe(true);
-    expect(
-      isEligibleIndexFundConstituent(vehicleCorp, {
-        scope: "global",
-        kind: "sector",
-        sectorType: "manufacturing",
-      })
-    ).toBe(false);
-    expect(
-      isEligibleIndexFundConstituent(corp({ type: "manufacturing" }), {
-        scope: "global",
-        kind: "sector",
-        sectorType: "manufacturing",
-      })
-    ).toBe(true);
-  });
 });
 
 describe("buildIndexFundTargetConstituents", () => {
@@ -272,6 +222,33 @@ describe("listing standards inside the basket build", () => {
       slipping._id.toString()
     );
     expect(droppedIds).toEqual([slipping._id.toString()]);
+  });
+
+  it("keeps a constituent at 7.5% float without admitting an applicant below 10%", () => {
+    const retained = corp({ sharePrice: 10, totalShares: 1000, publicFloat: 75 });
+    const below = corp({ sharePrice: 10, totalShares: 1000, publicFloat: 74 });
+    const applicant = corp({ sharePrice: 10, totalShares: 1000, publicFloat: 99 });
+    const admitted = corp({ sharePrice: 10, totalShares: 1000, publicFloat: 100 });
+    const retainedId = retained._id.toString();
+    const belowId = below._id.toString();
+    const { constituents, droppedIds, streaks } = buildIndexFundTargetConstituents({
+      corporations: [...pool(), retained, below, applicant, admitted],
+      definition,
+      exchangeRates: rates,
+      retention: {
+        incumbentIds: new Set([retainedId, belowId]),
+        priorStreaks: new Map([
+          [retainedId, LISTING_GRACE_TURNS - 1],
+          [belowId, LISTING_GRACE_TURNS - 1],
+        ]),
+      },
+    });
+    const included = constituents.map((row) => row.corporationId.toString());
+    expect(included).toContain(retainedId);
+    expect(included).toContain(admitted._id.toString());
+    expect(included).not.toContain(applicant._id.toString());
+    expect(droppedIds).toEqual([belowId]);
+    expect(streaks).not.toContainEqual(expect.objectContaining({ corporationId: retainedId }));
   });
 
   it("never fails a corporation for float it has no record of", () => {

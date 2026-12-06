@@ -1,8 +1,33 @@
 import type { Db } from "mongodb";
-import type { Character, ElectedOfficial, Notification } from "@/lib/db/types";
+import type { ElectedOfficial, Notification } from "@/lib/db/types";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { notificationsCollection } from "@/lib/db/repositories/notifications";
+import { officialsCountryScope } from "@/lib/db/electedOfficialScope";
+import { US_SENATE_2020 } from "@/lib/countries/us/data/historicalSeats2020";
 
 export function isFilledOfficial(official: Pick<ElectedOfficial, "characterId" | "nppId"> | null) {
   return Boolean(official?.characterId || official?.nppId);
+}
+
+export async function getVacantUSSenateClasses(db: Db, state: string) {
+  const officials = await electedOfficialsCollection(db)
+    .find({ ...officialsCountryScope("US"), officeType: "senate", state })
+    .project<Pick<ElectedOfficial, "senateClass" | "characterId" | "nppId">>({
+      senateClass: 1,
+      characterId: 1,
+      nppId: 1,
+    })
+    .toArray();
+  const filled = new Set(
+    officials.filter(isFilledOfficial).map((official) => official.senateClass)
+  );
+
+  return US_SENATE_2020.flatMap((seat) =>
+    seat.state === state && seat.senateClass && !filled.has(seat.senateClass)
+      ? [seat.senateClass]
+      : []
+  ).sort((a, b) => a - b);
 }
 
 export async function notifyGovernorOfSenateVacancy(
@@ -12,7 +37,7 @@ export async function notifyGovernorOfSenateVacancy(
 ): Promise<void> {
   if (!state || !senateClass) return;
 
-  const governorOfficial = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+  const governorOfficial = await electedOfficialsCollection(db).findOne({
     officeType: "governor",
     state,
     characterId: { $ne: null },
@@ -20,13 +45,13 @@ export async function notifyGovernorOfSenateVacancy(
 
   if (!governorOfficial?.characterId) return;
 
-  const governorChar = await db.collection<Character>("characters").findOne({
+  const governorChar = await charactersCollection(db).findOne({
     _id: governorOfficial.characterId,
   });
 
   if (!governorChar?.userId) return;
 
-  await db.collection<Omit<Notification, "_id">>("notifications").insertOne({
+  await notificationsCollection<Omit<Notification, "_id">>(db).insertOne({
     userId: governorChar.userId,
     title: "Senate Seat Vacant",
     message: `A Senate seat in ${state} (Class ${senateClass}) has become vacant. You may appoint a replacement.`,

@@ -3,19 +3,28 @@
 import { useCurrency } from "@/contexts/CurrencyContext";
 import type { CommodityData, ExchangeData } from "@/app/country/[code]/stockmarket/types";
 import {
-  BONDS_URL,
+  BONDS_PREVIEW_URL,
   FUNDS_URL,
-  STOCKS_URL,
+  STOCKS_PREVIEW_URL,
   type BondsResponse,
   type FundsResponse,
   type SectorsForSaleResponse,
+  type SupplyOffersResponse,
 } from "./marketEndpoints";
-import type { SupplyOffersResponse } from "./supplyOfferUi";
+import { priceCapBasisText } from "@/lib/market/priceCapBasis";
 import { PreviewCard, PreviewRow, pctText, toneClass, vsBasePct } from "./marketUi";
 import { useMarketJson } from "./useMarketJson";
 import { CorporationLogo } from "@/components/corporation/CorporationLogo";
 import { COMMODITY_LABELS } from "@/lib/constants/commoditiesCore";
 import type { CurrencyCode } from "@/lib/constants/currencies";
+import type { MarketOverviewPreviews } from "@/lib/market/loadOverviewPreviews";
+import {
+  MARKET_OVERVIEW_ROWS,
+  cappedSummary,
+  commodityOverview,
+  topStocksForPreview,
+} from "@/lib/market/overviewPreview";
+import { formatCount, formatPercent } from "@/lib/ui/numbers";
 
 const byDesc =
   <T,>(score: (t: T) => number) =>
@@ -24,32 +33,42 @@ const byDesc =
 
 export function MarketOverview({
   commodities,
+  previews,
   sectors,
   offers,
-  loading,
+  commoditiesLoading,
+  sectorsLoading,
+  offersLoading,
+  offersError,
 }: {
   commodities: CommodityData[] | null;
+  previews?: MarketOverviewPreviews | null;
   sectors: SectorsForSaleResponse | null;
   offers: SupplyOffersResponse | null;
-  loading: boolean;
+  commoditiesLoading: boolean;
+  sectorsLoading: boolean;
+  offersLoading: boolean;
+  offersError: string;
 }) {
   const { formatAmount, formatListingPrice } = useCurrency();
-  const stocks = useMarketJson<ExchangeData>(STOCKS_URL);
-  const bonds = useMarketJson<BondsResponse>(BONDS_URL);
+  const stocks = useMarketJson<ExchangeData>(previews?.stocks == null ? STOCKS_PREVIEW_URL : null);
+  const bonds = useMarketJson<BondsResponse>(BONDS_PREVIEW_URL);
   const funds = useMarketJson<FundsResponse>(FUNDS_URL);
 
-  const topStocks = (stocks.data?.listings ?? [])
-    .filter((l) => !l.isNpp)
-    .sort(byDesc((l) => l.marketCapAnchor ?? l.marketCap))
-    .slice(0, 5);
+  const topStocks =
+    previews?.stocks ?? topStocksForPreview(stocks.data?.listings ?? [], MARKET_OVERVIEW_ROWS);
   const topBonds = (bonds.data?.bonds ?? [])
     .filter((b) => b.issuerType !== "sovereign" && !b.defaulted && b.publicFloat > 0)
     .sort(byDesc((b) => b.yieldToMaturity))
     .slice(0, 5);
   const topFunds = [...(funds.data?.funds ?? [])].sort(byDesc((f) => f.aumAnchor)).slice(0, 5);
-  const movers = [...(commodities ?? [])]
-    .sort(byDesc((c) => Math.abs(vsBasePct(c) ?? 0)))
-    .slice(0, 5);
+  const local = commodityOverview(commodities ?? []);
+  const movers = previews?.movers ?? local.movers;
+  const capped: { commodity: string; label: string; vsBasePct: number | null }[] =
+    previews?.capped ?? local.capped.map((c) => ({ ...c, vsBasePct: vsBasePct(c) }));
+  const capBasis = (movers as Partial<CommodityData>[]).find((c) => c.priceCapBasis)?.priceCapBasis;
+  const capNote = priceCapBasisText(capBasis);
+  const cappedNames = cappedSummary(capped);
   const sectorRows = (sectors?.sectors ?? []).slice(0, 5);
   const offerRows = (offers?.offers ?? []).slice(0, 5);
 
@@ -57,7 +76,7 @@ export function MarketOverview({
     <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
       <PreviewCard
         title="Stocks"
-        detail="Largest by market cap"
+        detail="Largest by market cap, change over the last 24 hours"
         href="/market?tab=stocks"
         loading={stocks.loading}
         error={stocks.error}
@@ -78,8 +97,22 @@ export function MarketOverview({
                 <span className="truncate">{`${l.tickerSymbol ? `${l.tickerSymbol} ` : ""}${l.name}`}</span>
               </span>
             }
-            right={`${formatListingPrice(l.sharePrice, l.liquidCurrencyCode as CurrencyCode | null | undefined)} ${pctText(l.priceChange24h)}`}
-            rightTone={toneClass(l.priceChange24h)}
+            right={
+              // Price in the text colour, only the change carries gain/loss colour.
+              <span className="inline-flex items-baseline gap-2.5">
+                <span>
+                  {formatListingPrice(
+                    l.sharePrice,
+                    l.liquidCurrencyCode as CurrencyCode | null | undefined
+                  )}
+                </span>
+                <span
+                  className={`min-w-[4.5rem] text-right text-body-sm ${toneClass(l.priceChange24h)}`}
+                >
+                  {pctText(l.priceChange24h)}
+                </span>
+              </span>
+            }
           />
         ))}
       </PreviewCard>
@@ -96,7 +129,7 @@ export function MarketOverview({
             key={b._id}
             href={`/corporation/${b.corporationSequentialId ?? b.corporationId}`}
             left={`${b.corporationName} ${b.maturityLabel}`}
-            right={`${b.yieldToMaturity.toFixed(2)}%`}
+            right={formatPercent(b.yieldToMaturity, 2)}
           />
         ))}
       </PreviewCard>
@@ -122,7 +155,7 @@ export function MarketOverview({
         title="Sectors for sale"
         detail={`${sectors?.totalItems ?? 0} listed`}
         href="/market?tab=sectors"
-        loading={loading}
+        loading={sectorsLoading}
         error=""
         empty={sectorRows.length === 0}
       >
@@ -141,11 +174,15 @@ export function MarketOverview({
       </PreviewCard>
       <PreviewCard
         title="Commodities"
-        detail="Furthest from base price"
+        detail={
+          capped.length > 0
+            ? "Furthest from original base price, below the cap"
+            : "Furthest from original base price"
+        }
         href="/market?tab=commodities"
-        loading={loading}
+        loading={commoditiesLoading}
         error=""
-        empty={movers.length === 0}
+        empty={movers.length === 0 && capped.length === 0}
       >
         {movers.map((c) => (
           <PreviewRow
@@ -156,13 +193,26 @@ export function MarketOverview({
             rightTone={toneClass(vsBasePct(c))}
           />
         ))}
+        {cappedNames && (
+          <PreviewRow
+            href="/market?tab=commodities"
+            left={`${capped.length} ${capped.length === 1 ? "good" : "goods"} at the price cap`}
+            right={pctText(capped[0]!.vsBasePct)}
+            rightTone={toneClass(capped[0]!.vsBasePct)}
+            note={capNote ? `${cappedNames}. The cap is ${capNote}.` : cappedNames}
+          />
+        )}
       </PreviewCard>
       <PreviewCard
         title="Supply deals"
-        detail={`${offers?.total ?? 0} open`}
+        detail={
+          offers?.enabled
+            ? `${formatCount(offers.totalAll ?? offers.total)} open across all sources`
+            : undefined
+        }
         href="/market?tab=supply"
-        loading={loading}
-        error=""
+        loading={offersLoading}
+        error={offersError}
         empty={offerRows.length === 0}
       >
         {offerRows.map((o) => (

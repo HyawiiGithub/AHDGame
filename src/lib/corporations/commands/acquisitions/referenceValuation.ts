@@ -1,5 +1,5 @@
 import type { Db } from "mongodb";
-import type { Bond, CentralBank, Corporation, CorporateSector } from "@/lib/db/types";
+import type { Bond, Corporation, CorporateSector } from "@/lib/db/types";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { BOND_UNIT_FACE_VALUE } from "@/lib/constants/bonds";
@@ -22,7 +22,12 @@ import {
   fxRateForCorpFromMap,
 } from "@/lib/currency/corporationCapital";
 import { loadWorldEraUnitScale } from "@/lib/currency/gdpAnchorRate";
+import { loadLiveCorporateLoans } from "@/lib/banking/corporateLoanAssumption";
 import { acquisitionBalanceSheet } from "./rules";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 export interface ReferenceValuation {
   /** Canonical whole-corp reference valuation (₳). */
@@ -34,6 +39,8 @@ export interface ReferenceValuation {
   portfolioAnchor: number;
   bankEquityAnchor: number;
   debtAnchor: number;
+  /** Bank loans the target owes (₳), netted from the floor but not from `debtAnchor`. */
+  bankLoanDebtAnchor: number;
   minimumPriceAnchor: number;
 }
 
@@ -46,11 +53,8 @@ export async function referenceValuationAnchor(db: Db, target: Corporation): Pro
 export async function referenceValuation(db: Db, target: Corporation): Promise<ReferenceValuation> {
   const [sectors, centralBanks, fxByCurrency, targetFxRate, marketMode, gameState] =
     await Promise.all([
-      db
-        .collection<CorporateSector>("corporateSectors")
-        .find({ corporationId: target._id })
-        .toArray(),
-      db.collection<CentralBank>("centralBanks").find({}).toArray(),
+      corporateSectorsCollection(db).find({ corporationId: target._id }).toArray(),
+      centralBanksCollection(db).find({}).toArray(),
       loadFxRatesByCurrency(db),
       getCorpFxRate(db, target),
       getMarketSystemModeForDb(db),
@@ -73,16 +77,14 @@ export async function referenceValuation(db: Db, target: Corporation): Promise<R
     target,
     targetFxRate
   );
-  const [bonds, heldCorps, funds, receivables] = await Promise.all([
-    db
-      .collection<Bond>("bonds")
+  const [bonds, heldCorps, funds, receivables, bankLoans] = await Promise.all([
+    bondsCollection(db)
       .find({
         matured: false,
         $or: [{ corporationId: target._id }, { "holders.corporationId": target._id }],
       })
       .toArray(),
-    db
-      .collection<Corporation>("corporations")
+    corporationsCollection(db)
       .find(
         { "shareholders.corporationId": target._id },
         { projection: { shareholders: 1, sharePrice: 1, countryId: 1, liquidCurrencyCode: 1 } }
@@ -90,6 +92,7 @@ export async function referenceValuation(db: Db, target: Corporation): Promise<R
       .toArray(),
     loadCorporationFundPortfolio(db, target._id),
     findImfFacilityReceivablesForLender(db, target._id),
+    loadLiveCorporateLoans(db, target._id),
   ]);
   const bondRate = (bond: Bond) => {
     const currency = (bond.currencyCode ??
@@ -111,41 +114,46 @@ export async function referenceValuation(db: Db, target: Corporation): Promise<R
       currency ? (fxByCurrency.get(currency) ?? 1) : 1
     );
   }
-  const { portfolioAnchor, debtAnchor, minimumPriceAnchor } = acquisitionBalanceSheet({
-    cashAnchor: liquidCapitalAnchor,
-    sectorsAnchor: sectorNpvAnchor,
-    bankEquityAnchor,
-    fundsAnchor: funds.valueAnchor,
-    receivablesAnchor: receivables.totalPrincipal,
-    facilityDebtLocal: target.imfFacilityPrincipalOutstanding ?? 0,
-    facilityFxRate: targetFxRate,
-    issuedBonds: bonds
-      .filter((b) => b.corporationId?.equals(target._id))
-      .map((b) => ({ principalLocal: b.totalIssued, fxRate: bondRate(b) })),
-    heldBonds: bonds
-      .filter((b) => !b.corporationId?.equals(target._id))
-      .flatMap((b) =>
-        (b.holders ?? [])
-          .filter((h) => h.corporationId?.equals(target._id))
-          .map((h) => ({
-            units: h.units,
-            faceValue: BOND_UNIT_FACE_VALUE,
-            marketPrice: b.marketPrice,
-            fxRate: bondRate(b),
-          }))
-      ),
-    heldShares: heldCorps
-      .filter((c) => !c._id.equals(target._id))
-      .flatMap((c) =>
-        (c.shareholders ?? [])
-          .filter((h) => h.corporationId?.equals(target._id))
-          .map((h) => ({
-            shares: h.shares,
-            sharePrice: getPublicShareQuote(c),
-            fxRate: fxRateForCorpFromMap(c, fxByCurrency),
-          }))
-      ),
-  });
+  const { portfolioAnchor, debtAnchor, bankLoanDebtAnchor, minimumPriceAnchor } =
+    acquisitionBalanceSheet({
+      cashAnchor: liquidCapitalAnchor,
+      sectorsAnchor: sectorNpvAnchor,
+      bankEquityAnchor,
+      fundsAnchor: funds.valueAnchor,
+      receivablesAnchor: receivables.totalPrincipal,
+      facilityDebtLocal: target.imfFacilityPrincipalOutstanding ?? 0,
+      facilityFxRate: targetFxRate,
+      issuedBonds: bonds
+        .filter((b) => b.corporationId?.equals(target._id))
+        .map((b) => ({ principalLocal: b.totalIssued, fxRate: bondRate(b) })),
+      bankLoans: bankLoans.map((loan) => ({
+        outstandingLocal: loan.outstanding,
+        fxRate: fxByCurrency.get(loan.currency) ?? 1,
+      })),
+      heldBonds: bonds
+        .filter((b) => !b.corporationId?.equals(target._id))
+        .flatMap((b) =>
+          (b.holders ?? [])
+            .filter((h) => h.corporationId?.equals(target._id))
+            .map((h) => ({
+              units: h.units,
+              faceValue: BOND_UNIT_FACE_VALUE,
+              marketPrice: b.marketPrice,
+              fxRate: bondRate(b),
+            }))
+        ),
+      heldShares: heldCorps
+        .filter((c) => !c._id.equals(target._id))
+        .flatMap((c) =>
+          (c.shareholders ?? [])
+            .filter((h) => h.corporationId?.equals(target._id))
+            .map((h) => ({
+              shares: h.shares,
+              sharePrice: getPublicShareQuote(c),
+              fxRate: fxRateForCorpFromMap(c, fxByCurrency),
+            }))
+        ),
+    });
   const sharePriceAnchor = corpLiquidCapitalToAnchor(target.sharePrice ?? 0, target, targetFxRate);
   const valuationAnchor = computeWholeCorpValuation({
     sharePrice: sharePriceAnchor,
@@ -160,6 +168,7 @@ export async function referenceValuation(db: Db, target: Corporation): Promise<R
     portfolioAnchor,
     bankEquityAnchor,
     debtAnchor,
+    bankLoanDebtAnchor,
     minimumPriceAnchor,
   };
 }

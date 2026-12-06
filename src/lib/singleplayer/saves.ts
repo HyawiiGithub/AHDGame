@@ -10,6 +10,8 @@ import {
   verifySaveArchive,
   writeSaveArchive,
 } from "@/lib/singleplayer/saveArchive";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
 
 /**
  * Save slots and autosaves for a local world.
@@ -158,7 +160,15 @@ export async function listSaves(home: string = singleplayerHomeDir()): Promise<S
     const meta = parseMeta(await readJson(path.join(dir, entry, META_FILE)), entry);
     if (meta && existsSync(path.join(dir, entry, ARCHIVE_FILE))) saves.push(meta);
   }
-  return saves.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+  // Newest first. Two saves in the same millisecond (a batch of fast turns)
+  // tie on createdAt; the later turn wins, so autosave counts from the right
+  // save instead of whichever the directory listed first.
+  return saves.sort(
+    (a, b) =>
+      (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0) ||
+      (b.turn ?? -1) - (a.turn ?? -1) ||
+      (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
+  );
 }
 
 export async function getSave(
@@ -252,25 +262,21 @@ interface WorldFacts {
 }
 
 async function readWorldFacts(db: Db): Promise<WorldFacts | null> {
-  const state = await db
-    .collection<{
-      _id: string;
-      currentTurn?: number;
-      preset?: string;
-      isProcessing?: boolean;
-      singleplayerConfig?: { mode?: string };
-    }>("gameState")
-    .findOne(
-      { _id: "current" },
-      { projection: { currentTurn: 1, preset: 1, isProcessing: 1, singleplayerConfig: 1 } }
-    );
+  const state = await gameStateCollection<{
+    _id: string;
+    currentTurn?: number;
+    preset?: string;
+    isProcessing?: boolean;
+    singleplayerConfig?: { mode?: string };
+  }>(db).findOne(
+    { _id: "current" },
+    { projection: { currentTurn: 1, preset: 1, isProcessing: 1, singleplayerConfig: 1 } }
+  );
   if (!state) return null;
-  const character = await db
-    .collection("characters")
-    .findOne(
-      { userId: new ObjectId(SINGLEPLAYER_USER_ID), retiredAt: { $exists: false } },
-      { projection: { name: 1 } }
-    );
+  const character = await charactersCollection(db).findOne(
+    { userId: new ObjectId(SINGLEPLAYER_USER_ID), retiredAt: { $exists: false } },
+    { projection: { name: 1 } }
+  );
   return {
     turn: typeof state.currentTurn === "number" ? state.currentTurn : null,
     preset: typeof state.preset === "string" ? state.preset : null,

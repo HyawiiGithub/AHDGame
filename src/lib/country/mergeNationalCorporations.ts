@@ -1,48 +1,12 @@
-/**
- * The absorbed country's National Corporation tree consolidates into the
- * survivor's.
- *
- * A country's state-enterprise layer is country-keyed (`countryOwnerId`), so the
- * region sweep in `transferRegion` never sees it: the absorbed state's PRIMARY
- * National Corporation and every split-off survive the merge as a second, ghost
- * NatCorp family — still flagged `isPrimaryNationalCorporation: true`, still
- * holding its sectors, still the `corporationId` on its sovereign bonds. The
- * live German reunification left exactly that: two primaries under the survivor,
- * merges and new nationalizations resolving "the primary" by insertion order
- * (the ghost), and coupon money flowing to a corp of a country that no longer
- * existed. This module is the missing consolidation step.
- *
- * THE SURVIVOR'S PRIMARY WINS. One country has exactly one primary (spec §24.1);
- * where both sides have one, the survivor's keeps the flag and the absorbed
- * side's is demoted and dissolved. Everything the absorbed tree owns folds into
- * it:
- *
- *  - SECTORS move to the survivor split-off that already claims the same sector
- *    type (keeping the one-NatCorp-per-type invariant), else to the survivor
- *    primary — the same per-type routing `resolveNationalCorporationForSector`
- *    applies to every future taking. The empty shells then dissolve.
- *  - SOVEREIGN BONDS re-stamp `corporationId` + `issuerName` onto the survivor
- *    primary — the same assumption-of-debt `mergeNationalFisc` performs on the
- *    country fields; without this the coupon cost keeps accruing to the ghost.
- *  - Corp-held stakes (privatization golden shares, cross-holdings) re-stamp to
- *    the survivor primary, so state-held positions survive the shell.
- *
- * IDEMPOTENT by filters: a re-run finds no corporations still keyed to the
- * absorbed country and writes nothing. Safe to place anywhere in the merge
- * pipeline; it runs after the regions have crossed so corps followed across by
- * `evacuateRegionPolitics` are already at rest.
- *
- * The absorbed shells are DELETED, not stamped-retired: a corporation has no
- * `dissolvedTurn` machinery (that is a country concept), and a flagged primary
- * left in place would keep answering "who is the primary" lookups. History that
- * needs the old ids keeps them in `nationalizationLedger` provenance and bond
- * `originalIssuerName`, same as the existing merge modules.
- */
+import { withSessionDb } from "@/lib/db/sessionDb";
+import { hasRetainedFinancialEstate } from "@/lib/corporations/rules/retainedFinancialEstate";
+import { bankLoansCollection } from "@/lib/db/repositories/bankLoans";
+import { supplyAgreementsCollection } from "@/lib/db/repositories/supplyAgreements";
 import { recordCorporationExit } from "@/lib/corporations/exits/recordCorporationExit";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
-import type { Corporation, CorporateSector } from "@/lib/db/types";
+
 import { ensurePrimaryNationalCorporation } from "@/lib/nationalization/nationalCorporation";
 import { stampSubjectDeleted } from "@/lib/financialTxLog/stampDeleted";
 import { cleanupShareMarketActivityForCorporations } from "@/lib/corporations/cleanupShareMarketActivity";
@@ -51,6 +15,9 @@ import {
   releaseConstructionPropertyTransition,
   reserveSectorsForTransition,
 } from "@/lib/corporations/securedConstructionProperty";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 export interface MergeNationalCorporationsArgs {
   fromCountryId: CountryId;
@@ -66,21 +33,71 @@ export interface MergeNationalCorporationsResult {
   bondsRestamped: number;
 }
 
-export async function mergeNationalCorporations(
+async function mergeNationalCorporationsAtomic(
+  db: Db,
+  args: MergeNationalCorporationsArgs
+): Promise<MergeNationalCorporationsResult> {
+  return withSessionDb(db, (tx) => mergeNationalCorporations(tx, args));
+}
+async function mergeNationalCorporations(
   db: Db,
   args: MergeNationalCorporationsArgs
 ): Promise<MergeNationalCorporationsResult> {
   const { fromCountryId, toCountryId } = args;
   const now = new Date();
-  const corps = db.collection<Corporation>("corporations");
-  const sectors = db.collection<CorporateSector>("corporateSectors");
-  const bonds = db.collection("bonds");
+  const corps = corporationsCollection(db);
+  const sectors = corporateSectorsCollection(db);
+  const bonds = bondsCollection(db);
 
   // The survivor's primary exists (or is created) FIRST, so there is always a
   // fold target even when the survivor had no NatCorp tree at all.
   const survivorPrimary = await ensurePrimaryNationalCorporation(db, toCountryId);
 
-  const absorbedCorps = await corps.find({ countryOwnerId: fromCountryId }).toArray();
+  const candidates = await corps.find({ countryOwnerId: fromCountryId }).toArray();
+  const candidateIds = candidates.map((corp) => corp._id);
+  const [loans, heldBonds, assessments] = await Promise.all([
+    bankLoansCollection(db)
+      .find(
+        {
+          borrowerType: "corporation",
+          borrowerId: { $in: candidateIds },
+          status: { $nin: ["repaid", "rejected"] },
+        },
+        { projection: { borrowerId: 1 } }
+      )
+      .toArray(),
+    bonds
+      .find(
+        { "holders.corporationId": { $in: candidateIds }, matured: false },
+        { projection: { holders: 1 } }
+      )
+      .toArray(),
+    supplyAgreementsCollection(db)
+      .find(
+        { "transferPricingPendingAssessment.liableCorpId": { $in: candidateIds.map(String) } },
+        { projection: { transferPricingPendingAssessment: 1 } }
+      )
+      .toArray(),
+  ]);
+  const retainedIds = new Set([
+    ...loans.map((loan) => String(loan.borrowerId)),
+    ...heldBonds.flatMap((bond) =>
+      (bond.holders ?? []).map((holder) => String(holder.corporationId))
+    ),
+    ...assessments.map((agreement) => agreement.transferPricingPendingAssessment!.liableCorpId),
+    ...candidates
+      .filter((corp) => hasRetainedFinancialEstate(corp, true))
+      .map((corp) => String(corp._id)),
+  ]);
+  const retained = candidates.filter((corp) => retainedIds.has(String(corp._id)));
+  if (retained.length)
+    await corps.updateMany(
+      { _id: { $in: retained.map((corp) => corp._id) } },
+      {
+        $set: { countryOwnerId: toCountryId, isPrimaryNationalCorporation: false, updatedAt: now },
+      }
+    );
+  const absorbedCorps = candidates.filter((corp) => !retainedIds.has(String(corp._id)));
   if (absorbedCorps.length === 0) {
     return { corpsDissolved: 0, sectorsMoved: 0, bondsRestamped: 0 };
   }
@@ -93,7 +110,9 @@ export async function mergeNationalCorporations(
     `country-merge:${fromCountryId}:${toCountryId}:${new ObjectId().toHexString()}`
   );
   if (!allTransitionKeys) {
-    throw new Error("Resolve secured construction before merging National Corporation holdings");
+    throw new Error(
+      "A National Corporation site carries a construction loan. Merge the holdings after it is repaid."
+    );
   }
   const transitionKeyBySectorId = new Map(
     absorbedSectors.map((sector, index) => [sector._id.toHexString(), allTransitionKeys[index]])
@@ -128,32 +147,28 @@ export async function mergeNationalCorporations(
     );
     if (corpSectors.length === 0) continue;
 
-    // Group by destination so each destination needs one update, not one per
-    // sector — an absorbed command economy can carry hundreds of sectors.
-    const byDest = new Map<string, ObjectId[]>();
-    for (const sector of corpSectors) {
-      const dest = claimedByType.get(sector.sectorType) ?? survivorPrimary._id;
-      byDest.set(dest.toString(), [...(byDest.get(dest.toString()) ?? []), sector._id]);
-    }
-    for (const [destId, sectorIds] of byDest) {
-      for (const sectorId of sectorIds) {
-        const sector = corpSectors.find((row) => row._id.equals(sectorId));
-        const key = sector && transitionKeyBySectorId.get(sector._id.toHexString());
-        if (!sector || !key) throw new Error("A secured sector reservation was lost");
-        const moved = await sectors.updateOne(
-          {
-            _id: sectorId,
+    const transferOps = corpSectors.map((sector) => {
+      const key = transitionKeyBySectorId.get(sector._id.toHexString());
+      if (!key) throw new Error("A secured sector reservation was lost");
+      return {
+        updateOne: {
+          filter: {
+            _id: sector._id,
             corporationId: corp._id,
             "constructionPropertyTransition.key": key,
           },
-          { $set: { corporationId: new ObjectId(destId), updatedAt: now } }
-        );
-        if (moved.matchedCount !== 1)
-          throw new Error("A sector changed during National Corporation consolidation");
-        movedSectorIds.add(sectorId.toHexString());
-        sectorsMoved += 1;
-      }
-    }
+          update: {
+            $set: {
+              corporationId: claimedByType.get(sector.sectorType) ?? survivorPrimary._id,
+              updatedAt: now,
+            },
+          },
+        },
+      };
+    });
+    await applySecuredSectorTransfers(sectors, transferOps);
+    for (const sector of corpSectors) movedSectorIds.add(String(sector._id));
+    sectorsMoved += transferOps.length;
   }
 
   // Sovereign bonds the absorbed state issued: the survivor primary assumes
@@ -220,8 +235,8 @@ export async function mergeNationalCorporations(
   }
 
   // Hold the property lock through bond/share/title settlement and shell
-  // deletion. Sectors that were merged into no shell keep their marker until
-  // their final corporate owner and assumed liabilities are established.
+  // deletion. Merged-into sectors keep their marker until the final corporate
+  // owner and assumed liabilities are established.
   await Promise.all(
     absorbedSectors
       .filter((sector) => movedSectorIds.has(sector._id.toHexString()))
@@ -239,4 +254,16 @@ export async function mergeNationalCorporations(
     sectorsMoved,
     bondsRestamped: absorbedBonds.length,
   };
+}
+
+export { mergeNationalCorporationsAtomic as mergeNationalCorporations };
+
+async function applySecuredSectorTransfers(
+  sectors: import("mongodb").Collection<import("@/lib/db/types").CorporateSector>,
+  operations: import("mongodb").AnyBulkWriteOperation<import("@/lib/db/types").CorporateSector>[]
+) {
+  if (!operations.length) return;
+  const moved = await sectors.bulkWrite(operations);
+  if (moved.matchedCount !== operations.length)
+    throw new Error("A sector changed during National Corporation consolidation");
 }

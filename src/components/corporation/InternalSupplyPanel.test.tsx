@@ -32,6 +32,32 @@ function show() {
     </NextIntlClientProvider>
   );
 }
+it("saves funded market pricing and its selected discount even under market priority", async () => {
+  fetcher.mockResolvedValue({ ok: true, json: async () => ({ ...view, fundedMarket: true }) });
+  show();
+  await screen.findByLabelText("Internal transfer price");
+  expect(screen.getByLabelText("Internal transfer price")).toHaveProperty("value", "free");
+  fireEvent.change(screen.getByLabelText("Internal transfer price"), {
+    target: { value: "market" },
+  });
+  fireEvent.change(screen.getByLabelText("Internal discount"), { target: { value: "0.15" } });
+  fetcher.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({
+      policy: { priority: "market", discount: 0.15, transferPricing: "market" },
+    }),
+  });
+  fireEvent.click(screen.getByText("Save policy"));
+  await waitFor(() =>
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/corporations/12/internal-supply",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ priority: "market", discount: 0.15, transferPricing: "market" }),
+      })
+    )
+  );
+});
 it("loads the saved policy, explains physical limits quietly and displays actual delivery", async () => {
   show();
   await screen.findByText("Reserved supply, turn 12");
@@ -160,12 +186,13 @@ it("saves the cross-state opt-in and shows freight separately from discounts", a
 it("hides the discount controls and explains the free transfer on funded worlds", async () => {
   fetcher.mockResolvedValue({ ok: true, json: async () => ({ ...view, fundedMarket: true }) });
   show();
-  await screen.findByText("Reserved supply, turn 12");
+  // Funded worlds report what own sites were sent, not the legacy reservation.
+  await screen.findByText("Sent to your own sites, turn 12");
   expect(screen.queryByLabelText("Internal discount")).toBeNull();
   expect(screen.queryByText("Net internal discount credit: ₳20 per day.")).toBeNull();
   expect(
     screen.getByText(
-      "Output sent to your own plants is a free transfer: your plants get it at no cost and this plant books no revenue for it."
+      "Output sent to your own plants is a free transfer: your plants get it at no cost and this plant books no revenue for it. Any market value shown for it on a sector page is an estimate, not a charge."
     )
   ).toBeTruthy();
   expect(screen.getByLabelText("Supply priority")).toBeTruthy();
@@ -175,4 +202,52 @@ it("keeps the discount controls and no free-transfer note on legacy worlds", asy
   await screen.findByText("Reserved supply, turn 12");
   expect(screen.getByLabelText("Internal discount")).toBeTruthy();
   expect(screen.queryByText(/free transfer/)).toBeNull();
+});
+it("in a funded world shows what own sites were sent and describes the real priority", async () => {
+  fetcher.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      ...view,
+      policy: { priority: "own", discount: 0 },
+      effectivePolicy: { priority: "own", discount: 0 },
+      fundedMarket: true,
+      lastTurn: 20,
+      received: {},
+      ownSites: {
+        turn: 20,
+        rows: [
+          { commodity: "energy", madeUnits: 240, ownSiteUnits: 200, soldUnits: 40, valueAnchor: 9 },
+        ],
+      },
+    }),
+  });
+  show();
+  await screen.findByText("Sent to your own sites, turn 20");
+  expect(screen.getByLabelText("Supply priority")).toHaveProperty("value", "own");
+  expect(screen.getByRole("option", { name: "Own sites first (default)" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "Open market first" })).toBeTruthy();
+  expect(screen.getByText("energy")).toBeTruthy();
+  expect(screen.getByText("200")).toBeTruthy();
+  expect(screen.queryByText(/No internal units were reserved/)).toBeNull();
+  expect(screen.queryByText(/Ship eligible surplus/)).toBeNull();
+  expect(screen.getByText(/outside buyers get your output first/)).toBeTruthy();
+});
+it("in a funded world says plainly when nothing went to own sites", async () => {
+  fetcher.mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      ...view,
+      fundedMarket: true,
+      lastTurn: 20,
+      ownSites: { turn: 20, rows: [] },
+    }),
+  });
+  show();
+  await screen.findByText(/None of your output went to your own sites last turn/);
+});
+
+it("exposes the section anchor the CEO Office nav links to", async () => {
+  const { container } = show();
+  await screen.findByText("Reserved supply, turn 12");
+  expect(container.querySelector("#ceo-internal-supply")).toBeTruthy();
 });

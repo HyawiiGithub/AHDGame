@@ -1,9 +1,14 @@
+import { loadActiveCharacterScope } from "@/lib/notifications/activeScope";
+import { characterScopeClause, mailCharacterMatch } from "@/lib/notifications/characterScope";
 import type { Db, ObjectId } from "mongodb";
 import { getGameStateCollection } from "@/lib/db/collections";
 import type { Notification, NotificationPreferences } from "@/lib/db/types/notifications";
 import { STARTING_YEAR } from "@/lib/constants/turnTime";
 import { notificationTypeFilter } from "@/lib/notifications/visibility";
 import { rawTurnToLarpDate } from "@/lib/utils/formatters";
+import { notificationsCollection } from "@/lib/db/repositories/notifications";
+import { playerMailCollection } from "@/lib/db/repositories/playerMail";
+import type { Document } from "mongodb";
 
 export interface WidgetExtras {
   turn: { current: number; date: string; nextAt: string | null; active: boolean } | null;
@@ -21,6 +26,8 @@ export async function loadWidgetExtras(
   preferences: NotificationPreferences | undefined
 ): Promise<WidgetExtras> {
   const now = new Date();
+  const activeScope = await loadActiveCharacterScope(db, userId);
+  const unreadScope = characterScopeClause(userId, activeScope);
   const [state, unread, mail] = await Promise.all([
     getGameStateCollection(db).then((states) =>
       states.findOne(
@@ -37,15 +44,17 @@ export async function loadWidgetExtras(
         }
       )
     ),
-    db.collection<Notification>("notifications").countDocuments({
+    notificationsCollection(db).countDocuments({
       userId,
       ...notificationTypeFilter(preferences, now),
+      ...(unreadScope ? { $and: [unreadScope] } : {}),
       read: false,
     }),
     preferences?.muteMail
       ? 0
-      : db.collection("playerMail").countDocuments({
+      : playerMailCollection<Document>(db).countDocuments({
           toUserId: userId,
+          ...mailCharacterMatch(activeScope),
           read: false,
           deletedByRecipient: false,
           blockedByRecipient: { $ne: true },

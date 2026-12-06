@@ -2,7 +2,7 @@ import { formatSectorTypeSlugsInText } from "@/lib/utils/formatSectorTypeSlugsIn
 import { fetchBordersByUserIds } from "@/lib/db/patreonBorders";
 import { badRequest } from "@/lib/api/errors";
 import { ObjectId, type Db } from "mongodb";
-import type { Character, NewsPost, NewsReaction } from "@/lib/db/types";
+import type { NewsPost } from "@/lib/db/types";
 import { withPublicNewsVisibility } from "@/lib/news/publicModeration";
 import {
   serializeNewsPost,
@@ -11,6 +11,11 @@ import {
   type NewsPostView,
   type NewsReplyView,
 } from "@/lib/news/dto/newsView";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { newsPostsCollection } from "@/lib/db/repositories/newsPosts";
+import { newsReactionsCollection } from "@/lib/db/repositories/newsReactions";
+
+export type NewsSort = "newest" | "popular";
 
 export interface GetNewsFeedInput {
   limit: number;
@@ -18,11 +23,12 @@ export interface GetNewsFeedInput {
   authorId: string | null;
   feed: string | null;
   userId: string | null;
+  sort?: NewsSort;
 }
 
 export async function getNewsFeed(
   db: Db,
-  { limit, offset, authorId, feed, userId }: GetNewsFeedInput
+  { limit, offset, authorId, feed, userId, sort }: GetNewsFeedInput
 ): Promise<{ posts: NewsPostView[] }> {
   const feedParam = feed ?? "article";
   const userOid = userId ? new ObjectId(userId) : null;
@@ -40,13 +46,30 @@ export async function getNewsFeed(
     query.authorId = new ObjectId(authorId);
   }
 
-  const posts = await db
-    .collection<NewsPost>("newsPosts")
-    .find(withPublicNewsVisibility(query))
-    .sort({ createdAt: -1 })
-    .skip(offset)
-    .limit(limit)
-    .toArray();
+  const visible = withPublicNewsVisibility(query);
+  const news = newsPostsCollection(db);
+  const posts =
+    feedParam === "article" && sort === "popular"
+      ? await news
+          .aggregate<NewsPost>([
+            { $match: visible },
+            {
+              $set: {
+                popularity: {
+                  $subtract: [
+                    { $ifNull: ["$reactions.agree", 0] },
+                    { $ifNull: ["$reactions.disagree", 0] },
+                  ],
+                },
+              },
+            },
+            { $sort: { popularity: -1, createdAt: -1, _id: -1 } },
+            { $skip: offset },
+            { $limit: limit },
+            { $unset: "popularity" },
+          ])
+          .toArray()
+      : await news.find(visible).sort({ createdAt: -1 }).skip(offset).limit(limit).toArray();
 
   const userReactionMap = await getUserReactionMap(db, posts, userOid);
   const authorPresentationMap = await getAuthorPresentationMap(db, posts);
@@ -81,8 +104,7 @@ export async function getNewsReplies(
   }
 
   const postOid = new ObjectId(postId);
-  const replies = await db
-    .collection<NewsPost>("newsPosts")
+  const replies = await newsPostsCollection(db)
     .find({ parentId: postOid })
     .sort({ createdAt: 1 })
     .limit(50)
@@ -108,8 +130,7 @@ async function getUserReactionMap(
     return new Map();
   }
 
-  const reactions = await db
-    .collection<NewsReaction>("newsReactions")
+  const reactions = await newsReactionsCollection(db)
     .find({ postId: { $in: posts.map((post) => post._id) }, userId })
     .toArray();
 
@@ -128,8 +149,7 @@ async function getAuthorPresentationMap(
   }
 
   const authorOids = authorIds.map((id) => new ObjectId(id));
-  const characters = await db
-    .collection<Character>("characters")
+  const characters = await charactersCollection(db)
     .find({ _id: { $in: authorOids } }, { projection: { _id: 1, sequentialId: 1, userId: 1 } })
     .toArray();
 

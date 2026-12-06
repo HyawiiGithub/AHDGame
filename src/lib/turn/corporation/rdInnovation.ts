@@ -1,4 +1,5 @@
 import { extractionRdTargetIndex } from "./rules/rdTarget";
+import { rdDepositGrowth } from "./rules/rdDepositGrowth";
 import { getStateDisplayName } from "@/lib/commodity-map/commodityRegionMappings";
 import type { UpdateOneModel } from "mongodb";
 import type { CorporationLookups } from "./types";
@@ -18,15 +19,29 @@ import {
 import { SECTOR_STRATEGIES } from "@/lib/constants/sectorStrategies";
 import { createNotifications } from "@/lib/notifications";
 import { plantChangePipeline } from "@/lib/corporations/plantLedger";
+import {
+  getStateResourceCapacity,
+  lookupStateResourceCapacity,
+} from "@/lib/seeds/reference/stateResourceCapacity";
+import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
+
+/** A state's seeded deposits (headroom included), or undefined when it was seeded with none. */
+export type SeedDepositLookup = (
+  countryId: string,
+  stateId: string
+) => Partial<Record<ExtractableResource, number>> | undefined;
+
+/** Seeded deposits for the world's reset preset, the reference the research ceiling scales. */
+export function seedDepositLookup(preset: string | undefined): SeedDepositLookup {
+  const capacityMap = getStateResourceCapacity(preset ?? DEFAULT_SEED_PRESET);
+  return (countryId, stateId) =>
+    lookupStateResourceCapacity(capacityMap, countryId, stateId)?.resources;
+}
 
 // PLANTS-GATED: under plants a breakthrough raises `capitalStock` by the same
 // proportion the legacy path raised `revenue`; the revenue write below runs only
 // below the plants tier, where revenue is still the authoritative quantity.
-/**
- * Result of processing R&D innovations for all corporations in one turn.
- * Used to collect bulk write operations for sector revenue boosts and
- * state resource capacity updates.
- */
+/** Result of processing R&D innovations for all corporations in one turn, collecting bulk write ops for sector revenue boosts and state resource capacity updates. */
 export interface RdInnovationResult {
   /** Bulk ops for sector revenue boosts (corporateSectors collection) */
   sectorBoostOps: Array<{ updateOne: UpdateOneModel<CorporateSector> }>;
@@ -41,12 +56,7 @@ export interface RdInnovationResult {
   innovationsTriggered: number;
 }
 
-/**
- * Return every extractable resource produced by a sector's active strategy
- * along with its supply rate. Callers weight per-resource capacity boosts by
- * the returned supply rate so `oil_gas` splits growth across oil + natural
- * gas (not just the single highest-supply resource).
- */
+/** Every extractable resource produced by a sector's active strategy, with its supply rate. */
 function getStrategyExtractableResources(
   sectorType: string,
   strategyId: string | undefined
@@ -72,22 +82,19 @@ function getStrategyExtractableResources(
  * Fires every RD_INNOVATION_INTERVAL turns.
  *
  * Innovation probability = min(1, rdScore / RD_INNOVATION_SCORE_THRESHOLD).
- * At score 200, innovation is guaranteed. At 100, 50%. At 0, no chance.
+ * At score 200, guaranteed; at 100, 50%; at 0, no chance.
  *
  * Extraction corps (type === "extraction"):
- *   - Pick a random sector, boost its revenue by 1–5% (scaling with rdScore)
- *   - Boost every extractable resource in the sector's active strategy supply
- *     map, weighted by supply rate, so diversified strategies spread the
- *     capacity increase across resources they actually produce (Q4).
+ *   - Pick a random sector, boost its revenue by 1-5% (scaling with rdScore).
+ *   - Grow the state's deposit of the sector's binding resource only when the
+ *     sector is deposit-constrained, never past 3x the seeded deposit (see
+ *     rules/rdDepositGrowth.ts).
  *
  * Regular corps (all other types):
- *   - Pick a random sector, boost its revenue by 1–10% (floor mirrors
- *     extraction so breakthroughs always feel meaningful).
+ *   - Pick a random sector, boost its revenue by 1-10%.
  *
  * All boosts are permanent revenue increases applied as $inc on the sector
- * document. State resource capacity grows unboundedly by design (Q3 — "R&D
- * unlocks new deposits"); the docs/design call records this policy.
- * Notifications are sent to the CEO's user for each breakthrough.
+ * document. Notifications are sent to the CEO's user for each breakthrough.
  */
 export function processRdInnovations(
   lookups: CorporationLookups,
@@ -108,7 +115,9 @@ export function processRdInnovations(
    * write below). Defaults to false so every non-plants caller and every
    * existing test keeps the legacy revenue behaviour byte-identical.
    */
-  plantsEnabled: boolean = false
+  plantsEnabled: boolean = false,
+  /** Seeded deposits that bound research growth; pass `seedDepositLookup(gameState.preset)`. */
+  seedDeposits: SeedDepositLookup = seedDepositLookup(undefined)
 ): RdInnovationResult {
   const sectorBoostOps: RdInnovationResult["sectorBoostOps"] = [];
   const capacityBoostOps: RdInnovationResult["capacityBoostOps"] = [];
@@ -154,11 +163,7 @@ export function processRdInnovations(
       sector = sectors[Math.floor(rng() * sectors.length)];
     }
 
-    // Magnitude is uniformly random across [MIN, MAX] — rdScore only governs
-    // how often a breakthrough fires (the probability check above), not how
-    // big it is. Prior behavior used scoreFraction interpolation which made
-    // high-rdScore corps a guaranteed cap-hit; that turned R&D into a strictly
-    // dominant strategy over Growth (see bug discussion 2026-05-19).
+    // Mag is uniformly random across [MIN, MAX]: rdScore only governs how often a breakthrough fires, not its size. Score-weighted magnitude made high-rd corps always cap-hit, dominating Growth.
     const magnitudeRoll = rng();
     const boostPercent = isExtraction
       ? RD_EXTRACTION_BOOST_MIN +
@@ -174,26 +179,17 @@ export function processRdInnovations(
 
     if (plantsEnabled) {
       // PLANTS: the breakthrough is new PLANT, not a revenue nameplate.
+      // The turn processor rewrites `revenue` from `capitalStock × mixPrice`
+      // every turn, so a legacy revenue boost is erased on the next tick.
+      // Applying the same percentage to the STOCK reproduces the intended boost
+      // in units: deltaUnits = capitalStock × boostPercent. No FX, no RPU
+      // lookup, and correct after a D9 rescale.
       //
-      // Under plants the identity is `revenue = capitalStock × mixPrice`, and
-      // the turn processor rewrites `revenue` from that product every turn. The
-      // revenue boost the legacy branch applies is therefore erased on the next
-      // tick. Converting it back into units is exact and needs no currency work
-      // at all: deltaUnits = boostAmount / mixPrice = (revenue × boostPercent) /
-      // mixPrice = capitalStock × boostPercent. So the same percentage applied
-      // to the STOCK reproduces the intended boost, in units, with no FX and no
-      // RPU lookup — and it stays correct if the sector later retools (D9
-      // rescales the stock, and a percentage of a rescaled stock is still the
-      // same fraction of the nameplate).
+      // FREE capacity: no `buildQueue` entry and no `costPaidAnchor`, since
+      // nothing was bought and there is no CIP to recognise or refund.
       //
-      // FREE capacity, with no `buildQueue` entry and no `costPaidAnchor`: a
-      // breakthrough is exactly the case where capacity arrives without being
-      // bought, so there is no CIP to recognise and nothing to refund.
-      //
-      // A sector with no stock yet (pre-flip, or a mothballed shell that never
-      // had capacity) is skipped: there is no plant for the lab to improve, and
-      // seeding one here would conjure capacity from a percentage of zero on
-      // the flip turn instead.
+      // A sector with no stock is skipped: there is no plant to improve, and
+      // seeding one would conjure capacity from a percentage of zero.
       const stock =
         typeof sector.capitalStock === "number" && Number.isFinite(sector.capitalStock)
           ? sector.capitalStock
@@ -227,32 +223,36 @@ export function processRdInnovations(
     }
     innovationsTriggered++;
 
-    // Extraction-specific: grow the state's per-resource capacity for every
-    // extractable in the sector's strategy supply, weighted by supply rate.
-    // Only applies to states that already have a cap doc — "uncapped" legacy
-    // states don't need boosts and we don't auto-create docs mid-turn.
+    // Extraction-specific: grow the state's deposit of the resource binding
+    // this mine, bounded by its seed. Only applies to states that already have
+    // a cap doc; "uncapped" legacy states don't need boosts and we don't
+    // auto-create docs mid-turn.
+    let depositGrew = false;
     if (isExtraction) {
-      const strategyResources = getStrategyExtractableResources(
-        sector.sectorType,
-        sector.strategyId
-      );
-      const hasCapDoc = lookups.stateResourceCapacityByState.get(sector.stateId) !== undefined;
-      if (strategyResources.length > 0 && hasCapDoc) {
-        const capResources = lookups.stateResourceCapacityByState.get(sector.stateId) ?? {};
+      const capResources = lookups.stateResourceCapacityByState.get(sector.stateId);
+      if (capResources !== undefined) {
+        const util = lookups.extractionCapacityUtilBySector.get(sector._id.toString());
         const existing = capacityBoostsByState.get(sector.stateId) ?? {};
-        for (const { resource } of strategyResources) {
-          const currentCap = capResources[resource] ?? 0;
-          if (currentCap <= 0) continue;
-          const pct =
-            RD_CAPACITY_BOOST_MIN_PCT +
-            rng() * (RD_CAPACITY_BOOST_MAX_PCT - RD_CAPACITY_BOOST_MIN_PCT);
-          const increase = Math.round(currentCap * pct);
-          if (increase > 0) {
-            existing[resource] = (existing[resource] ?? 0) + increase;
-          }
-        }
-        if (Object.keys(existing).length > 0) {
+        const binding = util?.bindingResource ?? null;
+        const growth = binding
+          ? rdDepositGrowth({
+              utilization: util?.utilization,
+              bindingResource: binding,
+              recipeResources: getStrategyExtractableResources(
+                sector.sectorType,
+                sector.strategyId
+              ).map(({ resource }) => resource),
+              currentDeposit: (capResources[binding] ?? 0) + (existing[binding] ?? 0),
+              seedDeposit: seedDeposits(sector.countryId, sector.stateId)?.[binding],
+              growthFraction:
+                RD_CAPACITY_BOOST_MIN_PCT +
+                rng() * (RD_CAPACITY_BOOST_MAX_PCT - RD_CAPACITY_BOOST_MIN_PCT),
+            })
+          : null;
+        if (growth) {
+          existing[growth.resource] = (existing[growth.resource] ?? 0) + growth.increase;
           capacityBoostsByState.set(sector.stateId, existing);
+          depositGrew = true;
         }
       }
     }
@@ -261,11 +261,14 @@ export function processRdInnovations(
     // convention — transfers update both together).
     if (corp.ceoId && !corp.ceoVacant) {
       const boostDisplayPercent = Math.round(boostPercent * 100);
-      const where = getStateDisplayName(corp.countryId, sector.stateId);
+      const where = getStateDisplayName(sector.countryId ?? corp.countryId, sector.stateId);
       const title = `R&D breakthrough at ${corp.name}`;
-      const message = isExtraction
-        ? `Research paid off in ${where}: revenue there is up ${boostDisplayPercent}% and the state's resource capacity grew.`
-        : `Research paid off in ${where}: revenue there is up ${boostDisplayPercent}%.`;
+      const improvement = plantsEnabled
+        ? `Research expanded site capacity in ${where} at no building cost. Check the site to see what it can produce.`
+        : `Research raised base revenue in ${where} by about ${boostDisplayPercent}%.`;
+      const message = depositGrew
+        ? `${improvement} The local resource deposit also grew.`
+        : improvement;
 
       void createNotifications([
         {

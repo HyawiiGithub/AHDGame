@@ -1,5 +1,6 @@
 "use client";
 
+import { campaignPageHref } from "@/lib/campaignManager/links";
 import type { CSSProperties, ReactNode } from "react";
 import Link from "next/link";
 import { Avatar } from "@/components/Avatar";
@@ -10,14 +11,9 @@ import type { GeneralTicketVM } from "./generalBlendViewModel";
 
 /**
  * The presidential general screen's tickets: standing and campaign operations
- * in one place.
- *
- * These were two surfaces for the same people. "The tickets" carried the
- * projected electoral votes, share and popular vote; "Campaign operations", a
- * separate panel further down, carried the manager, funds, actions and levels
- * and the link into the campaign. A reader comparing two tickets had to hold
- * one list in their head while reading the other. Each ticket is now one row
- * (desktop) or one card (phone) carrying both.
+ * in one place. Each ticket is one row (desktop) or one card (phone) carrying
+ * projected electoral votes, share, popular vote, manager, funds, actions,
+ * levels, and the link into the campaign.
  *
  * Campaigns arrive from a separate endpoint and are joined on
  * `GeneralTicketVM.candidateKey`. A ticket without a campaign, or one still
@@ -28,6 +24,8 @@ export interface GeneralTicketsProps {
   tickets: GeneralTicketVM[];
   campaigns: CampaignSummary[];
   campaignsLoading: boolean;
+  /** The race the tickets belong to, for the link into each campaign. */
+  race: CampaignRace;
   /** The endorse control from the view, which owns the busy and error state. */
   endorseButton: (ticket: GeneralTicketVM) => ReactNode;
 }
@@ -69,7 +67,7 @@ export function campaignFigures(
           <span
             style={{
               display: "block",
-              fontSize: 10.5,
+              fontSize: 12,
               color: campaign.budget.netIncome >= 0 ? BLEND.positive : BLEND.negative,
             }}
           >
@@ -95,7 +93,7 @@ function YouChip() {
         background: "rgba(220,38,38,.12)",
         color: BLEND.accentInk,
         fontFamily: FONT.mono,
-        fontSize: 9,
+        fontSize: 12,
         letterSpacing: ".1em",
         textTransform: "uppercase",
         borderRadius: 99,
@@ -159,10 +157,26 @@ function MateAndManager({
   );
 }
 
-export function ViewCampaign({ campaign }: { campaign: CampaignSummary }) {
+export interface CampaignRace {
+  id: string;
+  countryId: string;
+}
+
+/** Opens the ticket's campaign in Campaign mode on this race page. */
+export function ViewCampaign({
+  campaign,
+  race,
+}: {
+  campaign: CampaignSummary;
+  race: CampaignRace;
+}) {
   return (
     <Link
-      href={`/campaign/${campaign.id}`}
+      href={campaignPageHref({
+        campaignId: campaign.id,
+        electionId: race.id,
+        countryId: race.countryId,
+      })}
       style={{
         display: "block",
         padding: "4px 10px",
@@ -193,7 +207,7 @@ const TH: CSSProperties = {
   padding: "0 8px 8px",
   textAlign: "right",
   fontFamily: FONT.mono,
-  fontSize: 9.5,
+  fontSize: 12,
   fontWeight: 400,
   letterSpacing: ".12em",
   textTransform: "uppercase",
@@ -208,7 +222,7 @@ const TD: CSSProperties = {
   verticalAlign: "middle",
   borderBottom: "1px solid rgba(42,42,61,.6)",
   fontFamily: FONT.mono,
-  fontSize: 13,
+  fontSize: 12,
   whiteSpace: "nowrap",
 };
 
@@ -217,6 +231,7 @@ export function TicketsTable({
   tickets,
   campaigns,
   campaignsLoading,
+  race,
   endorseButton,
 }: GeneralTicketsProps) {
   return (
@@ -243,10 +258,14 @@ export function TicketsTable({
               <th scope="col" style={TH}>
                 Funds
               </th>
-              <th scope="col" style={TH}>
+              <th scope="col" style={TH} title="Campaign actions this ticket has taken.">
                 Actions
               </th>
-              <th scope="col" style={TH}>
+              <th
+                scope="col"
+                style={TH}
+                title="Total campaign upgrade levels this ticket has bought."
+              >
                 Levels
               </th>
               <th scope="col" style={TH}>
@@ -270,7 +289,7 @@ export function TicketsTable({
                             alignItems: "center",
                             gap: 8,
                             fontFamily: FONT.sans,
-                            fontSize: 15,
+                            fontSize: 14,
                             fontWeight: 600,
                           }}
                         >
@@ -291,22 +310,22 @@ export function TicketsTable({
                       textAlign: "left",
                       whiteSpace: "normal",
                       fontFamily: FONT.sans,
-                      fontSize: 12.5,
+                      fontSize: 12,
                       color: BLEND.muted,
                     }}
                   >
                     <MateAndManager ticket={c} campaign={campaign} size={12} />
                   </td>
-                  <td style={{ ...TD, fontSize: 17, color: c.color }}>{c.ev}</td>
+                  <td style={{ ...TD, fontSize: 16, color: c.color }}>{c.ev}</td>
                   <td style={TD}>{c.pct}%</td>
-                  <td style={{ ...TD, fontSize: 12.5, color: BLEND.muted }}>{c.votes}</td>
+                  <td style={{ ...TD, fontSize: 12, color: BLEND.muted }}>{c.votes}</td>
                   <td style={TD}>{figures.funds}</td>
                   <td style={TD}>{figures.actions}</td>
                   <td style={TD}>{figures.levels}</td>
                   <td style={{ ...TD, width: 1 }}>
                     <span style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                       {endorseButton(c)}
-                      {campaign ? <ViewCampaign campaign={campaign} /> : null}
+                      {campaign ? <ViewCampaign campaign={campaign} race={race} /> : null}
                     </span>
                   </td>
                 </tr>
@@ -327,7 +346,7 @@ function Figure({ label, children }: { label: string; children: ReactNode }) {
       <div
         style={{
           fontFamily: FONT.mono,
-          fontSize: 9,
+          fontSize: 12,
           letterSpacing: ".12em",
           textTransform: "uppercase",
           color: BLEND.mutedDim,
@@ -339,7 +358,7 @@ function Figure({ label, children }: { label: string; children: ReactNode }) {
         style={{
           marginTop: 2,
           fontFamily: FONT.mono,
-          fontSize: 13,
+          fontSize: 12,
           overflowWrap: "anywhere",
         }}
       >
@@ -354,6 +373,7 @@ export function TicketCards({
   tickets,
   campaigns,
   campaignsLoading,
+  race,
   endorseButton,
 }: GeneralTicketsProps) {
   return (
@@ -398,7 +418,7 @@ export function TicketCards({
               style={{
                 marginTop: 6,
                 fontFamily: FONT.sans,
-                fontSize: 12.5,
+                fontSize: 12,
                 color: BLEND.muted,
               }}
             >
@@ -425,7 +445,7 @@ export function TicketCards({
             {endorse || campaign ? (
               <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 8 }}>
                 {endorse}
-                {campaign ? <ViewCampaign campaign={campaign} /> : null}
+                {campaign ? <ViewCampaign campaign={campaign} race={race} /> : null}
               </div>
             ) : null}
           </article>

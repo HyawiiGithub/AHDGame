@@ -24,6 +24,8 @@ import {
 } from "@/lib/cabinet/ministerialActionPool";
 import { TRADE_MINISTER_POSITION_BY_COUNTRY } from "@/lib/constants/internationalOrganizations";
 import { TRADE_EMBARGO_MAX_DURATION_TURNS } from "@/lib/trade/constants";
+import { billsCollection } from "@/lib/db/repositories/bills";
+import { tradeEmbargoesCollection } from "@/lib/db/repositories/tradeEmbargoes";
 
 const imposeSchema = z.object({
   sourceCountry: z.enum(ZOD_COUNTRY_ENUM),
@@ -72,6 +74,7 @@ export async function POST(request: Request) {
     const charging = seatPositionId != null && minister.auth.positionId === seatPositionId;
     const membersCol = getCabinetMembersCollection(db);
     let chargedMember: UnifiedCabinetMember | null = null;
+    let chargedDay: string | null = null;
     if (charging) {
       const member = await membersCol.findOne({
         countryId: sourceCountry,
@@ -90,6 +93,7 @@ export async function POST(request: Request) {
         throw badRequest("No cabinet actions remaining to impose an embargo this turn.");
       }
       chargedMember = member;
+      chargedDay = spend.spentDay;
     }
 
     const currentTurn = await getCurrentTurn(db);
@@ -109,8 +113,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: true, embargoId: result.embargoId.toString() });
     } catch (err) {
       // Refund the cabinet action — the embargo was rejected or failed to enact.
-      if (chargedMember) {
-        await refundMinisterialAction(db, sourceCountry, chargedMember);
+      if (chargedMember && chargedDay) {
+        await refundMinisterialAction(db, sourceCountry, chargedMember, chargedDay);
       }
       throw err;
     }
@@ -143,13 +147,9 @@ export async function GET(request: Request) {
         ...(country ? [{ $or: [{ sourceCountry: country }, { targetCountry: country }] }] : []),
       ],
     } as Filter<TradeEmbargo>;
-    const ministerRows = await db
-      .collection<TradeEmbargo>("tradeEmbargoes")
-      .find(ministerFilter)
-      .toArray();
+    const ministerRows = await tradeEmbargoesCollection(db).find(ministerFilter).toArray();
 
-    const signedEmbargoBills = await db
-      .collection<Bill>("bills")
+    const signedEmbargoBills = await billsCollection(db)
       .find(
         {
           status: "signed",
@@ -190,8 +190,7 @@ export async function GET(request: Request) {
     // In-flight embargo legislation: bills carrying an embargo/end_embargo
     // provision that haven't been enacted (or rejected) yet. Once signed they
     // terminalize and reappear above as active embargoes (resolved read-only).
-    const pendingBills = await db
-      .collection<Bill>("bills")
+    const pendingBills = await billsCollection(db)
       .find(
         {
           status: { $nin: NATIONAL_TERMINAL_STATUSES },
@@ -254,9 +253,7 @@ export async function DELETE(request: Request) {
     if (!id || !ObjectId.isValid(id)) throw badRequest("Invalid embargo id");
 
     const db = await getDb();
-    const embargo = await db
-      .collection<TradeEmbargo>("tradeEmbargoes")
-      .findOne({ _id: new ObjectId(id) });
+    const embargo = await tradeEmbargoesCollection(db).findOne({ _id: new ObjectId(id) });
     if (!embargo) throw notFound("Embargo not found");
 
     const minister = await requireTradeMinister(

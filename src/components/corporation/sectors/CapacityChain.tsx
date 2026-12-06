@@ -44,6 +44,10 @@ export function CapacityChain({
   /** "tooltip" keeps the compact hover layout; "block" is the drawer card. */
   variant: "tooltip" | "block";
 }) {
+  const statement = sector.siteStatement;
+  const shownProfit = statement?.profit ?? sector.managementProfit ?? sector.profit;
+  const shownRevenue = statement?.revenue ?? realized;
+  const shownMargin = statement ? statement.netMarginPct : fillAdjusted;
   const t = useTranslations("corporations.sectorInvestment");
   const deliveryLimitedShown =
     deliveryLimited != null &&
@@ -52,20 +56,20 @@ export function CapacityChain({
   const deliveryClass = sector.deliveryLimitedFreightClass ?? null;
   const deliveryClassLabel = deliveryClass ? FREIGHT_CLASS_LABELS[deliveryClass] : "Delivery";
   const block = variant === "block";
-  const row = `flex justify-between gap-3 ${block ? "py-1 text-[12px]" : ""}`;
-  const note = `mt-1.5 leading-snug text-muted ${block ? "text-[11px]" : "text-[10px]"}`;
+  const row = `flex justify-between gap-3 ${block ? "py-1 text-body-sm" : ""}`;
+  const note = `mt-1.5 leading-snug text-muted ${block ? "text-body-sm" : "text-body-sm"}`;
   const heading = "Plants → net profit";
 
   const body = (
     <>
       {block ? (
-        <h4 className="mb-2 text-[10px] font-semibold uppercase tracking-[0.1em] text-muted">
+        <h4 className="mb-2 text-body-sm font-semibold uppercase tracking-[0.1em] text-muted">
           {heading}
         </h4>
       ) : (
         <p className="font-semibold text-foreground mb-1">{heading}</p>
       )}
-      <div className={`text-muted ${block ? "" : "space-y-0.5 text-xs"}`}>
+      <div className={`text-muted ${block ? "" : "space-y-0.5 text-body-sm"}`}>
         <div className={row}>
           <span>Plants</span>
           <span className="tabular-nums">
@@ -98,36 +102,70 @@ export function CapacityChain({
         </div>
         <div className={`${row} border-t border-card-border pt-0.5`}>
           <span className="text-foreground">Revenue</span>
-          <span className="tabular-nums text-success">{fmtScaled(realized)}</span>
+          <span className="tabular-nums text-success">{fmtScaled(shownRevenue)}</span>
         </div>
-        <div className={row}>
-          <span>× effective margin</span>
-          <span className="tabular-nums">{sector.effectiveProfitMargin}%</span>
-        </div>
-        <div className={row}>
-          <span>Operating profit</span>
-          <span className="tabular-nums">{fmtScaled(operatingProfit)}</span>
-        </div>
+        {statement ? (
+          <>
+            <div className={row}>
+              <span>Outside sales</span>
+              <span>{fmtScaled(statement.externalRevenue)}</span>
+            </div>
+            <div className={row}>
+              <span>Internal supply income</span>
+              <span>{fmtScaled(statement.income)}</span>
+            </div>
+            <div className={row}>
+              <span>All costs, net of credits</span>
+              <span>{fmtScaled(statement.totalCost)}</span>
+            </div>
+            {statement.charge > 0 && (
+              <div className={row}>
+                <span>Including internal supply charges</span>
+                <span>{fmtScaled(statement.charge)}</span>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className={row}>
+              <span>× effective margin (outside sales only)</span>
+              <span className="tabular-nums">{sector.effectiveProfitMargin}%</span>
+            </div>
+            <div className={row}>
+              <span>Operating profit</span>
+              <span className="tabular-nums">{fmtScaled(operatingProfit)}</span>
+            </div>
+          </>
+        )}
         <div className={`${row} border-t border-card-border pt-0.5 font-semibold`}>
           <span className="text-foreground">Net profit</span>
-          <span className={`tabular-nums ${sector.profit >= 0 ? "text-success" : "text-error"}`}>
-            {fmtMoney(sector.profit * scaleFactor)}
+          <span className={`tabular-nums ${shownProfit >= 0 ? "text-success" : "text-error"}`}>
+            {fmtMoney(shownProfit * scaleFactor)}
           </span>
         </div>
-        {fillAdjusted != null && (
+        {(statement || shownMargin != null) && (
           <div className={row}>
             <span>Net margin</span>
-            <span className={`tabular-nums ${fillAdjusted >= 0 ? "text-success" : "text-error"}`}>
-              {fillAdjusted}%
+            <span
+              className={`tabular-nums ${(shownMargin ?? 0) >= 0 ? "text-success" : "text-error"}`}
+            >
+              {shownMargin == null ? "n/a: no revenue" : `${shownMargin.toFixed(1)}%`}
             </span>
           </div>
         )}
       </div>
-      {fillAdjusted != null && (
+      {statement ? (
         <p className={note}>
-          The effective margin counts only units that sold. Net margin is profit over revenue after
-          paying for everything made, so unsold units pull it down.
+          Revenue minus all costs is net profit. Internal income and charges follow the settled
+          delivery price and cancel across the company.{" "}
+          {statement.turn != null ? `Settled turn ${statement.turn}.` : ""}
         </p>
+      ) : (
+        fillAdjusted != null && (
+          <p className={note}>
+            Net margin is profit over revenue after paying for everything made.
+          </p>
+        )
       )}
       {deliveryLimitedShown && (
         <p className={note}>

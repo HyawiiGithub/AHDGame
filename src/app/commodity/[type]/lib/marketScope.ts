@@ -5,6 +5,7 @@ import { COUNTRY_DISPLAY_LABELS } from "@/lib/constants/countryDisplayLabels";
 import { isStateRegister } from "@/lib/constants/exchangeRegistry";
 import { importCoverage, stateImportsShare } from "@/lib/trade/postImportGap";
 import type { CommodityDetail, CorpVolume, SyntheticDemandSource } from "../types";
+import type { FundedCountryMarket } from "@/lib/market/producerMarket/fundedCountryViewRules";
 
 export interface CommodityMarketScope {
   activeCountry: CountryId | null;
@@ -22,6 +23,18 @@ export interface CommodityMarketScope {
    * the own-production figure and callers net this out via `postImportBalance`.
    */
   imports: number | null;
+  /**
+   * "funded_orders": a country view whose supply is what producers offered and
+   * demand what buyers ordered on last turn's funded market. "stored": every
+   * other view (world, state, or a country on a turn with no funded book).
+   */
+  demandBasis: "funded_orders" | "stored";
+  /** Units the country's buyers received last turn; null when not recorded or not a funded view. */
+  filled: number | null;
+  /** Household substitution orders left out of `demand`, units per day; 0 when none. */
+  spilloverRequested: number;
+  /** The country's funded book with trade both ways; null outside a funded country view. */
+  fundedMarket: FundedCountryMarket | null;
   /** Imports attributed to each state in scope (deficit-weighted); empty when unknown. */
   stateImports: Record<string, number>;
   regionCount: number;
@@ -96,11 +109,10 @@ export function buildCommodityMarketScope(
   const stateCountryMap = data.stateCountryMap ?? {};
 
   if (activeState) {
-    // stateCountryMap comes from the server as Record<string, string>. If a
-    // state maps to a country code the client no longer has a label for
-    // (removed/renamed country, stale seed data), treating it as a trusted
-    // CountryId crashes every COUNTRY_DISPLAY_LABELS[stateCountry] lookup below and
-    // downstream (HeroPanel, drilldown view). Validate before trusting it.
+    // stateCountryMap arrives as Record<string, string> from the server. A
+    // stale code (removed/renamed country) would crash every
+    // COUNTRY_DISPLAY_LABELS lookup below and downstream (HeroPanel,
+    // drilldown), so validate before trusting it as a CountryId.
     const rawStateCountry = stateCountryMap[activeState];
     const stateCountry =
       (rawStateCountry && rawStateCountry in COUNTRY_DISPLAY_LABELS
@@ -131,6 +143,10 @@ export function buildCommodityMarketScope(
       supply: stateSupply,
       demand: stateDemand,
       balance: stateSupply - stateDemand,
+      demandBasis: "stored",
+      filled: null,
+      spilloverRequested: 0,
+      fundedMarket: null,
       imports: activeStateImports,
       stateImports: activeStateImports === null ? {} : { [activeState]: activeStateImports },
       regionCount: 1,
@@ -153,16 +169,26 @@ export function buildCommodityMarketScope(
   }
 
   if (!activeCountry) {
+    // The world market as the sum of the country books when the turn has
+    // them, so its rows add up to the totals shown. Trade between countries
+    // nets out worldwide: every sale is counted once, by the selling country.
+    const world = data.worldMarket ? { ...data.worldMarket, imports: 0, exports: 0 } : null;
+    const supply = world ? world.supply : data.globalSupply;
+    const demand = world ? world.demand : data.globalDemand;
     return {
       activeCountry: null,
       activeState: null,
       marketLabel: "Global Market",
       marketCaption: "Aggregated across all enabled countries.",
       marketPrice: data.globalPrice,
-      priceChange: data.priceChange,
-      supply: data.globalSupply,
-      demand: data.globalDemand,
-      balance: data.globalSupply - data.globalDemand,
+      priceChange: percentChangeFromBase(data.globalPrice, data.basePrice),
+      supply,
+      demand,
+      balance: supply - demand,
+      demandBasis: world ? "funded_orders" : "stored",
+      filled: world ? world.filled : null,
+      spilloverRequested: world ? world.spilloverRequested : 0,
+      fundedMarket: world,
       imports: null,
       stateImports: {},
       regionCount: Object.keys(stateCountryMap).length,
@@ -199,13 +225,28 @@ export function buildCommodityMarketScope(
     data.basePrice,
     data.globalPrice,
     data.nationalSupply,
-    data.nationalDemand
+    data.nationalDemand,
+    data.nationalPrices
   );
   const countryRollup = countryRollups[activeCountry];
+  // A funded book covers every country that traded; one absent from it had no
+  // funded orders, so it must not fall back to the stored state sums.
+  const funded =
+    data.nationalBalanceSource === "funded_book"
+      ? (data.fundedCountryBooks?.[activeCountry] ?? null)
+      : undefined;
   const supply =
-    data.nationalSupply?.[activeCountry] ?? countryRollup?.supply ?? sumValues(countryStateSupply);
+    funded !== undefined
+      ? (funded?.supply ?? 0)
+      : (data.nationalSupply?.[activeCountry] ??
+        countryRollup?.supply ??
+        sumValues(countryStateSupply));
   const demand =
-    data.nationalDemand?.[activeCountry] ?? countryRollup?.demand ?? sumValues(countryStateDemand);
+    funded !== undefined
+      ? (funded?.demand ?? 0)
+      : (data.nationalDemand?.[activeCountry] ??
+        countryRollup?.demand ??
+        sumValues(countryStateDemand));
   const marketPrice =
     data.nationalPrices?.[activeCountry] ?? countryRollup?.avgPrice ?? data.globalPrice;
   // Only a real bourse names the commodity market. A command economy's state
@@ -222,12 +263,19 @@ export function buildCommodityMarketScope(
     activeCountry,
     activeState: null,
     marketLabel: `${exchangeName} Market`,
-    marketCaption: `Filtered to ${activeCountryConfig?.name ?? activeCountry}.`,
+    marketCaption:
+      funded !== undefined
+        ? `Filtered to ${activeCountryConfig?.name ?? activeCountry}. Supply and demand are last turn's market orders.`
+        : `Filtered to ${activeCountryConfig?.name ?? activeCountry}.`,
     marketPrice,
     priceChange: percentChangeFromBase(marketPrice, data.basePrice),
     supply,
     demand,
     balance: supply - demand,
+    demandBasis: funded !== undefined ? "funded_orders" : "stored",
+    filled: funded?.filled ?? null,
+    spilloverRequested: funded?.spilloverRequested ?? 0,
+    fundedMarket: funded ?? null,
     imports: countryImports(data, activeCountry),
     stateImports: allocateStateImports(data, activeCountry, Object.keys(countryStateCountryMap)),
     regionCount: Object.keys(countryStateCountryMap).length,

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_GAME_STATE_FLAGS,
@@ -20,43 +21,77 @@ import { MARKET_MODE_ORDER } from "@/lib/market/modes";
  * remembering to register it.
  */
 function flagFieldsOf(file: string, iface: string): string[] {
-  const src = readFileSync(path.resolve(__dirname, "../../db/types", file), "utf8");
-  const start = src.indexOf(`export interface ${iface} {`);
-  expect(start).toBeGreaterThanOrEqual(0);
-  let depth = 0;
-  let body = "";
-  for (let i = src.indexOf("{", start); i < src.length; i++) {
-    const c = src[i];
-    if (c === "{") depth++;
-    if (c === "}") depth--;
-    if (depth === 1 && c !== "{") body += c;
-    if (depth === 0) break;
-  }
   const fields: string[] = [];
-  for (const match of body.matchAll(/^ {2}([A-Za-z0-9_]+)\??:\s*([^;]+);/gm)) {
-    const [, name, type] = match;
-    const isBoolean = /\bboolean\b/.test(type);
-    const isMode = /(Mode|Stage|Level)$/.test(name) && !/^(string|number)$/.test(type.trim());
-    if (isBoolean || isMode) fields.push(name);
+  const sources =
+    iface === "GameConfig"
+      ? ([
+          [file, iface, ["ProducerGameConfig"]],
+          ["producerGameConfig.ts", "ProducerGameConfig", []],
+        ] as const)
+      : ([[file, iface, []]] as const);
+  for (const [filename, name, bases] of sources) {
+    const fullPath = path.resolve(__dirname, "../../db/types", filename);
+    const source = ts.createSourceFile(
+      fullPath,
+      readFileSync(fullPath, "utf8"),
+      ts.ScriptTarget.Latest,
+      true
+    );
+    const declaration = source.statements.find(
+      (node): node is ts.InterfaceDeclaration =>
+        ts.isInterfaceDeclaration(node) && node.name.text === name
+    );
+    expect(declaration, "Missing interface " + name).toBeDefined();
+    expect(
+      declaration!.heritageClauses?.flatMap((clause) =>
+        clause.types.map((base) => base.expression.getText(source))
+      ) ?? [],
+      "Every inherited config interface must participate in flag coverage"
+    ).toEqual(bases);
+    for (const member of declaration!.members) {
+      if (!ts.isPropertySignature(member) || !member.type) continue;
+      const fieldName = member.name.getText(source),
+        type = member.type.getText(source);
+      const isBoolean =
+        member.type.kind === ts.SyntaxKind.BooleanKeyword ||
+        (ts.isUnionTypeNode(member.type) &&
+          member.type.types.some((part) => part.kind === ts.SyntaxKind.BooleanKeyword));
+      const isMode =
+        /(Mode|Stage|Level)$/.test(fieldName) && !/^(string|number)$/.test(type.trim());
+      if (isBoolean || isMode) fields.push(fieldName);
+    }
   }
   return fields;
 }
 
-const LADDER_TOPS: Record<string, string> = {
+const LADDER_TOPS: Record<string, string | number> = {
+  producerTariffStage: 1,
+  // Stage 1 is the standing floor; higher stages are live-only raises an operator sets.
+  producerDemandFloorStage: 1,
+  // The requirements board ships fully on for fresh worlds; there is no higher stage.
+  defenceBoardStage: 1,
+  outputBasis: "value_added",
   nppForeignPolicyMode: "active",
   nppForeignPolicyStage: "war",
   nppEntryViabilityMode: "enforce",
-  indexFundsMode: "full",
-  labourSystemMode: "full",
   marketSystemMode: MARKET_MODE_ORDER[MARKET_MODE_ORDER.length - 1],
-  freightSettlementMode: "active",
 };
 
 describe("fresh-world flag policy", () => {
-  it("excludes only NPP v5", () => {
-    expect(Object.keys(FRESH_WORLD_FLAG_EXCLUSIONS)).toEqual(["nppAutonomyLevel"]);
-    expect(DEFAULT_GAME_STATE_FLAGS.nppAutonomyLevel).toBe("v4");
+  it("seeds NPP autonomy at v6", () => {
+    expect(Object.keys(FRESH_WORLD_FLAG_EXCLUSIONS)).toEqual([
+      "electricityNetworkMode",
+      "nppAutonomyLevel",
+    ]);
+    expect(DEFAULT_GAME_STATE_FLAGS.nppAutonomyLevel).toBe("v6");
     expect(DEFAULT_GAME_STATE_FLAGS.nppAutonomyEnabled).toBe(true);
+  });
+
+  it("keeps fresh-world electrical enforcement behind an explicit administrator choice", () => {
+    expect(referenceGameConfig.electricityNetworkMode).toBe("shadow");
+    expect(FRESH_WORLD_FLAG_EXCLUSIONS.electricityNetworkMode.reason).toContain(
+      "explicit administrator"
+    );
   });
 
   it("turns every gameState gameplay flag on, at the top of every ladder", () => {
@@ -72,18 +107,20 @@ describe("fresh-world flag policy", () => {
     for (const [key, value] of Object.entries(FRESH_WORLD_GAME_CONFIG_FLAGS)) {
       // New economic routing remains opt-in until integrated world qualification is reviewed.
       const expected =
-        key === "groupSupplyCoordinationEnabled"
-          ? false
-          : typeof value === "boolean"
-            ? true
-            : LADDER_TOPS[key];
+        key === "electricityNetworkMode"
+          ? "shadow"
+          : key === "groupSupplyCoordinationEnabled"
+            ? false
+            : typeof value === "boolean"
+              ? true
+              : LADDER_TOPS[key];
       expect([key, value]).toEqual([key, expected]);
     }
   });
 
   it("reads the flag fields from the type sources", () => {
     expect(flagFieldsOf("gameState.ts", "GameState")).toEqual(
-      expect.arrayContaining(["forexEnabled", "nppAutonomyLevel", "macroGrowthV1"])
+      expect.arrayContaining(["forexEnabled", "nppAutonomyLevel", "eraSystemEnabled"])
     );
     expect(flagFieldsOf("gameConfig.ts", "GameConfig")).toEqual(
       expect.arrayContaining(["treasuryCashLedgerEnabled", "marketSystemMode", "maintenanceMode"])
@@ -110,6 +147,27 @@ describe("fresh-world flag policy", () => {
     }
     for (const key of Object.keys(FRESH_WORLD_GAME_CONFIG_FLAGS)) {
       expect(NON_GAMEPLAY_GAME_CONFIG_FIELDS).not.toHaveProperty(key);
+    }
+  });
+
+  it("seeds value-added output growth for fresh worlds and only on insert for top-ups", () => {
+    expect(FRESH_WORLD_GAME_CONFIG_FLAGS.outputBasis).toBe("value_added");
+    const { settings, flags } = splitFreshWorldGameConfigFlags(referenceGameConfig);
+    expect(flags).toHaveProperty("outputBasis", "value_added");
+    expect(settings).not.toHaveProperty("outputBasis");
+  });
+
+  it("seeds the operational switches on for fresh worlds and only on insert for top-ups", () => {
+    const switches = [
+      "crisisV2StagesEnabled",
+      "campaignLiveGdpBasisEnabled",
+      "cyberOperationsEnabled",
+    ];
+    const { settings, flags } = splitFreshWorldGameConfigFlags(referenceGameConfig);
+    for (const key of switches) {
+      expect(FRESH_WORLD_GAME_CONFIG_FLAGS).toHaveProperty(key, true);
+      expect(flags).toHaveProperty(key, true);
+      expect(settings).not.toHaveProperty(key);
     }
   });
 
@@ -141,7 +199,7 @@ describe("missingGameStateFlagDefaults", () => {
   it("preserves an explicit false on an existing world", () => {
     const out = missingGameStateFlagDefaults({ autoDisastersEnabled: false });
     expect(out).not.toHaveProperty("autoDisastersEnabled");
-    expect(out).toMatchObject({ forexEnabled: true, rpgStatsEnabled: true });
+    expect(out).toMatchObject({ forexEnabled: true, sectorTechTreesEnabled: true });
   });
 
   it("treats the NPP autonomy pair as one flag: legacy explicit disable wins", () => {
@@ -184,3 +242,26 @@ it("preserves the Discord creation requirement across resets and reference top-u
   expect(halves.flags).toEqual({ discordLinkRequiredForCharacter: true });
   expect(halves.settings).not.toHaveProperty("discordLinkRequiredForCharacter");
 });
+
+it("preserves the confidence freeze operator setting across resets and top-ups", () => {
+  expect(FRESH_WORLD_GAME_CONFIG_FLAGS).not.toHaveProperty("governmentConfidenceEnabled");
+  expect(NON_GAMEPLAY_GAME_CONFIG_FIELDS.governmentConfidenceEnabled).toContain(
+    "survives world resets"
+  );
+  expect(splitFreshWorldGameConfigFlags({ governmentConfidenceEnabled: true })).toEqual({
+    flags: { governmentConfidenceEnabled: true },
+    settings: {},
+  });
+});
+
+it.each([true, false])(
+  "preserves party adjacency enabled=%s across resets and top-ups",
+  (enabled) => {
+    expect(FRESH_WORLD_GAME_CONFIG_FLAGS).not.toHaveProperty("partyAdjacencyEnabled");
+    expect(NON_GAMEPLAY_GAME_CONFIG_FIELDS.partyAdjacencyEnabled).toContain("survives resets");
+    expect(splitFreshWorldGameConfigFlags({ partyAdjacencyEnabled: enabled })).toEqual({
+      flags: { partyAdjacencyEnabled: enabled },
+      settings: {},
+    });
+  }
+);

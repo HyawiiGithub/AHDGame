@@ -19,9 +19,6 @@ vi.mock("@/lib/currency/corporationCapital", () => ({ loadFxRatesRecord: vi.fn()
 vi.mock("@/lib/db/characterLookup", () => ({ getCharacterByUserId: vi.fn() }));
 // Tracked-step writes are gated on the onboarding flag; default it ON here and
 // flip it per-test to prove the fail-closed path.
-vi.mock("@/lib/onboarding/featureFlag", () => ({
-  isOnboardingChecklistEnabled: vi.fn(async () => true),
-}));
 
 // Inline schema mirrors the one defined in route.ts for unit testing
 const patchSchema = z.object({
@@ -56,6 +53,7 @@ describe("GET /api/character/me caching", () => {
           homeState: "NY",
           countryId: "US",
           avatarUrl: null,
+          createdTurn: 54,
         },
       },
     } as never);
@@ -72,6 +70,26 @@ describe("GET /api/character/me caching", () => {
     const { getTotalPersonalLiquidWealth } = await import("@/lib/currency/characterFunds");
     vi.mocked(getTotalPersonalLiquidWealth).mockReturnValue(0);
   });
+
+  it.each([
+    { lastCorporationFoundedTurn: undefined, expected: 0 },
+    { lastCorporationFoundedTurn: 40, expected: 80 },
+  ])(
+    "reports only the refounding cooldown for a new character: %j",
+    async ({ lastCorporationFoundedTurn, expected }) => {
+      db.collection("gameState").findOne.mockResolvedValue({
+        _id: "current",
+        currentTurn: 56,
+        preIteration: { active: false },
+      });
+      db.collection("users").findOne.mockResolvedValue({ lastCorporationFoundedTurn });
+
+      const { GET } = await import("./route");
+      const res = await GET();
+      expect(res.status).toBe(200);
+      expect((await res.json()).foundingCooldownTurnsRemaining).toBe(expected);
+    }
+  );
 
   it.each([
     { imfFirst: true, hasBusiness: true, vacant: false, expected: 101 },
@@ -232,20 +250,6 @@ describe("PATCH /api/character/me onboarding step tracking", () => {
     expect(update.$set["onboarding.steps.read-wire"]).toBeInstanceOf(Date);
   });
 
-  it("skips the tracked-step write when the onboarding flag is off (fail-closed)", async () => {
-    const { isOnboardingChecklistEnabled } = await import("@/lib/onboarding/featureFlag");
-    vi.mocked(isOnboardingChecklistEnabled).mockResolvedValueOnce(false);
-
-    const { PATCH } = await import("./route");
-    const res = await PATCH(patchRequest({ onboardingStep: "read-wire" }));
-
-    // Still a successful no-op response; flag-off worlds take zero onboarding
-    // writes even if a stray client sends the field. The characters collection
-    // mock is created lazily on first access, so undefined = never touched.
-    expect(res.status).toBe(200);
-    expect(db.collectionMocks.characters).toBeUndefined();
-  });
-
   it("dismissing the checklist stamps onboarding.dismissedAt alongside the legacy boolean", async () => {
     const { PATCH } = await import("./route");
     const res = await PATCH(patchRequest({ onboardingDismissed: true }));
@@ -256,9 +260,3 @@ describe("PATCH /api/character/me onboarding step tracking", () => {
     expect(update.$set["onboarding.dismissedAt"]).toBeInstanceOf(Date);
   });
 });
-
-vi.mock("@/lib/time/gameTime", () => ({
-  getGameTime: vi
-    .fn()
-    .mockResolvedValue({ currentTurn: 100, effectiveNow: new Date("2026-10-31T00:00:00Z") }),
-}));

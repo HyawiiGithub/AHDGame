@@ -98,6 +98,7 @@ export const CLIENT_CATALOG_RULES: readonly ClientCatalogRule[] = [
     namespaces: [
       "elections",
       "layout",
+      "legislation",
       "parties",
       "worldConflicts",
       "worldOrganizations",
@@ -123,7 +124,7 @@ export const CLIENT_CATALOG_RULES: readonly ClientCatalogRule[] = [
   {
     prefix: "/country",
     pattern: "/country/:code/economy",
-    namespaces: ["nav", "tutorial"],
+    namespaces: ["economyHistory", "nav", "tutorial"],
   },
   {
     prefix: "/country",
@@ -160,11 +161,31 @@ export const CLIENT_CATALOG_RULES: readonly ClientCatalogRule[] = [
     pattern: "/country/:code/parties",
     namespaces: ["nav", "tutorial"],
   },
+  {
+    prefix: "/country",
+    pattern: "/country/:code/parties/:id",
+    namespaces: ["elections", "nav", "parties", "tutorial"],
+  },
+  {
+    prefix: "/country",
+    pattern: "/country/:code/region/:id",
+    namespaces: [
+      "corporations",
+      "elections",
+      "layout",
+      "nav",
+      "parties",
+      "profile",
+      "tutorial",
+      "worldConflicts",
+    ],
+  },
   // Everything else under /country keeps the family union.
   {
     prefix: "/country",
     namespaces: [
       "corporations",
+      "economyHistory",
       "elections",
       "governmentConfidence",
       "layout",
@@ -184,16 +205,83 @@ export const CLIENT_CATALOG_RULES: readonly ClientCatalogRule[] = [
   { prefix: "/stockmarket", namespaces: ["corporations", "nav", "tutorial"] },
   { prefix: "/commodity", namespaces: ["corporations", "nav", "tutorial"] },
   { prefix: "/campaign", namespaces: ["elections", "nav", "tutorial"] },
+  // Campaign Manager: race views, the Actions cards and the Target panel's profile copy.
+  { prefix: "/campaign-manager", namespaces: ["elections", "profile", "nav", "tutorial"] },
   { prefix: "/centralbank", namespaces: ["centralBank", "nav", "tutorial"] },
   { prefix: "/settings", namespaces: ["settings", "nav", "tutorial"] },
   // Lists and read-only rosters: their copy is server-rendered.
-  { prefix: "/congress", namespaces: ["nav", "tutorial"] },
+  { prefix: "/congress", namespaces: ["legislation", "nav", "tutorial"] },
   { prefix: "/unions", namespaces: ["nav", "tutorial"] },
   { prefix: "/politicians", namespaces: ["nav", "tutorial"] },
   { prefix: "/news", namespaces: ["nav", "tutorial"] },
   { prefix: "/guides", namespaces: ["nav", "tutorial"] },
   { prefix: "/wiki", namespaces: ["nav", "tutorial"] },
 ];
+
+/**
+ * Public routes a signed-out visitor can land on, with the namespaces their
+ * client trees translate beyond the shell (analyzer output). Signed-in players
+ * always get the full catalog: they can open dialogs and panels that translate
+ * namespaces the page itself does not. The routes below also reuse catalog
+ * rules verified for anonymous visits.
+ */
+const SIGNED_OUT_RULES: ReadonlyArray<{ prefix: string; namespaces: readonly string[] }> = [
+  { prefix: "/about", namespaces: ["nav", "tutorial"] },
+  { prefix: "/faq", namespaces: ["nav", "tutorial"] },
+  { prefix: "/privacy", namespaces: ["nav", "tutorial"] },
+  { prefix: "/contact", namespaces: ["nav", "tutorial"] },
+  { prefix: "/supporters", namespaces: ["nav", "tutorial"] },
+  { prefix: "/changelog", namespaces: ["nav", "tutorial"] },
+  { prefix: "/login", namespaces: ["auth", "nav", "tutorial"] },
+  { prefix: "/register", namespaces: ["auth", "nav", "tutorial"] },
+  { prefix: "/forgot-password", namespaces: ["nav", "tutorial"] },
+  { prefix: "/search", namespaces: ["nav", "tutorial"] },
+  { prefix: "/tutorial", namespaces: ["nav", "tutorial"] },
+  { prefix: "/sectors", namespaces: ["nav", "tutorial"] },
+  { prefix: "/corporations", namespaces: ["nav", "tutorial"] },
+];
+
+const SIGNED_OUT_REUSED_PREFIXES = [
+  "/campaign-manager",
+  "/character",
+  "/corporation",
+  "/elections",
+  "/guides",
+  "/market",
+  "/news",
+  "/politicians",
+  "/wiki",
+] as const;
+
+const SIGNED_OUT_REUSED_PATTERNS = [
+  "/country/:code/legislature",
+  "/country/:code/map",
+  "/country/:code/parties/:id",
+  "/country/:code/region/:id",
+] as const;
+
+/**
+ * The non-shell namespaces `app/template.tsx` ships to a signed-out visitor, or
+ * `null` for the full catalog.
+ */
+export function signedOutTemplateNamespaces(
+  pathname: string | null | undefined
+): readonly string[] | null {
+  if (!pathname || !pathname.startsWith("/")) return null;
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  const own = SIGNED_OUT_RULES.find(
+    (rule) => normalized === rule.prefix || normalized.startsWith(`${rule.prefix}/`)
+  );
+  const reused =
+    SIGNED_OUT_REUSED_PREFIXES.some(
+      (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
+    ) || SIGNED_OUT_REUSED_PATTERNS.some((pattern) => matchesPattern(pattern, normalized));
+  const namespaces =
+    own?.namespaces ?? (normalized === "/" || reused ? clientNamespacesForPath(normalized) : null);
+  if (!namespaces) return null;
+  const shell = new Set<string>(SHELL_CLIENT_NAMESPACES);
+  return namespaces.filter((namespace) => !shell.has(namespace));
+}
 
 function matchesPattern(pattern: string, pathname: string): boolean {
   const want = pattern.split("/").filter(Boolean);

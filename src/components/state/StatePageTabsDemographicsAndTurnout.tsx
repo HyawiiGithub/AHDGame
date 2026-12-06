@@ -3,19 +3,18 @@
 import { describeMediaPull } from "@/lib/mediaEditorial/opinionPullCopy";
 import { useState, type ReactNode } from "react";
 import { type CountryId } from "@/lib/constants/countriesCore";
-import { COUNTRY_CLIENT_CONFIGS } from "@/lib/constants/countryClientConfig";
 import { REGION_CENSUS_LABELS } from "@/lib/constants/regionCensusLabels";
 import { LocalTime } from "@/components/time/LocalTime";
 import { LivePopulationPanel } from "@/components/demographics/LivePopulationPanel";
 import { ElectorateDossier } from "./demographics/ElectorateDossier";
 import type { BucketProfileSection } from "@/lib/demographics/bucketProfile";
-import type { DemographicCategory } from "@/lib/db/types";
 import type { RegionPartyPosition } from "@/lib/demographics/preferredParty";
 import type {
   SerializedStateDemographics,
   Layer1Config,
-  ArchetypeRegionCensus,
+  IntlRegionCensus,
 } from "./StatePageTabsTypes";
+import type { RegionLeanDisplay } from "@/lib/regionLean/scale";
 
 interface TurnoutData {
   baseline: number;
@@ -178,7 +177,7 @@ function KpiCell({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="rounded-xl border border-card-border bg-card p-3 shadow-card">
       <div className="text-body-sm font-medium text-muted">{label}</div>
-      <div className="mt-1 text-base font-bold text-foreground">{children}</div>
+      <div className="mt-1 text-body-lg font-bold text-foreground">{children}</div>
     </div>
   );
 }
@@ -187,36 +186,40 @@ function KpiStrip({
   population,
   economicLean,
   socialLean,
+  leanDisplay,
   avgTurnout,
-  categoryCount,
   mediaPullLine,
 }: {
   population: number | null;
   economicLean: number | null;
   socialLean: number | null;
+  /** Party-lean label and centred tones; absent falls back to raw colouring. */
+  leanDisplay?: RegionLeanDisplay | null;
   avgTurnout: number | null;
-  categoryCount: number;
   mediaPullLine?: string | null;
 }) {
   return (
     <>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
         <KpiCell label="Population">
           {population !== null ? fmtPopulation(population) : "—"}
         </KpiCell>
         <KpiCell label="Political lean">
           {economicLean !== null || socialLean !== null ? (
             <div className="flex flex-wrap items-center gap-1">
+              {leanDisplay && (
+                <span className="mr-1 text-body font-semibold">{leanDisplay.label}</span>
+              )}
               {economicLean !== null && (
                 <span
-                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-semibold ${leanTextClass(economicLean)}`}
+                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-body-sm font-semibold ${leanTextClass(leanDisplay?.economicTone ?? economicLean)}`}
                 >
                   Econ {fmtLean(economicLean)}
                 </span>
               )}
               {socialLean !== null && (
                 <span
-                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-semibold ${leanTextClass(socialLean)}`}
+                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-body-sm font-semibold ${leanTextClass(leanDisplay?.socialTone ?? socialLean)}`}
                 >
                   Soc {fmtLean(socialLean)}
                 </span>
@@ -227,25 +230,21 @@ function KpiStrip({
           )}
         </KpiCell>
         <KpiCell label="Turnout">{avgTurnout !== null ? `${avgTurnout.toFixed(1)}%` : "—"}</KpiCell>
-        <KpiCell label="Demographic categories">{categoryCount}</KpiCell>
       </div>
-      {mediaPullLine && <p className="text-xs text-muted">{mediaPullLine}</p>}
+      {mediaPullLine && <p className="text-body-sm text-muted">{mediaPullLine}</p>}
     </>
   );
 }
 
 function computeKpiProps({
   demographics,
-  categories,
   turnoutData,
+  population,
 }: {
   demographics: SerializedStateDemographics | null;
-  categories: DemographicCategory[];
   turnoutData: TurnoutResponse | null;
+  population: number | null;
 }) {
-  const population = demographics
-    ? Object.values(demographics.groups).reduce((s, g) => s + (g.population ?? 0), 0)
-    : null;
   const economicLean =
     demographics && typeof demographics.cachedEconomicLean === "number"
       ? demographics.cachedEconomicLean
@@ -255,9 +254,8 @@ function computeKpiProps({
       ? demographics.cachedSocialLean
       : null;
   const avgTurnout = computeAvgTurnout(turnoutData);
-  const categoryCount = categories.length;
   const mediaPullLine = describeMediaPull(demographics?.mediaOpinionPull);
-  return { population, economicLean, socialLean, avgTurnout, categoryCount, mediaPullLine };
+  return { population, economicLean, socialLean, avgTurnout, mediaPullLine };
 }
 
 // ─── census card with integrated turnout ─────────────────────────────────────
@@ -285,7 +283,7 @@ function CensusCard({ title, rows, viewMode }: CensusCardProps) {
           <h4 className="text-body-sm font-medium text-muted">{title}</h4>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full text-left text-body-sm">
             <thead className="bg-card-muted/50 border-b border-card-border uppercase text-muted font-semibold">
               <tr>
                 <th className="px-4 py-2">Group</th>
@@ -316,7 +314,7 @@ function CensusCard({ title, rows, viewMode }: CensusCardProps) {
                   <td className="px-4 py-2 text-right">
                     {r.turnout ? (
                       <span
-                        className={`text-[10px] font-semibold ${
+                        className={`text-body-sm font-semibold ${
                           r.turnout.modifier > 0
                             ? "text-success"
                             : r.turnout.modifier < 0
@@ -358,10 +356,10 @@ function CensusCard({ title, rows, viewMode }: CensusCardProps) {
                   className="h-2 w-2 shrink-0 rounded-full"
                   style={{ backgroundColor: r.color }}
                 />
-                <span className="flex-1 truncate text-[11px] text-foreground/75" title={r.label}>
+                <span className="flex-1 truncate text-body-sm text-foreground/75" title={r.label}>
                   {r.label}
                 </span>
-                <span className="text-[11px] tabular-nums text-muted">{r.pct}%</span>
+                <span className="text-body-sm tabular-nums text-muted">{r.pct}%</span>
               </div>
             ))}
           </div>
@@ -371,7 +369,10 @@ function CensusCard({ title, rows, viewMode }: CensusCardProps) {
         <div className="space-y-1.5">
           {rows.map((r) => (
             <div key={r.label} className="flex items-center gap-2">
-              <span className="w-24 shrink-0 truncate text-xs text-foreground/75" title={r.label}>
+              <span
+                className="w-24 shrink-0 truncate text-body-sm text-foreground/75"
+                title={r.label}
+              >
                 {r.label}
               </span>
               <div className="h-2 flex-1 rounded-full bg-card-border/40 overflow-hidden">
@@ -380,7 +381,7 @@ function CensusCard({ title, rows, viewMode }: CensusCardProps) {
                   style={{ width: `${Math.min(r.pct, 100)}%`, backgroundColor: r.color }}
                 />
               </div>
-              <span className="w-8 shrink-0 text-right text-xs tabular-nums text-muted">
+              <span className="w-8 shrink-0 text-right text-body-sm tabular-nums text-muted">
                 {r.pct}%
               </span>
             </div>
@@ -467,7 +468,7 @@ function ElectorateBucketsSection({ profile }: { profile: BucketProfileSection[]
       >
         <div className="flex items-center gap-2">
           <span className="text-body-sm font-medium text-muted">Electorate</span>
-          <span className="rounded-full bg-card-border/50 px-1.5 py-0.5 text-[10px] text-muted tabular-nums">
+          <span className="rounded-full bg-card-border/50 px-1.5 py-0.5 text-body-sm text-muted tabular-nums">
             {buckets.length} groups
           </span>
         </div>
@@ -488,9 +489,9 @@ function ElectorateBucketsSection({ profile }: { profile: BucketProfileSection[]
               <button
                 key={sec.dim}
                 onClick={() => setDim(sec.dim)}
-                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                className={`rounded-lg px-2.5 py-1 text-body-sm font-semibold transition-colors ${
                   sec.dim === section.dim
-                    ? "bg-primary/15 text-primary"
+                    ? "bg-primary text-primary-foreground border-transparent"
                     : "text-muted hover:text-foreground"
                 }`}
               >
@@ -498,13 +499,13 @@ function ElectorateBucketsSection({ profile }: { profile: BucketProfileSection[]
               </button>
             ))}
           </div>
-          <div className="bg-card-muted/30 px-4 py-2 text-[11px] text-muted/70 border-b border-card-border">
+          <div className="bg-card-muted/30 px-4 py-2 text-body-sm text-muted/70 border-b border-card-border">
             The groups the election model actually counts. Shares are of this region&apos;s
             electorate and add up to 100% within each cut.
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full text-left text-body-sm">
               <thead className="bg-card-muted/50 border-b border-card-border uppercase text-muted font-semibold">
                 <tr>
                   <th className="px-4 py-2 w-1/4">{section.dimLabel}</th>
@@ -533,7 +534,7 @@ function ElectorateBucketsSection({ profile }: { profile: BucketProfileSection[]
                           />
                         </div>
                         <span
-                          className={`text-[10px] font-semibold tabular-nums w-8 text-right ${leanTextClass(b.economicLean)}`}
+                          className={`text-body-sm font-semibold tabular-nums w-8 text-right ${leanTextClass(b.economicLean)}`}
                         >
                           {fmtLean(b.economicLean)}
                         </span>
@@ -565,7 +566,7 @@ function NoElectorateSubstrateNotice() {
   return (
     <div className="rounded-xl border border-card-border bg-card p-4 shadow-card">
       <p className="text-body-sm font-medium text-muted mb-2">Electorate</p>
-      <p className="text-xs text-muted/80">
+      <p className="text-body-sm text-muted/80">
         No electorate breakdown for this region yet. It appears once the region has census data.
       </p>
     </div>
@@ -579,39 +580,35 @@ type ViewMode = "chart" | "table" | "combined";
 export function DemographicsAndTurnoutTab({
   stateId,
   demographics,
-  categories,
   censusData,
   turnoutData,
   countryId,
   regionParties = [],
+  leanDisplay = null,
   bucketProfile = null,
+  population = null,
   isAdmin = false,
 }: {
   stateId: string;
   demographics: SerializedStateDemographics | null;
-  categories: DemographicCategory[];
-  censusData: Layer1Config | ArchetypeRegionCensus | null;
+  censusData: Layer1Config | IntlRegionCensus | null;
   /**
    * Per-bucket electorate profile, computed server-side from the same granular
    * units the vote engine uses. Null when the region has no Layer-1 substrate,
-   * in which case the archetype fallback below still renders.
+   * in which case the fallback below still renders.
    */
   bucketProfile?: BucketProfileSection[] | null;
   isAdmin?: boolean;
+  /** Census population of the region. */
+  population?: number | null;
   turnoutData: TurnoutResponse | null;
   countryId?: string;
   regionParties?: RegionPartyPosition[];
+  leanDisplay?: RegionLeanDisplay | null;
 }) {
   const [viewMode, setViewMode] = useState<ViewMode>("combined");
-  const kpi = computeKpiProps({ demographics, categories, turnoutData });
-  // Archetype-based view applies to every country whose demographicProfileId
-  // is `<cc>_archetypes` (UK, JP, DE, IE, CN, BR). Single config-driven gate; no
-  // caller has to pass a per-country boolean.
+  const kpi = { ...computeKpiProps({ demographics, turnoutData, population }), leanDisplay };
   const upperCountryId = countryId?.toUpperCase() as CountryId | undefined;
-  const profileId = upperCountryId
-    ? COUNTRY_CLIENT_CONFIGS[upperCountryId]?.demographicProfileId
-    : undefined;
-  const isArchetypeBased = /^[a-z]{2}_archetypes$/.test(profileId ?? "");
 
   if (!censusData && !demographics) {
     // Census-share / polling demographics are unconfigured — but the LIVE cohort
@@ -638,7 +635,7 @@ export function DemographicsAndTurnoutTab({
               />
             </svg>
             <p className="font-medium">No census or polling data</p>
-            <p className="text-sm mt-1">
+            <p className="text-body mt-1">
               Census and polling demographics have not been configured for this region.
             </p>
           </div>
@@ -665,9 +662,9 @@ export function DemographicsAndTurnoutTab({
     }));
   };
 
-  // Archetype-based census cards (UK, JP, DE, IE, CN, BR, DD) — labels resolved
+  // International census cards (UK, JP, DE, IE, CN, BR, DD) — labels resolved
   // per country from REGION_CENSUS_LABELS.
-  if (isArchetypeBased && censusData && "ethnicity" in censusData) {
+  if (censusData && "ethnicity" in censusData) {
     const data = censusData as unknown as Record<string, Record<string, number>>;
     const labels = upperCountryId ? REGION_CENSUS_LABELS[upperCountryId] : undefined;
 
@@ -713,9 +710,9 @@ export function DemographicsAndTurnoutTab({
           <div className="flex items-center gap-1">
             <button
               onClick={() => setViewMode("chart")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-body-sm font-medium transition-colors ${
                 viewMode === "chart"
-                  ? "bg-primary/15 text-primary"
+                  ? "bg-primary text-primary-foreground border-transparent"
                   : "text-muted hover:text-foreground hover:bg-card-border/30"
               }`}
             >
@@ -733,9 +730,9 @@ export function DemographicsAndTurnoutTab({
             </button>
             <button
               onClick={() => setViewMode("table")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-body-sm font-medium transition-colors ${
                 viewMode === "table"
-                  ? "bg-primary/15 text-primary"
+                  ? "bg-primary text-primary-foreground border-transparent"
                   : "text-muted hover:text-foreground hover:bg-card-border/30"
               }`}
             >
@@ -753,9 +750,9 @@ export function DemographicsAndTurnoutTab({
             </button>
             <button
               onClick={() => setViewMode("combined")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-body-sm font-medium transition-colors ${
                 viewMode === "combined"
-                  ? "bg-primary/15 text-primary"
+                  ? "bg-primary text-primary-foreground border-transparent"
                   : "text-muted hover:text-foreground hover:bg-card-border/30"
               }`}
             >
@@ -774,7 +771,7 @@ export function DemographicsAndTurnoutTab({
             </button>
           </div>
           {turnoutData && (
-            <div className="text-[10px] text-muted">
+            <div className="text-body-sm text-muted">
               Turnout updated:{" "}
               <LocalTime value={turnoutData.lastUpdated!} options={{ dateStyle: "medium" }} />
             </div>
@@ -822,7 +819,7 @@ export function DemographicsAndTurnoutTab({
           {turnoutData && (
             <div className="rounded-xl border border-card-border bg-card-muted/30 p-4 shadow-card">
               <p className="text-body-sm font-medium text-muted mb-2">How to read turnout data</p>
-              <ul className="text-xs text-muted/80 space-y-1">
+              <ul className="text-body-sm text-muted/80 space-y-1">
                 <li>
                   <strong>Turnout %</strong> = Baseline + GOTV modifier (expected turnout for this
                   group)
@@ -913,9 +910,9 @@ export function DemographicsAndTurnoutTab({
           <div className="flex items-center gap-1">
             <button
               onClick={() => setViewMode("chart")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-body-sm font-medium transition-colors ${
                 viewMode === "chart"
-                  ? "bg-primary/15 text-primary"
+                  ? "bg-primary text-primary-foreground border-transparent"
                   : "text-muted hover:text-foreground hover:bg-card-border/30"
               }`}
             >
@@ -933,9 +930,9 @@ export function DemographicsAndTurnoutTab({
             </button>
             <button
               onClick={() => setViewMode("table")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-body-sm font-medium transition-colors ${
                 viewMode === "table"
-                  ? "bg-primary/15 text-primary"
+                  ? "bg-primary text-primary-foreground border-transparent"
                   : "text-muted hover:text-foreground hover:bg-card-border/30"
               }`}
             >
@@ -953,9 +950,9 @@ export function DemographicsAndTurnoutTab({
             </button>
             <button
               onClick={() => setViewMode("combined")}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-body-sm font-medium transition-colors ${
                 viewMode === "combined"
-                  ? "bg-primary/15 text-primary"
+                  ? "bg-primary text-primary-foreground border-transparent"
                   : "text-muted hover:text-foreground hover:bg-card-border/30"
               }`}
             >
@@ -974,7 +971,7 @@ export function DemographicsAndTurnoutTab({
             </button>
           </div>
           {turnoutData && (
-            <div className="text-[10px] text-muted">
+            <div className="text-body-sm text-muted">
               Turnout updated:{" "}
               <LocalTime value={turnoutData.lastUpdated!} options={{ dateStyle: "medium" }} />
             </div>
@@ -1002,7 +999,7 @@ export function DemographicsAndTurnoutTab({
           {turnoutData && (
             <div className="rounded-xl border border-card-border bg-card-muted/30 p-4 shadow-card">
               <p className="text-body-sm font-medium text-muted mb-2">How to read turnout data</p>
-              <ul className="text-xs text-muted/80 space-y-1">
+              <ul className="text-body-sm text-muted/80 space-y-1">
                 <li>
                   <strong>Turnout %</strong> = Baseline + GOTV modifier (expected turnout for this
                   demographic)
@@ -1026,10 +1023,9 @@ export function DemographicsAndTurnoutTab({
     );
   }
 
-  // Fallback: an archetype-profile country with demographics stored but no
-  // Layer-1 census file yet. Renders the live panel and an explicit notice so
+  // Fallback: a region with demographics stored but no Layer-1 census file yet. Renders the live panel and an explicit notice so
   // the tab is never blank and never claims data it does not have.
-  if (isArchetypeBased && demographics) {
+  if (demographics) {
     return (
       <div className="space-y-3">
         {countryId && <LivePopulationPanel stateId={stateId} countryId={countryId} />}

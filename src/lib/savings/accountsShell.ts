@@ -10,13 +10,12 @@
  */
 
 import { ObjectId, type Db } from "mongodb";
-import type { Character, Corporation } from "@/lib/db/types";
+import type { Character } from "@/lib/db/types";
 import type { SavingsAccount } from "@/lib/db/types/savingsAccount";
 import type { SavingsHolder } from "@/lib/db/types/bank";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { getCountryIdForCurrency } from "@/lib/constants/currencies";
 import { getBankId } from "@/lib/centralBank/helpers";
-import type { CentralBank } from "@/lib/db/types/centralBank";
 import { getNationalBudgetId } from "@/lib/bonds/sovereign";
 import { loadBankingPolicy } from "@/lib/banking/policy";
 import { DEPOSIT_INSURANCE_SPENDING_KEY } from "@/lib/banking/depositBookReturn";
@@ -26,7 +25,8 @@ import { lifecycleRefusal } from "@/lib/banking/rules/lifecycle";
 import { getBankDepositCeiling } from "@/lib/banking/capacityAllocation";
 import { getCashReserves } from "@/lib/banking/rules/balanceSheet";
 import { isBlockedDepositor } from "@/lib/banking/blacklist";
-import { settleTransition } from "@/lib/banking/settlementJournal";
+import { applyProjection, settleTransition } from "@/lib/banking/settlementJournal";
+import { reviveObjectIds } from "@/lib/banking/settlementEncoding";
 import { emitBankingAuditEvent } from "@/lib/banking/auditEvents";
 import { emitTx } from "@/lib/financialTxLog/emit";
 import type { TransitionProjection } from "@/lib/banking/rules/boundary";
@@ -54,6 +54,11 @@ function finite(value: unknown): number {
 }
 
 import { toAccountSnapshot } from "./snapshot";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { savingsAccountsCollection } from "@/lib/db/repositories/savingsAccounts";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 /**
  * The account for an owner and currency, materialized from the legacy fields
@@ -65,23 +70,27 @@ export async function ensureSavingsAccount(
   currency: CurrencyCode,
   turn: number
 ): Promise<SavingsAccountSnapshot | null> {
-  const existing = await db
-    .collection<SavingsAccount>(SAVINGS_ACCOUNTS_COLLECTION)
-    .findOne({ ownerType: "character", ownerId, currency });
+  const existing = await savingsAccountsCollection<SavingsAccount>(db).findOne({
+    ownerType: "character",
+    ownerId,
+    currency,
+  });
   if (existing) return toAccountSnapshot(existing);
 
-  const character = await db
-    .collection<Character>("characters")
-    .findOne({ _id: ownerId }, { projection: { currencyBalances: 1, savingsAccountsOpened: 1 } });
+  const character = await charactersCollection(db).findOne(
+    { _id: ownerId },
+    { projection: { currencyBalances: 1, savingsAccountsOpened: 1 } }
+  );
   if (!character) return null;
   const balances: Partial<NonNullable<Character["currencyBalances"]>> =
     character.currencyBalances ?? {};
   const holder = balances.savingsHolder?.[currency] ?? null;
   let effectiveHolder: SavingsHolder = holder ?? CENTRAL_BANK_HOLDER;
   if (isBankHolder(effectiveHolder)) {
-    const bank = await db
-      .collection<Corporation>("corporations")
-      .findOne({ _id: new ObjectId(effectiveHolder) }, { projection: { bankCharter: 1 } });
+    const bank = await corporationsCollection(db).findOne(
+      { _id: new ObjectId(effectiveHolder) },
+      { projection: { bankCharter: 1 } }
+    );
     const charter = bank?.bankCharter;
     if (!charter || charter.currency !== currency || !charterMay(charter, "acceptPlayerDeposits")) {
       effectiveHolder = CENTRAL_BANK_HOLDER;
@@ -111,10 +120,66 @@ export async function ensureSavingsAccount(
   insert.updatedAt = now;
   const settled = await settleTransition(db, transition);
   if (settled.status === "rejected" || settled.status === "partial") return null;
-  const created = await db
-    .collection<SavingsAccount>(SAVINGS_ACCOUNTS_COLLECTION)
-    .findOne({ ownerType: "character", ownerId, currency });
-  return created ? toAccountSnapshot(created) : null;
+  const created = await savingsAccountsCollection<SavingsAccount>(db).findOne({
+    ownerType: "character",
+    ownerId,
+    currency,
+  });
+  if (created) return toAccountSnapshot(created);
+  // The settlement key is deterministic, so an already-applied receipt replays
+  // without inserting anything. When the receipt exists but its account record
+  // does not, rebuild the account from the receipt's own insert.
+  const rebuilt = await rebuildAccountFromReceipt(db, transition.key, ownerId, currency);
+  return rebuilt ? toAccountSnapshot(rebuilt) : null;
+}
+
+/**
+ * Recreate a savings account whose migration receipt is applied but whose
+ * record is missing. The receipt already booked the holder-side counters, so
+ * only the account insert is replayed. The fixed id makes this idempotent.
+ */
+async function rebuildAccountFromReceipt(
+  db: Db,
+  key: string,
+  ownerId: ObjectId,
+  currency: CurrencyCode
+): Promise<SavingsAccount | null> {
+  const receipt = await bankMoneyMovesCollection<{
+    _id: string;
+    status?: string;
+    projections?: Array<{ projection?: unknown }>;
+  }>(db).findOne({ _id: key });
+  if (!receipt || receipt.status !== "applied") return null;
+  const stored = receipt.projections?.find(
+    (record) =>
+      (record.projection as TransitionProjection | undefined)?.collection ===
+      SAVINGS_ACCOUNTS_COLLECTION
+  )?.projection as TransitionProjection | undefined;
+  const insert = stored?.insert;
+  if (!insert) return null;
+  const revived = reviveObjectIds(insert) as Record<string, unknown>;
+  if (
+    String(revived.ownerId) !== ownerId.toString() ||
+    revived.currency !== currency ||
+    revived.ownerType !== "character"
+  ) {
+    return null;
+  }
+  const now = new Date();
+  if (!(revived.migratedFromLegacyAt instanceof Date)) revived.migratedFromLegacyAt = now;
+  if (!(revived.createdAt instanceof Date)) revived.createdAt = now;
+  if (!(revived.updatedAt instanceof Date)) revived.updatedAt = now;
+  const outcome = await applyProjection(db, {
+    ...stored,
+    insert: revived,
+    note: "the authoritative account, rebuilt from its migration receipt",
+  } as TransitionProjection);
+  if (!outcome.ok) return null;
+  return savingsAccountsCollection<SavingsAccount>(db).findOne({
+    ownerType: "character",
+    ownerId,
+    currency,
+  });
 }
 
 /** What the rules need to know about a holder right now. */
@@ -128,12 +193,10 @@ async function loadHolderSnapshot(
     // Savings held at the central bank are paid out of its household pool, so
     // the rules need that figure to refuse an oversized withdrawal up front
     // instead of failing at the guarded debit (ticket 1364).
-    const centralBank = await db
-      .collection<CentralBank>("centralBanks")
-      .findOne(
-        { _id: getBankId(getCountryIdForCurrency(currency)) },
-        { projection: { externalBroadMoney: 1 } }
-      );
+    const centralBank = await centralBanksCollection(db).findOne(
+      { _id: getBankId(getCountryIdForCurrency(currency)) },
+      { projection: { externalBroadMoney: 1 } }
+    );
     const pool = centralBank?.externalBroadMoney;
     return {
       holder: CENTRAL_BANK_HOLDER,
@@ -146,9 +209,7 @@ async function loadHolderSnapshot(
   }
   if (!ObjectId.isValid(holder) || holder.length !== 24)
     return { error: "Invalid bank corporation id" };
-  const bank = await db
-    .collection<Corporation>("corporations")
-    .findOne({ _id: new ObjectId(holder) });
+  const bank = await corporationsCollection(db).findOne({ _id: new ObjectId(holder) });
   if (!bank) return { error: "Bank corporation not found", code: "missing_bank" };
   const charter = bank.bankCharter;
   if (!charter || !charterMay(charter, "acceptPlayerDeposits")) {
@@ -224,9 +285,10 @@ export async function runSavingsCommand(
 
   let command: SavingsCommand;
   if (intent.type === "deposit") {
-    const character = await db
-      .collection<Character>("characters")
-      .findOne({ _id: ownerId }, { projection: { [`currencyBalances.personal.${currency}`]: 1 } });
+    const character = await charactersCollection(db).findOne(
+      { _id: ownerId },
+      { projection: { [`currencyBalances.personal.${currency}`]: 1 } }
+    );
     let holder: HolderSnapshot = current;
     if (isBankHolder(account.holder)) {
       const withCeiling = await loadHolderSnapshot(db, account.holder, currency, {

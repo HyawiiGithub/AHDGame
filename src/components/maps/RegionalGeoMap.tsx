@@ -62,6 +62,11 @@ interface RegionalGeoMapProps {
    */
   labelOffsets?: Record<string, [number, number]>;
   /**
+   * Labels moved out of a region that is too small to hold one, drawn with a
+   * leader line back to it and exempt from the crowded-label check.
+   */
+  callouts?: Record<string, [number, number]>;
+  /**
    * SVG viewBox dimensions. Defaults to a portrait 280×400 (UK/DE/JP/BR). Pass a
    * landscape box for wide countries (e.g. CN 480×340, US 800×600) so the auto-fit
    * doesn't letterbox them; the container's `aspectRatio` should match.
@@ -91,6 +96,23 @@ interface RegionalGeoMapProps {
   zoom?: number;
   onZoomChange?: (zoom: number) => void;
   resetKey?: number;
+  /**
+   * Hide a region's on-map label when the text would be wider than the region's
+   * drawn shape, so small regions do not stack unreadable overlapping text.
+   * Labels reappear as the map is zoomed in.
+   */
+  hideCrowdedLabels?: boolean;
+}
+
+/** Whether a label of `textLength` characters fits inside a region `boxWidth` wide. */
+export function labelFits(
+  textLength: number,
+  boxWidth: number,
+  boxHeight: number,
+  zoom: number
+): boolean {
+  const charWidth = 5.4;
+  return boxWidth * zoom >= textLength * charWidth && boxHeight * zoom >= 11;
 }
 
 /**
@@ -316,14 +338,12 @@ export function featureCentroid(geo: GeoFeature): [number, number] {
 }
 
 /**
- * Generic regional map: renders ONLY the regions in `regionCodes` from a
- * combined region-code-keyed GeoJSON, auto-fitting the projection to them. A
- * region appears here purely because its code is in the live roster — so a
- * transferred region follows its owner with no geometry change.
+ * Renders ONLY the regions in `regionCodes` from a region-code-keyed GeoJSON,
+ * auto-fitting the projection to them. A region appears because its code is in
+ * the live roster, so transfers need no geometry change.
  *
- * Opt-in extensions (all default-off, so parliamentary maps are unaffected):
- * `projection`/`projectionConfig` (e.g. AlbersUsa), `splitMode`/`splitData`
- * (two-colour Senate splits), and `zoomable` (pan/zoom). Used by the US map.
+ * Opt-in, default-off extensions: `projection`/`projectionConfig`,
+ * `splitMode`/`splitData`, and `zoomable`.
  */
 export function RegionalGeoMap({
   sourceUrl,
@@ -335,6 +355,7 @@ export function RegionalGeoMap({
   highlightColor = "#a855f7",
   labelOverrides,
   labelOffsets,
+  callouts,
   width = W,
   height = H,
   projection = "geoMercator",
@@ -347,6 +368,7 @@ export function RegionalGeoMap({
   zoom: controlledZoom,
   onZoomChange,
   resetKey = 0,
+  hideCrowdedLabels = false,
 }: RegionalGeoMapProps) {
   const [localZoom, setLocalZoom] = useState(1);
   const zoom = controlledZoom ?? localZoom;
@@ -464,7 +486,13 @@ export function RegionalGeoMap({
 
   const geoLayers = (
     <Geographies geography={shown}>
-      {({ geographies }: { geographies: GeoFeature[] }) => (
+      {({
+        geographies,
+        path,
+      }: {
+        geographies: GeoFeature[];
+        path?: { bounds: (f: GeoFeature) => [[number, number], [number, number]] };
+      }) => (
         <>
           {geographies.map((geo) => {
             const code = geo.properties?.regionCode;
@@ -566,24 +594,43 @@ export function RegionalGeoMap({
               const hasData = splitMode ? !!splitData?.[code] : !!data;
               if (!hasData) return null;
               const isHov = hovered === code;
-              const [dx, dy] = labelOffsets?.[code] ?? [0, 0];
+              const [dx, dy] = callouts?.[code] ?? labelOffsets?.[code] ?? [0, 0];
+              const text = regionLabelText(code, labelOverrides, data?.label);
+              const offset = !!callouts?.[code];
+              // A callout label sits outside its region by design; only labels
+              // inside their region are checked for fit.
+              if (hideCrowdedLabels && path && !isHov && !offset) {
+                try {
+                  const [[x0, y0], [x1, y1]] = path.bounds(geo);
+                  if (!labelFits(text.length, x1 - x0, y1 - y0, zoom)) return null;
+                } catch {
+                  /* Bounds unavailable: keep the label. */
+                }
+              }
               return (
                 <Annotation
                   key={`label-${geo.rsmKey}`}
                   subject={featureCentroid(geo)}
                   dx={dx}
                   dy={dy}
-                  connectorProps={{ stroke: "none" }}
+                  connectorProps={
+                    offset
+                      ? { stroke: "rgba(255,255,255,0.45)", strokeWidth: 0.6 }
+                      : { stroke: "none" }
+                  }
                 >
                   <text
-                    textAnchor="middle"
+                    // A callout label starts just past its leader line instead of
+                    // being centred on the line's end.
+                    x={offset ? 2 : 0}
+                    textAnchor={offset ? "start" : "middle"}
                     dominantBaseline="middle"
                     fontSize={code === "LON" || code === "DC" ? 4 : 6}
                     fontWeight={700}
                     fill={isHov ? "#ffffff" : "rgba(255,255,255,0.9)"}
                     style={{ pointerEvents: "none", userSelect: "none" }}
                   >
-                    {regionLabelText(code, labelOverrides, data?.label)}
+                    {text}
                   </text>
                 </Annotation>
               );
@@ -671,7 +718,7 @@ export function RegionalGeoMap({
         <div
           ref={tooltipRef}
           role="tooltip"
-          className={`pointer-events-none absolute z-10 w-[260px] max-w-full rounded-xl border p-3 text-xs ${renderTooltip ? "border-card-border bg-card text-foreground shadow-panel" : "border-slate-600 bg-slate-950/95 shadow-2xl backdrop-blur"}`}
+          className={`pointer-events-none absolute z-10 w-[260px] max-w-full rounded-xl border p-3 text-body-sm ${renderTooltip ? "border-card-border bg-card text-foreground shadow-panel" : "border-slate-600 bg-slate-950/95 shadow-2xl backdrop-blur"}`}
           style={{
             left: Math.max(
               0,

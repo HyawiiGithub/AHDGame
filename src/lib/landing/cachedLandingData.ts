@@ -1,28 +1,22 @@
 import { getDb } from "@/lib/mongodb";
 import { getEnabledCountryIdsFromDb } from "@/lib/countryAccess";
 import type { GovernmentType } from "@/lib/constants/countries";
-import type { GameState, GameConfig } from "@/lib/db/types";
-import type { CountryState } from "@/lib/db/types/countryState";
-import { listCrises } from "@/lib/crises/queries/crisisQueries";
 import { buildGovernmentTypeMap } from "@/lib/landing/governmentTypeMap";
-
-/** Crisis fields the marketing landing consumes (serializable). */
-export type LandingCrisisSnapshot = {
-  _id: string;
-  name: string;
-  description: string;
-  heroImage?: string;
-  scope: "global" | "country" | "region";
-  countryIds: string[];
-};
+import type { LaunchScheduleInput } from "@/lib/landing/rules/launchSchedule";
+import { normalizeMaintenanceMode } from "@/lib/maintenanceStatus";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { countryStateCollection } from "@/lib/db/repositories/countryState";
 
 export type LandingDataSnapshot = {
   seedYear: number;
   /** The world's in-game year now; equals `seedYear` until turns move it on. */
   currentYear: number;
-  crises: LandingCrisisSnapshot[];
   playerCounts: Record<string, number>;
   governmentTypes: Record<string, GovernmentType>;
+  /** Inputs for `resolveLaunchSchedule`; the page resolves them against its own clock. */
+  launch: LaunchScheduleInput;
 };
 
 /** 60s is enough to collapse anonymous stampedes; still fresh for repeat visitors. */
@@ -38,24 +32,31 @@ export function invalidateLandingDataCache(): void {
 
 async function loadLandingData(): Promise<LandingDataSnapshot> {
   const db = await getDb();
-  const [config, gs, crisisList, enabledIds, countRows, countryStateDocs] = await Promise.all([
-    db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { seedYear: 1 } }),
-    db
-      .collection<GameState>("gameState")
-      .findOne({ _id: "current" }, { projection: { startingYear: 1, currentYear: 1 } }),
-    listCrises(db, null, "active"),
+  const [config, gs, enabledIds, countRows, countryStateDocs] = await Promise.all([
+    gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { seedYear: 1, maintenanceMode: 1, maintenanceExpectedEnd: 1 } }
+    ),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      {
+        projection: {
+          startingYear: 1,
+          currentYear: 1,
+          currentTurn: 1,
+          isActive: 1,
+          nextScheduledTurn: 1,
+        },
+      }
+    ),
     getEnabledCountryIdsFromDb(db),
-    db
-      .collection("characters")
+    charactersCollection(db)
       .aggregate<{ _id: string | null; count: number }>([
         { $match: { retiredAt: { $exists: false } } },
         { $group: { _id: "$countryId", count: { $sum: 1 } } },
       ])
       .toArray(),
-    db
-      .collection<CountryState>("countryState")
+    countryStateCollection(db)
       .find({}, { projection: { _id: 1, governmentType: 1 } })
       .toArray(),
   ]);
@@ -73,16 +74,17 @@ async function loadLandingData(): Promise<LandingDataSnapshot> {
   }
 
   const governmentTypes = buildGovernmentTypeMap(countryStateDocs);
-  const crises = crisisList.crises.map((c) => ({
-    _id: String(c._id),
-    name: c.name,
-    description: c.description,
-    heroImage: c.heroImage,
-    scope: c.scope,
-    countryIds: c.countryIds,
-  }));
+  const nextTurn = gs?.nextScheduledTurn ? new Date(gs.nextScheduledTurn) : null;
+  const launch: LaunchScheduleInput = {
+    maintenanceMode: normalizeMaintenanceMode(config?.maintenanceMode),
+    maintenanceExpectedEnd: config?.maintenanceExpectedEnd || null,
+    currentTurn: gs?.currentTurn ?? 1,
+    turnsActive: gs?.isActive === true,
+    nextScheduledTurn:
+      nextTurn && !Number.isNaN(nextTurn.getTime()) ? nextTurn.toISOString() : null,
+  };
 
-  return { seedYear, currentYear, crises, playerCounts, governmentTypes };
+  return { seedYear, currentYear, playerCounts, governmentTypes, launch };
 }
 
 /**

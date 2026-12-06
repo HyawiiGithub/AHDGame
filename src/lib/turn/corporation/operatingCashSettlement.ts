@@ -7,13 +7,18 @@ import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
 import { treasuryAnchorValuation } from "@/lib/budget/rules/treasuryAccrual";
 import { snapshotTreasuryCurrency } from "@/lib/ledger/balanceSnapshot";
 import type { CorpSnapshot } from "./types";
-import type { Corporation } from "@/lib/db/types/corporation";
-import { loadTreasuryCashContext } from "@/lib/nationalization/treasuryLedger";
+import {
+  loadTreasuryCashContext,
+  type TreasuryCashContext,
+} from "@/lib/nationalization/treasuryLedger";
 import { settleTransition, resumeSettlement } from "@/lib/banking/settlementJournal";
 import { withBankingTelemetryBatch } from "@/lib/banking/telemetry";
 import { oid, type BankingTransition } from "@/lib/banking/rules/boundary";
 import { settlePriorCorporateCashArrears } from "./cashArrears";
 import { KeyedQueue, interleaveByKey, runInLanes } from "@/lib/turn/settlementLanes";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 export { interleaveByKey };
 
@@ -80,22 +85,18 @@ type OperatingLossMember = {
 };
 
 /**
- * The book that replaces one loss receipt and one tax-arrears receipt per
- * corporation with a single move.
+ * The book that replaces a loss receipt plus a tax-arrears receipt per
+ * corporation with a single move. A corp whose cash cannot fund its net never
+ * reaches the net batch, so the withholding guard can only fail there: once
+ * the loss takes its cash it cannot hold the tax either. Balances are the same
+ * either way, so each loss is paid and each payable stated as a projection on
+ * the same receipt.
  *
- * A corporation whose cash cannot fund its net never reaches the net batch.
- * For it the withholding guard can only fail: once the loss takes the cash it
- * has, it cannot also hold the tax, so the per-corporation protocol wrote a
- * refused withholding and then a payable. The balances are the same whether
- * the loss and the payable are one receipt or three, so the wave pays each
- * loss and states each payable as a projection on the same receipt.
- *
- * Each corporation appears in exactly one leg, which is what lets the journal
- * write the whole book's cash in one pass: `batchIndependentDebits` refuses a
- * repeated target. A corporation whose cash covers only part of its loss pays
- * what it has, and the remainder is the projection the serial path recorded.
- * The book carries no Treasury leg: every member's withholding is unfunded by
- * construction, so nothing reaches the Treasury from this move.
+ * Each corporation appears in exactly one leg, so `batchIndependentDebits`
+ * (which refuses repeated targets) writes the whole book's cash in one pass.
+ * A corp whose cash covers only part of its loss pays what it has; the rest is
+ * the recorded projection. No Treasury leg: every withholding here is
+ * unfunded by construction.
  */
 function operatingLossBatchTransition(args: {
   members: readonly OperatingLossMember[];
@@ -197,24 +198,32 @@ export async function settleCorporateOperatingCash(
   snapshots: readonly CorpSnapshot[],
   turn: number,
   now: Date,
-  lanes: number = OPERATING_CASH_LANES
+  lanes: number = OPERATING_CASH_LANES,
+  preloadedContext?: TreasuryCashContext | null
 ): Promise<void> {
   if (!snapshots.length) return;
   return withBankingTelemetryBatch(db, turn, async () => {
     // Old claimed protocols retain their exact receipts; new turns never expose
     // gross modeled earnings or let prior payables consume current withholding.
-    const legacy = await db.collection<{ _id: string }>("bankMoneyMoves").findOne(
-      {
-        $or: [
-          { _id: { $regex: `^corp-operating-cash:${turn}:` } },
-          { _id: { $regex: `^corp-operating-net-batch:${turn}:` } },
-          { _id: { $regex: `^corp-operating-loss-batch:${turn}:` } },
-        ],
-      },
-      { projection: { _id: 1 } }
-    );
-    if (legacy) return settleCorporateOperatingCashLegacy(db, snapshots, turn, now, lanes);
-    return settleCorporateTaxPriority(db, snapshots, turn, now);
+    const [context, legacy] = await Promise.all([
+      preloadedContext === undefined
+        ? loadTreasuryCashContext(db, turn)
+        : Promise.resolve(preloadedContext),
+      bankMoneyMovesCollection<{ _id: string }>(db).findOne(
+        {
+          $or: [
+            ...["corp-operating-cash", "corp-operating-net-batch", "corp-operating-loss-batch"].map(
+              (kind) => ({
+                _id: { $gte: `${kind}:${turn}:`, $lt: `${kind}:${turn};` },
+              })
+            ),
+          ],
+        },
+        { projection: { _id: 1 } }
+      ),
+    ]);
+    if (legacy) return settleCorporateOperatingCashLegacy(db, snapshots, turn, now, lanes, context);
+    return settleCorporateTaxPriority(db, snapshots, turn, now, "operating", context);
   });
 }
 
@@ -224,10 +233,12 @@ export async function settleCorporateOperatingCashLegacy(
   snapshots: readonly CorpSnapshot[],
   turn: number,
   now: Date,
-  lanes: number = OPERATING_CASH_LANES
+  lanes: number = OPERATING_CASH_LANES,
+  preloadedContext?: TreasuryCashContext | null
 ): Promise<void> {
   if (snapshots.length === 0) return;
-  const context = await loadTreasuryCashContext(db, turn);
+  const context =
+    preloadedContext === undefined ? await loadTreasuryCashContext(db, turn) : preloadedContext;
   if (!context?.treasuryCashLedgerEnabled) {
     throw new Error(
       "Corporate operating cash settlement requires the enabled Treasury cash ledger"
@@ -235,10 +246,10 @@ export async function settleCorporateOperatingCashLegacy(
   }
 
   const ids = snapshots.map((snapshot) => snapshot.corpId);
-  const journals = db.collection<{
+  const journals = bankMoneyMovesCollection<{
     _id: string;
     event?: { meta?: Record<string, unknown> };
-  }>("bankMoneyMoves");
+  }>(db);
   const keys = snapshots.flatMap((snapshot) => {
     const base = `corp-operating-cash:${turn}:${snapshot.corpId.toString()}`;
     return [base, `${base}:net`, `${base}:gross`, `${base}:tax`, `${base}:arrears`];
@@ -246,8 +257,12 @@ export async function settleCorporateOperatingCashLegacy(
   const existingRows = await journals
     .find({ _id: { $in: keys } }, { projection: { _id: 1, event: 1 } })
     .toArray();
-  const existingKeys = new Set(existingRows.map((row) => row._id));
-  const journalByKey = new Map(existingRows.map((row) => [row._id, row]));
+  const existingKeys = new Set<string>();
+  const journalByKey = new Map<string, (typeof existingRows)[number]>();
+  for (const row of existingRows) {
+    existingKeys.add(row._id);
+    journalByKey.set(row._id, row);
+  }
 
   // Finish already claimed gross receipts before taking the corporation cash
   // snapshot used for new work. This keeps the read batched while allowing a
@@ -269,8 +284,7 @@ export async function settleCorporateOperatingCashLegacy(
     }
   });
 
-  const corporations = await db
-    .collection<Corporation>("corporations")
+  const corporations = await corporationsCollection(db)
     .find(
       { _id: { $in: ids } },
       {
@@ -283,10 +297,13 @@ export async function settleCorporateOperatingCashLegacy(
       }
     )
     .toArray();
-  const corporationById = new Map(corporations.map((corp) => [corp._id.toString(), corp]));
-  const cashByCorpId = new Map(
-    corporations.map((corp) => [corp._id.toString(), corp.liquidCapital])
-  );
+  const corporationById = new Map<string, (typeof corporations)[number]>();
+  const cashByCorpId = new Map<string, number>();
+  for (const corp of corporations) {
+    const id = corp._id.toString();
+    corporationById.set(id, corp);
+    cashByCorpId.set(id, corp.liquidCapital);
+  }
 
   // Every Treasury country this call can credit. Legacy receipts and prior
   // tax arrears hold all of them: their destinations are not known up front,
@@ -323,8 +340,7 @@ export async function settleCorporateOperatingCashLegacy(
     .filter((key) => key.startsWith("federalBudget:"))
     .map((key) => key.slice("federalBudget:".length));
   if (treasuryCountries.length) {
-    const rows = await db
-      .collection<{ _id: ObjectId; countryId: string }>("federalBudget")
+    const rows = await federalBudgetCollection<{ _id: ObjectId; countryId: string }>(db)
       .find({ countryId: { $in: treasuryCountries } }, { projection: { _id: 1, countryId: 1 } })
       .toArray();
     for (const row of rows)
@@ -333,6 +349,27 @@ export async function settleCorporateOperatingCashLegacy(
   const treasuryFilter = (country: string) => {
     const id = treasuryIdByCountry.get(country);
     return id ? { countryId: country, _id: id } : { countryId: country };
+  };
+  const treasuryQuoteByCountry = new Map<
+    string,
+    { currencyCode: CurrencyCode; localPerAnchor: number }
+  >();
+  const treasuryQuote = (country: string) => {
+    const cached = treasuryQuoteByCountry.get(country);
+    if (cached) return cached;
+    const currencyCode =
+      context.treasuryCurrencies.get(country) ??
+      COUNTRY_CURRENCY_MAP[country as CountryId] ??
+      snapshotTreasuryCurrency({ countryId: country as CountryId });
+    const localPerAnchor = treasuryAnchorValuation({
+      countryId: country,
+      currencyCode,
+      preset: context.preset,
+      observedRate: context.rates.get(currencyCode),
+    }).anchorRate;
+    const quote = { currencyCode, localPerAnchor };
+    treasuryQuoteByCountry.set(country, quote);
+    return quote;
   };
 
   // A fresh quote from this turn's snapshot; a resumed receipt uses the quote
@@ -355,24 +392,7 @@ export async function settleCorporateOperatingCashLegacy(
     const taxAnchor = taxByCountryAnchor.reduce((sum, [, amount]) => sum + amount, 0);
     const taxDestinations = taxByCountryAnchor
       .filter(([, amount]) => amount > 0)
-      .map(([country, amountAnchor]) => {
-        const treasuryCurrency =
-          context.treasuryCurrencies.get(country) ??
-          COUNTRY_CURRENCY_MAP[country as CountryId] ??
-          snapshotTreasuryCurrency({ countryId: country as CountryId });
-        const treasuryRate = treasuryAnchorValuation({
-          countryId: country,
-          currencyCode: treasuryCurrency,
-          preset: context.preset,
-          observedRate: context.rates.get(treasuryCurrency),
-        }).anchorRate;
-        return {
-          country,
-          amountAnchor,
-          currencyCode: treasuryCurrency,
-          localPerAnchor: treasuryRate,
-        };
-      });
+      .map(([country, amountAnchor]) => ({ country, amountAnchor, ...treasuryQuote(country) }));
     return {
       netLocal: netLocal!,
       grossLocal: netLocal! + taxAnchor * sourceRate!,
@@ -822,13 +842,13 @@ export async function settleCorporateOperatingCashLegacy(
   // twice. Everything else keeps its own receipts below.
   const batchPrefix = `corp-operating-net-batch:${turn}:`;
   const claimedBatches = await journals
-    .find({ _id: { $regex: `^${batchPrefix}` } }, { projection: { _id: 1, legs: 1 } })
+    .find<{
+      _id: string;
+      legs?: { collection?: string; filter?: { _id?: unknown } }[];
+    }>({ _id: { $regex: `^${batchPrefix}` } }, { projection: { _id: 1, legs: 1 } })
     .toArray();
   const batchedCorpIds = new Set<string>();
-  for (const row of claimedBatches as unknown as {
-    _id: string;
-    legs?: { collection?: string; filter?: { _id?: unknown } }[];
-  }[]) {
+  for (const row of claimedBatches) {
     for (const leg of row.legs ?? [])
       if (leg.collection === "corporations" && leg.filter?._id !== undefined)
         batchedCorpIds.add(String(leg.filter._id));
@@ -1025,13 +1045,13 @@ export async function settleCorporateOperatingCashLegacy(
   // their members out, exactly as the net batches do above.
   const lossBatchPrefix = `corp-operating-loss-batch:${turn}:`;
   const claimedLossBatches = await journals
-    .find({ _id: { $regex: `^${lossBatchPrefix}` } }, { projection: { _id: 1, event: 1 } })
+    .find<{
+      _id: string;
+      event?: { meta?: { corporationIds?: string | string[] } };
+    }>({ _id: { $regex: `^${lossBatchPrefix}` } }, { projection: { _id: 1, event: 1 } })
     .toArray();
   const lossBatchedCorpIds = new Set<string>();
-  for (const row of claimedLossBatches as unknown as {
-    _id: string;
-    event?: { meta?: { corporationIds?: string | string[] } };
-  }[]) {
+  for (const row of claimedLossBatches) {
     // The members are fenced like the net batch's, so a resumed wave is the
     // only receipt they ever get this turn.
     const members = row.event?.meta?.corporationIds;

@@ -1,9 +1,10 @@
+import { uniqueTurnHistory } from "@/lib/turn/rules/turnHistory";
 import { ObjectId, type Db } from "mongodb";
-import type { CentralBank, Character, Corporation } from "@/lib/db/types";
+import type { Character, Corporation, CentralBank } from "@/lib/db/types";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { getCountryIdForCurrency, FOREX_ACTIVE_CURRENCIES } from "@/lib/constants/currencies";
 import { getBankId } from "@/lib/centralBank/helpers";
-import { savingsApyPercent } from "@/lib/currency/savingsInterest";
+import { savingsApyPercent } from "@/lib/currency/rules/savingsInterest";
 import { getCurrentTurn } from "@/lib/currentTurn";
 import { loadCentralBankPricingAdjustment } from "@/lib/monetaryPolicy/centralBankPricing";
 import { loadBankingPolicy } from "@/lib/banking/policy";
@@ -13,6 +14,8 @@ import {
   holdsPlayerSavings,
   privateHolderSavingsApyPercent,
 } from "@/lib/banking/rules/rates";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 const DEFAULT_PRIME = 2.5;
 
@@ -26,14 +29,17 @@ async function loadCentralBankSavingsInputs(
   const bankIds = [
     ...new Set(FOREX_ACTIVE_CURRENCIES.map((c) => getBankId(getCountryIdForCurrency(c)))),
   ];
-  const banks = await db
-    .collection<CentralBank>("centralBanks")
+  const banks = await centralBanksCollection(db)
     .find({ _id: { $in: bankIds } })
-    .project({ _id: 1, primeRate: 1, inflationHistory: 1 })
+    .project<Pick<CentralBank, "_id" | "primeRate" | "inflationHistory">>({
+      _id: 1,
+      primeRate: 1,
+      inflationHistory: 1,
+    })
     .toArray();
   const primeByBankId = new Map(banks.map((b) => [String(b._id), b.primeRate ?? DEFAULT_PRIME]));
   const inflationByBankId = new Map(
-    banks.map((b) => [String(b._id), b.inflationHistory?.at(-1)?.rate ?? 0])
+    banks.map((b) => [String(b._id), uniqueTurnHistory(b.inflationHistory ?? []).at(-1)?.rate ?? 0])
   );
   const centralBankPricing = await loadCentralBankPricingAdjustment(db, await getCurrentTurn(db));
   const out: Partial<Record<CurrencyCode, CentralBankSavingsInputs>> = {};
@@ -89,8 +95,7 @@ export async function loadSavingsApyForCharacter(
 
   const [policy, holderBanks] = await Promise.all([
     loadBankingPolicy(db),
-    db
-      .collection<Corporation>("corporations")
+    corporationsCollection(db)
       .find({
         _id: { $in: [...new Set(bankHeld.map(([, id]) => id))].map((id) => new ObjectId(id)) },
       })

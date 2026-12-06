@@ -17,7 +17,9 @@ import { CORPORATION_TYPES } from "@/lib/constants/corporations";
 import type { CorporationType } from "@/lib/constants/corporations";
 import { COMMODITY_TYPES } from "@/lib/constants/commodities";
 import { makeSeededRng } from "@/lib/events/substrate/rng";
-import { createInMemoryDb, type InMemoryDb } from "@/lib/test-utils/inMemoryDb";
+import type { InMemoryDb } from "@/lib/test-utils/inMemoryDb";
+import { createTransactionalMemoryDb } from "@/lib/test-utils/transactionalMemoryDb";
+const createInMemoryDb = () => createTransactionalMemoryDb().memory;
 
 export interface NppDecisionsWorldOptions {
   /** Total corporations in the world, NPP-run and player-owned together. */
@@ -52,7 +54,7 @@ const STATES_BY_COUNTRY: Record<string, string[]> = {
   ES: ["MAD", "CAT", "AND", "VAL", "GAL", "PVA"],
   SE: ["STO", "VGO", "SKN", "UPP", "OST", "DAL"],
   TR: ["IST", "ANK", "IZM", "BUR", "ANT", "KON"],
-  IE: ["DUB", "COR", "GAL", "LIM", "WAT", "KIL"],
+  IE: ["DUB", "COR", "GLW", "LIM", "WAT", "KIL"],
 };
 
 const CURRENCY_BY_COUNTRY: Record<string, string> = {
@@ -92,10 +94,10 @@ const NPP_ARCHETYPES = [
   "traditionalist",
 ] as const;
 
-const STRATEGY_IDS = ["expand", "defend", "consolidate", "retool", "harvest"] as const;
+type StrategyId = "expand" | "defend" | "consolidate" | "retool" | "harvest";
 
 /** Live worlds are expand-heavy: the loop defaults to expand on first sight. */
-function strategyIdFor(rng: () => number): (typeof STRATEGY_IDS)[number] {
+function strategyIdFor(rng: () => number): StrategyId {
   const roll = rng();
   if (roll < 0.62) return "expand";
   if (roll < 0.82) return "defend";
@@ -120,7 +122,7 @@ function stateRatio(supply: number, demand: number): number {
   return raw <= knee ? raw : knee + Math.log(raw / knee + 1) * 0.5;
 }
 
-function commodityPriceDocs(rng: () => number): Record<string, unknown>[] {
+function commodityPriceDocs(rng: () => number, turn: number): Record<string, unknown>[] {
   const docs: Record<string, unknown>[] = [];
   for (const commodity of COMMODITY_TYPES) {
     const nationalSupply: Record<string, number> = {};
@@ -167,36 +169,18 @@ function commodityPriceDocs(rng: () => number): Record<string, unknown>[] {
       stateDemand,
       globalSupply,
       globalDemand,
+      turn: turn - 1,
       updatedAt: new Date("2026-10-01T00:00:00Z"),
     });
   }
   return docs;
 }
 
-function unownedSectorDocs(rng: () => number): Record<string, unknown>[] {
-  const docs: Record<string, unknown>[] = [];
-  let n = 0;
-  for (const country of countries()) {
-    for (const state of STATES_BY_COUNTRY[country] ?? []) {
-      for (const sectorType of CORPORATION_TYPES) {
-        const pools = 3 + Math.floor(rng() * 5);
-        for (let pool = 0; pool < pools; pool += 1) {
-          const revenue = 200_000 + rng() * 3_000_000;
-          docs.push({
-            _id: idFor(90, n++),
-            stateId: state,
-            countryId: country,
-            sectorType,
-            revenue,
-            headroomUnits: 200 + Math.floor(rng() * 4_000),
-            createdAt: new Date("2026-10-01T00:00:00Z"),
-            updatedAt: new Date("2026-10-01T00:00:00Z"),
-          });
-        }
-      }
-    }
-  }
-  return docs;
+/** One region doc per state; every region x lane is a candidate market. */
+function stateDocs(): Record<string, unknown>[] {
+  return countries().flatMap((country) =>
+    (STATES_BY_COUNTRY[country] ?? []).map((state) => ({ _id: state, countryId: country, gdp: 1 }))
+  );
 }
 
 function corporationDoc(
@@ -372,8 +356,19 @@ export async function seedNppDecisionsWorld(
 
   await db.collection("corporations").insertMany(corpDocs as never[]);
   await db.collection("corporateSectors").insertMany(sectorDocsAll as never[]);
-  await db.collection("unownedSectors").insertMany(unownedSectorDocs(rng) as never[]);
-  await db.collection("commodityPrices").insertMany(commodityPriceDocs(rng) as never[]);
+  await db.collection("states").insertMany(stateDocs() as never[]);
+  const priceDocs = commodityPriceDocs(rng, turn);
+  await db.collection("commodityPrices").insertMany(priceDocs as never[]);
+  // The prior turn's snapshot, so a price that is above base now has held.
+  await db.collection("commodityPriceHistory").insertMany(
+    priceDocs.map((doc) => ({
+      commodity: doc.commodity,
+      turn: Number(doc.turn) - 1,
+      globalPrice: doc.globalPrice,
+      nationalPrices: doc.nationalPrices,
+      statePrices: doc.statePrices,
+    })) as never[]
+  );
   await db.collection("npps").insertMany(nppDocs(nppCorporations) as never[]);
   await db.collection("exchangeRates").insertMany(
     Object.entries(FX_BY_CURRENCY).map(([currencyCode, rate]) => ({
@@ -391,7 +386,6 @@ export async function seedNppDecisionsWorld(
     preset: "2019-default",
     worldEpochId: "epoch-fixture",
     nppCorpStrategyEnabled: true,
-    subsidiaryCorporationsEnabled: false,
     frontierEntryExperimentEnabled: false,
     nppAutonomyLevel: "v2",
     isProcessing: false,
@@ -399,7 +393,6 @@ export async function seedNppDecisionsWorld(
   await db.collection("gameConfig").insertOne({
     _id: "default",
     marketSystemMode: options.marketSystemMode ?? "plants",
-    labourSystemMode: "full",
     ledgerShadow: false,
     techTreesEnabled: options.techTreesEnabled === true,
     nppFragileMarketSupplyEnabled: true,

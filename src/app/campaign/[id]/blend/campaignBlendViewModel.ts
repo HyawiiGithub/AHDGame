@@ -11,11 +11,7 @@
  * payload or is absent.
  */
 
-import {
-  getCampaignCategoriesForElection,
-  CAMPAIGN_CATEGORIES,
-  type CampaignData,
-} from "@/lib/campaigns/dto/campaignView";
+import { CAMPAIGN_CATEGORIES, type CampaignData } from "@/lib/campaigns/dto/campaignView";
 import {
   CAMPAIGN_STRENGTH_CONTRIBUTION_NPI_MULTIPLIER,
   CAMPAIGN_STRENGTH_MAX_BONUS,
@@ -24,11 +20,7 @@ import {
   campaignStrengthContributionCost,
 } from "@/lib/campaigns/campaignStrength";
 import { describeOpsCurrentEffect } from "@/lib/campaigns/opsCurrentEffect";
-import {
-  getCampaignFamilyScalar,
-  OPS_MAX_BRANCH_LEVEL,
-  type UpgradeCategory,
-} from "@/lib/campaigns/upgradeCosts";
+import { OPS_MAX_BRANCH_LEVEL, type UpgradeCategory } from "@/lib/campaigns/upgradeCosts";
 import { CURRENCY_SYMBOLS, type CurrencyCode } from "@/lib/constants/currencies";
 import { formatFundsCompact, resolveElectionYear } from "@/lib/utils/formatters";
 import { BLEND, OPS_LEVER_COLOR, blendSegments } from "@/components/blend/tokens";
@@ -248,21 +240,14 @@ export interface StrengthVM {
 /**
  * Why this viewer may not contribute campaign strength, or null when they may.
  *
- * Only the presidential engine reads `campaignStrength`; the down-ballot
- * engines ignore it and the server rejects those contributions outright, so
- * the desk says so rather than quoting a price for nothing. A campaign whose
- * election row did not resolve falls in here too: the server cannot check the
- * race, so it refuses, and the desk must not promise otherwise.
+ * Only the presidential engine reads `campaignStrength`; the server rejects
+ * down-ballot contributions outright.
  *
- * Suspension and the cross-border rule used to be carried for free by the
- * `canAct` gate this control no longer sits behind: `canManage` and
- * `canSurrogate` both require `!campaignSuspended`, and both are only ever
- * true for someone in the race's own country. Opening the control to every
- * player means stating those two rules here instead of inheriting them.
+ * Suspension and the cross-border rule are enforced here rather than inherited
+ * from `canAct`: the desk is open to every player, so these rules must be
+ * stated explicitly.
  *
- * Affordability is NOT decided here. It stays in `canContribute`, which
- * disables the button while leaving the price on screen, so a player who is
- * merely short of funds still sees what they are short of.
+ * Affordability is decided in `canContribute`, which leaves the price on screen.
  */
 function campaignStrengthBlockedReason(
   campaign: CampaignData,
@@ -344,7 +329,7 @@ export interface CampaignBlendVM {
     atCap: boolean;
     canAppoint: boolean;
   };
-  ticket: { runningMateName: string | null };
+  ticket: { runningMateName: string | null; pendingRunningMateName: string | null };
 }
 
 const PANE_TITLES: Record<CampaignRail, string> = {
@@ -486,7 +471,7 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
   }
   if (campaign.actions != null) {
     vitals.push({
-      label: "Actions",
+      label: "Campaign actions",
       value:
         campaign.actionsCap != null
           ? `${campaign.actions} / ${campaign.actionsCap}`
@@ -516,9 +501,7 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
   }
 
   // ── Operations ────────────────────────────────────────────────────────────
-  const categories = campaign.electionInfo?.electionType
-    ? getCampaignCategoriesForElection({ electionType: campaign.electionInfo.electionType })
-    : CAMPAIGN_CATEGORIES;
+  const categories = CAMPAIGN_CATEGORIES;
 
   const ops: OpsRowVM[] = campaign.opsTrees
     ? CATEGORY_ORDER.map((key) => {
@@ -535,9 +518,7 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
             key,
             treeStateOf(campaign, key),
             symbol,
-            campaign.fxRate *
-              (campaign.priceLevel ?? 1) *
-              getCampaignFamilyScalar(campaign.electionInfo?.electionType)
+            campaign.fxRate * (campaign.priceLevel ?? 1)
           ),
           color,
           invested,
@@ -563,7 +544,7 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
       unlocked: t.unlocked,
       starterEffect: t.starterEffect,
       starterCostText: t.starterCost
-        ? `${money(t.starterCost.funds, sym)} · ${t.starterCost.actions}a`
+        ? `${money(t.starterCost.funds, sym)} · ${t.starterCost.actions} campaign actions`
         : "",
       starterAffordable: canAfford(t.starterCost),
       requiresTarget: t.requiresTarget,
@@ -580,7 +561,9 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
           maxLevel: b.maxLevel,
           segments: blendSegments(b.level, b.maxLevel, OPS_LEVER_COLOR[key]),
           effect: `${b.currentEffect ? `Current: ${b.currentEffect}` : ""}${b.next ? `${b.currentEffect ? " · " : ""}Next: ${b.next.effect}` : ""}`,
-          costText: b.next ? `${money(b.next.funds, sym)} · ${b.next.actions}a` : "",
+          costText: b.next
+            ? `${money(b.next.funds, sym)} · ${b.next.actions} campaign actions`
+            : "",
           maintenanceText: b.next?.maintenance
             ? `+${money(b.next.maintenance, sym)}/turn upkeep`
             : "",
@@ -699,7 +682,7 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
     else if (campaign.campaignSuspended) rallyBlockedReason = "Campaigning is suspended.";
     else if (own.rallyFiredThisTurn) rallyBlockedReason = "Already fired this turn.";
     else if (actionsNow < own.rallyOneShotActionCost)
-      rallyBlockedReason = "Not enough actions to rally.";
+      rallyBlockedReason = "Not enough campaign actions to rally.";
   }
 
   const support: SupportVM | null = own
@@ -741,7 +724,7 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
           strengthAdded,
           costFunds,
           costActions,
-          costText: `${money(costFunds, symbol)} and ${costActions} action${costActions === 1 ? "" : "s"}`,
+          costText: `${money(costFunds, symbol)} and ${costActions} personal action${costActions === 1 ? "" : "s"}`,
           newBoostPct: campaignStrengthBoostPercent(
             currentStrength + strengthAdded,
             campaignStrengthMaxBonus
@@ -815,6 +798,6 @@ export function buildCampaignBlendViewModel(inp: CampaignBlendInput): CampaignBl
       atCap: campaign.managers.length >= MAX_MANAGERS,
       canAppoint: campaign.canAppointManagers && campaign.managers.length < MAX_MANAGERS,
     },
-    ticket: { runningMateName },
+    ticket: { runningMateName, pendingRunningMateName: campaign.pendingRunningMateName ?? null },
   };
 }

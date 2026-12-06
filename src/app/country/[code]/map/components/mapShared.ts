@@ -1,16 +1,28 @@
+import {
+  STATE_PRIMARY_SECTOR_MARGIN_BONUS,
+  STATE_SECONDARY_SECTOR_MARGIN_BONUS,
+} from "@/lib/constants/corporationsTables";
 import type { MapOverviewResponse } from "@/lib/map/overviewTypes";
 import type { OperatingSectorType } from "@/lib/constants/corporations";
 
 export type LeanAxis = "economic" | "social" | "display";
 
 /** Numeric lean for the selected axis from a map-overview lean entry. */
-export function leanAxisValue(
-  d: { economicLean: number; socialLean: number; displayLean?: number },
-  axis: LeanAxis
-): number {
-  if (axis === "economic") return d.economicLean;
-  if (axis === "social") return d.socialLean;
-  return d.displayLean ?? (d.economicLean + d.socialLean) / 2;
+type LeanFillSource = {
+  economicLean: number;
+  socialLean: number;
+  displayLean?: number;
+  /** Lean from the country's even split between its two main parties. */
+  labelEconomicLean?: number;
+  labelSocialLean?: number;
+  labelDisplayLean?: number;
+};
+
+/** The value a lean fill shades: centred on the even split when the server sends it. */
+export function leanAxisValue(d: LeanFillSource, axis: LeanAxis): number {
+  if (axis === "economic") return d.labelEconomicLean ?? d.economicLean;
+  if (axis === "social") return d.labelSocialLean ?? d.socialLean;
+  return d.labelDisplayLean ?? d.displayLean ?? (d.economicLean + d.socialLean) / 2;
 }
 
 /**
@@ -18,10 +30,7 @@ export function leanAxisValue(
  * the selected axis, floored at 0.5 and rounded up to one decimal so the legend
  * endpoints read cleanly. Symmetric so zero always sits on the neutral centre.
  */
-export function leanHalfRange(
-  lean: Record<string, { economicLean: number; socialLean: number; displayLean?: number }>,
-  axis: LeanAxis
-): number {
+export function leanHalfRange(lean: Record<string, LeanFillSource>, axis: LeanAxis): number {
   let max = 0;
   for (const d of Object.values(lean)) {
     max = Math.max(max, Math.abs(leanAxisValue(d, axis)));
@@ -50,7 +59,6 @@ const SECTOR_MAP_COLORS: Record<OperatingSectorType, string> = {
   chemical_industries: "#22c55e",
   healthcare: "#f43f5e",
   retail: "#8b5cf6",
-  manufacturing_vehicles: "#0ea5e9",
   technology: "#06b6d4",
   energy: "#eab308",
   agriculture: "#84cc16",
@@ -58,7 +66,6 @@ const SECTOR_MAP_COLORS: Record<OperatingSectorType, string> = {
   construction: "#fb923c",
   defense: "#64748b",
   telecommunications: "#6366f1",
-  media_entertainment: "#ec4899",
   logistics: "#78716c",
   extraction: "#737373",
 };
@@ -77,8 +84,8 @@ export function sectorSpecializationMapEntry(
     label: spec.primaryLabel,
     tooltip: spec.tooltip ?? [
       name,
-      `Primary: ${spec.primaryLabel} (+10pp)`,
-      `Secondary: ${spec.secondaryLabel} (+5pp)`,
+      `Primary: ${spec.primaryLabel} (+${STATE_PRIMARY_SECTOR_MARGIN_BONUS}pp)`,
+      `Secondary: ${spec.secondaryLabel} (+${STATE_SECONDARY_SECTOR_MARGIN_BONUS}pp)`,
     ],
   };
 }

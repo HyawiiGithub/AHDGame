@@ -1,5 +1,6 @@
 "use client";
 
+import { isPremierLabel, PREMIER_ELECTION_NOTE } from "@/lib/states/premierElectionNote";
 import { useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -22,8 +23,12 @@ import type { DevolutionDriverSnapshot } from "./tabs/DevolutionTab";
 import type { ReferendumPanelData } from "./tabs/devolution/ReferendumPanel";
 import type { Race } from "./tabs/endorsements/RaceList";
 import type { DevolutionPolicy } from "@/lib/db/types/governorOfficeState";
-import { isUKDevolutionRegion } from "@/lib/constants/devolution";
+import {
+  usesSovereigntyWording,
+  sovereigntyRegionIn,
+} from "@/lib/referendum/rules/sovereigntyRegions";
 import { TabFallback } from "@/components/state/TabFallback";
+import { pillClass } from "@/components/ui/selectedState";
 
 // Only the Overview tab is open on arrival; the others are one click away and
 // each pulls its own heavy tree (the legislation tab drags the metric catalog
@@ -94,7 +99,7 @@ interface Props {
   availableRaces: Race[];
   legislationActivity: LegislationActivity;
   eligibleNpps: EligibleNpp[];
-  /** Devolution tab data — only present for UK SCO/WAL/NIR FM seats. */
+  /** Devolution tab data, present only for sovereignty-region executives. */
   devolution: {
     currentValue: number;
     currentTrend: number;
@@ -107,9 +112,16 @@ interface Props {
   } | null;
 }
 
-function buildTabs(showDevolution: boolean): Array<{ key: TabKey; label: string }> {
+function buildTabs(
+  showDevolution: boolean,
+  stateId: string
+): Array<{ key: TabKey; label: string }> {
   const tabs: Array<{ key: TabKey; label: string }> = [{ key: "overview", label: "Overview" }];
-  if (showDevolution) tabs.push({ key: "devolution", label: "Devolution" });
+  if (showDevolution)
+    tabs.push({
+      key: "devolution",
+      label: usesSovereigntyWording(stateId) ? "Sovereignty" : "Devolution",
+    });
   tabs.push(
     { key: "legislation", label: "Legislation" },
     { key: "orders", label: "Orders" },
@@ -121,9 +133,10 @@ function buildTabs(showDevolution: boolean): Array<{ key: TabKey; label: string 
 
 export function GovernorOfficeClient(props: Props) {
   const showDevolution =
-    props.countryId === "UK" && isUKDevolutionRegion(props.stateId) && props.devolution != null;
-  const tabs = buildTabs(showDevolution);
-  const [active, setActive] = useState<TabKey>("overview");
+    sovereigntyRegionIn(props.countryId, props.stateId) != null && props.devolution != null;
+  const tabs = buildTabs(showDevolution, props.stateId);
+  const [selectedTab, setSelectedTab] = useState<TabKey>("overview");
+  const active = selectedTab === "devolution" && !showDevolution ? "overview" : selectedTab;
   const router = useRouter();
 
   // Some regional titles already encode the state name ("Mayor of London")
@@ -162,12 +175,12 @@ export function GovernorOfficeClient(props: Props) {
             <div className="absolute inset-0 flex flex-col justify-between px-6 py-5">
               <Link
                 href={regionUrl(props.countryId, props.stateId)}
-                className="self-start text-xs text-white/80 hover:text-white drop-shadow"
+                className="self-start text-body-sm text-white/80 hover:text-white drop-shadow"
                 aria-label={`Back to ${props.stateName}`}
               >
                 ← {props.stateName}
               </Link>
-              <h1 className="text-xl font-bold tracking-tight text-white drop-shadow-md sm:text-3xl">
+              <h1 className="text-heading font-bold tracking-tight text-white drop-shadow-md sm:text-display">
                 {officePageHeading}
               </h1>
             </div>
@@ -186,17 +199,19 @@ export function GovernorOfficeClient(props: Props) {
                     unoptimized
                   />
                 ) : (
-                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-card-border text-xs text-muted shrink-0">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-card-border text-body-sm text-muted shrink-0">
                     {props.officeHolderName.charAt(0)}
                   </div>
                 )}
                 <div className="flex flex-col min-w-0">
                   <span className="text-body-sm font-medium text-muted">{props.regionalTitle}</span>
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold truncate">{props.officeHolderName}</span>
+                    <span className="text-body font-semibold truncate">
+                      {props.officeHolderName}
+                    </span>
                     {props.officeHolderPartyAbbreviation && (
                       <span
-                        className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold text-white"
+                        className="rounded-full px-1.5 py-0.5 text-body-sm font-semibold text-white"
                         style={{
                           backgroundColor: props.officeHolderPartyColor ?? "#666",
                         }}
@@ -209,9 +224,12 @@ export function GovernorOfficeClient(props: Props) {
                 </div>
               </div>
             )}
+            {isPremierLabel(props.regionalTitle) && (
+              <p className="max-w-md px-5 py-3 text-body-sm text-muted">{PREMIER_ELECTION_NOTE}</p>
+            )}
             <div className="flex flex-col px-5 py-3">
               <span className="text-body-sm font-medium text-muted">Office action points</span>
-              <span className="text-base font-bold tabular-nums">
+              <span className="text-body-lg font-bold tabular-nums">
                 {props.gubernatorialActions}/{GUBERNATORIAL_ACTION_CAP}
               </span>
               {props.viewerIsHolder && (
@@ -229,23 +247,19 @@ export function GovernorOfficeClient(props: Props) {
             {props.viewerIsAdmin && !props.viewerIsHolder && (
               <div className="flex flex-col px-5 py-3">
                 <span className="text-body-sm font-medium text-muted">Mode</span>
-                <span className="text-base font-bold text-primary">Admin view</span>
+                <span className="text-body-lg font-bold text-primary">Admin view</span>
               </div>
             )}
           </div>
           <nav
-            className="flex overflow-x-auto scrollbar-hide border-t border-card-border"
+            className="flex gap-1 overflow-x-auto scrollbar-hide border-t border-card-border p-2"
             aria-label="Office sections"
           >
             {tabs.map((tab) => (
               <button
                 key={tab.key}
-                onClick={() => setActive(tab.key)}
-                className={`shrink-0 whitespace-nowrap px-4 py-3 text-sm transition-colors ${
-                  active === tab.key
-                    ? "border-b-2 border-primary text-foreground font-medium"
-                    : "text-muted hover:text-foreground"
-                }`}
+                onClick={() => setSelectedTab(tab.key)}
+                className={`shrink-0 whitespace-nowrap px-4 py-1.5 text-body ${pillClass(active === tab.key)}`}
                 aria-current={active === tab.key ? "page" : undefined}
               >
                 {tab.label}

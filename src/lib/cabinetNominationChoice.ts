@@ -1,3 +1,6 @@
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { getExecutiveOfficialFilter } from "@/lib/elections/executiveOfficeFilters";
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
 /**
  * Cabinet nomination choice
  *
@@ -8,11 +11,13 @@
  * resolves and lapses those offers.
  */
 import type { AnyBulkWriteOperation, Db, ObjectId } from "mongodb";
-import type { CabinetNomination, Character } from "@/lib/db/types";
-import type { CentralBank } from "@/lib/db/types/centralBank";
+import type { CabinetNomination } from "@/lib/db/types";
 import { createNotifications, type NotificationInput } from "@/lib/notifications";
 import { getCabinetPositionById } from "@/lib/constants";
 import { vacateFomcChairSeat } from "@/lib/centralBank/helpers";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { cabinetNominationsCollection } from "@/lib/db/repositories/cabinetNominations";
 
 /** Turns a nominee has to answer before the offer lapses. */
 export const CABINET_NOMINATION_CHOICE_TURNS = 3;
@@ -29,7 +34,7 @@ export async function findPendingCabinetNominationChoice(
   characterId: ObjectId,
   currentTurn: number
 ): Promise<CabinetNomination | null> {
-  const nomination = await db.collection<CabinetNomination>("cabinetNominations").findOne({
+  const nomination = await cabinetNominationsCollection(db).findOne({
     nomineeCharacterId: characterId,
     status: "awaiting_choice",
   });
@@ -42,11 +47,9 @@ export async function findPendingCabinetNominationChoice(
 
 /** Plain-language name of the bank office blocking the appointment. */
 export async function describeBankOfficeConflict(db: Db, characterId: ObjectId): Promise<string> {
-  const chair = await db
-    .collection<CentralBank>("centralBanks")
-    .findOne({ chairCharacterId: characterId });
+  const chair = await centralBanksCollection(db).findOne({ chairCharacterId: characterId });
   if (chair) return "central bank chair";
-  const boardSeat = await db.collection<CentralBank>("centralBanks").findOne({
+  const boardSeat = await centralBanksCollection(db).findOne({
     fomcBoard: { $elemMatch: { occupantType: "player", characterId } },
   });
   return boardSeat ? "Federal Reserve board seat" : "central bank office";
@@ -76,7 +79,14 @@ export async function resolveCabinetNominationChoice(
   db: Db,
   input: ResolveCabinetNominationChoiceInput
 ): Promise<ResolveCabinetNominationChoiceResult> {
-  const nomination = await db.collection<CabinetNomination>("cabinetNominations").findOne({
+  return withSessionDb(db, (tx) => resolveCabinetNominationChoiceInTransaction(tx, input));
+}
+
+async function resolveCabinetNominationChoiceInTransaction(
+  db: Db,
+  input: ResolveCabinetNominationChoiceInput
+): Promise<ResolveCabinetNominationChoiceResult> {
+  const nomination = await cabinetNominationsCollection(db).findOne({
     _id: input.nominationId,
     status: "awaiting_choice",
   });
@@ -91,19 +101,29 @@ export async function resolveCabinetNominationChoice(
     return { ok: false, error: "That offer has expired." };
   }
 
+  const executive = await electedOfficialsCollection(db).findOne(
+    getExecutiveOfficialFilter(nomination.countryId ?? "US", "president"),
+    { projection: { characterId: 1 } }
+  );
+  if (!executive?.characterId?.equals(nomination.proposedByPresidentId)) {
+    await cabinetNominationsCollection(db).updateOne(
+      { _id: nomination._id, status: "awaiting_choice" },
+      { $set: { status: "withdrawn", updatedAt: input.now } }
+    );
+    return { ok: false, error: "That offer belonged to the previous government." };
+  }
+
   const posName = positionName(nomination.positionId);
-  const nomineeChar = await db
-    .collection<Character>("characters")
-    .findOne({ _id: input.characterId });
-  const presidentChar = await db
-    .collection<Character>("characters")
-    .findOne({ _id: nomination.proposedByPresidentId });
+  const nomineeChar = await charactersCollection(db).findOne({ _id: input.characterId });
+  const presidentChar = await charactersCollection(db).findOne({
+    _id: nomination.proposedByPresidentId,
+  });
   const isSameAsPresident =
     !!nomineeChar && nomineeChar._id.toString() === nomination.proposedByPresidentId.toString();
   const notifications: NotificationInput[] = [];
 
   if (input.decision === "remain") {
-    await db.collection<CabinetNomination>("cabinetNominations").updateOne(
+    await cabinetNominationsCollection(db).updateOne(
       { _id: nomination._id, status: "awaiting_choice" },
       {
         $set: {
@@ -144,24 +164,40 @@ export async function resolveCabinetNominationChoice(
         },
       });
     }
-    if (notifications.length > 0) await createNotifications(notifications);
+    if (notifications.length > 0) await afterCommit(db, () => createNotifications(notifications));
     return { ok: true };
   }
 
+  // Re-run the normal confirmation path on the next turn: voting is closed, the
+  // bank office is gone, so the seat is filled without any special-casing.
+  const reactivated = await cabinetNominationsCollection(db).updateOne(
+    { _id: nomination._id, status: "awaiting_choice" },
+    {
+      $set: {
+        status: "active",
+        votingEndsOnTurn: input.currentTurn,
+        votingEndsAt: input.now,
+        updatedAt: input.now,
+      },
+      $unset: { choiceOfferedAt: "", choiceExpiresOnTurn: "", rejectedAt: "", rejectionReason: "" },
+    }
+  );
+
+  if (reactivated.modifiedCount !== 1)
+    throw new Error("The cabinet offer changed during acceptance");
+
   // Accept: stand down from the bank office(s) that bar a cabinet seat. This
   // mirrors the chair resignation route, plus any US Fed board seat held.
-  const chairBank = await db
-    .collection<CentralBank>("centralBanks")
-    .findOne({ chairCharacterId: input.characterId });
+  const chairBank = await centralBanksCollection(db).findOne({
+    chairCharacterId: input.characterId,
+  });
   if (chairBank) {
-    await db
-      .collection("characters")
-      .updateOne(
-        { _id: input.characterId, "currentOffice.type": "centralBankChair" },
-        { $set: { currentOffice: null } }
-      );
+    await charactersCollection(db).updateOne(
+      { _id: input.characterId, "currentOffice.type": "centralBankChair" },
+      { $set: { currentOffice: null } }
+    );
     await vacateFomcChairSeat(db, chairBank._id);
-    await db.collection<CentralBank>("centralBanks").updateOne(
+    await centralBanksCollection(db).updateOne(
       { _id: chairBank._id },
       {
         $set: {
@@ -176,7 +212,7 @@ export async function resolveCabinetNominationChoice(
       }
     );
   }
-  await db.collection<CentralBank>("centralBanks").updateMany(
+  await centralBanksCollection(db).updateMany(
     { fomcBoard: { $elemMatch: { occupantType: "player", characterId: input.characterId } } },
     {
       $set: {
@@ -189,21 +225,6 @@ export async function resolveCabinetNominationChoice(
       },
     },
     { arrayFilters: [{ "seat.occupantType": "player", "seat.characterId": input.characterId }] }
-  );
-
-  // Re-run the normal confirmation path on the next turn: voting is closed, the
-  // bank office is gone, so the seat is filled without any special-casing.
-  await db.collection<CabinetNomination>("cabinetNominations").updateOne(
-    { _id: nomination._id, status: "awaiting_choice" },
-    {
-      $set: {
-        status: "active",
-        votingEndsOnTurn: input.currentTurn,
-        votingEndsAt: input.now,
-        updatedAt: input.now,
-      },
-      $unset: { choiceOfferedAt: "", choiceExpiresOnTurn: "", rejectedAt: "", rejectionReason: "" },
-    }
   );
 
   if (presidentChar?.userId) {
@@ -232,7 +253,7 @@ export async function resolveCabinetNominationChoice(
       },
     });
   }
-  if (notifications.length > 0) await createNotifications(notifications);
+  if (notifications.length > 0) await afterCommit(db, () => createNotifications(notifications));
   return { ok: true };
 }
 
@@ -246,16 +267,14 @@ export async function expireUnansweredCabinetNominationChoices(
   now: Date,
   currentTurn: number
 ): Promise<void> {
-  const lapsed = await db
-    .collection<CabinetNomination>("cabinetNominations")
+  const lapsed = await cabinetNominationsCollection(db)
     .find({ status: "awaiting_choice", choiceExpiresOnTurn: { $lte: currentTurn } })
     .toArray();
   if (lapsed.length === 0) return;
 
   const nomineeIds = lapsed.flatMap((n) => (n.nomineeCharacterId ? [n.nomineeCharacterId] : []));
   const presidentIds = lapsed.map((n) => n.proposedByPresidentId);
-  const characters = await db
-    .collection<Character>("characters")
+  const characters = await charactersCollection(db)
     .find({ _id: { $in: [...nomineeIds, ...presidentIds] } })
     .toArray();
   const characterById = new Map(characters.map((c) => [c._id.toString(), c]));
@@ -319,7 +338,7 @@ export async function expireUnansweredCabinetNominationChoices(
   }
 
   if (updates.length > 0) {
-    await db.collection<CabinetNomination>("cabinetNominations").bulkWrite(updates);
+    await cabinetNominationsCollection(db).bulkWrite(updates);
   }
-  if (notifications.length > 0) await createNotifications(notifications);
+  if (notifications.length > 0) await afterCommit(db, () => createNotifications(notifications));
 }

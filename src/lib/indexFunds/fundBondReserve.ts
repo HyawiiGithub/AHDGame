@@ -20,8 +20,7 @@ import {
   settleBondPurchasesInTransaction,
   type BondPurchasePlan,
 } from "@/lib/bonds/purchaseBondUnitsForFund";
-import { runTransactionWithSessionRetry } from "@/lib/db/transactionWithRetry";
-import { getMongoClient } from "@/lib/mongodb";
+import { withSessionDb, boundSession, unboundDb } from "@/lib/db/sessionDb";
 import { emitTxBulk, loadTxThresholds, type TxInput } from "@/lib/financialTxLog/emit";
 import type { TxThresholds } from "@/lib/db/types/financialTxLog";
 import {
@@ -42,6 +41,10 @@ import {
   resolveFundBondCountryId,
   type FundBondCandidateSource,
 } from "@/lib/bonds/fundBondCandidates";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
 
 export { MAX_GLOBAL_SOVEREIGN_ISSUES_PER_PASS };
 export {
@@ -56,6 +59,13 @@ export type DeployBondReserveResult = {
   markedValueAnchor: number;
   unitsPurchased: number;
   countryId: CountryId;
+};
+
+export type PlannedFundBondPurchase = {
+  fund: IndexFund;
+  plan: BondPurchasePlan;
+  now: Date;
+  hadHolder: boolean;
 };
 
 /** Equal-notional auction slice, recomputed as issues fill so leftovers redistribute. */
@@ -95,15 +105,14 @@ export async function loadBondFundCandidates(
       : { issuerType: { $ne: "sovereign" } }),
     ...(universe.homeOnly ? { countryId: homeCountryId } : {}),
   };
-  const bonds = await db.collection<Bond>("bonds").find(query).toArray();
+  const bonds = await bondsCollection(db).find(query).toArray();
   if (bonds.length === 0) return [];
 
   let eligible = bonds;
   if (universe.minRating || universe.maxRating) {
     if (universe.issuerType === "sovereign") {
       const countryIds = [...new Set(bonds.flatMap((b) => (b.countryId ? [b.countryId] : [])))];
-      const budgets = await db
-        .collection<{ _id: string; creditRating?: string }>("federalBudget")
+      const budgets = await federalBudgetCollection<{ _id: string; creditRating?: string }>(db)
         .find(
           { _id: { $in: countryIds.map((id) => getNationalBudgetId(id)) } },
           { projection: { creditRating: 1 } }
@@ -117,8 +126,9 @@ export async function loadBondFundCandidates(
       );
     } else {
       const corpIds = [...new Set(bonds.map((b) => b.corporationId.toString()))];
-      const corps = await db
-        .collection<{ _id: ObjectId; creditRatingSnapshot?: string }>("corporations")
+      const corps = await corporationsCollection<{ _id: ObjectId; creditRatingSnapshot?: string }>(
+        db
+      )
         .find(
           { _id: { $in: corpIds.map((id) => new ObjectId(id)) } },
           { projection: { creditRatingSnapshot: 1 } }
@@ -132,10 +142,11 @@ export async function loadBondFundCandidates(
   }
   if (universe.homeOnly) return rankSovereignIssuesForBreadth(eligible);
 
-  const currencyRows = await db
-    .collection<{ currencyCode?: string; rate?: number; capitalControls?: boolean }>(
-      "exchangeRates"
-    )
+  const currencyRows = await exchangeRatesCollection<{
+    currencyCode?: string;
+    rate?: number;
+    capitalControls?: boolean;
+  }>(db)
     .find({})
     .project({ currencyCode: 1, rate: 1, capitalControls: 1 })
     .toArray();
@@ -171,6 +182,18 @@ export async function deployBondReserveFromCash(
   );
 }
 
+/** Plan in stable fund order against pass-owned issue and pool snapshots. */
+export async function planBondReserveDeployment(
+  db: Db,
+  fund: IndexFund,
+  bondPrincipalAnchor: number,
+  options: NonNullable<Parameters<typeof deployBondReserve>[3]> & {
+    planSink: PlannedFundBondPurchase[];
+  }
+): Promise<DeployBondReserveResult> {
+  return deployBondReserve(db, fund, bondPrincipalAnchor, options);
+}
+
 async function deployBondReserve(
   db: Db,
   fund: IndexFund,
@@ -178,8 +201,8 @@ async function deployBondReserve(
   options?: {
     liquidityTargetEnabled?: boolean;
     /**
-     * #992 tranche 6: game turn threaded to each bond purchase's fund-subject
-     * ledger row. When absent the purchases still settle but emit no rows.
+     * Game turn threaded to each bond purchase's fund-subject ledger row.
+     * When absent the purchases still settle but emit no rows.
      */
     turn?: number;
     /**
@@ -208,12 +231,12 @@ async function deployBondReserve(
      * the pools.
      */
     bondPools?: Map<CurrencyCode, BondMarketPool>;
+    fxRates?: () => ReturnType<typeof loadFxRatesRecord>;
     /**
-     * Pass-level sink for the fund-subject ledger rows of settled purchases.
-     * Those rows already commit after the purchase transaction, so the caller
-     * writes them once for the pass instead of once per fund.
+     * Pass-level sink for ledger rows from purchases that settle individually.
      */
     ledgerSink?: TxInput[];
+    planSink?: PlannedFundBondPurchase[];
   }
 ): Promise<DeployBondReserveResult> {
   const breakdown = computeFundAllocationBreakdown(fund, {
@@ -235,12 +258,9 @@ async function deployBondReserve(
   }
 
   const countryId = resolveFundBondCountryId(fund);
-  // Coverage funds ensured under the #1001 domestic gate carry no standing
-  // definition entry (definitions only list the broad-fund countries); a
-  // country bond fund with a home country always means its home-sovereign
-  // mandate, so it deploys exactly like a seeded home-only fund. Funds that
-  // exist today all resolve through definitions, so this fallback never fires
-  // for them and gate-off behavior is unchanged.
+  // Bond funds under the domestic gate may lack a standing definition entry;
+  // treat a home-country bond fund as its home-sovereign mandate. Currently unreachable,
+  // since all existing funds resolve through definitions.
   const bondUniverse = fund.kind === "bond" ? resolveFundMandate(fund).bondUniverse : undefined;
   if (fund.kind === "bond" && !bondUniverse) {
     return { deployedAnchor: 0, markedValueAnchor: 0, unitsPurchased: 0, countryId };
@@ -262,17 +282,17 @@ async function deployBondReserve(
       })
     : bondUniverse
       ? await loadBondFundCandidates(db, fund, bondUniverse)
-      : await db
-          .collection<Bond>("bonds")
+      : await bondsCollection(db)
           .find(bondQuery)
           .sort({ maturityTurn: 1, publicFloat: -1 })
           .toArray();
 
   if (globalDemandEnabled && !bondUniverse && !candidateSource) {
-    const currencyRows = await db
-      .collection<{ currencyCode?: string; rate?: number; capitalControls?: boolean }>(
-        "exchangeRates"
-      )
+    const currencyRows = await exchangeRatesCollection<{
+      currencyCode?: string;
+      rate?: number;
+      capitalControls?: boolean;
+    }>(db)
       .find({})
       .project({ currencyCode: 1, rate: 1, capitalControls: 1 })
       .toArray();
@@ -297,7 +317,7 @@ async function deployBondReserve(
     return { deployedAnchor: 0, markedValueAnchor: 0, unitsPurchased: 0, countryId };
   }
 
-  const fxRates = await loadFxRatesRecord(db);
+  const fxRates = await (options?.fxRates?.() ?? loadFxRatesRecord(db));
   // One pool read for the whole pass; each purchase advances the snapshot.
   // A pass-level snapshot skips the read and already carries earlier funds'
   // credits.
@@ -377,6 +397,24 @@ async function deployBondReserve(
     if (thresholds) await emitTxBulk(db, entries, thresholds);
   };
 
+  if (options?.planSink) {
+    return runPass(async (bond, units, limits) => {
+      if (bond.sovereignMaturityClaim) return null;
+      const hadHolder = (bond.holders ?? []).some((holder) => holder.fundId?.equals(fund._id));
+      const result = await planBondUnitsForFund(db, fund, bond, units, {
+        bondPools,
+        fxRates,
+        ...limits,
+      });
+      if (!result.ok) return null;
+      const now = new Date();
+      options.planSink!.push({ fund, plan: result.plan, now, hadHolder });
+      advanceBondPoolSnapshot(bondPools, result.plan.currency, result.plan.costLocal);
+      candidateSource?.applyPurchase(bond, fund._id, result.plan.units, result.plan.pricePerUnit);
+      return result.plan;
+    });
+  }
+
   if (options?.settleInTransaction) {
     // Plan against a copy of the pool snapshot so a fallback starts clean.
     const planPools = new Map(
@@ -411,11 +449,18 @@ async function deployBondReserve(
       });
     }
     try {
-      await runTransactionWithSessionRetry(getMongoClient, async (session) => {
-        if (!session) throw new BondBatchGuardMiss("transactions unavailable");
-        await settleBondPurchasesInTransaction(db, session, fund, planned);
-        // Receipts commit with the money they describe.
-        await insertFundTransactionsBulk(db, transactions, { session });
+      await withSessionDb(db, async (tx) => {
+        const session = boundSession(tx);
+        if (!session) throw new Error("Bond batch requires a transaction");
+        // The helper binds its own writes to session. The root handle also lets
+        // its pool witnesses accumulate for a single session-bound insert.
+        await settleBondPurchasesInTransaction(unboundDb(tx), session, fund, planned);
+        await insertFundTransactionsBulk(tx, transactions);
+        // The fund's cash witness must commit with its debit.
+        if (ledgerEntries.length > 0)
+          await emitTxBulk(tx, ledgerEntries, thresholds ?? (await loadTxThresholds(tx)), {
+            turnLengthMinutes: options.turnLengthMinutes,
+          });
       });
     } catch (err) {
       // A guard miss is thrown inside the transaction body, so the
@@ -426,7 +471,6 @@ async function deployBondReserve(
       ledgerEntries.length = 0;
     }
     if (transactions.length > 0) {
-      await flushLedgerEntries(ledgerEntries);
       // The pass snapshot and the shared issue list both move with a settled
       // batch: the next fund's quote prices off the credited pool and its
       // sizing sees the float this fund took.

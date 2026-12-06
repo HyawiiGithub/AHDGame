@@ -1,7 +1,8 @@
 /** Actual organization cash writes must reconcile both treasuries and pooled funds. */
 import { beforeEach, expect, it, vi } from "vitest";
 import { ObjectId, type Db } from "mongodb";
-import { createInMemoryDb } from "@/lib/test-utils/inMemoryDb";
+import { createTransactionalMemoryDb } from "@/lib/test-utils/transactionalMemoryDb";
+const createInMemoryDb = () => createTransactionalMemoryDb().memory;
 import { collectBalances } from "@/lib/ledger/balanceSnapshot";
 import { reconcileLedger } from "@/lib/ledger/reconcile";
 import type { LedgerEntry } from "@/lib/ledger/types";
@@ -95,7 +96,7 @@ it("settles funded cross-currency dues once from Treasury cash", async () => {
     .updateOne({ _id: "default" as never }, { $set: { treasuryCashLedgerEnabled: true } });
   await db
     .collection("federalBudget")
-    .updateOne({ countryId: "US" }, { $set: { treasuryCashLocal: 1_000 } });
+    .updateOne({ countryId: "US" }, { $set: { treasuryCashLocal: 60 } });
   memory.seed("organizationFunds", [
     {
       _id: new ObjectId(),
@@ -109,13 +110,14 @@ it("settles funded cross-currency dues once from Treasury cash", async () => {
     { currencyCode: "USD", rate: 1 },
     { currencyCode: "EUR", rate: 0.9 },
   ]);
+  const opening = await collectBalances(db, { treasuryCashLedgerEnabled: true });
   expect(await chargeOrganizationDues(db, "EU", [{ countryId: "US", gdpUsd: 48_000_000 }])).toBe(
     54
   );
   await chargeOrganizationDues(db, "EU", [{ countryId: "US", gdpUsd: 48_000_000 }]);
   expect(
     (await db.collection("federalBudget").findOne({ countryId: "US" }))?.treasuryCashLocal
-  ).toBe(940);
+  ).toBe(0);
   expect((await db.collection("federalBudget").findOne({ countryId: "US" }))?.treasuryBalance).toBe(
     940
   );
@@ -127,6 +129,19 @@ it("settles funded cross-currency dues once from Treasury cash", async () => {
       .collection("bankMoneyMoves")
       .countDocuments({ status: "applied", kind: "organization_dues" })
   ).toBe(1);
+  const entries = await db.collection<LedgerEntry>("ledgerEntries").find({ turn: TURN }).toArray();
+  expect(
+    entries
+      .flatMap((entry) => entry.legs)
+      .filter((leg) => leg.role === "primary" && leg.account === "government_cash:US:USD")
+  ).toEqual([expect.objectContaining({ amount: -60 })]);
+  const report = reconcileLedger({
+    turn: TURN,
+    entries,
+    openingBalances: opening,
+    closingBalances: await collectBalances(db, { treasuryCashLedgerEnabled: true }),
+  });
+  expect(report.stockVsFlow.findings).toEqual([]);
 });
 it("does not fund an organization receipt when Treasury cash is unavailable", async () => {
   const { db } = fixture(cases[0]);
@@ -143,7 +158,9 @@ it("does not fund an organization receipt when Treasury cash is unavailable", as
   expect(
     (await db.collection("organizationFunds").findOne({ organizationId: "UN" }))?.balanceLocal
   ).toBe(1_000);
-  expect(await db.collection("bankMoneyMoves").countDocuments()).toBe(0);
+  expect(
+    await db.collection("bankMoneyMoves").countDocuments({ kind: { $ne: "turn-value-settlement" } })
+  ).toBe(0);
 });
 it("funds cross-currency aid from the organization balance and replays once", async () => {
   const { memory, db } = fixture(cases[1]);
@@ -181,6 +198,12 @@ it("funds cross-currency aid from the organization balance and replays once", as
       .collection("bankMoneyMoves")
       .countDocuments({ status: "applied", kind: "organization_aid" })
   ).toBe(1);
+  const entries = await db.collection<LedgerEntry>("ledgerEntries").find({ turn: TURN }).toArray();
+  expect(
+    entries
+      .flatMap((entry) => entry.legs)
+      .filter((leg) => leg.role === "primary" && leg.account === "government_cash:US:USD")
+  ).toEqual([expect.objectContaining({ amount: 100 })]);
 });
 it.each(cases)("reconciles actual $currency spending and refund", async (row) => {
   const { db } = fixture(row),
@@ -220,7 +243,7 @@ it("keeps identical cash outcomes with shadow accounting disabled", async () => 
   expect(await db.collection("ledgerEntries").countDocuments()).toBe(0);
 });
 
-it("flushes a landed debit if the subsequent fund credit fails", async () => {
+it("rolls back the Treasury debit when the fund credit fails", async () => {
   const { db } = fixture(cases[0]);
   vi.spyOn(db.collection("organizationFunds"), "updateOne").mockRejectedValueOnce(
     new Error("credit failed")
@@ -229,9 +252,10 @@ it("flushes a landed debit if the subsequent fund credit fails", async () => {
     chargeOrganizationDues(db, "UN", [{ countryId: "US", gdpUsd: 48000000 }])
   ).rejects.toThrow("credit failed");
   const entries = await db.collection<LedgerEntry>("ledgerEntries").find({ turn: TURN }).toArray();
-  expect(entries).toHaveLength(1);
-  expect(entries[0].legs[0].account).toBe("government:US:USD");
-  expect(entries[0].legs[0].amount).toBe(-60);
+  expect(entries).toHaveLength(0);
+  expect((await db.collection("federalBudget").findOne({ countryId: "US" }))?.treasuryBalance).toBe(
+    1000
+  );
   expect(
     (await db.collection("organizationFunds").findOne({ organizationId: "UN" }))?.balanceLocal
   ).toBe(1000);

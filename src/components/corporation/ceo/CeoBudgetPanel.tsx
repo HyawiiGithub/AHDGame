@@ -1,5 +1,6 @@
 "use client";
 
+import { WikiHelpLink } from "@/components/wiki/WikiHelpLink";
 import { useState } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -28,10 +29,17 @@ import {
   SPRAWL_SECTOR_THRESHOLD,
 } from "@/lib/constants/corporations";
 import {
-  genericResearchDailyAnchor,
   marketingStrengthEquilibrium,
+  productDevelopmentDailyAnchor,
   remainingDevelopmentAnchor,
 } from "@/lib/corporations/strengthProjection";
+import { AUTOPILOT_MODIFIERS } from "@/lib/corporations/autopilot";
+import {
+  AUTOPILOT_BUDGET_MARGIN_STRONG,
+  AUTOPILOT_BUDGET_MARGIN_THIN,
+  AUTOPILOT_BUDGET_SHARES,
+  type AutopilotBudgetBand,
+} from "@/lib/corporations/rules/autopilotBudgetRule";
 import { CURRENCY_SYMBOLS, type CurrencyCode } from "@/lib/constants/currencies";
 import type { CorporationDetail, Financials } from "../CorporationPageTypes";
 import {
@@ -61,6 +69,21 @@ export function parseDisplayDigits(text: string): number {
   } catch {
     return 0;
   }
+}
+
+const AUTOPILOT_LEVERS = [
+  ["marketing", "Marketing"],
+  ["logistics", "Logistics"],
+  ["rd", "R&D"],
+] as const;
+
+function pctText(share: number): string {
+  return `${Math.round(share * 1000) / 10}%`;
+}
+
+function sharesText(band: AutopilotBudgetBand): string {
+  const s = AUTOPILOT_BUDGET_SHARES[band];
+  return `marketing ${pctText(s.marketing * AUTOPILOT_MODIFIERS.marketingMult)}, logistics ${pctText(s.logistics)}, R&D ${pctText(s.rd * AUTOPILOT_MODIFIERS.rdMult)}`;
 }
 
 type BudgetKey = "marketing" | "logistics" | "rd" | "ceo";
@@ -129,6 +152,11 @@ export default function CeoBudgetPanel({
         ? money.fmt(-scale(daily))
         : `(${money.fmt(scale(daily))})`;
 
+  const costLine = (label: string, value: number) =>
+    value > 0 ? (
+      <StatementLine indent label={label} amount={cost(value)} pct={pctOfRevenue(value)} />
+    ) : null;
+
   const daily: Record<BudgetKey, number> = {
     marketing: Math.max(0, Number(editMarketingBudget) || 0),
     logistics: Math.max(0, Number(editLogisticsBudget) || 0),
@@ -165,21 +193,21 @@ export default function CeoBudgetPanel({
   const msEquilibrium = marketingStrengthEquilibrium(anchor(daily.marketing), msDecayRate);
   const currentLs = corporation.logisticsStrength ?? 0;
   const lsNet = calcLogisticsGrowth(anchor(daily.logistics)) - currentLs * LOGISTICS_DECAY_RATE;
-  // #1669: a group leader pays its formalized subsidiaries part of the strength
-  // they gain, which comes off this corporation's own total. The figure above
-  // counts only the budget's growth and the decay, so say so rather than
-  // promising a rise the turn will not deliver.
+  // A group leader pays its formalized subsidiaries part of the strength they gain, taken off this corporation's own total. The figure above counts only the budget's growth and decay, so it may not match the turn's result.
   const groupTransfer = corporation.groupStrengthTransfer ?? null;
   const lsEquilibrium =
     daily.logistics > 0 ? calcLogisticsGrowth(anchor(daily.logistics)) / LOGISTICS_DECAY_RATE : 0;
   const currentRd = corporation.rdScore ?? 0;
-  // While a product is in development the turn pays it from the R&D budget
-  // first; only the leftover earns points (#1724).
+  // While a product is in development it takes a bounded share of the R&D
+  // budget; only the rest earns points (#1724).
   const rdProjects = corporation.rdDevelopmentProjects ?? [];
   const rdFundedProject = rdProjects.find((project) => project.stage === "development");
-  const rdGenericAnchor = genericResearchDailyAnchor(anchor(daily.rd), rdProjects);
+  const rdDevelopmentAnchor = productDevelopmentDailyAnchor(anchor(daily.rd), rdProjects);
+  const rdGenericAnchor = Math.max(0, anchor(daily.rd) - rdDevelopmentAnchor);
   const rdNet = calcRdGrowth(rdGenericAnchor, currentRd) - currentRd * RD_DECAY_RATE;
-  const rdGoesToProduct = rdFundedProject != null && daily.rd > 0 && rdGenericAnchor <= 0;
+  const rdDevelopmentShare =
+    daily.rd > 0 && anchor(daily.rd) > 0 ? rdDevelopmentAnchor / anchor(daily.rd) : 0;
+  const rdFundsProduct = rdFundedProject != null && rdDevelopmentShare > 0;
   const anchorPerLocal = money.toAnchor(1);
   const rdRemainingCost =
     anchorPerLocal > 0 ? remainingDevelopmentAnchor(rdProjects) / anchorPerLocal : 0;
@@ -226,7 +254,7 @@ export default function CeoBudgetPanel({
     const changed = daily[key] !== stored[key];
     return (
       <span className="inline-flex items-center gap-1">
-        <span className="text-xs text-muted">{symbol}</span>
+        <span className="text-body-sm text-muted">{symbol}</span>
         <input
           type="text"
           inputMode="numeric"
@@ -246,7 +274,7 @@ export default function CeoBudgetPanel({
               });
             }
           }}
-          className={`h-7 w-32 rounded-md border bg-background px-2 text-right text-[13px] tabular-nums text-foreground focus:border-foreground focus:outline-none ${
+          className={`h-7 w-32 rounded-md border bg-background px-2 text-right text-body-sm tabular-nums text-foreground focus:border-foreground focus:outline-none ${
             changed ? "border-foreground/70" : "border-card-border"
           }`}
         />
@@ -261,29 +289,63 @@ export default function CeoBudgetPanel({
     financials.growthCosts -
     (financials.freightCosts ?? 0);
   const tax = financials.federalTax + financials.stateTax;
+  // A flow-through LLC pays no corporate income tax: the charge is the owners'
+  // tax on its profit, collected at source (same split the Financials tab shows).
+  const passThroughOwnerTax = Math.min(financials.passThroughOwnerTax ?? 0, tax);
+  const passThroughPhase = corporation.passThroughTaxPhase ?? 1;
+  const otherTax = tax - passThroughOwnerTax;
 
   return (
     <DenseSection
       id="ceo-budget"
       title="Budget and income"
-      meta={MONEY_PERIOD_PER_LABEL[periodView]}
+      meta={`${MONEY_PERIOD_PER_LABEL[periodView]}, forecast`}
       actions={
-        <Segmented
-          ariaLabel="Budget period"
-          options={PERIOD_OPTIONS}
-          value={periodView}
-          onChange={(p) => {
-            setDrafts({});
-            setPeriodView(p);
-          }}
-        />
+        <>
+          <WikiHelpLink screen="corporation-budget" />
+          <Segmented
+            ariaLabel="Budget period"
+            options={PERIOD_OPTIONS}
+            value={periodView}
+            onChange={(p) => {
+              setDrafts({});
+              setPeriodView(p);
+            }}
+          />
+        </>
       }
     >
       {corporation.autopilot != null && (
-        <p className="pb-2 text-xs text-muted" data-testid="budget-autopilot-note">
-          Autopilot sets these budgets every turn, so changes you save here are reset on the next
-          turn. Turn autopilot off to set them yourself.
-        </p>
+        <div className="space-y-1 pb-2 text-body-sm text-muted" data-testid="budget-autopilot-note">
+          <p>
+            Autopilot sets these budgets every turn, so changes you save here are reset on the next
+            turn. Turn autopilot off to set them yourself.
+          </p>
+          <p data-testid="budget-autopilot-rule">
+            The rule: autopilot sizes each budget as a share of revenue after overhead, by margin.
+            Under {AUTOPILOT_BUDGET_MARGIN_THIN}%: {sharesText("thin")}. From{" "}
+            {AUTOPILOT_BUDGET_MARGIN_THIN}% to {AUTOPILOT_BUDGET_MARGIN_STRONG}%:{" "}
+            {sharesText("healthy")}. {AUTOPILOT_BUDGET_MARGIN_STRONG}% and over:{" "}
+            {sharesText("strong")}. Losing money or short of cash: {sharesText("distress")}.
+            Marketing and R&D are scaled by {AUTOPILOT_MODIFIERS.marketingMult} and{" "}
+            {AUTOPILOT_MODIFIERS.rdMult} for the cautious style.
+          </p>
+          <p>
+            Current targets: marketing {money.fmt(scale(corporation.marketingBudget ?? 0))},
+            logistics {money.fmt(scale(corporation.logisticsBudget ?? 0))}, R&amp;D{" "}
+            {money.fmt(scale(corporation.rdBudget ?? 0))} {suffix}.
+          </p>
+          {AUTOPILOT_LEVERS.map(([lever, label]) => {
+            const change = corporation.autopilot?.budgetChanges?.[lever];
+            if (!change) return null;
+            return (
+              <p key={lever} data-testid={`budget-autopilot-change-${lever}`}>
+                Autopilot set {label} to {money.fmt(scale(change.to))} {suffix} (
+                {(change.pctOfRevenue * 100).toFixed(1)}% of revenue) on turn {change.turn}.
+              </p>
+            );
+          })}
+        </div>
       )}
       <StatementTable>
         <StatementLine
@@ -299,30 +361,9 @@ export default function CeoBudgetPanel({
           amountClass={financials.maintenanceCosts < 0 ? "text-success" : "text-foreground"}
           pct={pctOfRevenue(financials.maintenanceCosts)}
         />
-        {financials.laborCosts > 0 && (
-          <StatementLine
-            indent
-            label="Wages"
-            amount={cost(financials.laborCosts)}
-            pct={pctOfRevenue(financials.laborCosts)}
-          />
-        )}
-        {financials.growthCosts > 0 && (
-          <StatementLine
-            indent
-            label="Growth investment"
-            amount={cost(financials.growthCosts)}
-            pct={pctOfRevenue(financials.growthCosts)}
-          />
-        )}
-        {(financials.freightCosts ?? 0) > 0 && (
-          <StatementLine
-            indent
-            label="Freight charges"
-            amount={cost(financials.freightCosts ?? 0)}
-            pct={pctOfRevenue(financials.freightCosts ?? 0)}
-          />
-        )}
+        {costLine("Wages", financials.laborCosts)}
+        {costLine("Growth investment", financials.growthCosts)}
+        {costLine("Freight charges", financials.freightCosts ?? 0)}
         <StatementLine
           label="Gross profit"
           amount={money.fmtSigned(scale(grossProfit))}
@@ -399,13 +440,14 @@ export default function CeoBudgetPanel({
           amount={budgetInput("rd", "R&D")}
           pct={pctOfRevenue(daily.rd)}
           note={
-            rdGoesToProduct ? (
-              <span className="text-warning">
-                +0/turn, R&amp;D budget is funding {rdFundedProject.label} development (
-                {money.fmt(rdRemainingCost)} still to pay)
-                {currentRd > 0
-                  ? `. Points decay ${(currentRd * RD_DECAY_RATE).toFixed(2)}/turn`
-                  : ""}
+            rdFundsProduct ? (
+              <span>
+                {`${rdNet >= 0 ? "+" : ""}${rdNet.toFixed(2)}/turn (now ${Math.round(currentRd)}). `}
+                <span className="text-warning">
+                  {rdFundedProject.label} development takes {Math.round(rdDevelopmentShare * 100)}%
+                  of this budget ({money.fmt(rdRemainingCost)} still to pay). The rest goes to
+                  research.
+                </span>
               </span>
             ) : daily.rd > 0 ? (
               `${rdNet >= 0 ? "+" : ""}${rdNet.toFixed(2)}/turn (now ${Math.round(currentRd)}). Innovation ${innovationPct.toFixed(0)}% every ${RD_INNOVATION_INTERVAL} turns; diminishing above ${RD_DIMINISHING_THRESHOLD}`
@@ -478,30 +520,9 @@ export default function CeoBudgetPanel({
           </td>
         </tr>
 
-        {financials.regulatoryBurden > 0 && (
-          <StatementLine
-            indent
-            label="Regulatory compliance"
-            amount={cost(financials.regulatoryBurden)}
-            pct={pctOfRevenue(financials.regulatoryBurden)}
-          />
-        )}
-        {financials.pensionContributionCost > 0 && (
-          <StatementLine
-            indent
-            label="Pension contributions"
-            amount={cost(financials.pensionContributionCost)}
-            pct={pctOfRevenue(financials.pensionContributionCost)}
-          />
-        )}
-        {financials.pensionTopUpCost > 0 && (
-          <StatementLine
-            indent
-            label="Pension deficit top-up"
-            amount={cost(financials.pensionTopUpCost)}
-            pct={pctOfRevenue(financials.pensionTopUpCost)}
-          />
-        )}
+        {costLine("Regulatory compliance", financials.regulatoryBurden)}
+        {costLine("Pension contributions", financials.pensionContributionCost)}
+        {costLine("Pension deficit top-up", financials.pensionTopUpCost)}
         <StatementLine
           label="Operating income"
           amount={money.fmtSigned(scale(financials.operatingIncome))}
@@ -510,7 +531,30 @@ export default function CeoBudgetPanel({
           strong
           title="Earnings before interest and tax, at the saved budgets."
         />
-        {tax > 0 && (
+        {tax > 0 && passThroughOwnerTax > 0 && (
+          <>
+            <StatementLine
+              indent
+              label={
+                passThroughPhase < 1
+                  ? `Owner tax on pass-through profit (${Math.round(passThroughPhase * 100)}% phased in)`
+                  : "Owner tax on pass-through profit"
+              }
+              amount={cost(passThroughOwnerTax)}
+              pct={pctOfRevenue(passThroughOwnerTax)}
+              title="Owners of a pass-through are taxed on their full share of the profit, paid out or not. The company pays it for them, so payouts are not taxed again."
+            />
+            {otherTax > 0 && (
+              <StatementLine
+                indent
+                label="Other tax"
+                amount={cost(otherTax)}
+                pct={pctOfRevenue(otherTax)}
+              />
+            )}
+          </>
+        )}
+        {tax > 0 && passThroughOwnerTax <= 0 && (
           <StatementLine indent label="Corporate tax" amount={cost(tax)} pct={pctOfRevenue(tax)} />
         )}
         {financials.bondInterestCost > 0 && (
@@ -523,11 +567,11 @@ export default function CeoBudgetPanel({
             amount={money.fmt(scale(financials.governmentBondSubsidy))}
           />
         )}
-        {financials.imfFacilityPaymentDaily > 0 && (
+        {financials.imfFacilityInterestPaidDaily > 0 && (
           <StatementLine
             indent
-            label="IMF facility payment"
-            amount={cost(financials.imfFacilityPaymentDaily)}
+            label="IMF facility interest"
+            amount={cost(financials.imfFacilityInterestPaidDaily)}
           />
         )}
         {financials.bondCouponIncome > 0 && (
@@ -537,11 +581,11 @@ export default function CeoBudgetPanel({
             amount={money.fmt(scale(financials.bondCouponIncome))}
           />
         )}
-        {financials.imfFacilityReceiptsDaily > 0 && (
+        {financials.imfFacilityInterestReceivedDaily > 0 && (
           <StatementLine
             indent
-            label="IMF facility receipts"
-            amount={money.fmt(scale(financials.imfFacilityReceiptsDaily))}
+            label="IMF interest income"
+            amount={money.fmt(scale(financials.imfFacilityInterestReceivedDaily))}
           />
         )}
         {financials.dividendIncomeReceived > 0 && (

@@ -203,7 +203,11 @@ describe("computeCorpCommodityFlows — plants-tier physical production (ticket 
     const steel = commodities.find((c) => c.commodity === "steel")!;
     expect(steel.outputUnits).toBeCloseTo(
       900 *
-        commodityMixWeight({ steel: 0.4, building_materials: 0.2 }, COMMODITY_BASE_PRICES, "steel"),
+        commodityMixWeight(
+          { steel: 0.4, building_materials: 0.2, vehicles: 0.5 },
+          COMMODITY_BASE_PRICES,
+          "steel"
+        ),
       1
     );
   });
@@ -350,7 +354,11 @@ describe("computeCorpCommodityFlows — plants-tier physical production (ticket 
     const steel = commodities.find((c) => c.commodity === "steel")!;
     const unembargoed =
       1_000 *
-      commodityMixWeight({ steel: 0.4, building_materials: 0.2 }, COMMODITY_BASE_PRICES, "steel");
+      commodityMixWeight(
+        { steel: 0.4, building_materials: 0.2, vehicles: 0.5 },
+        COMMODITY_BASE_PRICES,
+        "steel"
+      );
     expect(steel.outputUnits).toBeLessThan(unembargoed);
     expect(steel.outputUnits).toBeCloseTo(
       unembargoed * (1 - 0.5 * TRADE_EMBARGO_EXPORT_LOSS_SHARE),
@@ -380,7 +388,7 @@ describe("computeCorpCommodityFlows — plants-tier physical production (ticket 
     expect(steel.outputUnits).toBeCloseTo(
       1_000 *
         commodityMixWeight(
-          { steel: 0.4, building_materials: 0.2 },
+          { steel: 0.4, building_materials: 0.2, vehicles: 0.5 },
           COMMODITY_BASE_PRICES,
           "steel"
         ) *
@@ -500,7 +508,11 @@ describe("computeCorpCommodityFlows — ledger parity legs (ticket #1177 audit)"
     const steel = commodities.find((c) => c.commodity === "steel")!;
     expect(steel.outputUnits).toBeCloseTo(
       1_000 *
-        commodityMixWeight({ steel: 0.4, building_materials: 0.2 }, COMMODITY_BASE_PRICES, "steel"),
+        commodityMixWeight(
+          { steel: 0.4, building_materials: 0.2, vehicles: 0.5 },
+          COMMODITY_BASE_PRICES,
+          "steel"
+        ),
       1
     );
   });
@@ -523,5 +535,92 @@ describe("computeCorpCommodityFlows — ledger parity legs (ticket #1177 audit)"
 
     const steel = commodities.find((c) => c.commodity === "steel")!;
     expect(steel.outputSectors?.map((s) => s.sectorId).sort()).toEqual(["busy", "idle"]);
+  });
+});
+
+describe("computeCorpCommodityFlows — precursor recipe pull (consumerShare)", () => {
+  it("includes oil and steel for logistics when consumerShare > 0 (nameplate and bought-units paths)", () => {
+    const logistics = mkSector({
+      sectorType: "logistics",
+      strategyId: "standard",
+      revenue: 500_000,
+      inputsBookedPerDay: 200_000,
+    });
+
+    const nameplate = computeCorpCommodityFlows([logistics], 435, new Map(), stateInfo, new Map(), {
+      plantsEnabled: true,
+      consumerShare: 1,
+    });
+    expect(
+      nameplate.commodities.find((c) => c.commodity === "oil")?.consumptionUnits ?? 0
+    ).toBeGreaterThan(0);
+    expect(
+      nameplate.commodities.find((c) => c.commodity === "steel")?.consumptionUnits ?? 0
+    ).toBeGreaterThan(0);
+    expect(
+      nameplate.regions[0]?.rows.some((r) => r.commodity === "oil" && r.consumptionUnits > 0)
+    ).toBe(true);
+    expect(
+      nameplate.regions[0]?.rows.some((r) => r.commodity === "steel" && r.consumptionUnits > 0)
+    ).toBe(true);
+
+    const bought = computeCorpCommodityFlows([logistics], 435, new Map(), stateInfo, new Map(), {
+      plantsEnabled: true,
+      consumerShare: 1,
+      globalPriceOf: (c) => COMMODITY_BASE_PRICES[c],
+    });
+    expect(
+      bought.commodities.find((c) => c.commodity === "oil")?.consumptionUnits ?? 0
+    ).toBeGreaterThan(0);
+    expect(
+      bought.commodities.find((c) => c.commodity === "steel")?.consumptionUnits ?? 0
+    ).toBeGreaterThan(0);
+  });
+
+  it("includes precursor inputs for a representative sibling sector (telecommunications)", () => {
+    const telecom = mkSector({
+      sectorType: "telecommunications",
+      strategyId: "standard",
+      revenue: 500_000,
+    });
+    const { commodities } = computeCorpCommodityFlows(
+      [telecom],
+      435,
+      new Map(),
+      stateInfo,
+      new Map(),
+      {
+        plantsEnabled: true,
+        consumerShare: 1,
+        globalPriceOf: (c) => COMMODITY_BASE_PRICES[c],
+      }
+    );
+    expect(commodities.find((c) => c.commodity === "steel")?.consumptionUnits ?? 0).toBeGreaterThan(
+      0
+    );
+    expect(
+      commodities.find((c) => c.commodity === "rare_earth")?.consumptionUnits ?? 0
+    ).toBeGreaterThan(0);
+  });
+
+  it("omits precursor-only inputs when consumerShare is 0 or absent", () => {
+    const logistics = mkSector({
+      sectorType: "logistics",
+      strategyId: "standard",
+      revenue: 500_000,
+    });
+    const { commodities } = computeCorpCommodityFlows(
+      [logistics],
+      435,
+      new Map(),
+      stateInfo,
+      new Map(),
+      {
+        plantsEnabled: true,
+        consumerShare: 0,
+        globalPriceOf: (c) => COMMODITY_BASE_PRICES[c],
+      }
+    );
+    expect(commodities.find((c) => c.commodity === "steel")).toBeUndefined();
   });
 });

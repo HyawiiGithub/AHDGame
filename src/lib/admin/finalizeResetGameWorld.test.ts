@@ -3,6 +3,9 @@ import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import { finalizeResetGameWorld } from "@/lib/admin/finalizeResetGameWorld";
 import type { ResetGameWorldResult } from "@/lib/admin/resetGameWorld";
 import { getPresetById } from "@/lib/constants/historicalSeats";
+import { jpRegions1991 } from "@/lib/countries/jp/data/jpRegions1991";
+import { censusCachedStateLean } from "@/lib/demographics/cachedStateLean";
+import type { CensusGroupView } from "@/lib/db/types";
 
 /**
  * These behaviours used to live in `resetGameWorld` and are tested here because
@@ -17,6 +20,12 @@ import { getPresetById } from "@/lib/constants/historicalSeats";
 
 vi.mock("@/lib/constants/historicalSeats", () => ({
   getPresetById: vi.fn().mockReturnValue({ deleteDefaultParties: true }),
+}));
+
+// Roster materialization is covered by the CN seeder and native reset tests.
+// These fixtures intentionally mock default-party creation and have no CN roster.
+vi.mock("@/lib/admin/seed/seedCnStatePartyOrg", () => ({
+  seedCnStatePartyOrg: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/lib/seeds/ensureDefaultParties", async (importOriginal) => ({
@@ -79,31 +88,25 @@ describe("finalizeResetGameWorld", () => {
   });
 
   it("fills missing region caches after restoring the new world's demographic defaults", async () => {
+    const regionId = jpRegions1991[0]._id;
     const demo = {
-      _id: "JP_TEST",
+      _id: regionId,
       countryId: "JP",
       categoryWeights: { jp: 100 },
-      groups: { voters: { population: 100, turnout: 60, economicLean: -2, socialLean: 3 } },
-    };
-    for (const name of [
-      "demographicDefaults",
-      "stateDemographics",
-      "states",
-      "demographicCategories",
-    ])
-      db.collection(name);
+      groups: {},
+    } as unknown as CensusGroupView;
+    const expected = censusCachedStateLean(demo, {
+      countryId: "JP",
+      stateId: regionId,
+      preset: "1991-default",
+    });
+    expect(expected).not.toBeNull();
+    for (const name of ["demographicDefaults", "stateDemographics", "states"]) db.collection(name);
     db.collectionMocks.demographicDefaults.find().toArray.mockResolvedValue([demo]);
     db.collectionMocks.stateDemographics.find().toArray.mockResolvedValue([demo]);
     db.collectionMocks.states
       .find()
-      .toArray.mockResolvedValue([{ _id: "JP_TEST", countryId: "JP" }]);
-    db.collectionMocks.demographicCategories.find().toArray.mockResolvedValue([
-      {
-        _id: "jp",
-        groups: [{ id: "voters", defaultEconomicLean: -2, defaultSocialLean: 3 }],
-        defaultWeight: 100,
-      },
-    ]);
+      .toArray.mockResolvedValue([{ _id: regionId, countryId: "JP" }]);
     const result = await finalizeResetGameWorld(db as never, {
       preset: "1991-default",
       teardown: TEARDOWN,
@@ -114,11 +117,11 @@ describe("finalizeResetGameWorld", () => {
       [
         {
           updateOne: {
-            filter: { _id: "JP_TEST", countryId: "JP" },
+            filter: { _id: regionId, countryId: "JP" },
             update: {
               $set: {
-                cachedEconomicLean: -2,
-                cachedSocialLean: 3,
+                cachedEconomicLean: expected!.economicLean,
+                cachedSocialLean: expected!.socialLean,
                 demographicsLastUpdated: expect.any(Date),
               },
             },
@@ -131,7 +134,7 @@ describe("finalizeResetGameWorld", () => {
       db.collectionMocks.states.bulkWrite.mock.invocationCallOrder[0]
     );
     expect(result.finalizeLog).toContain(
-      "Regional leans: 1 filled; 0 missing demographics; 0 missing weighted categories"
+      "Regional leans: 1 filled; 0 missing demographics; 0 with no census electorate"
     );
   });
 
@@ -156,6 +159,8 @@ describe("finalizeResetGameWorld", () => {
     const doc = imfInsert![0] as Record<string, unknown>;
     expect(doc.name).toBe("International Monetary Fund");
     expect(doc.shareholders).toEqual([]);
+    // No holders and no float, so no shares may be recorded (share_accounting).
+    expect(doc.totalShares).toBe(0);
     expect(doc.ceoVacant).toBe(true);
     expect(doc.imfInstitution).toBe(true);
     // budgetSeedLog should mention the placeholder so admin sees the hint.
@@ -287,10 +292,7 @@ describe("finalizeResetGameWorld", () => {
       deleteProfiles: true,
     });
 
-    // unownedSectors keys on `stateId`; regionDemographics `_id` IS the region id.
-    expect(db.collectionMocks.unownedSectors?.deleteMany).toHaveBeenCalledWith({
-      stateId: { $nin: ["CA", "WY", "DD_BLN"] },
-    });
+    // regionDemographics `_id` IS the region id.
     expect(db.collectionMocks.regionDemographics?.deleteMany).toHaveBeenCalledWith({
       _id: { $nin: ["CA", "WY", "DD_BLN"] },
     });
@@ -301,9 +303,9 @@ describe("finalizeResetGameWorld", () => {
 
   it("never purges region rows when the seeded roster came back empty", async () => {
     // Default mock: states.find(...).toArray() → []. A half-failed seed must not
-    // be allowed to empty unownedSectors/regionDemographics for the whole world.
-    db.collection("unownedSectors"); // instantiate the lazy mocks so the
-    db.collection("regionDemographics"); // assertions below are non-vacuous
+    // be allowed to empty regionDemographics for the whole world.
+    db.collection("regionDemographics"); // instantiate the lazy mock so the
+    // assertions below are non-vacuous
 
     await finalizeResetGameWorld(db as never, {
       preset: "2019-default",
@@ -311,7 +313,6 @@ describe("finalizeResetGameWorld", () => {
       deleteProfiles: true,
     });
 
-    expect(db.collectionMocks.unownedSectors?.deleteMany).not.toHaveBeenCalled();
     // The absent-country purge may still scope a delete to countries the preset
     // does not have at all; what must never run is a roster-relative sweep.
     for (const [filter] of db.collectionMocks.regionDemographics?.deleteMany.mock.calls ?? []) {

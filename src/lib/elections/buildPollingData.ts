@@ -1,9 +1,10 @@
-import { countPrStv, validateRankedBallots } from "@/lib/turn/election/rules/prStv";
+import { countPrStv, validateRankedBallots } from "@/lib/elections/rules/prStv";
 import type { PoliticalParty, PrimarySnapshot, ElectionVoteTally } from "@/lib/db/types";
-import { allocateSeats, isMultiSeatElection } from "@/lib/turn/election/seatAllocation";
+import { allocateSeats, isMultiSeatElection } from "@/lib/elections/resolution/seatAllocation";
 import type { PartyGroup } from "./candidateEnrichment";
 import type { PollingData } from "./electionResponseTypes";
 import type { ElectionMethod } from "@/lib/constants/countries";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 // ---------------------------------------------------------------------------
 // Shared seat estimate helper
@@ -24,19 +25,19 @@ export function computeSeatEstimates(
   state?: string
 ): Record<string, number> | null {
   if (tally?.bgOrdinaryBallot || tally?.bulgarianFoundingBallot) return null;
-  // Same gate as the engine (allocateSeats + the per-turn estimate in
-  // tallyManagement): every MULTI_SEAT_TYPES race, plus a "senate" race that
-  // carries more than one seat (Nigerian zones). A private copy of the list
-  // used to live here and had drifted to ten US/UK/JP/CN types, so the detail
-  // page projected 0 seats for every Bundestag, Dail, Landtag, soviet and
-  // eastern-bloc chamber the engine had already apportioned.
+  // Same gate as the engine: every MULTI_SEAT_TYPES race, plus a "senate"
+  // race with more than one seat (Nigerian zones). Keep in sync with
+  // allocateSeats and tallyManagement's per-turn estimate.
   const multiSeat = isMultiSeatElection(electionType, totalSeats ?? 0);
   if (!totalSeats || !tally || !multiSeat) {
     return null;
   }
 
   if (tally.countingMethod === "pr_stv") {
-    if (countryId !== "IE" || !["dail", "localCouncil"].includes(electionType))
+    if (
+      !countryHasFeature("ieElections", countryId) ||
+      !["dail", "localCouncil"].includes(electionType)
+    )
       throw new Error("Ranked PR-STV is supported only for Irish Dail and local council races");
     validateRankedBallots(tally.rankedBallots, tally.totalVotes);
     if (tally.rankedBallots.length === 0) return null;
@@ -102,10 +103,10 @@ export interface PollingCandidate {
  * candidates and rescaled to 100% (matches the election detail page).
  *
  * Primary phase: prefers live per-party softmax shares from enriched party
- * groups (same source as the election detail "Labour Party" bars). Hourly
- * `primarySnapshots` are for trend charts only — using them for card % left
- * late joiners stuck at 0% on party/list surfaces (ticket-1022). Snapshot is
- * retained only as a fallback when live groups are not provided.
+ * groups (same source as the election detail party bars). Hourly
+ * `primarySnapshots` are for trend charts only; using them for card % leaves
+ * late joiners stuck at 0% on party/list surfaces. Snapshot is retained only
+ * as a fallback when live groups are not provided.
  *
  * Returns null when no meaningful data exists (prevents misleading equal-split display).
  */
@@ -119,7 +120,7 @@ export function buildPollingData(
    * after the fact (see `appendHistoricalTallyCandidates`). Without them the
    * polling donut rescales to a survivors-only denominator while the results
    * panel uses the published one, and the two disagree by several points on
-   * the same race (#1276 / #1277).
+   * the same race.
    */
   activeCandidates: PollingCandidate[],
   parties: PoliticalParty[],
@@ -138,7 +139,7 @@ export function buildPollingData(
   const candidatePartyById = new Map(
     activeCandidates.map((c) => {
       // A row rebuilt from the tally has no character to look up, so it keeps
-      // its ballot-time party — which is what an ended race wants anyway (#939).
+      // its ballot-time party, which is what an ended race wants anyway.
       const charId = c.characterId ? c.characterId.toString() : null;
       const pid =
         !c.isNPP && charId && charPartyMap.has(charId)
@@ -204,7 +205,10 @@ export function buildPollingData(
       if (party) filteredParties[cid] = party;
     }
 
-    const leaderId = Object.entries(filteredSharesPct).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+    const leaderId =
+      Object.entries(filteredSharesPct).sort(
+        (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+      )[0]?.[0] ?? null;
 
     const filteredPartyNames: Record<string, string> = {};
     const filteredPartyColors: Record<string, string> = {};
@@ -237,11 +241,6 @@ export function buildPollingData(
   const sharesPct: Record<string, number> = {};
   const candidateNames: Record<string, string> = {};
   const candidateParties: Record<string, string> = {};
-  let topScore = -1;
-  let leaderId: string | null = null;
-  let leaderName: string | null = null;
-  let leaderParty: string | null = null;
-
   for (const entries of Object.values(latestPrimarySnapshot.byParty)) {
     for (const entry of entries) {
       // Skip snapshot entries whose candidate is no longer active (e.g. they
@@ -254,12 +253,6 @@ export function buildPollingData(
       sharesPct[entry.candidateId] = entry.sharePct;
       candidateNames[entry.candidateId] = entry.characterName;
       candidateParties[entry.candidateId] = entry.party;
-      if (entry.sharePct > topScore) {
-        topScore = entry.sharePct;
-        leaderId = entry.candidateId;
-        leaderName = entry.characterName;
-        leaderParty = entry.party;
-      }
     }
   }
 
@@ -270,10 +263,26 @@ export function buildPollingData(
     primaryPartyColors[cid] = resolvePartyColor(pid);
   }
 
+  const snapshotGroups: PrimaryLeaderGroup[] = Object.entries(latestPrimarySnapshot.byParty).map(
+    ([pid, entries]) => ({
+      partyId: pid,
+      partyName: resolvePartyName(pid),
+      partyColor: resolvePartyColor(pid),
+      candidates: entries.map((e) => ({
+        id: e.candidateId,
+        characterName: e.characterName,
+        sharePct: e.sharePct,
+      })),
+    })
+  );
+  const primaryLeaders = primaryLeadersByParty(snapshotGroups, activeCandidateIdSet);
+  const only = primaryLeaders.length === 1 ? primaryLeaders[0] : null;
+
   return {
-    leaderId,
-    leaderName,
-    leaderParty,
+    leaderId: only?.candidateId ?? null,
+    leaderName: only?.name ?? null,
+    leaderParty: only?.partyId ?? null,
+    primaryLeaders,
     sharesPct,
     candidateNames,
     candidateParties,
@@ -281,6 +290,55 @@ export function buildPollingData(
     candidatePartyColors: primaryPartyColors,
     source: "primary",
   };
+}
+
+/** One party primary's front-runner. */
+export interface PrimaryLeader {
+  partyId: string;
+  partyName: string;
+  partyColor: string;
+  candidateId: string;
+  name: string;
+  sharePct: number;
+  /** Candidates in this party's primary. One means nobody is running against them. */
+  fieldSize: number;
+}
+
+/**
+ * Pick the front-runner of each party primary. Every party primary sums to
+ * 100 on its own, so shares are only comparable inside one party and the race
+ * has no single leader until the general. Ties break on candidate id so the
+ * answer never depends on document order.
+ */
+/** The fields a primary leader is chosen from; live and snapshot groups both supply them. */
+export type PrimaryLeaderGroup = Pick<PartyGroup, "partyId" | "partyName" | "partyColor"> & {
+  candidates: readonly { id: string; characterName: string; sharePct: number }[];
+};
+
+export function primaryLeadersByParty(
+  groups: readonly PrimaryLeaderGroup[],
+  activeCandidateIdSet?: ReadonlySet<string>
+): PrimaryLeader[] {
+  const leaders: PrimaryLeader[] = [];
+  for (const group of groups) {
+    const field = group.candidates.filter(
+      (c) => !activeCandidateIdSet || activeCandidateIdSet.has(c.id)
+    );
+    if (field.length === 0) continue;
+    const top = [...field].sort((a, b) => b.sharePct - a.sharePct || a.id.localeCompare(b.id))[0];
+    leaders.push({
+      partyId: group.partyId,
+      partyName: group.partyName,
+      partyColor: group.partyColor,
+      candidateId: top.id,
+      name: top.characterName,
+      sharePct: top.sharePct,
+      fieldSize: field.length,
+    });
+  }
+  return leaders.sort(
+    (a, b) => a.partyName.localeCompare(b.partyName) || a.partyId.localeCompare(b.partyId)
+  );
 }
 
 /** Build primary polling from live party-group softmax shares. */
@@ -305,12 +363,15 @@ function buildLivePrimaryPolling(
     }
   }
 
-  const leaderId = Object.entries(sharesPct).sort(([, a], [, b]) => b - a)[0]?.[0] ?? null;
+  const primaryLeaders = primaryLeadersByParty(livePrimaryByParty, activeCandidateIdSet);
+  // A race-level leader exists only when a single party is fielding candidates.
+  const only = primaryLeaders.length === 1 ? primaryLeaders[0] : null;
 
   return {
-    leaderId,
-    leaderName: leaderId ? (candidateNames[leaderId] ?? null) : null,
-    leaderParty: leaderId ? (candidateParties[leaderId] ?? null) : null,
+    leaderId: only?.candidateId ?? null,
+    leaderName: only?.name ?? null,
+    leaderParty: only?.partyId ?? null,
+    primaryLeaders,
     sharesPct,
     candidateNames,
     candidateParties,

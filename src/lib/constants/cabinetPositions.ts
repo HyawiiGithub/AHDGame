@@ -30,6 +30,13 @@ import { SCO_CABINET_POSITIONS } from "./scoCabinet";
 import { WAL_CABINET_POSITIONS } from "./walCabinet";
 import { CABINET_POSITIONS } from "./cabinet";
 import { ECON_COUNTRY_CABINET_POSITIONS } from "./econCountryCabinet";
+import { CA_CABINET_POSITIONS } from "@/lib/countries/ca/cabinet/positions";
+import { QC_CABINET_SEATS } from "@/lib/countries/qc/data/qcCabinet";
+import { AB_CABINET_SEATS } from "@/lib/countries/ab/data/abCabinet";
+import { RTX_CABINET_SEATS } from "@/lib/countries/rtx/data/rtxCabinet";
+import { NEN_CABINET_SEATS } from "@/lib/countries/nen/data/nenCabinet";
+import { RCA_CABINET_SEATS } from "@/lib/countries/rca/data/rcaCabinet";
+import { devolvedCabinetPositions } from "@/lib/cabinet/rules/devolvedSeats";
 
 /** One era display-name band; the last band with `from <= year` wins. */
 export interface CabinetNameBand {
@@ -114,6 +121,12 @@ const POSITIONS_BY_COUNTRY: Record<string, ReadonlyArray<CabinetPositionDef>> = 
   FI: ECON_COUNTRY_CABINET_POSITIONS,
   GR: ECON_COUNTRY_CABINET_POSITIONS,
   BR: ECON_COUNTRY_CABINET_POSITIONS,
+  CA: CA_CABINET_POSITIONS,
+  QC: devolvedCabinetPositions(QC_CABINET_SEATS),
+  AB: devolvedCabinetPositions(AB_CABINET_SEATS),
+  RTX: devolvedCabinetPositions(RTX_CABINET_SEATS),
+  NEN: devolvedCabinetPositions(NEN_CABINET_SEATS),
+  RCA: devolvedCabinetPositions(RCA_CABINET_SEATS),
 };
 
 /** Get cabinet positions list for a country. */

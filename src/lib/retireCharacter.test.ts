@@ -185,8 +185,11 @@ describe("retireCharacter", () => {
 
   it("continues retirement when projected telemetry reads fail", async () => {
     const { retireCharacter } = await import("./retireCharacter");
-    db.collection("gameState").findOne.mockRejectedValueOnce(
-      new Error("Telemetry read unavailable")
+    db.collection("gameState").findOne.mockImplementation(
+      async (_filter: unknown, options?: { projection?: { currentTurn?: number } }) => {
+        if (options?.projection?.currentTurn) throw new Error("Telemetry read unavailable");
+        return { _id: "current", preset: "2019-default" };
+      }
     );
 
     await expect(
@@ -323,6 +326,22 @@ describe("retireCharacter", () => {
     expect(insertCall.snapshot.stats.shareValueAnchor).toBe(5000);
     expect(insertCall.snapshot.stats.bondValueAnchor).toBe(10000);
     expect(insertCall.snapshot.stats.indexFundValueAnchor).toBe(300);
+  });
+
+  it("withdraws open cabinet, court and central bank nominations naming the character", async () => {
+    const { retireCharacter } = await import("./retireCharacter");
+
+    await retireCharacter(db as unknown as Db, makeCharacter(), userId, "player_deleted");
+
+    for (const name of ["cabinetNominations", "scotusNominations", "fomcNominations"]) {
+      expect(db.collection(name).updateMany).toHaveBeenCalledWith(
+        {
+          nomineeCharacterId: charId,
+          status: { $in: ["proposed", "active", "awaiting_choice"] },
+        },
+        { $set: { status: "withdrawn", updatedAt: expect.any(Date) } }
+      );
+    }
   });
 
   it("vacates CEO seats after cleanup", async () => {

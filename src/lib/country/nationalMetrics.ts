@@ -1,19 +1,27 @@
+import { approvalModifiersForDisplay } from "@/lib/approval/rules/adjustment";
+import { stateApprovalHistoryCollection } from "@/lib/db/repositories/stateApprovalHistory";
+import { getActiveAddressModifiersByState } from "@/lib/utils/governmentApproval";
+import { getActiveFairnessGapModifiers } from "@/lib/redistricting/fairnessApproval";
 import { loadNationalApproval } from "./nationalApproval";
 import { getDb } from "@/lib/mongodb";
 import { findMergedRegionMetricsMany } from "@/lib/macroMetrics/merge";
-import type { State, MetricCategoryId, GameState } from "@/lib/db/types";
-import type { StateDemographics } from "@/lib/db/types/demographics";
+import type { MetricCategoryId } from "@/lib/db/types";
 import {
   calculateStateApproval,
   computeStateApprovalBase,
   buildFlatMetrics,
   BASE_APPROVAL,
+  loadElectorateGroups,
+  weightingFor,
 } from "@/lib/utils/governmentApproval";
 import {
   isPoliticalApprovalCountry,
   loadPoliticalApprovalBases,
 } from "@/lib/politicalLegislation/politicalApprovalProvider";
-import { evaluateModifiers, type ActiveModifier } from "@/lib/utils/approvalModifiers";
+import {
+  evaluateRegionalApprovalModifiers as evaluateModifiers,
+  type ActiveModifier,
+} from "@/lib/utils/approvalModifiers";
 import { resolveGameYear } from "@/lib/era/era";
 import { getNationalDocId } from "@/lib/constants/nationalScope";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
@@ -24,6 +32,8 @@ import { computeAllNationalMetricTickRates } from "@/lib/api/stateTickRates";
 import { IS_HIGHER_BETTER } from "@/lib/utils/metricScoring";
 import { marginEffectForModifier } from "@/lib/states/conditions/marginEffects";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
 
 interface MetricSummary {
   average: number;
@@ -66,6 +76,7 @@ interface NationalMetricsResponse {
     approval: number;
     baseApproval: number;
     modifiers: ActiveModifier[];
+    population?: number;
   }[];
 }
 
@@ -110,7 +121,7 @@ export async function loadNationalMetrics(
   const db = await getDb();
 
   // Fetch states filtered by country, then metrics for those state IDs
-  const allStates = await db.collection<State>("states").find({ countryId }).toArray();
+  const allStates = await statesCollection(db).find({ countryId }).toArray();
   const stateIds = allStates.map((s) => s._id);
   // SP5: merged two-store view.
   const allMetrics = await findMergedRegionMetricsMany(db, {
@@ -126,19 +137,15 @@ export async function loadNationalMetrics(
   const stateMap = new Map(allStates.map((s) => [s._id, s]));
   const totalPopulation = allStates.reduce((sum, s) => sum + s.population, 0);
 
-  // P6d: per-state demographic groups so displayed approval matches the
+  // P6d: per-state census electorate so displayed approval matches the
   // electorate-weighted value the snapshot stores.
-  const [demographics, gameStateDoc] = await Promise.all([
-    db
-      .collection<StateDemographics>("stateDemographics")
-      .find({ _id: { $in: stateIds }, countryId }, { projection: { _id: 1, groups: 1 } })
-      .toArray(),
-    db.collection<GameState>("gameState").findOne({ _id: "current" }),
+  const [groupsByState, gameStateDoc] = await Promise.all([
+    loadElectorateGroups(db, { _id: { $in: stateIds }, countryId }),
+    gameStateCollection(db).findOne({ _id: "current" }),
   ]);
   const preset = gameStateDoc?.preset ?? DEFAULT_SEED_PRESET;
   // Live year for era-aware scoring; null while the flag is off (legacy path).
-  const year = gameStateDoc?.eraSystemEnabled ? resolveGameYear(gameStateDoc) : null;
-  const groupsByState = new Map(demographics.map((d) => [d._id, Object.values(d.groups ?? {})]));
+  const year = gameStateDoc ? resolveGameYear(gameStateDoc) : null;
 
   const categories = categoryFilter
     ? [categoryFilter]
@@ -275,12 +282,29 @@ export async function loadNationalMetrics(
   const politicalBases = isPoliticalApprovalCountry(countryId, true)
     ? await loadPoliticalApprovalBases(db, countryId)
     : null;
+  const storedApprovals = await stateApprovalHistoryCollection(db).find({ countryId }).toArray();
+  const storedById = new Map(
+    storedApprovals
+      .filter((doc) => doc.lastSnapshotTurn != null)
+      .map((doc) => [doc.stateId ?? doc._id, doc])
+  );
+  const addresses = await getActiveAddressModifiersByState(
+    db,
+    countryId,
+    gameStateDoc?.currentTurn ?? 0
+  );
+  const fairness = await getActiveFairnessGapModifiers(db, countryId);
   for (const metrics of allMetrics) {
     const state = stateMap.get(metrics._id);
     if (!state) continue;
     const flat = buildFlatMetrics(metrics);
-    const groups = groupsByState.get(metrics._id);
-    const weighting = groups && groups.length > 0 ? { groups } : undefined;
+    const stored = storedById.get(metrics._id);
+    const extras = [
+      ...(addresses.get(metrics._id) ?? []),
+      ...(fairness.get(metrics._id) ?? []),
+      ...(politicalBases?.regionalModifiersByRegion?.get(metrics._id) ?? []),
+    ];
+    const weighting = weightingFor(groupsByState, countryId, String(metrics._id));
     const baseOverride = isPoliticalApprovalCountry(countryId, true)
       ? (politicalBases?.byRegion.get(metrics._id) ?? BASE_APPROVAL)
       : undefined;
@@ -288,21 +312,34 @@ export async function loadNationalMetrics(
       stateId: metrics._id,
       stateName: state.name,
       baseApproval:
+        stored?.baseApproval ??
         baseOverride ??
         computeStateApprovalBase(metrics, nationalAverages, weighting, preset ?? undefined, year),
-      approval: calculateStateApproval(
-        metrics,
-        nationalAverages,
-        [],
-        weighting,
-        preset,
-        year,
-        baseOverride,
-        politicalBases?.modifiersByRegion?.get(metrics._id)
-      ),
+      approval:
+        stored?.approvalRating ??
+        calculateStateApproval(
+          metrics,
+          nationalAverages,
+          extras,
+          weighting,
+          preset,
+          year,
+          baseOverride,
+          politicalBases?.modifiersByRegion?.get(metrics._id)
+        ),
       modifiers:
-        politicalBases?.modifiersByRegion?.get(metrics._id) ??
-        evaluateModifiers(flat, { preset, countryId, year }),
+        stored?.activeModifiers && stored.baseApproval !== undefined
+          ? approvalModifiersForDisplay(
+              stored.baseApproval,
+              stored.approvalRawRating ?? stored.approvalRating,
+              stored.approvalRating,
+              stored.activeModifiers
+            )
+          : [
+              ...(politicalBases?.modifiersByRegion?.get(metrics._id) ??
+                evaluateModifiers(flat, { preset, countryId, year })),
+              ...extras,
+            ],
       population: state.population,
     });
   }
@@ -323,11 +360,12 @@ export async function loadNationalMetrics(
   response.governmentApprovalModifiers = approval.modifiers;
 
   response.stateApprovals = stateApprovalsList.map(
-    ({ stateId, stateName, approval, baseApproval, modifiers }) => ({
+    ({ stateId, stateName, approval, baseApproval, modifiers, population }) => ({
       stateId,
       stateName,
       approval,
       baseApproval,
+      population,
       modifiers: modifiers.map((m) => ({
         ...m,
         marginEffect:

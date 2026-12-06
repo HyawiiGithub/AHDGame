@@ -2,7 +2,7 @@
 
 import { apiErrorText } from "@/lib/errors/catalog";
 import { useCallback, useEffect, useState } from "react";
-import { Button, Skeleton } from "@/components/ui";
+import { Button } from "@/components/ui";
 import { useCurrency } from "@/contexts/CurrencyContext";
 import {
   BOND_MATURITY_LABELS,
@@ -222,39 +222,18 @@ export default function DefaultedBondCrisisModal({
         <button
           type="button"
           onClick={onClose}
-          className="absolute right-3 top-3 text-muted hover:text-foreground text-sm"
+          className="absolute right-3 top-3 text-muted hover:text-foreground text-body"
         >
           Close
         </button>
 
-        <h2 id="bond-default-title" className="text-heading-sm font-semibold text-error pr-10">
+        <h2 id="bond-default-title" className="text-heading font-semibold text-error pr-10">
           Bond default: action required
         </h2>
         <p className="mt-2 text-body-sm text-muted">
           Your corporation has defaulted on bond obligations. Credit rating is severely impaired
           until the penalty window ends. Resolve the default using one of the options below.
         </p>
-
-        {loading && (
-          <div className="mt-4 min-h-[480px] space-y-4">
-            <div className="space-y-2 rounded-lg border border-card-border bg-card-muted p-3">
-              {[1, 2, 3, 4].map((i) => (
-                <div key={i} className="flex justify-between gap-2">
-                  <Skeleton className="h-3.5 w-32" />
-                  <Skeleton className="h-3.5 w-20" />
-                </div>
-              ))}
-            </div>
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="space-y-2 rounded-lg border border-card-border p-3">
-                <Skeleton className="h-4 w-24" />
-                <Skeleton className="h-3 w-full" />
-                <Skeleton className="h-3 w-4/5" />
-                <Skeleton className="h-9 w-36" />
-              </div>
-            ))}
-          </div>
-        )}
 
         {error && (
           <div className="mt-4 rounded-lg border border-error/30 bg-error/10 p-3 text-body-sm text-error">
@@ -309,7 +288,7 @@ export default function DefaultedBondCrisisModal({
             {(!data.cash.canPay ||
               !data.refinance.canRefinance ||
               data.refinance.imfRestructuring) && (
-              <p className="text-body-xs text-muted">
+              <p className="text-body-sm text-muted">
                 {!data.cash.canPay && `Paying in cash needs ${formatAmount(data.cash.cost)}. `}
                 {data.refinance.imfRestructuring
                   ? "Refinancing is closed while the IMF restructuring program runs."
@@ -321,32 +300,24 @@ export default function DefaultedBondCrisisModal({
             {data.cash.canPay && (
               <div className="rounded-lg border border-primary/30 bg-primary/5 p-3">
                 <div className="font-medium text-foreground mb-2">1. Pay cash</div>
-                <p className="text-muted text-body-xs mb-2">
+                <p className="text-muted text-body-sm mb-2">
                   Pay the full defaulted principal from corporate cash. Bondholders receive
                   principal and defaulted bonds are closed.
                 </p>
                 <Button
                   variant="primary"
-                  disabled={!data.cash.canPay || submitting !== null}
+                  disabled={submitting !== null}
                   isLoading={submitting === "cash"}
                   onClick={handleCash}
                 >
-                  {data.cash.canPay
-                    ? `Pay ${formatAmount(data.cash.cost)}`
-                    : `Insufficient cash (need ${formatAmount(data.cash.cost)})`}
+                  {`Pay ${formatAmount(data.cash.cost)}`}
                 </Button>
               </div>
             )}
             {data.refinance.canRefinance && !data.refinance.imfRestructuring && (
               <div className="rounded-lg border border-secondary/30 bg-secondary/5 p-3">
                 <div className="font-medium text-foreground mb-2">2. Refinance</div>
-                {data.refinance.imfRestructuring ? (
-                  <p className="text-body-xs text-warning mb-2 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5">
-                    This corporation is under <span className="font-medium">IMF restructuring</span>
-                    . Refinancing defaulted bonds is not available until that program ends (admin).
-                  </p>
-                ) : null}
-                <p className="text-muted text-body-xs mb-2">
+                <p className="text-muted text-body-sm mb-2">
                   Roll defaulted bondholders into a new {formatAmount(data.refinance.requiredFace)}{" "}
                   bond at par, clearing the default and restoring holders&apos; claim to face value.
                   This is a debt-for-debt swap. No cash is added to the corporation. Holders keep
@@ -374,7 +345,7 @@ export default function DefaultedBondCrisisModal({
                     </>
                   )}
                 </p>
-                <label className="block text-body-xs text-muted mb-1">Maturity</label>
+                <label className="block text-body-sm text-muted mb-1">Maturity</label>
                 <select
                   value={maturityTurns}
                   onChange={(e) => setMaturityTurns(Number(e.target.value) as BondMaturityTurns)}
@@ -388,17 +359,11 @@ export default function DefaultedBondCrisisModal({
                 </select>
                 <Button
                   variant="secondary"
-                  disabled={!data.refinance.canRefinance || submitting !== null}
+                  disabled={submitting !== null}
                   isLoading={submitting === "refinance"}
                   onClick={handleRefinance}
                 >
-                  {data.refinance.canRefinance
-                    ? "Issue refinance bond"
-                    : data.refinance.imfRestructuring
-                      ? "Unavailable (IMF restructuring)"
-                      : data.refinance.refinanceCount >= data.refinance.maxRefinances
-                        ? `Refinance limit reached (${data.refinance.maxRefinances} used)`
-                        : `Cannot issue (max ${formatAmount(data.refinance.maxAllowedFace)} under limits)`}
+                  Issue refinance bond
                 </Button>
               </div>
             )}
@@ -406,61 +371,49 @@ export default function DefaultedBondCrisisModal({
             {data.restructure.feasible && (
               <div className="rounded-lg border border-accent/30 bg-accent/5 p-3">
                 <div className="font-medium text-foreground mb-2">3. Restructure</div>
-                <p className="text-muted text-body-xs mb-2">
+                <p className="text-muted text-body-sm mb-2">
                   Sell off the minimum number of sectors needed to repay defaulted bondholders{" "}
                   <em>in full</em>, then clear the default. The corporation survives with its
                   remaining sectors and cash. Liquidated sectors recover 85% of their estimated
                   value.
                 </p>
-                <div className="text-body-xs text-muted mb-2 space-y-0.5">
+                <div className="text-body-sm text-muted mb-2 space-y-0.5">
                   <div>
                     Repays bondholders: {formatAmount(data.restructure.cost)} (100% of defaulted
                     principal)
                   </div>
-                  {data.restructure.feasible ? (
-                    <>
-                      <div>
-                        Sectors liquidated: {data.restructure.sectorsToLiquidate} of{" "}
-                        {data.restructure.totalSectors} (raises{" "}
-                        {formatAmount(data.restructure.proceeds)})
-                      </div>
-                      <div>
-                        Liquid capital after: {formatAmount(data.restructure.residualLiquidCapital)}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="text-warning">
-                      Not enough sector value to cover the default: even selling every sector raises
-                      only {formatAmount(data.restructure.totalSalvageAvailable)}. Use Dissolve
-                      &amp; settle instead.
-                    </div>
-                  )}
+                  <div>
+                    Sectors liquidated: {data.restructure.sectorsToLiquidate} of{" "}
+                    {data.restructure.totalSectors} (raises{" "}
+                    {formatAmount(data.restructure.proceeds)})
+                  </div>
+                  <div>
+                    Liquid capital after: {formatAmount(data.restructure.residualLiquidCapital)}
+                  </div>
                 </div>
                 <Button
                   variant="secondary"
-                  disabled={!data.restructure.feasible || submitting !== null}
+                  disabled={submitting !== null}
                   isLoading={submitting === "restructure"}
                   onClick={handleRestructure}
                 >
-                  {data.restructure.feasible
-                    ? `Restructure (sell ${data.restructure.sectorsToLiquidate} sector${
-                        data.restructure.sectorsToLiquidate === 1 ? "" : "s"
-                      })`
-                    : "Insufficient sector value"}
+                  {`Restructure (sell ${data.restructure.sectorsToLiquidate} sector${
+                    data.restructure.sectorsToLiquidate === 1 ? "" : "s"
+                  })`}
                 </Button>
               </div>
             )}
 
             <div className="rounded-lg border border-warning/40 bg-warning/10 p-3">
               <div className="font-medium text-warning mb-2">4. Dissolve &amp; settle</div>
-              <p className="text-muted text-body-xs mb-2">
+              <p className="text-muted text-body-sm mb-2">
                 Liquidate using liquid capital plus sector NPV. Bondholders are paid pro-rata up to
                 available assets; remaining assets are distributed to <em>all</em> shareholders
                 pro-rata by shares: characters to their cash, corporate equity holders to their
                 liquid capital, and the public float slice to the country&apos;s central bank
                 reserve. This cannot be undone.
               </p>
-              <div className="text-body-xs text-muted mb-2 space-y-0.5">
+              <div className="text-body-sm text-muted mb-2 space-y-0.5">
                 <div>
                   Est. bond recovery pool: {formatAmount(data.dissolve.preview.bondRecoveryPool)} (
                   {data.dissolve.preview.bondRecoveryPct}% of claims)
@@ -473,7 +426,7 @@ export default function DefaultedBondCrisisModal({
               {(data.dissolve.shareholders.length > 0 ||
                 data.dissolve.corporateShareholders.length > 0 ||
                 data.dissolve.publicFloat) && (
-                <div className="mb-3 max-h-40 overflow-y-auto rounded border border-card-border bg-card p-2 text-body-xs">
+                <div className="mb-3 max-h-40 overflow-y-auto rounded border border-card-border bg-card p-2 text-body-sm">
                   <div className="text-muted mb-1">Distribution (est.)</div>
                   {data.dissolve.shareholders.map((r) => (
                     <div key={`c-${r.characterId}`} className="flex justify-between gap-2">
@@ -511,7 +464,7 @@ export default function DefaultedBondCrisisModal({
                 </Button>
               ) : (
                 <div className="space-y-2">
-                  <p className="text-error text-body-xs font-medium">
+                  <p className="text-error text-body-sm font-medium">
                     Confirm: permanently dissolve the corporation and distribute proceeds as
                     estimated above?
                   </p>

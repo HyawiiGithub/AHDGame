@@ -9,9 +9,8 @@ import CreateCharacterClient from "./CreateCharacterClient";
 export const dynamic = "force-dynamic";
 
 /**
- * Server gate in front of the creation form. It settles the two questions the
- * form used to answer only after the player had filled it in: is this a real
- * session, and is character creation open right now.
+ * Server gate in front of the form: verifies a real session and
+ * that character creation is open.
  */
 export default async function CreateCharacterPage() {
   const user = await getAuthUser();
@@ -50,7 +49,7 @@ export default async function CreateCharacterPage() {
         actions={
           <Link
             href="/"
-            className="inline-flex h-10 items-center justify-center rounded-lg border border-card-border bg-card px-5 text-sm font-medium transition-all hover:bg-card-elevated"
+            className="inline-flex h-10 items-center justify-center rounded-lg border border-card-border bg-card px-5 text-body font-medium transition-all hover:bg-card-elevated"
           >
             Back to home
           </Link>

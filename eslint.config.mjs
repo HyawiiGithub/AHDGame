@@ -10,6 +10,8 @@ import noUnawaitedAuthGuard from "./eslint-rules/no-unawaited-auth-guard.js";
 import noDottedBoardPath from "./eslint-rules/no-dotted-board-path.js";
 import noUncodedErrorResponse from "./eslint-rules/no-uncoded-error-response.js";
 import noUnscopedRateLimitKey from "./eslint-rules/no-unscoped-rate-limit-key.js";
+import numbersColourContract from "./eslint-rules/numbers-colour-contract.js";
+import numbersColourBaseline from "./eslint-rules/numbers-colour-baseline.json" with { type: "json" };
 
 const require = createRequire(import.meta.url);
 
@@ -24,6 +26,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Generated, minified landing islands (see scripts/landing/build-landing-islands.mjs)
+    "public/landing/js/**",
+    // Generated wasm-pack bindings
+    "rust/producer-market-wasm/pkg/**",
     // Stale git worktrees — not part of the project build
     ".worktrees/**",
     "worktrees/**",
@@ -36,7 +42,7 @@ const eslintConfig = defineConfig([
     ".superpowers/**",
     ".agents-local-backup-*/**",
     // Playwright e2e tests — not part of the Next.js build, no React rules needed
-    "e2e/**",
+    "tests/e2e/**",
     // Ad-hoc debug/test scripts in project root
     "check-min-wage.js",
     "test-uk-filter.js",
@@ -55,9 +61,6 @@ const eslintConfig = defineConfig([
     // Card, etc.) rather than importing — no value in linting them.
     "docs/design-handoffs/**",
     ".design-bundle/**",
-    // Nationalization UI design bundle (Claude Design export) — same reason:
-    // reference-only mockups whose components reference shared globals, not imports.
-    "docs/superpowers/specs/**/prototype/**",
   ]),
   // Project-level rule overrides
   {
@@ -77,6 +80,7 @@ const eslintConfig = defineConfig([
           "no-dotted-board-path": noDottedBoardPath,
           "no-uncoded-error-response": noUncodedErrorResponse,
           "no-unscoped-rate-limit-key": noUnscopedRateLimitKey,
+          "numbers-colour-contract": numbersColourContract,
         },
       },
     },
@@ -117,7 +121,7 @@ const eslintConfig = defineConfig([
       // Custom rule to prevent hardcoded country literals
       "local/no-country-literals": "error",
       // Surface error-swallowing .catch() handlers that hide fetch failures from
-      // the UI and GlitchTip. Warn (not error) because there is a large existing
+      // the UI and the error tracker. Warn (not error) because there is a large existing
       // backlog to migrate to fetchJson incrementally; the warnings are the backlog.
       "local/no-silent-fetch-catch": "warn",
       // Every user-facing timestamp must render in the VIEWER's local timezone, not
@@ -171,6 +175,19 @@ const eslintConfig = defineConfig([
         },
       ],
     },
+  },
+  // Numbers-and-colour contract: error everywhere except the committed baseline
+  // of existing offenders, which only shrinks.
+  {
+    files: ["src/**/*.tsx"],
+    ignores: ["**/*.test.tsx"],
+    rules: { "local/numbers-colour-contract": "error" },
+  },
+  {
+    // Escape glob metacharacters: Next route folders like `[id]` would
+    // otherwise read as character classes and never match their own file.
+    files: numbersColourBaseline.map((file) => file.replace(/[[\]()*?{}!]/g, "\\$&")),
+    rules: { "local/numbers-colour-contract": "off" },
   },
   // Test files: any is unavoidable in mock setup and test assertions
   {

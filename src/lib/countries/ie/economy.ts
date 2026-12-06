@@ -5,27 +5,11 @@ import type { LegalStructureId } from "@/lib/constants/legalStructures";
 
 /** WDI 1991 current-LCU GDP, restored from EUR to IEP at the fixed conversion. */
 export const IE_NOMINAL_GDP_1991_IEP = 39_277_360_000 * 0.787564;
-
 /**
- * IE's money.
- *
- * ⚠ GENERATED FROM `__snapshots__/ie.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
- *
- *     npx tsx scripts/countries/gen-country-economy.ts IE --force
- *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
- *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
- *
- * ⚠ NO MONETARY BASELINE FOR 1953: IE has no entry in
- * those era tables and takes the base baseline. The key is ABSENT rather than
- * defaulted, because inventing one would turn a fallback into an authored value.
+ * GENERATED FROM __snapshots__/ie.pre-move.json. Regenerate with:
+ * npx tsx scripts/countries/gen-country-economy.ts IE --force
+ * Exchange rate lives with the rates it must stay consistent with, not here.
+ * Every figure is in local currency; do not reconcile across countries.
  */
 
 const currencyCode = "IEP" as CurrencyCode;
@@ -49,13 +33,11 @@ const sectorWeightsBase = {
   construction: 6,
   logistics: 5,
   agriculture: 4,
-  media: 3,
+  media: 5,
   telecommunications: 3,
-  manufacturing: 3,
-  media_entertainment: 2,
+  manufacturing: 4,
   energy: 1,
   defense: 1,
-  manufacturing_vehicles: 1,
   extraction: 1,
 };
 const repEcon = {
@@ -118,7 +100,7 @@ export const IE_ECONOMY: CountryEconomy = {
     byEra: {
       "1953": {
         agriculture: 22,
-        manufacturing: 18,
+        manufacturing: 19,
         construction: 10,
         energy: 8,
         retail: 8,
@@ -127,18 +109,16 @@ export const IE_ECONOMY: CountryEconomy = {
         real_estate: 4,
         defense: 2,
         telecommunications: 2,
-        media: 2,
+        media: 3,
         healthcare: 2,
         extraction: 1,
-        media_entertainment: 1,
-        manufacturing_vehicles: 1,
         chemical_industries: 1,
         technology: 0,
       },
       "1979": {
         agriculture: 25,
         retail: 12,
-        manufacturing: 12,
+        manufacturing: 14,
         construction: 10,
         real_estate: 8,
         energy: 7,
@@ -146,17 +126,15 @@ export const IE_ECONOMY: CountryEconomy = {
         healthcare: 5,
         financial: 4,
         defense: 2,
-        manufacturing_vehicles: 2,
         extraction: 2,
         logistics: 4,
         telecommunications: 2,
         technology: 1,
-        media: 3,
-        media_entertainment: 4,
+        media: 7,
       },
       "1991": {
         agriculture: 9,
-        manufacturing: 22,
+        manufacturing: 24,
         retail: 8,
         construction: 8,
         chemical_industries: 8,
@@ -165,12 +143,10 @@ export const IE_ECONOMY: CountryEconomy = {
         healthcare: 6,
         energy: 4,
         logistics: 4,
-        manufacturing_vehicles: 2,
-        media: 2,
+        media: 4,
         technology: 4,
         telecommunications: 2,
         extraction: 4,
-        media_entertainment: 2,
         defense: 1,
       },
     },

@@ -1,5 +1,5 @@
 /**
- * NHS quality tile (epic #856, ticket #858).
+ * NHS quality tile.
  *
  * Presentational: the 0..100 NHS service-quality score as a labelled, banded
  * meter, plus the healthcare share of the Budget driving it. Quality rises when
@@ -31,7 +31,7 @@ export function NhsQualityTile({
         </span>
       </div>
       <div className="mt-1 flex items-baseline gap-2">
-        <span className="text-2xl font-semibold text-foreground">{Math.round(clamped)}</span>
+        <span className="text-heading font-semibold text-foreground">{Math.round(clamped)}</span>
         <span className="text-body-sm text-muted">/ 100 quality</span>
       </div>
       <div

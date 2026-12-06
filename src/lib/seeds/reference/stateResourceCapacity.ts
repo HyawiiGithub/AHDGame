@@ -2,13 +2,6 @@
  * Per-state extraction capacity (commodity units/turn ceiling per resource).
  * Used by `computeExtractionCapacityMultipliers` during turn processing.
  *
- * Reference: a $10M/day extraction company with a 0.20 rate produces
- *   oil: ($10M × 0.20) / $80 = 25,000 bbl/turn
- *   coal: ($10M × 0.20) / $150 = 13,333 tons/turn
- *   copper: ($10M × 0.10) / $9,000 = 111 tons/turn
- *   natural_gas: ($10M × 0.12) / $25 = 48,000 MMBtu/turn
- *   timber: ($10M × 0.08) / $400 = 2,000 m³/turn
- *
  * States not listed here are seeded with `resources: {}`, which caps extraction
  * of every resource at 0 for that state (prevents unbounded supply inflating
  * the commodity margin math).
@@ -22,12 +15,11 @@ export interface StateResourceCapacityEntry {
   resources: Partial<Record<ExtractableResource, number>>;
 }
 
-// Extraction-capacity remediation Phase 2 (2026-07-05): iron is the one resource
-// that is genuinely per-state capacity-bound (77% reachable utilization, 37/42
-// mined states maxed at t855) — adoption/placement can't help where the deposit
-// itself is the ceiling. All iron capacities below were raised ×1.8 so reachable
-// iron capacity clears local demand with headroom. The live prod game is bumped by
-// the same factor out-of-band (fresh resets seed these values directly).
+// Iron is the one resource genuinely per-state capacity-bound: adoption and
+// placement cannot help where the deposit itself is the ceiling. All iron
+// capacities below are raised x1.8 so reachable iron capacity clears local
+// demand with headroom. Live prod game is bumped out-of-band; fresh resets
+// seed these values directly.
 export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry> = {
   // ── United States ─────────────────────────────────────────────────────
   "US:TX": { countryId: "US", resources: { oil: 450000, natural_gas: 2250000, coal: 15000 } },
@@ -77,9 +69,8 @@ export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry>
   "US:ME": { countryId: "US", resources: { timber: 60000 } },
   "US:GA": { countryId: "US", resources: { timber: 67500 } },
   "US:WI": { countryId: "US", resources: { timber: 37500, iron: 18000 } },
-  // Northeast — mostly timber, minor gas
-  // Gas raised 22,500 -> 40,000 (2026-10-13): live desired gas output ran 1.41x
-  // the deposit. Sized so desired output sits at ~80% of capacity.
+  // Northeast: mostly timber, minor gas.
+  // Gas sized so desired output sits at ~80% of capacity.
   "US:NY": { countryId: "US", resources: { timber: 45000, natural_gas: 40000 } },
   "US:MA": { countryId: "US", resources: { timber: 7500, natural_gas: 15000 } },
   "US:CT": { countryId: "US", resources: { timber: 3000 } },
@@ -117,7 +108,7 @@ export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry>
   "UK:SWE": { countryId: "UK", resources: { rare_earth: 538, timber: 12000 } },
   "UK:SEE": { countryId: "UK", resources: { timber: 7500 } },
   "UK:NIR": { countryId: "UK", resources: { coal: 3000, timber: 6000 } },
-  // Timber raised 750 -> 1,250 (2026-10-13): live desired timber output ran
+  // Timber raised 750 -> 1,250: live desired timber output ran
   // 1.33x the deposit. Sized so desired output sits at ~80% of capacity.
   "UK:LON": { countryId: "UK", resources: { timber: 1250 } },
 
@@ -247,9 +238,8 @@ export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry>
   "IE:MID": { countryId: "IE", resources: { timber: 4500 } },
   "IE:WEX": { countryId: "IE", resources: { timber: 6000 } },
   "IE:LIM": { countryId: "IE", resources: { natural_gas: 30000, timber: 7500 } },
-  // Cork: Cork/Kerry historical copper (Allihies), some gas exploration
-  // Gas raised 7,500 -> 11,500 (2026-10-13): live desired gas output ran 1.21x
-  // the deposit. Sized so desired output sits at ~80% of capacity.
+  // Cork: Cork/Kerry historical copper (Allihies), some gas.
+  // Gas sized so desired output sits at ~80% of capacity.
   "IE:COR": { countryId: "IE", resources: { natural_gas: 11500, timber: 9000, rare_earth: 321 } },
   // Galway: Corrib gas field (Mayo), Connacht forestry
   "IE:GAL": { countryId: "IE", resources: { natural_gas: 30000, timber: 9000 } },
@@ -375,6 +365,7 @@ export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry>
   "PL:PL_MAL": { countryId: "PL", resources: { coal: 45000 } }, // Kraków/Jaworzno basin
   "PL:PL_POM": { countryId: "PL", resources: { timber: 22500 } }, // Pomeranian forests
   "PL:PL_EAS": { countryId: "PL", resources: { timber: 30000 } }, // Białowieża/eastern forests
+  "PL:PL_LOD": { countryId: "PL", resources: { coal: 90000 } }, // Bełchatów lignite
 
   // ── Czechoslovakia ────────────────────────────────────────────────────
   "CS:CS_BOH": { countryId: "CS", resources: { coal: 120000 } }, // North Bohemian lignite
@@ -385,6 +376,7 @@ export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry>
   // (Bauxite, Hungary's real 1953 headline mineral, has no engine resource.)
   "HU:HU_TRW": { countryId: "HU", resources: { coal: 60000 } }, // Tatabánya/Veszprém brown coal
   "HU:HU_NOR": { countryId: "HU", resources: { coal: 45000, iron: 9000 } }, // Borsod coal; Miskolc-area iron
+  "HU:HU_ALF": { countryId: "HU", resources: { natural_gas: 30000, oil: 15000 } }, // Algyő field, Great Plain
 
   // ── Romania ───────────────────────────────────────────────────────────
   // Ploiești was Europe's largest oil district outside the USSR in 1953.
@@ -392,10 +384,14 @@ export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry>
   "RO:RO_TRA": { countryId: "RO", resources: { natural_gas: 90000, timber: 22500 } }, // Transylvanian methane fields
   "RO:RO_OLT": { countryId: "RO", resources: { coal: 45000, oil: 15000 } }, // Jiu Valley coal
   "RO:RO_MOL": { countryId: "RO", resources: { oil: 15000 } }, // Bacău oil
+  "RO:RO_DOB": { countryId: "RO", resources: { natural_gas: 30000 } }, // Black Sea offshore gas
 
   // ── Bulgaria ──────────────────────────────────────────────────────────
-  "BG:BG_THR": { countryId: "BG", resources: { coal: 60000 } }, // Maritsa lignite
+  "BG:BG_THR": { countryId: "BG", resources: { coal: 60000 } }, // Maritsa lignite (pre-1999 regions)
   "BG:BG_SW": { countryId: "BG", resources: { coal: 22500, timber: 15000 } }, // Pernik coal; Rila/Pirin timber
+  // 2027 regions use NUTS ids.
+  "BG:BG34": { countryId: "BG", resources: { coal: 60000 } }, // Maritsa lignite (Yugoiztochen)
+  "BG:BG41": { countryId: "BG", resources: { coal: 22500, timber: 15000 } }, // Pernik coal; Rila/Pirin timber (Yugozapaden)
 
   // ── Byelorussia ───────────────────────────────────────────────────────
   "BLR:BLR_MIN": { countryId: "BLR", resources: { timber: 9000 } },
@@ -497,6 +493,40 @@ export const STATE_RESOURCE_CAPACITY: Record<string, StateResourceCapacityEntry>
   "TR:TR_ESA": { countryId: "TR", resources: { iron: 45000 } }, // Divriği iron ore
   "TR:TR_SEA": { countryId: "TR", resources: { oil: 30000, natural_gas: 7500 } }, // Batman oilfields
   "TR:TR_CEN": { countryId: "TR", resources: { coal: 22500 } }, // Anatolian lignite
+
+  // ── Canada ────────────────────────────────────────────────────────────
+  // 2027 opening. Ceilings are sized against the US entries above by recent
+  // provincial output (oil in barrels per day, gas in cubic feet per day,
+  // coal and iron ore in tonnes, timber in harvested volume), so a Canadian
+  // sector clears local demand with the same headroom a US state does.
+  "CA:CA_ON": {
+    countryId: "CA",
+    resources: { iron: 15000, timber: 60000, rare_earth: 300, coal: 1500 },
+  }, // Algoma and Sudbury-belt ore; boreal forestry; Ring of Fire and Elk Lake claims
+  "CA:CA_QC": {
+    countryId: "CA",
+    resources: { iron: 350000, timber: 105000, rare_earth: 750, natural_gas: 1500 },
+  }, // Fermont and Labrador Trough ore; Abitibi forests; Strange Lake REE
+  "CA:CA_BC": {
+    countryId: "CA",
+    resources: { natural_gas: 400000, coal: 75000, timber: 150000, oil: 6000 },
+  }, // Montney gas; Elk Valley metallurgical coal; coastal and interior forests
+  "CA:CA_AB": {
+    countryId: "CA",
+    resources: { oil: 300000, natural_gas: 750000, coal: 45000, timber: 45000 },
+  }, // Oil sands and Western Canada Sedimentary Basin; foothills coal; boreal forests
+  "CA:CA_SK": {
+    countryId: "CA",
+    resources: { oil: 40000, natural_gas: 12000, coal: 6000, timber: 12000, rare_earth: 1500 },
+  }, // Bakken and Lloydminster heavy oil; Estevan lignite; Saskatoon rare earth processing
+  "CA:CA_MB": { countryId: "CA", resources: { oil: 4500, timber: 12000, iron: 4500 } }, // Waskada oil; boreal timber; Thompson belt
+  "CA:CA_NS": { countryId: "CA", resources: { coal: 3000, timber: 15000 } }, // Cape Breton coal measures; Acadian forests
+  "CA:CA_NB": { countryId: "CA", resources: { timber: 37500, natural_gas: 3000 } }, // Acadian forests; Sussex gas
+  "CA:CA_NL": { countryId: "CA", resources: { oil: 20000, iron: 250000, timber: 7500 } }, // Jeanne d'Arc offshore oil; Labrador City ore
+  "CA:CA_PE": { countryId: "CA", resources: { timber: 1500 } }, // small woodlots
+  "CA:CA_YT": { countryId: "CA", resources: { timber: 3000, coal: 750 } }, // Southern Yukon forests; small coal seams
+  "CA:CA_NT": { countryId: "CA", resources: { timber: 3000, rare_earth: 750, natural_gas: 3000 } }, // Nechalacho rare earths; Cameron Hills gas
+  "CA:CA_NU": { countryId: "CA", resources: { iron: 70000 } }, // Mary River iron ore
 };
 
 /**
@@ -588,15 +618,12 @@ export function getStateResourceCapacity(
 /**
  * Look up a state's resource capacity entry, tolerating a post-merge owner.
  *
- * The map is keyed `${countryId}:${stateId}` against the world the reference
- * was authored for. When a country absorbs another (German reunification: the
- * FRG Laender accede to DD), the regions cross but the static map keeps their
- * capacity under the OLD owner (`DE:NW`), so a strict `${countryId}:${stateId}`
- * lookup reports no resources for land that still sits on the Ruhr coal.
- * Prefer the live owner's key (cross-country state-id collisions such as
- * `DE:SN` vs `DD:SN` must keep resolving to the owner's own budget), and fall
- * back to any other owner key for the same region, sorted for determinism.
- * Geology does not move when the flag above it changes.
+ * The map is keyed `${countryId}:${stateId}` against the authored world. When a
+ * country absorbs another, the regions cross but the static map keeps their
+ * capacity under the OLD owner, so a strict lookup reports no resources for
+ * land that still has them. Prefer the live owner's key (cross-country
+ * state-id collisions must resolve to the owner's own budget), then fall back
+ * to any other owner key for the same region, sorted for determinism.
  */
 export function lookupStateResourceCapacity(
   capacityMap: Record<string, StateResourceCapacityEntry>,

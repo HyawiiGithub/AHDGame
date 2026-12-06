@@ -2,6 +2,9 @@ import { existsSync } from "node:fs";
 import { ROSTER_BY_KEY } from "./alignmentRoster";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { COUNTRY_ORDER } from "./countriesCoreTables";
+import { tierFor } from "@/lib/world/eraRoster";
+import { getWorldEntityPresetManifest } from "@/lib/world/worldEntityManifest";
 import {
   INTERNATIONAL_ORGANIZATIONS,
   INTERNATIONAL_ORGANIZATION_ORDER,
@@ -22,26 +25,34 @@ import {
 import { getStartingYearForPreset } from "./turnTime";
 
 describe("INTERNATIONAL_ORGANIZATIONS", () => {
-  it("has EU, NATO, UN, COMMONWEALTH, WARSAW_PACT, NON_ALIGNED, COMECON", () => {
+  it("has the cold war built-ins and the post-2027 treaty organisations", () => {
     expect(Object.keys(INTERNATIONAL_ORGANIZATIONS).sort()).toEqual([
+      "AI_SAFETY_ACCORD",
+      "ARCTIC_AGREEMENT",
+      "CLIMATE_ADAPTATION_PACT",
       "COMECON",
       "COMMONWEALTH",
+      "CRITICAL_MINERALS_CLUB",
       "EU",
       "NATO",
       "NON_ALIGNED",
+      "SPACE_TRAFFIC_RULES",
       "UN",
       "WARSAW_PACT",
     ]);
   });
 
-  it("defines the Commonwealth: UK-led, UK+NG everywhere, never dissolved", () => {
+  it("defines the Commonwealth: UK-led founders, Canada seated in 2027", () => {
     const cw = INTERNATIONAL_ORGANIZATIONS.COMMONWEALTH;
     expect(cw.foundingMembers).toEqual(["UK", "NG"]);
-    expect(cw.foundingMembersByEra).toBeUndefined();
     expect(cw.foundedYear).toBe(1949);
     expect(cw.dissolvedYear).toBeUndefined();
     expect(cw.permanentLeadership).toEqual({ countryId: "UK" });
     expect(cw.category).toBe("political");
+    // Canada is the third Commonwealth member the 2027 world registers.
+    expect(resolveSeedRoster(cw, "2027-default")).toEqual(["UK", "CA", "NG"]);
+    // Presets without Canada keep the founding pair.
+    expect(resolveSeedRoster(cw, "2019-default")).toEqual(["UK", "NG"]);
   });
 
   it("defines the Warsaw Pact: RU-led full Eastern bloc, 1952–1991 window", () => {
@@ -72,7 +83,7 @@ describe("INTERNATIONAL_ORGANIZATIONS", () => {
     });
   });
 
-  it("orders the Non-Aligned Movement last among built-ins", () => {
+  it("orders the post-2027 treaty organisations after the cold war built-ins", () => {
     expect(INTERNATIONAL_ORGANIZATION_ORDER).toEqual([
       "EU",
       "NATO",
@@ -81,6 +92,11 @@ describe("INTERNATIONAL_ORGANIZATIONS", () => {
       "WARSAW_PACT",
       "NON_ALIGNED",
       "COMECON",
+      "CRITICAL_MINERALS_CLUB",
+      "CLIMATE_ADAPTATION_PACT",
+      "AI_SAFETY_ACCORD",
+      "ARCTIC_AGREEMENT",
+      "SPACE_TRAFFIC_RULES",
     ]);
   });
 
@@ -202,6 +218,42 @@ describe("INTERNATIONAL_ORGANIZATIONS", () => {
     }
   });
 
+  it("seats each modern preset's alliance, with Canada from 2027", () => {
+    const roster = (preset: string) => resolveSeedRoster(INTERNATIONAL_ORGANIZATIONS.NATO, preset);
+
+    // The 1999 and 2004 accessions, restricted to the countries the game knows.
+    expect(roster("1999-default")).toContain("PL");
+    expect(roster("1999-default")).toContain("HU");
+    expect(roster("1999-default")).not.toContain("BG");
+    expect(roster("2007-default")).toContain("BG");
+    expect(roster("2007-default")).toContain("RO");
+    expect(roster("2007-default")).not.toContain("AL");
+
+    // Albania joined in 2009; Finland and Sweden after the 2023 start.
+    expect(roster("2019-default")).toContain("AL");
+    expect(roster("2023-default")).not.toContain("FI");
+    expect(roster("2027-default")).toContain("CA");
+    expect(roster("2027-default")).toContain("FI");
+    expect(roster("2027-default")).toContain("SE");
+
+    // Never members, in any era.
+    for (const preset of [
+      "1999-default",
+      "2007-default",
+      "2019-default",
+      "2023-default",
+      "2027-default",
+    ]) {
+      const members = roster(preset);
+      for (const neutral of ["AT", "IE", "JP", "CN", "BR", "NG", "RU"]) {
+        expect(members, `${preset} ${neutral}`).not.toContain(neutral);
+      }
+      expect(members.length).toBeGreaterThan(
+        INTERNATIONAL_ORGANIZATIONS.NATO.foundingMembers.length
+      );
+    }
+  });
+
   it("seats Albania in the Warsaw Pact of 1953 but not of 1979", () => {
     // A founding signatory in 1955, it stopped participating after the 1961
     // Soviet-Albanian split and formally withdrew in September 1968.
@@ -213,18 +265,38 @@ describe("INTERNATIONAL_ORGANIZATIONS", () => {
     ).not.toContain("AL");
   });
 
-  it("only seats entities the alignment roster actually models", () => {
-    // A typo here would seed a member that no screen could name.
+  it("only seats entities that exist in that era's world", () => {
+    // A typo or an anachronism would seed a member that no screen could name.
     for (const org of [INTERNATIONAL_ORGANIZATIONS.NATO, INTERNATIONAL_ORGANIZATIONS.WARSAW_PACT]) {
-      for (const preset of ["1953-default", "1979-default", "1991-default"]) {
+      for (const preset of [
+        "1953-default",
+        "1979-default",
+        "1991-default",
+        "1999-default",
+        "2007-default",
+        "2019-default",
+        "2023-default",
+        "2027-default",
+      ]) {
+        const year = getStartingYearForPreset(preset);
+        if ((org.foundedYear ?? 0) > year || (org.dissolvedYear ?? Infinity) <= year) continue;
+        const world = new Set(
+          getWorldEntityPresetManifest(preset)
+            .entries.filter((entry) => entry.status === "sovereign")
+            .map((entry) => entry.entityId)
+        );
         for (const id of resolveSeedRoster(org, preset)) {
-          expect(
-            ROSTER_BY_KEY[id as keyof typeof ROSTER_BY_KEY],
-            `${org.id} ${preset} ${id}`
-          ).toBeDefined();
+          expect(world.has(id), `${org.id} ${preset} ${id}`).toBe(true);
         }
       }
     }
+  });
+
+  it("seats every real NATO member that exists in the 2027 world", () => {
+    const roster = new Set(resolveSeedRoster(INTERNATIONAL_ORGANIZATIONS.NATO, "2027-default"));
+    for (const id of ["CZ2", "EE", "LV", "LT", "SK", "SI", "HR", "ME", "MK", "FI", "SE", "TR"])
+      expect(roster.has(id), id).toBe(true);
+    expect(roster.size).toBe(32);
   });
 });
 
@@ -275,7 +347,7 @@ describe("FOREIGN_AFFAIRS_POSITION_BY_COUNTRY", () => {
     }
   });
 
-  // Regression (#980): countries that define a real foreign-affairs cabinet seat
+  // Regression: countries that define a real foreign-affairs cabinet seat
   // must map to it, not null — otherwise a player foreign minister is never
   // recognized at all.
   it.each([
@@ -340,5 +412,21 @@ describe("FOREIGN_AFFAIRS_POSITION_BY_COUNTRY", () => {
     for (const seat of Object.values(FOREIGN_AFFAIRS_POSITION_BY_COUNTRY)) {
       if (seat) expect(seat).not.toMatch(/trade/i);
     }
+  });
+});
+
+describe("UN modern preset rosters", () => {
+  it("seats every seeded country in each modern preset, including Canada in 2027", () => {
+    for (const preset of ["2019-default", "2023-default", "2027-default"] as const) {
+      const seeded = COUNTRY_ORDER.filter((id) => tierFor(preset, id) !== "absent");
+      const roster = resolveSeedRoster(INTERNATIONAL_ORGANIZATIONS.UN, preset);
+      expect([...roster].sort()).toEqual([...seeded].sort());
+    }
+    expect(resolveSeedRoster(INTERNATIONAL_ORGANIZATIONS.UN, "2027-default")).toContain("CA");
+  });
+
+  it("leaves the 1953 and 1991 rosters unchanged", () => {
+    expect(resolveSeedRoster(INTERNATIONAL_ORGANIZATIONS.UN, "1953-default")).toHaveLength(60);
+    expect(resolveSeedRoster(INTERNATIONAL_ORGANIZATIONS.UN, "1991-default")).toHaveLength(15);
   });
 });

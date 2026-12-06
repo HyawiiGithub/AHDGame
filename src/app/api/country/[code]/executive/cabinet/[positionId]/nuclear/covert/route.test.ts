@@ -1,3 +1,21 @@
+// Collection-spy route fixtures isolate admission and session transport.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  fenceEconomicTurn: async () => null,
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", async (original) => ({
+  ...(await original<typeof import("@/lib/turn/withTurnValueSettlement")>()),
+  withTurnValueSettlement: (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => work(db),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -51,7 +69,6 @@ beforeEach(() => {
   db.collection("politicalMetrics");
   db.collection("newsPosts");
   db.collectionMocks.gameState.findOne.mockResolvedValue({
-    coldWarEnabled: true,
     currentYear: 1955,
     currentTurn: 42,
     startingYear: 1953,
@@ -86,13 +103,6 @@ describe("GET nuclear/covert", () => {
     expect(res.status).toBe(404);
     // Nothing else attached: the surface must not exist for anyone else.
     expect(await res.json()).toMatchObject({ eligible: false });
-  });
-
-  it("404s while the Cold War subsystem is off", async () => {
-    db.collectionMocks.gameState.findOne.mockResolvedValue({ coldWarEnabled: false });
-    const { GET } = await import(`${BASE}/route`);
-    const res = await GET(get(), call);
-    expect(res.status).toBe(404);
   });
 
   it("403s a non-holder non-admin", async () => {

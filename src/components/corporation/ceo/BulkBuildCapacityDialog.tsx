@@ -1,6 +1,7 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Modal, Button } from "@/components/ui";
 import {
@@ -13,7 +14,16 @@ import {
   selectBulkBuildSectors,
   type BulkBuildRule,
 } from "@/lib/corporations/rules/bulkBuildCapacity";
+import { runAfterBuildMessage } from "@/lib/corporations/rules/operatingReserve";
 import { CAPACITY_UNIT_LABEL, formatUnits } from "../plantsPresentation";
+import { useCurrency } from "@/contexts/CurrencyContext";
+import type { PlantsData } from "@/app/corporation/[id]/sector/[sectorId]/types";
+import {
+  buildReturnSummary,
+  forecastBlocker,
+  type BuildReturnSummary,
+  type ForecastBlocker,
+} from "@/app/corporation/[id]/sector/[sectorId]/lib/investment";
 import { facilityPlural, facilitySingular } from "@/lib/constants/facilityVocabulary";
 
 /** "+3 plants" for a bulk order: orders are always whole plants. */
@@ -58,6 +68,13 @@ export interface BulkBuildResponse {
   cashAfterLocal?: number;
   builtCount?: number;
   spentLocal?: number;
+  /** Cash kept back for the plants' running costs (operating reserve), 0 when none. */
+  operatingReserveLocal?: number;
+  reserveTurns?: number;
+  /** Whole percent next turn's run would be cut after these builds; absent when unknown. */
+  runCutPercent?: number;
+  /** The reserve, not the cash, held back at least one sector. */
+  reserveHeldBack?: boolean;
   rows: BulkBuildRow[];
 }
 
@@ -67,9 +84,39 @@ export type BulkBuildRequestFn = (body: {
   rule: BulkBuildRule;
   mode: "preview" | "apply";
   maxTotalLocal?: number;
+  overrideOperatingReserve?: boolean;
 }) => Promise<{ ok: true; data: BulkBuildResponse } | { ok: false; error: string }>;
 
+/** Forecast for one row: the same projection as the single build dialog, or why there is none. */
+export type BulkRowForecast =
+  | { kind: "loading" }
+  | { kind: "ok"; summary: BuildReturnSummary }
+  | { kind: "none"; reason: string };
+
+const FORECAST_REASON: Record<ForecastBlocker | "unavailable", string> = {
+  noCapacity: "No forecast yet: no plants running here",
+  notRun: "No forecast yet: nothing produced last turn",
+  mothballed: "No forecast while mothballed",
+  ramping: "No forecast yet: still in its market support ramp",
+  transition: "No forecast yet: changing strategy",
+  upkeepBasis: "No forecast yet: standing running cost not recorded",
+  other: "No forecast yet: last turn's results are incomplete",
+  unavailable: "Forecast unavailable",
+};
+
+const FORECAST_CONCURRENCY = 4;
+
+/** Profit and payback for a build, or the named reason there is none. Pure. */
+export function rowForecast(plants: PlantsData | null | undefined, units: number): BulkRowForecast {
+  if (!plants) return { kind: "none", reason: FORECAST_REASON.unavailable };
+  const summary = buildReturnSummary(plants, units);
+  if (summary) return { kind: "ok", summary };
+  return { kind: "none", reason: FORECAST_REASON[forecastBlocker(plants)] };
+}
+
 interface BulkBuildCapacityDialogProps {
+  /** Corporation id; when given, each previewed sector gets a profit and payback forecast. */
+  corpId?: string;
   open: boolean;
   onClose: () => void;
   sectors: BulkBuildSectorOption[];
@@ -112,6 +159,7 @@ const selectClass =
  * command as its own Build button.
  */
 export default function BulkBuildCapacityDialog({
+  corpId,
   open,
   onClose,
   sectors,
@@ -132,6 +180,37 @@ export default function BulkBuildCapacityDialog({
   const [preview, setPreview] = useState<BulkBuildResponse | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<BulkBuildResponse | null>(null);
+  const [overrideReserve, setOverrideReserve] = useState(false);
+
+  const { formatAmount } = useCurrency();
+  const [forecasts, setForecasts] = useState<Record<string, BulkRowForecast>>({});
+
+  useEffect(() => {
+    if (!corpId || !preview) return;
+    const targets = preview.rows.filter((r) => r.units > 0 && r.status !== "blocked");
+    let cancelled = false;
+    let next = 0;
+    async function worker() {
+      while (!cancelled && next < targets.length) {
+        const row = targets[next++];
+        let value: BulkRowForecast;
+        try {
+          const res = await fetch(`/api/corporations/${corpId}/sectors/${row.sectorId}`);
+          const data = (await res.json()) as { plants?: PlantsData | null };
+          value = res.ok
+            ? rowForecast(data.plants, row.units)
+            : { kind: "none", reason: FORECAST_REASON.unavailable };
+        } catch {
+          value = { kind: "none", reason: FORECAST_REASON.unavailable };
+        }
+        if (!cancelled) setForecasts((prev) => ({ ...prev, [row.sectorId]: value }));
+      }
+    }
+    void Promise.all(Array.from({ length: FORECAST_CONCURRENCY }, () => worker()));
+    return () => {
+      cancelled = true;
+    };
+  }, [corpId, preview]);
 
   const stateNames = useMemo(() => new Map(sectors.map((s) => [s._id, s.stateName])), [sectors]);
   const countries = useMemo(() => {
@@ -198,6 +277,7 @@ export default function BulkBuildCapacityDialog({
       sectorType: sectorType === ALL ? null : sectorType,
       rule,
       mode: "preview",
+      ...(overrideReserve ? { overrideOperatingReserve: true } : {}),
     });
     setBusy(false);
     if (r.ok) setPreview(r.data);
@@ -217,6 +297,7 @@ export default function BulkBuildCapacityDialog({
       rule,
       mode: "apply",
       maxTotalLocal: preview.readyCostLocal,
+      ...(overrideReserve ? { overrideOperatingReserve: true } : {}),
     });
     setBusy(false);
     setConfirming(false);
@@ -245,12 +326,6 @@ export default function BulkBuildCapacityDialog({
       title="Build capacity across sectors"
     >
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 pb-5">
-        <p className="text-body-sm text-muted">
-          Order new capacity in many sectors at once. Each sector is priced and built exactly as its
-          own Build button would, one after another, until the cash runs out. Up to{" "}
-          {BULK_BUILD_MAX_SECTORS} sectors per order.
-        </p>
-
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-body-sm font-medium text-muted">
             Country
@@ -315,7 +390,7 @@ export default function BulkBuildCapacityDialog({
               disabled={busy}
               onFocus={() => setRuleKind("facilities")}
               onChange={(e) => {
-                setFacilities(e.target.value.replace(/[^0-9]/g, "").slice(0, 3));
+                setFacilities(e.target.value);
                 setRuleKind("facilities");
                 invalidate();
               }}
@@ -342,7 +417,7 @@ export default function BulkBuildCapacityDialog({
               disabled={busy}
               onFocus={() => setRuleKind("percent")}
               onChange={(e) => {
-                setPercent(e.target.value.replace(/[^0-9]/g, "").slice(0, 3));
+                setPercent(e.target.value);
                 setRuleKind("percent");
                 invalidate();
               }}
@@ -362,12 +437,12 @@ export default function BulkBuildCapacityDialog({
             Preview {matched} sector{matched === 1 ? "" : "s"}
           </Button>
           {tooMany && (
-            <p className="text-body-xs text-warning">
+            <p className="text-body-sm text-warning">
               {matched} sectors match. Narrow the selection to {BULK_BUILD_MAX_SECTORS} or fewer.
             </p>
           )}
           {!rule && (
-            <p className="text-body-xs text-warning">
+            <p className="text-body-sm text-warning">
               {ruleKind === "facilities"
                 ? `Enter 1 to ${BULK_BUILD_MAX_FACILITIES} facilities.`
                 : "Enter 1 to 100 percent."}
@@ -378,12 +453,20 @@ export default function BulkBuildCapacityDialog({
         {shown && shown.rows.length > 0 && (
           <div className="overflow-x-auto rounded-lg border border-card-border">
             <table className="w-full min-w-[560px] border-collapse text-body-sm">
-              <thead className="bg-card-muted/60 text-body-xs text-muted">
+              <thead className="bg-card-muted/60 text-body-sm text-muted">
                 <tr>
                   <th className="px-3 py-2 text-left font-medium">Sector</th>
                   <th className="px-3 py-2 text-right font-medium">Plants now</th>
                   <th className="px-3 py-2 text-right font-medium">Build</th>
                   <th className="px-3 py-2 text-right font-medium">Cost</th>
+                  {corpId && preview && !result && (
+                    <th
+                      className="px-3 py-2 text-right font-medium"
+                      title="Estimate from last turn's results, the same as the build dialog on the sector page"
+                    >
+                      Profit per turn, payback
+                    </th>
+                  )}
                   <th className="px-3 py-2 text-left font-medium">Status</th>
                 </tr>
               </thead>
@@ -392,12 +475,12 @@ export default function BulkBuildCapacityDialog({
                   <tr key={row.sectorId} className="border-t border-card-border">
                     <td className="px-3 py-2 text-foreground">
                       <span className="font-medium">
-                        {stateNames.get(row.sectorId) ?? row.stateId}
+                        {displayCanadianRegionCode(stateNames.get(row.sectorId) ?? row.stateId)}
                       </span>{" "}
                       <span className="text-muted">{typeLabel(row.sectorType)}</span>
                       {row.understaffed && (row.status === "ready" || row.status === "built") && (
                         <span
-                          className="ml-1.5 inline-flex items-center gap-0.5 text-body-xs text-warning"
+                          className="ml-1.5 inline-flex items-center gap-0.5 text-body-sm text-warning"
                           title="This sector already cannot fill all its jobs. New jobs may stay vacant unless you raise pay or the local workforce grows."
                         >
                           <AlertTriangle className="h-3 w-3" aria-hidden />
@@ -424,12 +507,24 @@ export default function BulkBuildCapacityDialog({
                     <td className="px-3 py-2 text-right tabular-nums text-foreground">
                       {row.costLocal > 0 ? fmt(row.costLocal) : "n/a"}
                     </td>
+                    {corpId && preview && !result && (
+                      <td
+                        className="px-3 py-2 text-right text-body-sm tabular-nums text-muted"
+                        data-testid={`bulk-forecast-${row.sectorId}`}
+                      >
+                        <ForecastCell
+                          forecast={forecasts[row.sectorId]}
+                          applicable={row.units > 0 && row.status !== "blocked"}
+                          fmtAnchor={formatAmount}
+                        />
+                      </td>
+                    )}
                     <td className="px-3 py-2">
                       <span className={`font-medium ${STATUS_TONE[row.status]}`}>
                         {STATUS_LABEL[row.status]}
                       </span>
                       {row.reason && (
-                        <span className="block text-body-xs text-muted">{row.reason}</span>
+                        <span className="block text-body-sm text-muted">{row.reason}</span>
                       )}
                     </td>
                   </tr>
@@ -452,11 +547,43 @@ export default function BulkBuildCapacityDialog({
             <p className="mt-1 text-muted">
               Cash {fmt(cash)}, leaving {fmt(preview.cashAfterLocal ?? cash - readyCost)}.
             </p>
-            <p className="mt-2 text-body-xs text-muted">
-              Building several sectors of one industry can raise the price of later ones a little,
-              because your share of world demand grows with each order. You are never charged more
-              than the total you confirm: any sector that would go past it is skipped.
-            </p>
+            {preview.runCutPercent !== undefined && readyCount > 0 && (
+              <p
+                className={`mt-2 text-body-sm ${preview.runCutPercent > 0 ? "text-warning" : "text-muted"}`}
+              >
+                {runAfterBuildMessage({
+                  cashAfterText: fmt(preview.cashAfterLocal ?? cash - readyCost),
+                  cutPercent: preview.runCutPercent,
+                  belowReserve:
+                    (preview.cashAfterLocal ?? cash - readyCost) <
+                    (preview.operatingReserveLocal ?? 0),
+                })}
+              </p>
+            )}
+            {(preview.operatingReserveLocal ?? 0) > 0 && (
+              <div className="mt-2 text-body-sm text-muted">
+                <p>
+                  Reserve {fmt(preview.operatingReserveLocal!)} ({preview.reserveTurns} turns of
+                  running costs).{" "}
+                  {overrideReserve
+                    ? "Building past it."
+                    : "Builds stop before cash falls below it."}
+                </p>
+                {(preview.reserveHeldBack || overrideReserve) && (
+                  <label className="mt-1 flex items-center gap-2 text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={overrideReserve}
+                      onChange={(e) => {
+                        setOverrideReserve(e.target.checked);
+                        invalidate();
+                      }}
+                    />
+                    Build past the reserve
+                  </label>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -482,9 +609,6 @@ export default function BulkBuildCapacityDialog({
               Spend up to {fmt(readyCost)} building in {readyCount} sector
               {readyCount === 1 ? "" : "s"}?
             </p>
-            <p className="mt-1 text-muted">
-              The money leaves your cash now and the capacity comes online over the next few turns.
-            </p>
           </div>
         )}
 
@@ -496,7 +620,7 @@ export default function BulkBuildCapacityDialog({
       </div>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-b-xl border-t border-card-border bg-card px-5 py-4">
         <div>
-          <p className="text-body-xs text-muted">{result ? "Spent" : "Build total"}</p>
+          <p className="text-body-sm text-muted">{result ? "Spent" : "Build total"}</p>
           <p className="text-body font-bold tabular-nums text-foreground">
             {fmt(result ? (result.spentLocal ?? 0) : readyCost)}
           </p>
@@ -531,6 +655,31 @@ export default function BulkBuildCapacityDialog({
         </div>
       </div>
     </Modal>
+  );
+}
+
+function ForecastCell({
+  forecast,
+  applicable,
+  fmtAnchor,
+}: {
+  forecast: BulkRowForecast | undefined;
+  applicable: boolean;
+  fmtAnchor: (anchor: number) => string;
+}) {
+  if (!applicable) return <>n/a</>;
+  if (!forecast || forecast.kind === "loading") return <>Estimating</>;
+  if (forecast.kind === "none") return <>{forecast.reason}</>;
+  const { profitPerTurn, paybackTurn } = forecast.summary;
+  return (
+    <>
+      <span className={profitPerTurn <= 0 ? "text-warning" : "text-foreground"}>
+        {fmtAnchor(profitPerTurn)}
+      </span>
+      <span className="block">
+        {paybackTurn != null ? `payback in ${paybackTurn} turns` : "no payback in the forecast"}
+      </span>
+    </>
   );
 }
 

@@ -1,8 +1,10 @@
+import { withAtomicEconomicCommand } from "@/lib/api/withAtomicEconomicCommand";
 import { visibleGlobalResponses } from "@/lib/livingConflict/globalResponse";
 import { crisisDecisionRegion } from "@/lib/crises/rules/authorization";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getDb } from "@/lib/mongodb";
+import { rejectDuringTurn } from "@/lib/api/rejectDuringTurn";
 import { requireAuthWithCharacter } from "@/lib/api/requireAuth";
 import { parseJsonBody } from "@/lib/api/validate";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
@@ -10,11 +12,13 @@ import {
   submitCrisisDecision,
   resolveCharacterRoles,
   getCrisisInteraction,
+  decisionAnsweredByLever,
 } from "@/lib/crises/interactionEngine";
-import { isCrisisInteractionEnabled, isCrisisAidBillsEnabled } from "@/lib/crises/featureFlag";
 import { submitCrisisAidPledge } from "@/lib/crises/aidPledge";
 import type { CountryId } from "@/lib/constants/countries";
+
 import { ObjectId } from "mongodb";
+import { crisesCollection } from "@/lib/db/repositories/crises";
 
 const interactSchema = z.object({
   optionId: z.string().optional(),
@@ -28,12 +32,6 @@ export async function POST(_req: Request, { params }: { params: Promise<{ id: st
     const auth = await requireAuthWithCharacter();
     if (!auth.ok) return auth.response;
     const user = auth.user;
-
-    // Feature gate: reject if crisis interaction system is disabled
-    const enabled = await isCrisisInteractionEnabled();
-    if (!enabled) {
-      return errorResponse(403, "Crisis interactions are not enabled");
-    }
 
     if (!ObjectId.isValid(id)) {
       return errorResponse(400, "Invalid crisis interaction ID");
@@ -66,9 +64,6 @@ export async function POST(_req: Request, { params }: { params: Promise<{ id: st
       (n) => n.nodeId === interaction.currentNodeId
     );
     if (currentNode?.type === "aid") {
-      if (!(await isCrisisAidBillsEnabled())) {
-        return errorResponse(403, "Aid bills are not enabled");
-      }
       // Decline: advance via the normal engine path using the provided optionId.
       if (decline === true) {
         if (!optionId) {
@@ -98,31 +93,46 @@ export async function POST(_req: Request, { params }: { params: Promise<{ id: st
       }
       // Pledge: route to the aid-pledge command (schema already enforces a
       // positive finite number).
+      const crisis = await crisesCollection(db).findOne({ _id: interaction.crisisId });
+      if (crisis && decisionAnsweredByLever(crisis, interaction.decisionTree, currentNode)) {
+        return errorResponse(409, "This crisis is answered through its levers");
+      }
       const pctGdp = parsed.data.pctGdp;
       if (pctGdp == null) {
         return errorResponse(400, "pctGdp required for aid pledge");
       }
-      const pledge = await submitCrisisAidPledge(db, {
-        interactionId: interaction._id,
-        nodeId: currentNode.nodeId,
-        pctGdp,
-        characterId: character._id,
-        characterName: character.name,
-        senderCountryId: character.countryId as CountryId,
-        characterParty: character.party ?? undefined,
-        characterRoles,
-      });
-      return NextResponse.json({
-        success: true,
-        pledged: true,
-        billId: pledge.billId.toString(),
-        impact: pledge.impact,
+      return await withAtomicEconomicCommand(db, async (db) => {
+        const pledge = await submitCrisisAidPledge(db, {
+          interactionId: interaction._id,
+          nodeId: currentNode.nodeId,
+          pctGdp,
+          characterId: character._id,
+          characterName: character.name,
+          senderCountryId: character.countryId as CountryId,
+          characterParty: character.party ?? undefined,
+          characterRoles,
+        });
+        return NextResponse.json({
+          success: true,
+          pledged: true,
+          billId: pledge.billId.toString(),
+          impact: pledge.impact,
+        });
       });
     }
 
     // Standard decision node: optionId is required.
     if (!optionId) {
       return errorResponse(400, "optionId required");
+    }
+
+    // An emergency taking moves plants right away. The turn settles every
+    // plant against the image it read when the corporation phase started, so
+    // that choice waits until the turn finishes. Other choices go through.
+    const chosen = currentNode?.options?.find((option) => option.optionId === optionId);
+    if (chosen?.action?.kind === "executiveNationalize") {
+      const turnBusy = await rejectDuringTurn(db);
+      if (turnBusy) return turnBusy;
     }
 
     const result = await submitCrisisDecision(

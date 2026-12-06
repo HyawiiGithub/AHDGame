@@ -8,20 +8,14 @@ import type { FoundingCohortPick } from "@/lib/db/types";
 import { sortByRegionLabel } from "@/lib/regionOptions";
 
 /**
- * F4 Founding-Cohort picker for the charter-draft flow.
+ * F4 founding-cohort picker: chair distributes 2 player-controlled NPPs
+ * across states adjacent to their home state. The 3rd NPP is implicit and
+ * spawns in the chair's home state.
  *
- * Lets the chair distribute the 2 player-controlled founding NPPs across
- * states adjacent to their home state (the 3rd NPP is implicit — always
- * spawned in the chair's home state, no picker needed).
- *
- * Pickers default to the chair's home state so a player clicking through
- * gets all 3 NPPs in the home state — matching the legacy F4 behavior.
- * Picking the same state in both slots is allowed (concentrates 2 NPPs).
- *
- * Per-NPP positions default to the charter platform converted to the
- * party-grid (axis/12 → [-5, +5]). Player can tweak per-NPP for jitter
- * / coalition feel. Position changes are slider-driven (-5..+5 with 0.5
- * step).
+ * Pickers default to the chair's home state. Picking the same state in
+ * both slots is allowed (concentrates 2 NPPs). Per-NPP positions default to
+ * the charter platform mapped to the party grid and can be tuned via
+ * sliders (-5..+5, step 0.5).
  */
 
 /** Charter axis [-60, +60] → party-grid position [-5, +5]. Mirrors `ratifyCharter.axisToPartyPosition`. */
@@ -93,13 +87,13 @@ export function FoundingCohortPicker({
 
   return (
     <div className="space-y-3">
-      <p className="text-xs text-muted">
+      <p className="text-body-sm text-muted">
         Your party starts with 3 founding NPPs. The first always spawns in your home state with the
         charter platform&apos;s positions. Place the other two anywhere your home state borders —
         picking the same state twice concentrates both there.
       </p>
 
-      <div className="rounded-md border border-card-border bg-card/40 p-3 text-xs">
+      <div className="rounded-md border border-card-border bg-card/40 p-3 text-body-sm">
         <span className="font-semibold">Fixed:</span>{" "}
         <span>NPP 1 — {stateNames[chairHomeState] ?? chairHomeState}</span>
         <span className="ml-2 text-muted">(your home, platform positions)</span>
@@ -113,14 +107,14 @@ export function FoundingCohortPicker({
         return (
           <div key={slot} className="rounded-md border border-card-border bg-card/40 p-3 space-y-2">
             <div className="flex items-center gap-2">
-              <Label htmlFor={`cohort-state-${slot}`} className="text-xs w-16 shrink-0">
+              <Label htmlFor={`cohort-state-${slot}`} className="text-body-sm w-16 shrink-0">
                 NPP {npcNumber}
               </Label>
               <select
                 id={`cohort-state-${slot}`}
                 value={pick.stateId}
                 onChange={(e) => updateSlot(slot, { stateId: e.target.value })}
-                className="flex-1 rounded-md border border-card-border bg-background px-2 py-1 text-sm"
+                className="flex-1 rounded-md border border-card-border bg-background px-2 py-1 text-body"
               >
                 {dropdownOptions.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -132,7 +126,7 @@ export function FoundingCohortPicker({
               <button
                 type="button"
                 onClick={() => setOpenSlots((p) => ({ ...p, [slot]: !p[slot] }))}
-                className="text-xs text-muted underline hover:text-foreground"
+                className="text-body-sm text-muted underline hover:text-foreground"
                 aria-expanded={isOpen}
               >
                 {isOpen ? "Hide positions" : "Edit positions"}
@@ -142,7 +136,7 @@ export function FoundingCohortPicker({
             {isOpen && (
               <div className="space-y-2 pl-16">
                 <div>
-                  <Label htmlFor={`cohort-econ-${slot}`} className="text-xs">
+                  <Label htmlFor={`cohort-econ-${slot}`} className="text-body-sm">
                     Economic: {pick.economicPosition.toFixed(1)}
                   </Label>
                   <Slider
@@ -157,7 +151,7 @@ export function FoundingCohortPicker({
                   />
                 </div>
                 <div>
-                  <Label htmlFor={`cohort-soc-${slot}`} className="text-xs">
+                  <Label htmlFor={`cohort-soc-${slot}`} className="text-body-sm">
                     Social: {pick.socialPosition.toFixed(1)}
                   </Label>
                   <Slider
@@ -179,7 +173,7 @@ export function FoundingCohortPicker({
                       socialPosition: axisToPartyPosition(platformSocial),
                     })
                   }
-                  className="text-[11px] text-muted underline hover:text-foreground"
+                  className="text-body-sm text-muted underline hover:text-foreground"
                 >
                   Reset to platform
                 </button>

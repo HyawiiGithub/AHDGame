@@ -57,7 +57,7 @@ describe("ensurePerpetualElections", () => {
     db.collectionMocks["elections"].insertMany.mockResolvedValue({ insertedIds: {} });
     db.collectionMocks["elections"].deleteMany.mockResolvedValue({ deletedCount: 0 });
 
-    const { ensurePerpetualElections } = await import("./perpetualElections");
+    const { ensurePerpetualElections } = await import("@/lib/elections/scheduling");
     await ensurePerpetualElections(now, 1);
 
     const insertMany = db.collectionMocks["elections"].insertMany;
@@ -96,7 +96,7 @@ describe("ensurePerpetualElections", () => {
     db.collection("gameState");
     db.collectionMocks["gameState"].findOne.mockResolvedValue({ _id: "current", currentTurn: 1 });
 
-    const { ensurePerpetualElections } = await import("./perpetualElections");
+    const { ensurePerpetualElections } = await import("@/lib/elections/scheduling");
     await ensurePerpetualElections(now, 1);
 
     const [inserted] = vi.mocked(db.collectionMocks["elections"].insertMany).mock.calls[0];
@@ -144,7 +144,7 @@ describe("ensurePerpetualElections", () => {
     db.collectionMocks["elections"].insertMany.mockResolvedValue({ insertedIds: {} });
     db.collectionMocks["elections"].deleteMany.mockResolvedValue({ deletedCount: 0 });
 
-    const { ensurePerpetualElections } = await import("./perpetualElections");
+    const { ensurePerpetualElections } = await import("@/lib/elections/scheduling");
     await ensurePerpetualElections(now, 1);
 
     const insertMany = db.collectionMocks["elections"].insertMany;
@@ -196,7 +196,7 @@ describe("ensurePerpetualElections", () => {
     db.collectionMocks["elections"].insertMany.mockResolvedValue({ insertedIds: {} });
     db.collectionMocks["elections"].deleteMany.mockResolvedValue({ deletedCount: 0 });
 
-    const { ensurePerpetualElections } = await import("./perpetualElections");
+    const { ensurePerpetualElections } = await import("@/lib/elections/scheduling");
     await ensurePerpetualElections(now, 1);
 
     const insertMany = db.collectionMocks["elections"].insertMany;
@@ -254,7 +254,8 @@ describe("ensurePerpetualElections", () => {
     db.collectionMocks["elections"].insertMany.mockResolvedValue({ insertedIds: {} });
     db.collectionMocks["elections"].deleteMany.mockResolvedValue({ deletedCount: 0 });
 
-    const { ensurePerpetualElections, DEFAULT_DURATIONS } = await import("./perpetualElections");
+    const { ensurePerpetualElections, DEFAULT_DURATIONS } =
+      await import("@/lib/elections/scheduling");
     await ensurePerpetualElections(now, 385);
 
     const [inserted] = vi.mocked(db.collectionMocks["elections"].insertMany).mock.calls[0];
@@ -265,8 +266,7 @@ describe("ensurePerpetualElections", () => {
     expect(presidentElection).toBeDefined();
     expect(presidentElection?.cycle).toBe(5);
     expect(presidentElection?.durationHours).toBe(DEFAULT_DURATIONS.president.durationHours);
-    expect(presidentElection?.primaryDurationHours).toBe(
-      DEFAULT_DURATIONS.president.primaryDurationHours
-    );
+    expect(presidentElection?.primaryDurationHours).toBe(144);
+    expect(presidentElection!.endTurn! - presidentElection!.primaryEndTurn!).toBe(48);
   });
 });

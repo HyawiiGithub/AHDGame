@@ -117,8 +117,8 @@ describe("typeOutputMix", () => {
 
   it("falls back to the standard strategy for a sector with no strategyId", () => {
     const mix = typeOutputMix([sector({ sectorType: "manufacturing", capacityUnits: 1_000 })]);
-    expect(mix?.commodity).toBe("steel");
-    // Standard makes building materials too, so steel is not the whole output.
+    expect(mix?.commodity).toBe("vehicles");
+    // Standard makes steel and building materials too, so vehicles are not the whole output.
     expect(mix?.share).toBeLessThan(1);
   });
 });
@@ -158,7 +158,7 @@ describe("typeFossilShare", () => {
       sector({ sectorType: "energy", strategyId: "standard", capacityUnits: 1_000 }),
     ]);
     const renewable = typeFossilShare([
-      sector({ sectorType: "energy", strategyId: "renewables", capacityUnits: 1_000 }),
+      sector({ sectorType: "energy", strategyId: "wind", capacityUnits: 1_000 }),
     ]);
     expect(conventional).not.toBeNull();
     expect(renewable).not.toBeNull();

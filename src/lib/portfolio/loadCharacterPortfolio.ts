@@ -1,13 +1,18 @@
+import {
+  personalPortfolioNetWorth,
+  recordedPersonalNetWorth,
+} from "@/lib/portfolio/rules/netWorth";
 import { loadPlayerIncomeTaxSummary } from "@/lib/budget/playerIncomeTaxSummary";
 import {
   holdingCostBasis,
   positionHoldingTerms,
   type ShareHoldingTerms,
 } from "@/lib/corporations/rules/holdingTerms";
-import { ObjectId } from "mongodb";
+import { loadCharacterFundPortfolio } from "@/lib/indexFunds/corporationPortfolio";
+import { ObjectId, type Db } from "mongodb";
 import { getDb } from "@/lib/mongodb";
 import { getCharacterByUserId } from "@/lib/db/characterLookup";
-import type { Corporation, PortfolioHistory, Bond } from "@/lib/db/types";
+import type { PortfolioHistory, Character } from "@/lib/db/types";
 import { BOND_UNIT_FACE_VALUE, BOND_MATURITY_LABELS } from "@/lib/db/types/bond";
 import type { BondMaturityTurns } from "@/lib/db/types/bond";
 import { getGameState } from "@/lib/gameState";
@@ -25,16 +30,40 @@ import { loadSavingsApyForCharacter } from "@/lib/api/savings/savingsApy";
 import {
   estimateSavingsAccrualFromApy,
   turnsUntilSavingsCredit,
-} from "@/lib/currency/savingsInterest";
+} from "@/lib/currency/rules/savingsInterest";
 import { getPublicShareQuote } from "@/lib/corporations/marketQuote";
 import {
   corpLiquidCapitalToAnchor,
   fxRateForCorpFromMap,
-  loadValuationFxRates,
+  fillAuthoredEraRates,
+  loadFxRatesByCurrency,
 } from "@/lib/currency/corporationCapital";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
 import type { CurrencyCode } from "@/lib/constants/currencies";
-import type { ExchangeRate } from "@/lib/db/types/exchangeRate";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { maybeAwardDollarBillionaire } from "@/lib/achievements/dollarBillionaire";
+import { logger } from "@/lib/observability/logger";
+import { portfolioHistoryCollection } from "@/lib/db/repositories/portfolioHistory";
+
+type PortfolioHistoryReading = Pick<
+  PortfolioHistory,
+  | "turn"
+  | "totalValue"
+  | "netValue"
+  | "stockValue"
+  | "shortTermStockValue"
+  | "longTermStockValue"
+  | "bondValue"
+  | "fundValue"
+  | "cashValue"
+  | "liquidCashValue"
+  | "savingsCashValue"
+  | "locDebtValue"
+  | "incomeTaxDebtValue"
+  | "exchangeRatesSnapshot"
+>;
 
 interface Holding {
   holdingTerms?: ShareHoldingTerms;
@@ -44,6 +73,8 @@ interface Holding {
   sequentialId?: number;
   shares: number;
   sharePrice: number;
+  /** Private shares have no market quote; the price is a valuation. */
+  isPrivate?: boolean;
   totalValue: number;
   logoUrl?: string;
   brandColor?: string;
@@ -84,6 +115,8 @@ export interface LoadCharacterPortfolioOptions {
    * endpoint, and the history was measured at the bulk of its payload.
    */
   summary?: boolean;
+  /** Profile viewers do not need private savings pricing or a gains baseline. */
+  profile?: boolean;
 }
 
 export async function loadCharacterPortfolio(
@@ -106,18 +139,35 @@ export async function loadCharacterPortfolio(
     };
   }
 
+  return loadPortfolioForCharacter(
+    db,
+    character,
+    forexEnabled,
+    options,
+    !options.summary && !options.profile ? userId : undefined
+  );
+}
+
+/** Shared valuation for owner and profile portfolio views. */
+export async function loadPortfolioForCharacter(
+  db: Db,
+  character: Character,
+  forexEnabled: boolean,
+  options: LoadCharacterPortfolioOptions = {},
+  awardUserId?: string
+) {
   const charId = character._id;
   const gameState = await getGameState();
   const currentTurn = gameState?.currentTurn ?? 1;
 
   // Find all corporations where this character is a shareholder
-  const corporations = await db
-    .collection<Corporation>("corporations")
+  const corporations = await corporationsCollection(db)
     .find({ "shareholders.characterId": charId })
     .project({
       name: 1,
       sequentialId: 1,
       sharePrice: 1,
+      isPrivate: 1,
       shareholders: 1,
       logoUrl: 1,
       brandColor: 1,
@@ -130,7 +180,8 @@ export async function loadCharacterPortfolio(
   // each corp's liquidCurrencyCode (v0.2.6), so raw value += shares × quote
   // would mix ¥, £, $ numbers. Per-holding totalValue stays in the held
   // corp's local currency so the UI can render it with its own code.
-  const fxByCurrency = await loadValuationFxRates(db);
+  const liveRates = await loadFxRatesByCurrency(db);
+  const fxByCurrency = await fillAuthoredEraRates(db, liveRates);
   const holdings: Holding[] = [];
   let totalValue = 0;
 
@@ -182,6 +233,7 @@ export async function loadCharacterPortfolio(
       sequentialId: corp.sequentialId,
       shares: sh.shares,
       sharePrice: quote,
+      ...(corp.isPrivate === true ? { isPrivate: true } : {}),
       totalValue: Math.round(value * 100) / 100,
       logoUrl: corp.logoUrl,
       brandColor: corp.brandColor,
@@ -203,8 +255,7 @@ export async function loadCharacterPortfolio(
   });
 
   // Find all bonds where this character is a holder
-  const bonds = await db
-    .collection<Bond>("bonds")
+  const bonds = await bondsCollection(db)
     .find({ "holders.characterId": charId, matured: false })
     .toArray();
 
@@ -217,8 +268,7 @@ export async function loadCharacterPortfolio(
     const bondCorpIds = [
       ...new Set(bonds.filter(isCorporateBond).map((bond) => bond.corporationId.toString())),
     ];
-    const bondCorps = await db
-      .collection<Corporation>("corporations")
+    const bondCorps = await corporationsCollection(db)
       .find({ _id: { $in: bondCorpIds.map((id) => new ObjectId(id)) } })
       .project({ name: 1, sequentialId: 1, brandColor: 1 })
       .toArray();
@@ -228,7 +278,7 @@ export async function loadCharacterPortfolio(
       const holder = bond.holders.find((h) => h.characterId?.toString() === charId.toString());
       if (!holder || holder.units <= 0) continue;
 
-      const corp = bondCorpMap.get(bond.corporationId.toString());
+      const corp = bondCorpMap.get(bond.corporationId?.toString() ?? "");
       const value = holder.units * BOND_UNIT_FACE_VALUE * bond.marketPrice;
       // Bond face values are denominated in bond.currencyCode (v0.2.6);
       // normalize to ₳ for cross-bond summation.
@@ -246,7 +296,7 @@ export async function loadCharacterPortfolio(
 
       bondHoldings.push({
         bondId: bond._id.toString(),
-        corporationId: bond.corporationId.toString(),
+        corporationId: bond.corporationId?.toString() ?? "",
         corporationName: getBondIssuerDisplayName(bond, corp?.name),
         sequentialId: corp?.sequentialId,
         units: holder.units,
@@ -278,14 +328,13 @@ export async function loadCharacterPortfolio(
   // totals, so both queries and the per-row FX snapshots are skipped.
   const summaryOnly = options.summary === true;
   const [historyDescending, earliestSnapshot] = summaryOnly
-    ? [[] as PortfolioHistory[], null as PortfolioHistory | null]
+    ? [[] as PortfolioHistoryReading[], null as PortfolioHistoryReading | null]
     : await Promise.all([
-        db
-          .collection<PortfolioHistory>("portfolioHistory")
+        portfolioHistoryCollection(db)
           .find({ characterId: charId })
           .sort({ turn: -1 })
           .limit(500)
-          .project({
+          .project<PortfolioHistoryReading>({
             _id: 0,
             turn: 1,
             totalValue: 1,
@@ -294,6 +343,7 @@ export async function loadCharacterPortfolio(
             shortTermStockValue: 1,
             longTermStockValue: 1,
             bondValue: 1,
+            fundValue: 1,
             cashValue: 1,
             liquidCashValue: 1,
             savingsCashValue: 1,
@@ -302,33 +352,35 @@ export async function loadCharacterPortfolio(
             exchangeRatesSnapshot: 1,
           })
           .toArray(),
-        db
-          .collection<PortfolioHistory>("portfolioHistory")
-          .find({ characterId: charId })
-          .sort({ turn: 1 })
-          .limit(1)
-          .project({
-            _id: 0,
-            turn: 1,
-            totalValue: 1,
-            netValue: 1,
-            stockValue: 1,
-            shortTermStockValue: 1,
-            longTermStockValue: 1,
-            bondValue: 1,
-            cashValue: 1,
-            liquidCashValue: 1,
-            savingsCashValue: 1,
-            locDebtValue: 1,
-            exchangeRatesSnapshot: 1,
-          })
-          .next(),
+        options.profile
+          ? Promise.resolve(null)
+          : portfolioHistoryCollection(db)
+              .find({ characterId: charId })
+              .sort({ turn: 1 })
+              .limit(1)
+              .project<PortfolioHistoryReading>({
+                _id: 0,
+                turn: 1,
+                totalValue: 1,
+                netValue: 1,
+                stockValue: 1,
+                shortTermStockValue: 1,
+                longTermStockValue: 1,
+                bondValue: 1,
+                fundValue: 1,
+                cashValue: 1,
+                liquidCashValue: 1,
+                savingsCashValue: 1,
+                locDebtValue: 1,
+                exchangeRatesSnapshot: 1,
+              })
+              .next(),
       ]);
   const history = historyDescending.reverse();
   // Load exchange rates so multi-currency personal wealth is correctly summed
   let exchangeRates: Partial<Record<CurrencyCode, number>> | undefined;
   if (forexEnabled) {
-    const ratesDocs = await db.collection<ExchangeRate>("exchangeRates").find({}).toArray();
+    const ratesDocs = await exchangeRatesCollection(db).find({}).toArray();
     exchangeRates = Object.fromEntries(ratesDocs.map((r) => [r.currencyCode, r.rate])) as Partial<
       Record<CurrencyCode, number>
     >;
@@ -343,22 +395,16 @@ export async function loadCharacterPortfolio(
     exchangeRates
   );
   const currentLocDebt = computeLocDebtInternal(character, exchangeRates ?? {});
-  const historyWithDerivedNet = history.map((point) => ({
-    ...point,
-    netValue:
-      point.netValue ??
-      (point.turn === currentTurn
-        ? Math.max(0, point.totalValue - currentLocDebt - incomeTax.unpaidTaxAnchor)
-        : point.totalValue),
-    locDebtValue:
-      point.locDebtValue ??
-      (point.turn === currentTurn ? Math.round(currentLocDebt * 100) / 100 : 0),
-  }));
-  const combinedTotal = totalValue + totalBondValue + currentCashWealth;
+  const historyWithDerivedNet = history.flatMap((point) => {
+    const netValue = recordedPersonalNetWorth(point);
+    return netValue == null ? [] : [{ ...point, netValue }];
+  });
+  const funds = await loadCharacterFundPortfolio(db, charId);
+  const combinedTotal = totalValue + totalBondValue + funds.valueAnchor + currentCashWealth;
   const baselineValue = earliestSnapshot?.totalValue ?? combinedTotal;
   const totalCapitalGains = combinedTotal - baselineValue;
 
-  const apyByCurrency = await loadSavingsApyForCharacter(db, character);
+  const apyByCurrency = options.profile ? {} : await loadSavingsApyForCharacter(db, character);
 
   const interestEarnedByCurrency: Partial<Record<CurrencyCode, number>> =
     forexEnabled && character.currencyBalances?.interestEarned
@@ -383,8 +429,33 @@ export async function loadCharacterPortfolio(
     }
   }
 
+  if (awardUserId && ObjectId.isValid(awardUserId)) {
+    try {
+      const netWorth = personalPortfolioNetWorth({
+        stockValue: Math.round(totalValue * 100) / 100,
+        bondValue: Math.round(totalBondValue * 100) / 100,
+        fundValue: funds.valueAnchor,
+        cashValue: currentCashWealth,
+        loanDebt: currentLocDebt,
+        incomeTaxDebt: incomeTax.unpaidTaxAnchor,
+      });
+      await maybeAwardDollarBillionaire(
+        db,
+        new ObjectId(awardUserId),
+        charId,
+        netWorth,
+        liveRates.get("USD")
+      );
+    } catch (error) {
+      logger.error("Portfolio", "Could not award dollar billionaire achievement", error);
+    }
+  }
+
   return {
     holdings,
+    totalFundValue: funds.valueAnchor,
+    locDebtValue: currentLocDebt,
+    incomeTaxDebtValue: incomeTax.unpaidTaxAnchor,
     incomeTax,
     bondHoldings,
     totalValue: Math.round(totalValue * 100) / 100,

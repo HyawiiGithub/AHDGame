@@ -4,92 +4,55 @@ import type { GameState } from "@/lib/db/types/gameState";
 /**
  * Fresh-world feature flag policy.
  *
- * Standing rule: every fresh world (first bootstrap or a reset) starts with
- * EVERY gameplay feature flag ON, at the top of every rollout ladder, with one
- * exclusion: NPP autonomy stays at v4 rather than v5 (see
- * FRESH_WORLD_FLAG_EXCLUSIONS). The two presets below are that policy, one per
- * document the flags live on.
+ * Every fresh world (bootstrap or reset) starts with every gameplay flag ON at
+ * the top of its rollout ladder, except entries in FRESH_WORLD_FLAG_EXCLUSIONS
+ * (NPP autonomy starts at v6, the live world's level). FeatureFlagDefaults.test.ts reads GameState and
+ * GameConfig and fails when a flag is in neither preset nor the non-gameplay
+ * lists, so new flags cannot ship silently.
  *
- * Fields that look like flags but are not gameplay features (ops kill switches,
- * maintenance and access gates, security tooling, sim-only harness switches,
- * runtime state, era-derived values, deprecated aliases, superseded
- * alternatives) are listed in NON_GAMEPLAY_GAME_STATE_FIELDS and
- * NON_GAMEPLAY_GAME_CONFIG_FIELDS with the reason each keeps its own default.
- * featureFlagDefaults.test.ts reads the GameState and GameConfig types and fails
- * when a flag field is in none of these lists, so a new flag cannot ship
- * without either being on for fresh worlds or carrying a recorded exclusion.
- *
- * Applied by:
- *   - `initializeGameState` (first gameState doc) and `resetGameWorld` (every
- *     reset) for the gameState preset;
- *   - the reference gameConfig (`seeds/reference/gameConfig.ts`), written by
- *     the core seed, plus `resetGameWorld` for the gameConfig preset.
- *
- * Existing running worlds are never flipped by this policy. Non-reset seed
- * top-ups write these keys with `$setOnInsert` only, and the startup
- * migration that adopts reference gates leaves them alone past a world's first
- * game day.
+ * Applied by initializeGameState, resetGameWorld, and the reference gameConfig
+ * seed. Running worlds are never flipped: seed top-ups use $setOnInsert only and
+ * the reference-gate startup migration leaves post-first-day worlds alone.
  */
 
 /** Gameplay flags held below their maximum on fresh worlds, and why. */
 export const FRESH_WORLD_FLAG_EXCLUSIONS = {
-  nppAutonomyLevel: {
-    value: "v4",
+  electricityNetworkMode: {
+    value: "shadow",
     reason:
-      "NPP v5 (persistent governing goals) is the one owner-excluded flag. Fresh worlds seed v4, the top of the ladder below v5.",
+      "Grid comparisons start without changing settlement; enforcement requires an explicit administrator choice.",
+  },
+  nppAutonomyLevel: {
+    value: "v6",
+    reason:
+      "Fresh worlds seed NPP engine 6 (v6), the same level the live world runs. It is held as a named policy because it is a level, not an on/off flag.",
   },
 } as const;
 
 export const DEFAULT_GAME_STATE_FLAGS = {
   forexEnabled: true,
   playerRandomEventsEnabled: true,
-  crisisInteractionEnabled: true,
   autoDisastersEnabled: true,
-  crisisAidBillsEnabled: true,
-  rpgStatsEnabled: true,
-  autoSectorSeedEnabled: true,
   sectorTechTreesEnabled: true,
-  onboardingChecklistEnabled: true,
   nppAutonomyLevel: FRESH_WORLD_FLAG_EXCLUSIONS.nppAutonomyLevel.value,
   // Kept in sync with nppAutonomyLevel for legacy readers.
   nppAutonomyEnabled: true,
+  // NPP death and retirement, independent of the autonomy level.
+  nppTurnoverEnabled: true,
+  // NPP parties splinter, found and fold; bounds the seat-share ratchet.
+  nppPartyRenewalEnabled: true,
   nppForeignPolicyMode: "active",
   nppForeignPolicyStage: "war",
-  nppOffensiveInitiationEnabled: true,
-  nppOffensiveJoinEnabled: true,
-  intelligenceMilitarySabotageEnabled: true,
-  nppIntelligenceOperationsEnabled: true,
-  worldEventsEnabled: true,
-  legislationDemographicEffectsV2Enabled: true,
   // The reset-era systems are staged independently. These are version
-  // selectors, not the older legislation-demographics subfeature above.
+  // selectors.
   metricsSystemVersion: "v1",
   legislationSystemVersion: "v1",
   cabinetSystemVersion: "v1",
-  departmentProgramSliceEnabled: true,
-  departmentFinanceEnabled: true,
-  lawAdministrationEnabled: true,
-  regionalLegislationFinanceEnabled: true,
-  canonicalPoliticalMetricsEnabled: true,
-  granularPollEnabled: true,
-  granularElectorateEnabled: true,
-  demographicsLayer1PositionsEnabled: true,
   eraSystemEnabled: true,
-  macroGrowthV1: true,
-  conflictsEnabled: true,
   livingConflictsEnabled: true,
   coldWarEnabled: true,
-  settlementCrisisEnabled: true,
-  redistrictingEnabled: true,
-  subsidiaryCorporationsEnabled: true,
-  embargoTradeExposureEnabled: true,
-  liveElectionResultsEnabled: true,
-  extractionAutoStrategyEnabled: true,
   nppEntryViabilityMode: "enforce",
   frontierEntryExperimentEnabled: true,
-  seasonRecapEnabled: true,
-  corpDealsEnabled: true,
-  intOrgAlignmentEnabled: true,
   nppCorpStrategyEnabled: true,
   // Macro demand reads state GDP in anchor terms. Fresh worlds only: existing
   // worlds lack the field and keep the raw stored reading.
@@ -100,6 +63,7 @@ export type DefaultGameStateFlagKey = keyof typeof DEFAULT_GAME_STATE_FLAGS;
 
 /** Gameplay gates and rollout modes on `gameConfig` for every fresh world. */
 export const FRESH_WORLD_GAME_CONFIG_FLAGS = {
+  electricityNetworkMode: FRESH_WORLD_FLAG_EXCLUSIONS.electricityNetworkMode.value,
   nppEconomyEnabled: true,
   nppCorpsAttackable: true,
   nppFundRedemptionEnabled: true,
@@ -107,12 +71,9 @@ export const FRESH_WORLD_GAME_CONFIG_FLAGS = {
   nppFragileMarketSupplyEnabled: true,
   lineOfCreditEnabled: true,
   moneySupplyEnabled: true,
-  indexFundsMode: "full",
   indexFundBondLiquidityEnabled: true,
   equityLiquidityFacilityEnabled: true,
-  labourSystemMode: "full",
   marketSystemMode: "plants",
-  freightSettlementMode: "active",
   canonicalFreightBillingEnabled: true,
   interstateMoneyWiringEnabled: true,
   shortageResponsiveSourcingEnabled: true,
@@ -139,12 +100,37 @@ export const FRESH_WORLD_GAME_CONFIG_FLAGS = {
   bankConstructionFinanceEnabled: true,
   treasuryCashLedgerEnabled: true,
   sovereignIssuanceConsolidationEnabled: true,
+  sovereignRolloverConsolidationEnabled: true,
+  sovereignCouponGroupedAccrualEnabled: true,
   domesticSovereignBondCoverageEnabled: true,
   prospectingEnabled: true,
   contractIssuanceEnabled: true,
   campaignEraPriceLevelEnabled: true,
   regionalConditionsOverviewEnabled: true,
   firstJoinerBecomesPartyChair: true,
+  // Import tariffs in the funded producer market. Fresh worlds only: a running
+  // world switches it on as a deliberate staged change.
+  producerTariffStage: 1,
+  // Minimum plant share for public buying and household transfers. Fresh worlds
+  // only: a running world switches it on as a deliberate staged change.
+  producerDemandFloorStage: 1,
+  // Fit, policy and event legs, the monopoly charge and the dominance cost on
+  // funded sectors. Absent means on, so a running world already has them.
+  fundedRevenueEffects: true,
+  fundedMonopolyCharge: true,
+  fundedDominanceCost: true,
+  // Growth signal measured as value added. A running world keeps gross output
+  // so a basis switch cannot show up as a recession.
+  outputBasis: "value_added",
+  // Operational switches for systems that change a running world. A running
+  // world has them absent (off) until an operator turns them on.
+  crisisV2StagesEnabled: true,
+  campaignLiveGdpBasisEnabled: true,
+  cyberOperationsEnabled: true,
+  // The defence requirements board: the ministry posts production from arsenal shortfalls.
+  // Absent reads as on, so a world seeded before this key existed still gets a board; an
+  // operator silences it with an explicit 0.
+  defenceBoardStage: 1,
 } as const satisfies Partial<GameConfig>;
 
 export type FreshWorldGameConfigFlagKey = keyof typeof FRESH_WORLD_GAME_CONFIG_FLAGS;
@@ -167,6 +153,8 @@ export const NON_GAMEPLAY_GAME_STATE_FIELDS: Readonly<Record<string, string>> = 
 /** gameConfig fields shaped like flags that this policy deliberately does not set. */
 export const NON_GAMEPLAY_GAME_CONFIG_FIELDS: Readonly<Record<string, string>> = {
   maintenanceMode: "ops maintenance switch",
+  legacyTechMode:
+    "era baseline tech switch: absent means off, which fresh worlds want; an operator sets baseline on a late-start world and a reset clears it",
   producerMarketShadowEnabled:
     "telemetry only: runs the unified producer market in memory beside the live engine; changes no gameplay",
   producerTransitionPackageEnabled:
@@ -179,6 +167,10 @@ export const NON_GAMEPLAY_GAME_CONFIG_FIELDS: Readonly<Record<string, string>> =
   adminRegistrationEnabled: "security: admin registration side channel",
   registrationEnabled: "ops kill switch for new registrations",
   governmentContractsEnabled: "ops kill switch for government contracts; absent defaults open",
+  partyAdjacencyEnabled:
+    "ops party geography gate; absent defaults enabled and operator choice survives resets",
+  governmentConfidenceEnabled:
+    "ops confidence-gauge freeze; absent defaults frozen and the operator choice survives world resets",
   discordLinkRequiredForCharacter:
     "ops character-creation gate; absent defaults off and an operator-enabled requirement survives world resets",
   ipCollisionCheckEnabled: "security tooling",
@@ -192,13 +184,16 @@ export const NON_GAMEPLAY_GAME_CONFIG_FIELDS: Readonly<Record<string, string>> =
   bankConstructionAdmissionClosing: "runtime state: admission close latch",
   savingsAccountsMode:
     "storage migration (legacy fields to account rows) driven cohort by cohort from the banking rollout route, not a gameplay feature",
-  indexFundsEnabled: "deprecated alias of indexFundsMode",
   commandEconomyEnabled:
     "era-derived: bootstrap sets it from the preset (on for 1953 and 1979 command regimes)",
   demographicsDemandEnabled:
     "superseded alternative to householdConsumptionEnabled; enabling both double-counts consumer demand",
   marketGovernorGlideMode:
     "operator transition control for one world's launch-governor glide, set with its start turn; fresh worlds have no glide",
+  producerDemandScaleRampPaused:
+    "ops soft-freeze kill switch for the opt-in M4 demand-scale ramp; absent defaults unpaused while producerDemandScaleRampStage defaults off",
+  producerDemandScaleRampConserveM2:
+    "funding-mode guard for the opt-in M4 demand-scale ramp; absent defaults true (conserved externalBroadMoney transfers, delta M2 = 0) when the ramp is enabled",
 };
 
 /**

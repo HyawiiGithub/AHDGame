@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { formatFundsCompact } from "@/lib/utils/formatters";
+import { REV_COLORS, SPEND_COLORS } from "./fiscalColors";
 
 /**
  * Fiscal-flow sankey (ported from the design prototype `bcomponents.jsx`):
@@ -16,32 +17,6 @@ export interface FlowItem {
   value: number;
 }
 
-// Data-viz ramps — high neighbor contrast (chart exception to design tokens).
-const REV_COLORS = [
-  "#3b82f6",
-  "#f59e0b",
-  "#14b8a6",
-  "#22d3ee",
-  "#a855f7",
-  "#fb923c",
-  "#38bdf8",
-  "#f472b6",
-  "#a3e635",
-  "#d8b25e",
-  "#94a3b8",
-];
-const SPEND_COLORS = [
-  "#3b82f6",
-  "#eab308",
-  "#14b8a6",
-  "#f97316",
-  "#8b5cf6",
-  "#06b6d4",
-  "#ec4899",
-  "#84cc16",
-  "#94a3b8",
-];
-
 /**
  * Compact a line label for the narrow sankey label columns: drop the
  * original-language "(…)" parenthetical and cap length so long names (e.g.
@@ -53,10 +28,44 @@ function shortLabel(s: string): string {
   return stripped.length > 26 ? `${stripped.slice(0, 25)}…` : stripped;
 }
 
-interface PreppedNode extends FlowItem {
+interface FlowGroup extends FlowItem {
+  color: string;
+  /** Lines folded into a grouped bar, largest first, with their full labels. */
+  members?: FlowItem[];
+}
+
+/**
+ * Keep the largest `keep` lines and fold the rest into one bar named after how
+ * many lines it holds. The name must not read like a real budget line: most
+ * countries have a line literally called "Other Revenue" or "Other Spending",
+ * and a bucket called "Other revenue" beside it showed two "Other" bars with no
+ * way to tell them apart (suggestion 405).
+ */
+export function groupFlowLines(
+  lines: FlowItem[],
+  keep: number,
+  colors: readonly string[],
+  noun: string
+): FlowGroup[] {
+  const sorted = lines
+    .map((l, i) => ({ label: l.label, value: l.value, color: colors[i % colors.length] }))
+    .sort((a, b) => b.value - a.value);
+  const top: FlowGroup[] = sorted.slice(0, keep).map((g) => ({ ...g, label: shortLabel(g.label) }));
+  const rest = sorted.slice(keep).filter((g) => g.value > 0);
+  const restTotal = rest.reduce((s, g) => s + g.value, 0);
+  if (restTotal > 0)
+    top.push({
+      label: `Smaller ${noun} (${rest.length})`,
+      value: restTotal,
+      color: "#94a3b8",
+      members: rest.map(({ label, value }) => ({ label, value })),
+    });
+  return top;
+}
+
+interface PreppedNode extends FlowGroup {
   /** Stable unique id (index-derived) — labels can repeat across data, keys can't. */
   nid: string;
-  color: string;
   borrow?: boolean;
   surplus?: boolean;
   y: number;
@@ -85,6 +94,9 @@ export function FiscalFlow({
   accent,
 }: FiscalFlowProps) {
   const [hover, setHover] = useState<{ nid: string; label: string; value: number } | null>(null);
+  // A grouped bar opened by tap or keyboard stays open; hover alone does not
+  // exist on a phone, so the list must not depend on it.
+  const [pinned, setPinned] = useState<string | null>(null);
   const money = (n: number) => formatFundsCompact(n, sym);
 
   const W = 760;
@@ -95,40 +107,20 @@ export function FiscalFlow({
   const trunkX1 = W / 2 - 26;
   const trunkX2 = W / 2 + 26;
 
-  // Aggregate revenue: top 5 lines + "Other revenue". Labels are kept full (no
-  // " — " trim) so e.g. Corporate Tax — Domestic/Foreign stay distinct lines.
-  const revGroups = revenue
-    .map((l, i) => ({
-      label: shortLabel(l.label),
-      value: l.value,
-      color: REV_COLORS[i % REV_COLORS.length],
-    }))
-    .sort((a, b) => b.value - a.value);
-  const revTop = revGroups.slice(0, 5);
-  const revOther = revGroups.slice(5).reduce((s, g) => s + g.value, 0);
-  if (revOther > 0) revTop.push({ label: "Other revenue", value: revOther, color: "#94a3b8" });
-
-  // Aggregate spending: top 6 lines + "Other outlays" (named so it can't collide
-  // with a real category literally labelled "Other", e.g. US spending).
-  const spGroups = spending
-    .map((l, i) => ({
-      label: shortLabel(l.label),
-      value: l.value,
-      color: SPEND_COLORS[i % SPEND_COLORS.length],
-    }))
-    .sort((a, b) => b.value - a.value);
-  const spTop = spGroups.slice(0, 6);
-  const spOther = spGroups.slice(6).reduce((s, g) => s + g.value, 0);
-  if (spOther > 0) spTop.push({ label: "Other outlays", value: spOther, color: "#94a3b8" });
+  // Top 5 revenue and top 6 spending lines; the rest fold into one bar each.
+  // Labels are kept full (no " — " trim) so e.g. Corporate Tax — Domestic/Foreign
+  // stay distinct lines.
+  const revTop = groupFlowLines(revenue, 5, REV_COLORS, "sources");
+  const spTop = groupFlowLines(spending, 6, SPEND_COLORS, "outlays");
 
   const deficit = spendingTotal - revenueTotal;
 
-  const leftItems: Array<FlowItem & { color: string; borrow?: boolean }> = [...revTop];
+  const leftItems: Array<FlowGroup & { borrow?: boolean }> = [...revTop];
   if (deficit > 0)
     leftItems.push({ label: "Net borrowing", value: deficit, color: "#ef4444", borrow: true });
   const leftTotal = leftItems.reduce((s, g) => s + g.value, 0);
 
-  const rightItems: Array<FlowItem & { color: string; surplus?: boolean }> = [...spTop];
+  const rightItems: Array<FlowGroup & { surplus?: boolean }> = [...spTop];
   if (deficit < 0)
     rightItems.push({ label: "Surplus", value: -deficit, color: "#22c55e", surplus: true });
   const rightTotal = rightItems.reduce((s, g) => s + g.value, 0);
@@ -158,6 +150,35 @@ export function FiscalFlow({
   let trunkLeftOff = trunkY;
   let trunkRightOff = trunkY;
 
+  const groupNodes = [...leftNodes, ...rightNodes].filter((n) => n.members?.length);
+  const openGroup =
+    groupNodes.find((n) => n.nid === hover?.nid) ?? groupNodes.find((n) => n.nid === pinned);
+  const togglePinned = (nid: string) => setPinned((current) => (current === nid ? null : nid));
+  // Grouped bars are the only interactive nodes: the rest stay hover-only.
+  const nodeProps = (n: PreppedNode) =>
+    n.members?.length
+      ? {
+          role: "button",
+          tabIndex: 0,
+          // The control toggles the pinned list, so its state is the pin, not a hover.
+          "aria-expanded": pinned === n.nid,
+          "aria-label": `${n.label}: ${money(n.value)}. ${
+            pinned === n.nid ? "Hide" : "Show"
+          } the lines in this group.`,
+          // SVG groups draw no focus ring of their own; outline the bar instead.
+          className:
+            "outline-none focus-visible:[&>rect]:stroke-gold focus-visible:[&>rect]:stroke-2",
+          onClick: () => togglePinned(n.nid),
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              togglePinned(n.nid);
+            }
+          },
+          style: { cursor: "pointer" },
+        }
+      : { style: { cursor: "default" } };
+
   const ribbon = (x1: number, y1a: number, y1b: number, x2: number, y2a: number, y2b: number) => {
     const mx = (x1 + x2) / 2;
     return `M ${x1} ${y1a} C ${mx} ${y1a}, ${mx} ${y2a}, ${x2} ${y2a} L ${x2} ${y2b} C ${mx} ${y2b}, ${mx} ${y1b}, ${x1} ${y1b} Z`;
@@ -166,10 +187,10 @@ export function FiscalFlow({
   return (
     <div className="rounded-xl border border-card-border bg-card p-4">
       <div className="mb-1 flex items-center justify-between">
-        <div className="text-sm font-semibold text-foreground">
+        <div className="text-body font-semibold text-foreground">
           Fiscal flow · where the money comes from &amp; goes
         </div>
-        <div className="text-body-xs text-muted">
+        <div className="text-body-sm text-muted">
           {hover ? (
             <span className="text-gold">
               {hover.label}: {money(hover.value)}
@@ -251,7 +272,7 @@ export function FiscalFlow({
             key={`ln-${n.nid}`}
             onMouseEnter={() => setHover({ nid: n.nid, label: n.label, value: n.value })}
             onMouseLeave={() => setHover(null)}
-            style={{ cursor: "default" }}
+            {...nodeProps(n)}
           >
             <rect x={colL} y={n.y} width="7" height={n.h} rx="2" fill={n.color} />
             <text
@@ -274,7 +295,7 @@ export function FiscalFlow({
             key={`rn-${n.nid}`}
             onMouseEnter={() => setHover({ nid: n.nid, label: n.label, value: n.value })}
             onMouseLeave={() => setHover(null)}
-            style={{ cursor: "default" }}
+            {...nodeProps(n)}
           >
             <rect x={colR - 7} y={n.y} width="7" height={n.h} rx="2" fill={n.color} />
             <text
@@ -292,7 +313,31 @@ export function FiscalFlow({
           </g>
         ))}
       </svg>
-      <div className="mt-1 flex items-center justify-between text-body-xs text-muted">
+      {openGroup?.members && (
+        <div className="mt-2 rounded-lg border border-card-border bg-background/40 p-3">
+          <div className="mb-1 text-body-sm font-semibold text-foreground">
+            {openGroup.label}: {money(openGroup.value)}
+          </div>
+          <ul className="space-y-0.5 text-body-sm text-muted">
+            {openGroup.members.map((m, i) => (
+              <li key={`${openGroup.nid}-${i}`} className="flex justify-between gap-3">
+                <span>{m.label}</span>
+                <span className="tabular-nums text-foreground">{money(m.value)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {groupNodes.length > 0 && (
+        <div className="mt-1 text-body-sm text-muted">
+          {pinned ? (
+            <>Tap or click the same bar again to close this list.</>
+          ) : (
+            <>Tap or click a grey &quot;Smaller&quot; bar to see the lines inside it.</>
+          )}
+        </div>
+      )}
+      <div className="mt-1 flex items-center justify-between text-body-sm text-muted">
         <span>
           <span
             className="mr-1 inline-block h-2 w-2 rounded-sm align-middle"

@@ -6,25 +6,20 @@ import type { LegalStructureId } from "@/lib/constants/legalStructures";
 /**
  * GR's money.
  *
- * ⚠ GENERATED FROM `__snapshots__/gr.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
+ * Generated from `__snapshots__/gr.pre-move.json`, not transcribed. Regenerate:
  *
  *     npx tsx scripts/countries/gen-country-economy.ts GR --force
  *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
+ * The exchange rate is deliberately not here: currency identity is this
+ * country's fact, but a rate is a fact about a pair in a year and belongs
+ * beside the rates it must stay consistent with.
  *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
+ * Every figure is in local currency; do not reconcile toward other countries.
  *
- * ⚠ NO MONETARY BASELINE FOR 1979, 1991: GR has no entry in
- * those era tables and takes the base baseline. The key is ABSENT rather than
- * defaulted, because inventing one would turn a fallback into an authored value.
- *
- * ⚠ NO SECTOR WEIGHTS FOR 1979, for the same reason.
+ * No monetary baseline for 1979, 1991 and no sector weights for 1979: GR has
+ * no entry in those tables and takes the base baseline. The key is ABSENT
+ * rather than defaulted, because inventing one would turn a fallback into an
+ * authored value.
  */
 
 const currencyCode = "GRD" as CurrencyCode;
@@ -39,14 +34,13 @@ const sectorWeightsBase = {
   logistics: 14,
   real_estate: 12,
   retail: 10,
-  media_entertainment: 10,
   agriculture: 8,
   construction: 7,
   financial: 7,
   manufacturing: 7,
   healthcare: 6,
   energy: 6,
-  media: 4,
+  media: 14,
   technology: 3,
   extraction: 3,
   defense: 3,
@@ -114,11 +108,10 @@ export const GR_ECONOMY: CountryEconomy = {
         manufacturing: 10,
         real_estate: 10,
         construction: 8,
-        media_entertainment: 8,
         financial: 6,
         energy: 6,
         healthcare: 5,
-        media: 4,
+        media: 12,
         extraction: 4,
         defense: 4,
       },

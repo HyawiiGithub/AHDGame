@@ -1,27 +1,27 @@
 /**
  * Corporation-level commodity flows for the Commodities tab.
  *
- * This mirrors the world supply ledger (`computeRawSupplyDemand` in
- * `src/lib/constants/commodities.ts`) leg for leg, because the tab's whole job
- * is to tell a CEO what their corporation actually puts on the market. Any
- * derivation of its own drifts from the number every other surface reports.
+ * Mirrors the world supply ledger (`computeRawSupplyDemand` in
+ * `src/lib/constants/commodities.ts`) leg for leg, so the tab reports what the
+ * corp actually puts on the market. Any independent derivation drifts from
+ * every other surface.
  *
- * Under the plants tier a sector has already MEASURED what it made, so real
- * output is `plantsSupplyScaledUnits(producedUnits) × commodityMixWeight` — the
- * same canonical chain the ledger, the clearing offer and the supply-agreement
- * capacity check use. The revenue nameplate (`revenue × rate / basePrice`) is
- * only the fallback for a sector that has never run a plants turn, and the sole
- * path for extraction, which carries its own deposit-capacity rationing that
- * `producedUnits` would double-count.
+ * Under the plants tier a sector has MEASURED output, so real output is
+ * `plantsSupplyScaledUnits(producedUnits) × commodityMixWeight`, the canonical
+ * chain used by the ledger, clearing offer and supply-agreement capacity check.
+ * The revenue nameplate (`revenue × rate / basePrice`) is only the fallback for
+ * a sector that has never run a plants turn, and the sole path for extraction,
+ * whose deposit-capacity rationing `producedUnits` would double-count.
  *
- * Revenue arrives in the sector's HOST currency. Every nameplate leg therefore
- * runs on `revenueAnchor` (₳), never `revenue` — dividing francs by an ₳ base
- * price reports a French sector at its FX rate, not its output (ticket #1177).
+ * Revenue arrives in the sector's HOST currency, so every nameplate leg uses
+ * `revenueAnchor` (₳), never `revenue`: dividing francs by an ₳ base price
+ * reports a French sector at its FX rate, not its output.
  *
  * Global market context (price, stock, cover, spoilage) is read from the latest
- * `commodityFlows` ledger row per commodity — that data is only global, so it is
- * surfaced as market context, not attributed to the corp.
+ * `commodityFlows` ledger row per commodity; that data is only global, so it is
+ * market context, not attributed to the corp.
  */
+import { inputBoughtUnitsPerDay } from "@/lib/corporations/rules/inputBoughtUnits";
 import type { CorporateSector } from "@/lib/db/types";
 import type { CommodityFlow } from "@/lib/db/types/commodityFlow";
 import {
@@ -40,22 +40,20 @@ import {
 import type { CommodityType, ExtractableResource } from "@/lib/constants/commodities";
 import { OPERATING_SECTOR_TYPE_LABELS } from "@/lib/constants/corporations";
 import {
-  getEffectiveStrategyRatesForOperatingModel,
+  getEffectiveStrategyRates,
   plannedEconomyMediaSupplyFactor,
-  getOperatingSectorType,
 } from "@/lib/constants/sectorStrategies";
 import { isPlannedEconomy } from "@/lib/constants/commandEconomy";
 import { freshMilitaryDiversion } from "@/lib/military/arsenal";
 import { applyExtractionResourceCapacityToSupply } from "@/lib/corporations/extractionResourceSupply";
-import {
-  energyProductivityMultiplier,
-  plantUtilizationForInputs,
-} from "@/lib/corporations/rules/energyProductivityRamp";
+import { plantUtilizationForInputs } from "@/lib/corporations/rules/energyProductivityRamp";
+import { plantThroughputMultiplier } from "@/lib/corporations/rules/plantThroughput";
 import { getInputMultiplier, getOutputMultiplier } from "@/lib/utils/productionPolicy";
 import {
   effectiveInputDemandRealPhase,
   inputDemandDeflator,
 } from "@/lib/market/inputDemandRealPhase";
+import { applyPrecursorRecipePull } from "@/lib/market/producerMarket/consumerEconomyRules";
 
 /** Market context for one commodity, from the latest global flow ledger row. */
 export interface CommodityMarketContext {
@@ -108,9 +106,9 @@ export interface CorpCommodityFlow {
   icon: string;
   color: string;
   unit: string;
-  /** Physical output units per turn (0 when the corp only consumes it). */
+  /** Physical output units per day (0 when the corp only consumes it). */
   outputUnits: number;
-  /** Physical consumption units per turn (0 when the corp only produces it). */
+  /** Physical consumption units per day (0 when the corp only produces it). */
   consumptionUnits: number;
   /** outputUnits − consumptionUnits (net physical position). */
   netUnits: number;
@@ -150,8 +148,6 @@ export type FlowSector = Pick<
   | "strategyId"
   | "transitionFromStrategyId"
   | "transitionStartTurn"
-  | "industryModel"
-  | "mediaDiscriminator"
 > & {
   _id?: CorporateSector["_id"];
   /**
@@ -180,6 +176,11 @@ export type FlowSector = Pick<
    * input demand, exactly as the world ledger does. Absent = 1.
    */
   priceLeg?: number | null;
+  /**
+   * Input bill the last settled turn booked, ₳ a day. Used with
+   * `context.globalPriceOf` to report inputs as bought.
+   */
+  inputsBookedPerDay?: number | null;
 };
 
 /** World context the flow derivation needs beyond the sectors themselves. */
@@ -205,6 +206,13 @@ export interface CorpCommodityFlowContext {
   currentYear?: number | null;
   /** `gameConfig.commandEconomyEnabled`. */
   commandEconomyEnabled?: boolean | null;
+  /** Producer consumer-economy share (0..1) for precursor recipe pull (e.g. oil/steel for logistics). */
+  consumerShare?: number;
+  /**
+   * When set, input rows show what the plant bought last turn, the same
+   * quantity the sector page shows, instead of the nameplate derivation.
+   */
+  globalPriceOf?: (commodity: CommodityType) => number | null | undefined;
   /**
    * stateId → the state's extractable deposits. An absent key means "no
    * capacity document" (legacy/uncapped); `null` means a document with no
@@ -250,14 +258,12 @@ export function computeSectorCommodityUnits(
   // D12: a mothballed plant is cold — it supplies nothing and buys nothing.
   if (plantsEnabled && sector.mothballed === true) return { supply, demand, inMix };
 
-  const rates = getEffectiveStrategyRatesForOperatingModel(
+  const rates = getEffectiveStrategyRates(
     sector.sectorType,
     sector.strategyId ?? "standard",
     sector.transitionFromStrategyId,
     sector.transitionStartTurn,
     currentTurn,
-    sector.industryModel,
-    sector.mediaDiscriminator,
     context.preset,
     context.hardwareInputReliefStartTurn
   );
@@ -268,11 +274,7 @@ export function computeSectorCommodityUnits(
   const usesStrategySupply =
     Boolean(sector.strategyId && sector.strategyId !== "standard") ||
     Boolean(sector.transitionFromStrategyId);
-  const operatingType = getOperatingSectorType(
-    sector.sectorType,
-    sector.industryModel,
-    sector.mediaDiscriminator
-  );
+  const operatingType = sector.sectorType;
   const ledgerSupplyRates: Partial<Record<CommodityType, number>> = usesStrategySupply
     ? rates.supply
     : Object.fromEntries(
@@ -347,11 +349,7 @@ export function computeSectorCommodityUnits(
           // advertising book), so omitting it overstated media tenfold.
           embargoSupplyFactor:
             embargoSupplyFactorFor(sector) *
-            plannedEconomyMediaSupplyFactor(
-              sector.sectorType,
-              plannedEconomy,
-              sector.mediaDiscriminator
-            ),
+            plannedEconomyMediaSupplyFactor(sector.sectorType, plannedEconomy),
         })
       : null;
   // Utilization scales INPUT demand: a plant running at 60% of nameplate
@@ -364,7 +362,7 @@ export function computeSectorCommodityUnits(
       ? plantUtilizationForInputs(
           sector.producedUnits,
           sector.capacityUnits,
-          energyProductivityMultiplier(sector.sectorType, currentTurn, context.preset)
+          plantThroughputMultiplier(sector, currentTurn, context.preset)
         )
       : 1;
 
@@ -396,7 +394,23 @@ export function computeSectorCommodityUnits(
       sector.priceLeg,
       effectiveInputDemandRealPhase(context.inputDemandRealPhase, plantsEnabled)
     );
-  for (const [commodity, rate] of Object.entries(rates.demand) as [CommodityType, number][]) {
+  const effectiveDemand =
+    (context.consumerShare ?? 0) > 0
+      ? applyPrecursorRecipePull(sector.sectorType, rates.demand, context.consumerShare ?? 0)
+      : rates.demand;
+  if (context.globalPriceOf) {
+    const bought = inputBoughtUnitsPerDay({
+      revenueAnchor,
+      demandRates: effectiveDemand,
+      bookedInputsPerDay: sector.inputsBookedPerDay,
+      globalPriceOf: context.globalPriceOf,
+    });
+    for (const [commodity, units] of bought) {
+      if (units > 0) demand.set(commodity, (demand.get(commodity) ?? 0) + units);
+    }
+    return { supply, demand, inMix };
+  }
+  for (const [commodity, rate] of Object.entries(effectiveDemand) as [CommodityType, number][]) {
     if (!rate || rate <= 0) continue;
     const basePrice = COMMODITY_BASE_PRICES[commodity];
     if (!(basePrice > 0)) continue;

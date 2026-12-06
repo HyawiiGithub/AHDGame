@@ -1,3 +1,6 @@
+vi.mock("@/lib/db/sessionDb", async () =>
+  (await import("@/lib/test-utils/atomicDomainMock")).atomicDomainMock()
+);
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId } from "mongodb";
 import { createAsyncIterableCursor, createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -295,6 +298,33 @@ describe("PREE driver", () => {
       currentYear: 2005,
     });
     expect(inRange.offered).toBe(1);
+  });
+
+  it("offers the undated fallback when the dated packs are exhausted", async () => {
+    registerTestHandler();
+    wireCharacter();
+
+    db.collection("eventInstances");
+    db.collectionMocks.eventInstances!.findOne.mockResolvedValue(null);
+    db.collectionMocks.eventInstances!.insertOne.mockResolvedValue({ insertedId: new ObjectId() });
+
+    db.collection("eventDefinitions");
+    db.collectionMocks.eventDefinitions!.find.mockReturnValue({
+      toArray: vi.fn().mockResolvedValue([approvedDefinition()]),
+    });
+
+    // The only kind is cooling down, so the dated pass finds nothing.
+    db.collection("eventCooldownLedger");
+    db.collectionMocks.eventCooldownLedger!.findOne.mockResolvedValue({
+      nextEligibleTurn: 0,
+      perKindCooldowns: { "pree.test": 99 },
+    });
+
+    const result = await processPlayerRandomEventsTurn(db as never, 11, {
+      playerRandomEventsEnabled: true,
+      currentYear: 2006,
+    });
+    expect(result.offered).toBe(1);
   });
 
   it("broadcast event fires for every matching character at once, only inside its window", async () => {

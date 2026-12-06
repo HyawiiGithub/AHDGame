@@ -1,3 +1,4 @@
+import type { SiteStatement } from "@/lib/corporations/rules/siteStatement";
 /**
  * Plant capacity, freight and profit payloads for the sector detail page.
  * `SectorPlantsSection` keeps the physical cost chain and production summary together.
@@ -16,12 +17,13 @@ export interface PlantIdleCause {
     | "inputs"
     | "demand"
     | "ramping"
+    | "losing"
+    | "held"
     | "cash"
     | "strike"
     | "disaster"
     | "policy"
     | "staffing"
-    | "bank"
     | "deposits"
     | "mothballed"
     | "other";
@@ -29,6 +31,8 @@ export interface PlantIdleCause {
   units: number;
   /** Configured branch share, before idle and mothball caps. Only for bank. */
   capacityShare?: number;
+  /** The input that cut the run, as a label. Only for held; absent means cash held it. */
+  heldInput?: string;
 }
 
 /** One outstanding capacity build order, already turned into countdown form. */
@@ -40,6 +44,13 @@ export interface PlantBuildOrderView {
   unitsDelivered: number;
   /** True when this order ramps in per turn rather than landing all at once. */
   smooth: boolean;
+  /**
+   * Capacity units added on every turn of the ramp; 0 when the order lands all
+   * at once or in whole-plant steps that skip turns (`steadyUnitsPerTurn`).
+   */
+  unitsPerTurn: number;
+  /** Next turn this order adds capacity; null once it has landed (`nextArrivalTurn`). */
+  nextArrivalTurn: number | null;
   costPaidAnchor: number;
   startTurn: number;
   onlineTurn: number;
@@ -65,6 +76,8 @@ export interface PlantBuildOrderView {
  * basis as `capitalStock` / `producedUnits`.
  */
 export interface SectorPlantsSection {
+  /** Why the plan sits where it does and what next turn brings (sectorRunReport). Funded worlds only. */
+  runReport?: import("./sectorRunReport").RunReport | null;
   /** Persisted whole facilities owned by this sector. */
   plantCount: number;
   /** The strategy the sector runs; with the lane it decides plant size. */
@@ -75,6 +88,17 @@ export interface SectorPlantsSection {
   producedUnits: number | null;
   /** Units that found a buyer. Null until a plants turn has run. */
   soldUnits: number | null;
+  /** Daily-equivalent sales quantities from one settled turn, including offers from stock. */
+  settledOffer?: {
+    turn: number;
+    offered: number;
+    sold: number;
+    ownSites: number;
+    unsold: number;
+  };
+
+  /** A store's settled turn: goods bought, sold to households, markup, running costs. */
+  storeLedger?: import("@/lib/stores/rules/storeLedgerView").StoreLedgerView;
   /** Units handed free to the company's own sites (funded market). Not sales, not unsold. */
   ownSiteUnits: number | null;
   /** producedUnits − soldUnits − ownSiteUnits, floored at 0. */
@@ -85,9 +109,14 @@ export interface SectorPlantsSection {
   fillRate: number | null;
   /** Named reasons behind `idleUnits`. Sums to `idleUnits`. */
   idleCauses: PlantIdleCause[];
-  /** State-scoped output labels: these sell only in this state (ticket 1700). */
+  /** State-scoped output labels: these sell only in this state. */
   localMarketOutputs: string[];
   mothballed: boolean;
+  /**
+   * Present while autopilot is on and the owner's manual restart holds off
+   * automatic mothballing: the first turn autopilot may mothball it again.
+   */
+  autopilotHoldUntilTurn?: number;
   /** Outstanding build orders, oldest first. */
   buildQueue: PlantBuildOrderView[];
   /** ₳ paid for capacity that is not productive yet. */
@@ -116,13 +145,11 @@ export interface SectorPlantsSection {
     /** Max fractional deviation the governor still allows. */
     cap: number;
   };
-  /** Unclaimed market share, in sector units. This is not measured buyer demand. */
-  headroomUnits: number;
   /**
    * Weighted expansion appetite across the output mix, including latent demand.
    * It can remain positive while one output has no unmet demand. It is not an
    * all-output sell-through limit. Use measuredDemandGapUnits for automatic
-   * sizing; headroomUnits measures claimable market share.
+   * sizing.
    *
    * 0 while `roomHeldByOwnIdle`: this sector's own idle capacity reaches the
    * market before any new build would.
@@ -130,18 +157,22 @@ export interface SectorPlantsSection {
   demandGapUnits: number;
   /** Conservative construction-capacity room after idle capacity and queues; excludes latent demand. */
   measuredDemandGapUnits?: number | null;
+  /** Cash-backed orders in each output's actual market. National rows include the region. */
+  buildDemand?: import("@/lib/corporations/rules/fundedBuildDemand").BuildDemandRow[];
+  buildDemandTurn?: number;
+  strategyBuildRoom?: Record<string, number | null>;
   /**
    * True when this sector's own demand throttle bound last turn. Its idle
    * capacity is what buyers' room fills first (output can climb by the probe
    * margin each turn while sales keep up), so the room to BUILD reads 0 rather
    * than quoting the market gap beside a plant that is itself held back
-   * (ticket 1370).
    */
   roomHeldByOwnIdle?: boolean;
   /**
    * Present while the plant is selling under its demand-limited run. Once
    * `turns` passes `graceTurns`, active capacity the market will not buy
-   * retires a little each turn. Parked capacity is exempt.
+   * retires a little each turn. Parked capacity is exempt. Absent for a plant
+   * with a funded sale record: the streak is counted on the legacy fill.
    */
   idleRetirement?: {
     /** Consecutive turns the plant has been demand-limited into a glut. */
@@ -151,13 +182,6 @@ export interface SectorPlantsSection {
     /** Capacity units retired at the end of the last turn. */
     retiredUnits: number;
   };
-  /**
-   * Share of this market nobody has built into, in percent: the unowned pool
-   * over owned capacity plus that pool. The same pool `headroomUnits` bounds a
-   * build by, so the two numbers the panel shows side by side reconcile.
-   * Absent when owned capacity is unknown.
-   */
-  unclaimedSharePct?: number;
   /**
    * Set when the demand throttle holds this plant down because the valuable
    * part of its output is oversupplied and another strategy for the same
@@ -173,6 +197,8 @@ export interface SectorPlantsSection {
    */
   activeCapacityPercent?: number;
   capacityRecovery?: { coldUpkeepFraction: number; coldUpkeepDailyAnchor: number };
+  /** Names the missing input when no investment forecast could be built. */
+  investmentWithheld?: import("@/lib/corporations/investment/rules").InvestmentWithheldReason;
   investment?: {
     overheadDailyAnchor: number;
     /** One turn of company running costs; null when liabilities or current costs are unknown. */
@@ -189,6 +215,9 @@ export interface SectorPlantsSection {
     /** Base ₳ per unit at this era, before the multipliers below. */
     unitPriceAnchor: number;
     expansionMultiplier?: number;
+    buildPriceScaleMultiplier?: number;
+    /** Price share charged for the first facility in a new market (1 = no discount). */
+    foundingMultiplier?: number;
     dominanceMultiplier: number;
     /** The part of {@link dominanceMultiplier} that comes from market share alone. */
     localDominanceMultiplier?: number;
@@ -222,6 +251,9 @@ export interface SectorPlantsSection {
     perUnitChargedAnchor: number;
     /** Corp's spendable capital, normalized to ₳ so the dialog can gate on it. */
     corpCapitalAnchor: number;
+    /** Running bills and expected sales of one turn, from the last settled receipts (build warning). */
+    runningBillsAnchor?: number;
+    runRevenueAnchor?: number;
     /** Largest whole order the corp can afford, fee included. */
     maxAffordableUnits: number;
   };
@@ -241,6 +273,8 @@ export interface SectorPlantsSection {
    * same identity hold.
    */
   pnl: {
+    /** Site accounts in anchor currency per financial day. */
+    statement?: SiteStatement;
     revenueAnchor: number;
     inputsAnchor: number;
     labourAnchor: number;
@@ -261,7 +295,47 @@ export interface SectorPlantsSection {
     /** The same stack in percentage points of revenue, after the soft cap. */
     policyPp: number;
     otherOperatingAnchor: number;
+    /**
+     * `otherOperatingAnchor` split into named parts: overheads (signed, a
+     * negative value is a credit), stock carrying cost, disaster and crisis
+     * losses, and what none of them explain. They sum to `otherOperatingAnchor`.
+     * Absent on the fallback path.
+     */
+    otherBreakdown?: {
+      overheadAnchor: number;
+      inventoryCarryAnchor: number;
+      eventsAnchor: number;
+      remainderAnchor: number;
+      /** Funded turns: the site running bill net of idle upkeep. */
+      siteRunningAnchor?: number;
+      /** Funded turns: premium paid for minor inputs the plant ran without. */
+      minorInputPremiumAnchor?: number;
+      /** Funded turns: bought inputs that went unused and were written off. */
+      inventoryWriteOffAnchor?: number;
+      /** Funded turns: management overhead on the revenue sold. */
+      managementOverheadAnchor?: number;
+      dominanceCostAnchor?: number;
+      /** False when the turn was recorded before management overhead was stored. */
+      managementOverheadRecorded?: boolean;
+    };
     internalSupplyDiscountAnchor?: number;
+    internalSupplyIncomeAnchor?: number;
+    /**
+     * Funded turn: what the plant sold, before revenue effects, ₳ per day.
+     * `revenueAnchor` is sales plus the effects below, so the lines add up.
+     */
+    salesRevenueAnchor?: number;
+    /** Funded turn: each fit, policy, event or dominance effect that applied, in money. */
+    revenueEffects?: { key: string; label: string; anchor: number }[];
+    /** Funded turn: government subsidy paid beside profit, not sales revenue, ₳ per day. */
+    subsidyReceivedAnchor?: number;
+    internalSupplyChargeAnchor?: number;
+    /**
+     * Free internal transfers: what this site sent to the company's own sites
+     * last turn at its own asking price, ₳ per day. A memo, not booked; only
+     * the net margin counts it. Absent when priced or none.
+     */
+    ownSiteMemoAnchor?: number;
     freightCostAnchor?: number;
     freightIncomeAnchor?: number;
     growthAndBuildAnchor: number;
@@ -274,17 +348,16 @@ export interface SectorPlantsSection {
     profitPerUnitAnchor: number | null;
   };
   /**
-   * The three-number headline (ticket #1027 family): what the sector page leads
-   * with so a player never again reads "43% margin" and "no money coming in" on
-   * the same screen. Everything here is computed from the same telemetry the
-   * pnl block reads, so the headline can never disagree with the money chain
-   * below it.
+   * The three-number headline: what the sector page leads with so a player
+   * never reads "43% margin" and "no money coming in" on the same screen.
+   * Everything here is computed from the same telemetry the pnl block reads,
+   * so the headline can never disagree with the money chain below it.
    */
   truth: {
     /**
-     * Share of output that found a buyer, 0-1. The engine's weighted
-     * `soldFraction` when clearing wrote one, else the same soldUnits /
-     * producedUnits ratio as `fillRate`. Null before the first plants turn.
+     * Share of output that found a buyer, 0-1: soldUnits / producedUnits, as
+     * `fillRate`, falling back to the engine's `soldFraction` only when the
+     * unit counts are missing. Null before the first plants turn.
      */
     soldFraction: number | null;
     /**
@@ -299,16 +372,27 @@ export interface SectorPlantsSection {
      * turn. The other half of the shortfall `soldFraction` reports: on screen
      * the two look identical and they mean opposite things, because a demand
      * shortfall says cut output while a delivery shortfall says buy freight or
-     * build somewhere else. 0 when the engine wrote nothing.
+     * build somewhere else. 0 when the engine wrote nothing. Null for a plant
+     * with a funded sale record: the legacy pass measures it against a fill the
+     * plant was not paid on.
      */
-    deliveryLimitedFraction: number;
+    deliveryLimitedFraction: number | null;
     deliveryLimitedFreightClass: "bulk" | "special" | "grid" | null;
     /**
-     * Consecutive turns the sector cleared under half its output (see
-     * strandedPlant.ts). Drives the stranded-plant warning on the sector page
-     * once it reaches STRANDED_WARN_TURNS.
+     * Which record the sales figures come from: the funded settlement the plant
+     * was paid on, or the legacy market estimate where there is none.
      */
-    lowFillTurns: number;
+    salesBasis?: "settlement" | "estimate";
+    /**
+     * Consecutive turns the legacy market estimate put the plant under half its
+     * output (see strandedPlant.ts). Null for a plant with a funded sale record,
+     * which is judged on the settlement instead.
+     */
+    lowFillTurns: number | null;
+    /** The not-selling warning the sector page shows, or null (see rules/strandedWarning.ts). */
+    strandedWarning?: import("@/lib/corporations/rules/strandedWarning").StrandedWarning | null;
+    /** The CEO's opt-in to sell to outside buyers before the company's own plants. */
+    sellOutsideFirst?: boolean;
     /**
      * Inventory of unsold storable output (design-realization-legs §6): the
      * toggle state plus the pile. Null-ish zeros before the first inventory

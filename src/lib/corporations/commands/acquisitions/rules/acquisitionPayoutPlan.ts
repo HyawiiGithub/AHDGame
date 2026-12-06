@@ -1,19 +1,4 @@
-/**
- * Pinned acquisition payout plan (rules zone: plain data in, plain data out).
- *
- * The plan pins every holder amount and recipient once per offer, before any
- * money moves. A retry replays the pinned legs verbatim instead of recomputing
- * them, so FX drift or roster changes between attempts can never change (or
- * duplicate) a payout. Amount math mirrors `payShareholders` bucket by bucket;
- * only the application is new (stamped single-doc legs, see
- * `acquisitionSettlement.ts`).
- *
- * Deliberately replicates two pre-existing quirks of `allocateShareholderPool`
- * rather than fixing them here: per-row `Math.floor` dust and shareholder rows
- * that match no bucket (e.g. `nppId` holders) are paid to nobody. Fixing the
- * distribution would be a balance change; the settlement accounts for the
- * difference on the compensation path instead.
- */
+/** Pins exact payout amounts and recipients so retries cannot reprice or duplicate a leg. */
 
 import type { ShareholderAllocation } from "@/lib/bonds/corporateBondDefault";
 import type { PendingStockTaxReceipt } from "@/lib/budget/rules/capitalGainsTax";
@@ -55,6 +40,7 @@ export interface PlannedLeg {
     | "corporations"
     | "federalBudget"
     | "indexFunds"
+    | "npps"
     | "equityMarketPools";
   /** Hex string for `_id` docs, country id for the treasury leg, currency for the pool leg. */
   id: string;
@@ -91,6 +77,8 @@ export interface PayoutPlanInput {
   creditorByHolderHex: Record<string, CorpCapitalCurrencyInfo | null | undefined>;
   /** Fund docs present by fund hex. */
   fundsPresentHex: string[];
+  /** NPP docs present by NPP hex. */
+  nppsPresentHex?: string[];
   /** Whether the treasury (federalBudget) doc for the target country exists. */
   treasuryPresent: boolean;
   /**
@@ -138,7 +126,9 @@ function anchorToLocal(
   fxByCurrency: Record<string, number>
 ): number {
   const rate = fxByCurrency[currency];
-  return Number.isFinite(rate) && rate && rate > 0 ? payoutAnchor * rate : payoutAnchor;
+  if (!rate || !Number.isFinite(rate) || rate <= 0)
+    throw new Error(`Exchange rate unavailable for ${currency}`);
+  return payoutAnchor * rate;
 }
 
 export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
@@ -229,7 +219,7 @@ export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
       ledgers: [
         {
           type: "share_buyout_payout",
-          amount: Math.round(amt),
+          amount: amt,
           currencyCode: currency,
           subjectType: "character",
           subjectId: row.characterId,
@@ -259,8 +249,8 @@ export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
     const creditorCurrency = (creditor.liquidCurrencyCode ??
       COUNTRY_CURRENCY_MAP[creditor.countryId as CountryId] ??
       "USD") as CurrencyCode;
-    const rate = input.fxByCurrency[creditorCurrency] ?? 1;
-    const amtInCapital = Math.round(anchorToCorpLiquidCapital(row.payout, creditor, rate));
+    const rate = input.forexEnabled ? anchorToLocal(1, creditorCurrency, input.fxByCurrency) : 1;
+    const amtInCapital = anchorToCorpLiquidCapital(row.payout, creditor, rate);
     legs.push({
       key: `holder:corporation:${row.corporationId}`,
       kind: "holder_credit",
@@ -274,7 +264,7 @@ export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
       ledgers: [
         {
           type: "share_buyout_payout",
-          amount: Math.round(amtInCapital),
+          amount: amtInCapital,
           currencyCode: creditorCurrency,
           subjectType: "corporation",
           subjectId: row.corporationId,
@@ -294,10 +284,8 @@ export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
     const floatCurrency = (input.targetLiquidCurrencyCode ??
       COUNTRY_CURRENCY_MAP[input.targetCountryId as CountryId] ??
       "USD") as CurrencyCode;
-    const rate = input.fxByCurrency[floatCurrency] ?? 1;
-    const floatLocal =
-      Math.round(writeGovBudgetLocal(allocation.publicFloatRow.payout, floatCurrency, rate) * 100) /
-      100;
+    const rate = input.forexEnabled ? anchorToLocal(1, floatCurrency, input.fxByCurrency) : 1;
+    const floatLocal = writeGovBudgetLocal(allocation.publicFloatRow.payout, floatCurrency, rate);
     legs.push({
       key: "holder:equity-pool",
       kind: "holder_credit",
@@ -319,10 +307,8 @@ export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
       const floatCurrency = (input.targetLiquidCurrencyCode ??
         COUNTRY_CURRENCY_MAP[input.targetCountryId as CountryId] ??
         "USD") as CurrencyCode;
-      const rate = input.fxByCurrency[floatCurrency] ?? 1;
-      const floatLocal = Math.round(
-        writeGovBudgetLocal(allocation.publicFloatRow.payout, floatCurrency, rate)
-      );
+      const rate = input.forexEnabled ? anchorToLocal(1, floatCurrency, input.fxByCurrency) : 1;
+      const floatLocal = writeGovBudgetLocal(allocation.publicFloatRow.payout, floatCurrency, rate);
       legs.push({
         key: "holder:treasury",
         kind: "holder_credit",
@@ -336,7 +322,7 @@ export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
         ledgers: [
           {
             type: "share_buyout_payout",
-            amount: Math.round(floatLocal),
+            amount: floatLocal,
             currencyCode: floatCurrency,
             subjectType: "government",
             subjectName: `${input.targetCountryId} treasury`,
@@ -370,6 +356,27 @@ export function buildAcquisitionPayoutPlan(input: PayoutPlanInput): PayoutPlan {
       currencyCode: "USD",
       note: "index-fund holder buyout credit",
       // No ledger: fund cash is not yet a ledger account, same as the legacy flow.
+      ledgers: [],
+    });
+  }
+
+  const nppsPresent = new Set(input.nppsPresentHex ?? []);
+  for (const row of allocation.nppRows ?? []) {
+    if (!(row.payout > 0)) continue;
+    if (!nppsPresent.has(row.nppId)) {
+      unpayable.push({ key: `holder:npp:${row.nppId}`, reason: "NPP no longer exists" });
+      continue;
+    }
+    legs.push({
+      key: `holder:npp:${row.nppId}`,
+      kind: "holder_credit",
+      collection: "npps",
+      id: row.nppId,
+      inc: { "currencyBalances.personal.USD": row.payout },
+      payoutAnchor: row.payout,
+      costInAcquirerCapital: costOfAnchor(row.payout),
+      currencyCode: "USD",
+      note: "NPP holder buyout credit",
       ledgers: [],
     });
   }

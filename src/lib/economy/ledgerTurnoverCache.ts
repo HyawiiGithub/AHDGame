@@ -1,6 +1,7 @@
 import type { Db } from "mongodb";
-import type { LedgerEntry } from "@/lib/ledger/types";
 import type { LedgerTurnoverRow } from "./economicVitalSigns";
+import { ledgerEntriesCollection } from "@/lib/db/repositories/ledgerEntries";
+import { ledgerTurnoverByTurnCollection } from "@/lib/db/repositories/ledgerTurnoverByTurn";
 
 /**
  * Per-turn, per-account primary-leg turnover for completed turns, so the
@@ -22,8 +23,65 @@ export const LEDGER_TURNOVER_LIVE_TURNS = 2;
 type LedgerTurnoverByTurnDoc = {
   _id: number;
   accounts: { account: string; turnover: number }[];
+  entryCount?: number;
   computedAt: Date;
 };
+
+export async function loadLedgerTurnoverAndCount(
+  db: Db,
+  windowStart: number,
+  turn: number
+): Promise<{
+  ledgerTurnover: LedgerTurnoverRow[];
+  ledgerEntryCount: number;
+}> {
+  const ledgerTurnover = await loadLedgerTurnover(db, windowStart, turn);
+  const liveFrom = Math.max(windowStart, turn - LEDGER_TURNOVER_LIVE_TURNS + 1);
+  const cachedTurns: number[] = [];
+  for (let t = windowStart; t < liveFrom; t++) cachedTurns.push(t);
+  const cache = ledgerTurnoverByTurnCollection<LedgerTurnoverByTurnDoc>(db);
+  const ledger = ledgerEntriesCollection(db);
+  const [cached, liveCount] = await Promise.all([
+    cachedTurns.length > 0
+      ? cache
+          .find({ _id: { $in: cachedTurns } }, { projection: { _id: 1, entryCount: 1 } })
+          .toArray()
+      : Promise.resolve([] as LedgerTurnoverByTurnDoc[]),
+    ledger.countDocuments({ turn: { $gte: liveFrom, $lte: turn } }),
+  ]);
+  const missingCounts = cachedTurns.filter(
+    (t) => !cached.some((doc) => doc._id === t && typeof doc.entryCount === "number")
+  );
+  let filledCount = 0;
+  if (missingCounts.length > 0) {
+    const countRows = await ledger
+      .aggregate<{ _id: number; count: number }>([
+        { $match: { turn: { $in: missingCounts } } },
+        { $group: { _id: "$turn", count: { $sum: 1 } } },
+      ])
+      .toArray();
+    const countByTurn = new Map(countRows.map((row) => [row._id, row.count]));
+    filledCount = missingCounts.reduce((sum, t) => sum + (countByTurn.get(t) ?? 0), 0);
+    try {
+      await cache.bulkWrite(
+        missingCounts.map((t) => ({
+          updateOne: {
+            filter: { _id: t },
+            update: { $set: { entryCount: countByTurn.get(t) ?? 0 } },
+          },
+        })),
+        { ordered: false }
+      );
+    } catch {
+      // Non-fatal: entryCount for missing turns was summed above; the next turn refills the cache.
+    }
+  }
+  const cachedCount = cached.reduce((sum, doc) => sum + (doc.entryCount ?? 0), 0);
+  return {
+    ledgerTurnover,
+    ledgerEntryCount: cachedCount + filledCount + liveCount,
+  };
+}
 
 function primaryLegTurnoverPipeline(match: Record<string, unknown>, byTurn: boolean) {
   return [
@@ -48,8 +106,8 @@ export async function loadLedgerTurnover(
   const cachedTurns: number[] = [];
   for (let t = windowStart; t < liveFrom; t++) cachedTurns.push(t);
 
-  const cache = db.collection<LedgerTurnoverByTurnDoc>(LEDGER_TURNOVER_BY_TURN_COLLECTION);
-  const ledger = db.collection<LedgerEntry>("ledgerEntries");
+  const cache = ledgerTurnoverByTurnCollection<LedgerTurnoverByTurnDoc>(db);
+  const ledger = ledgerEntriesCollection(db);
   const [live, cached] = await Promise.all([
     ledger
       .aggregate<{

@@ -16,10 +16,13 @@ import {
   CORPORATE_CREDIT_MATURITY_HORIZON_TURNS,
 } from "@/lib/constants/bonds";
 import { assessMaturityLiquidity } from "./rules/maturityLiquidity";
+import { producerPayablesAnchor } from "@/lib/corporations/rules/liabilities";
 import type { CorpCapitalCurrencyInfo } from "@/lib/currency/corporationCapital";
 import {
   fxRateForCorpFromMap,
+  fxRateForSectorHostFromMap,
   resolveCorpLiquidCurrencyCode,
+  resolveSectorHostCurrencyCode,
 } from "@/lib/currency/corporationCapital";
 import { readCorpEconomicAnchor } from "@/lib/currency/corpEconomyFields";
 import { sectorEconomicRevenue } from "@/lib/corporations/sectorRevenueBasis";
@@ -129,7 +132,12 @@ export function sumCorporateSectorPerTurnIncome(
 
 /**
  * Sum annual gross revenue across all sectors for a corporation, in ₳.
- * Revenue only — does not subtract maintenance, growth costs, or taxes.
+ * Revenue only, does not subtract maintenance, growth costs, or taxes.
+ *
+ * Each sector's revenue is stored in its HOST-state currency, not the owner's
+ * home currency (see {@link resolveSectorHostCurrencyCode}), so every sector is
+ * converted with its own host code/rate. Using the corp's currency instead
+ * massively overstates the per-issuance bond cap.
  */
 export function sumCorporateSectorAnnualRevenue(
   sectors: CorporateSector[],
@@ -138,12 +146,12 @@ export function sumCorporateSectorAnnualRevenue(
   fxByCurrency?: ReadonlyMap<CurrencyCode, number>
 ): number {
   const id = corporationId.toString();
-  const code = corp ? resolveCorpLiquidCurrencyCode(corp) : undefined;
-  const rate = corp && fxByCurrency ? fxRateForCorpFromMap(corp, fxByCurrency) : 1;
   let annual = 0;
   for (const s of sectors) {
     if (s.corporationId.toString() !== id) continue;
     if (!s.countryId) continue;
+    const code = resolveSectorHostCurrencyCode(s, corp);
+    const rate = fxByCurrency ? fxRateForSectorHostFromMap(s, corp, fxByCurrency) : 1;
     const revenueAnchor = readCorpEconomicAnchor(sectorEconomicRevenue(s), code, rate);
     annual += (revenueAnchor / TURNS_PER_DAY) * TURNS_PER_YEAR;
   }
@@ -192,7 +200,7 @@ export interface CorporateCreditComputationInput {
   currentTurn: number;
   bondDefaultCreditPenaltyUntilTurn: number | null | undefined;
   previousCompositeScore?: number;
-  /** The composite the turn already wrote; used verbatim (ticket #1138). */
+  /** The composite the turn already wrote; used verbatim. */
   persistedCompositeScore?: number;
   /**
    * CEO's share ownership as a fraction of totalShares (0–1).
@@ -205,7 +213,7 @@ export interface CorporateCreditComputationInput {
   /**
    * Fraction of shares held by index funds (0–1), from
    * `indexFundOwnershipFraction`. At or above INDEX_INCLUSION_THRESHOLD this
-   * earns a one-notch upgrade (suggestion #62). Private corps are exempt for
+   * earns a one-notch upgrade. Private corps are exempt for
    * the same reason they are exempt from the concentration penalty: they have
    * no float for a fund to hold.
    */
@@ -222,6 +230,7 @@ export interface CorporateCreditComputationInput {
 
 /** Normalize corporation cash arrears to anchor units for credit/equity scoring. */
 export function corporateCashArrearsAnchor(input: {
+  producerPayables?: readonly { amount: number }[];
   operatingByCurrency?: Readonly<Record<string, number | undefined>>;
   federalTaxByCountryAnchor?: Readonly<Record<string, number | undefined>>;
   fxByCurrency: ReadonlyMap<CurrencyCode, number>;
@@ -238,7 +247,7 @@ export function corporateCashArrearsAnchor(input: {
     (sum, amount) => sum + Math.max(0, amount ?? 0),
     0
   );
-  return operating + tax;
+  return operating + tax + producerPayablesAnchor(input.producerPayables);
 }
 
 /** Reuse already loaded bonds and FX rates; there is no extra maturity lookup. */

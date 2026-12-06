@@ -1,10 +1,5 @@
 import type { Filter, ObjectId } from "mongodb";
-import type {
-  CorporationType,
-  OperatingSectorType,
-  ManufacturingIndustryModel,
-} from "@/lib/constants/corporations";
-import type { MediaDiscriminator } from "@/lib/constants/corporations";
+import type { CorporationType, OperatingSectorType } from "@/lib/constants/corporations";
 import type { CommodityType } from "@/lib/constants/commodities";
 import type { CommodityDominanceSector } from "@/lib/corporations/rules/commodityDominance";
 import type { Corporation, CorporateSector, SectorBuildOrder } from "@/lib/db/types";
@@ -29,14 +24,21 @@ export interface NppCorpDecisionContext {
   fxRate?: number;
   /** Live local-per-anchor rates used to restate host-currency sector revenue. */
   fxByCurrency?: ReadonlyMap<string, number>;
-  /** Whether the labour system permits wage-level writes. */
-  labourWagesEnabled?: boolean;
   currentYear?: number;
   techTreesEnabled?: boolean;
+  /**
+   * World frontier research per operating lane, read once per turn. Opens
+   * breakthrough methods to retooling; absent keeps them closed.
+   */
+  sectorResearchByLane?: ReadonlyMap<string, number>;
+  /** Technology diffusion facts for the turn; absent opens methods on the calendar. */
+  techDiffusion?: import("@/lib/constants/techTree/diffusion").TechDiffusionSnapshot;
   /** The corp's country runs NPP engine 6 (autonomy v6); absent reads as engine 5. */
   engineSix?: boolean;
   /** Net per-turn debt service in anchor currency; positive is a drag. */
   debtServiceAnchor?: number;
+  /** Current funded accounts in anchor currency per turn, with overhead already deducted. */
+  settledBudgetBasis?: { revenue: number; incomePreDividends: number };
   /** Persisted strategy memory; absent adopts the legacy expand behavior. */
   strategy?: NppStrategyState;
   strategyEligible?: boolean;
@@ -74,7 +76,7 @@ export interface NppCorpDecisionContext {
    */
   challengerBoostOf?: (sectorType: string, ownCorporationId: string) => number;
   /** Resolved NPP operator permissions; absent derives them from the corporation. */
-  operator?: import("./rules/operatorPolicy").OperatorPermissions;
+  operator?: import("@/lib/corporations/rules/operatorPolicy").OperatorPermissions;
   /**
    * First funded turn of the world's market transition (opening turn + 1);
    * absent before the funded market or outside a funded world.
@@ -100,15 +102,28 @@ export interface NppCorpDecisionContext {
     sectorType: string,
     strategyId: string | null | undefined
   ) => number | undefined;
+  /**
+   * Short-lane growth finance (gameConfig.nppShortageGrowthFinanceStage): a
+   * short, profitable sector may size one growth step on bank finance below
+   * the cash floor. Absent = off, and the decision is unchanged.
+   */
+  shortageGrowthFinance?: {
+    config: import("./rules/shortageGrowthFinance").ShortageGrowthFinanceConfig;
+    /** Last turn's book pressure on the sector's main output lane. */
+    pressureOf: (sector: CorporateSector) => number | undefined;
+  };
+  /**
+   * gameConfig.nppGrowthPerProductFillStage: >= 1 reads the reinvestment fill
+   * gate as the best per-product sell-through (rules/productFill). Absent = off.
+   */
+  productFillStage?: number;
   /** Player-appointed caretaker mandate. NPP-owned corporations are always active. */
   caretakerMandate?: "active" | "passive";
   /**
-   * Unowned-pool lookup shared across the whole cohort. The index it builds is a
-   * pure function of the pool snapshot, which every corporation's decision in
-   * one turn reads unchanged, so it is built once instead of once per
-   * corporation. Absent builds a private one.
+   * Local revenue share lookup shared across the whole cohort, built once per
+   * turn from the sector snapshot. Absent reads as no local share.
    */
-  reinvestPoolFor?: import("./reinvestCandidatePool").ReinvestPoolLookup;
+  localShareOf?: import("./reinvestCandidatePool").LocalShareLookup;
 }
 
 /** A composable sector write emitted by the NPP corporation decision engine. */
@@ -129,6 +144,8 @@ export interface NppCorpDecision {
     /** Sectors the brain would have divested; autopilot keeps them. */
     losingSectors: number;
   };
+  /** Budgets autopilot changed this turn, for the owner's record. */
+  autopilotBudgetChanges?: import("@/lib/corporations/rules/autopilotBudgetRule").AutopilotBudgetChanges;
   /**
    * Non-cash field writes only. `liquidCapital` MUST NOT appear here — the NPP
    * ops are appended to the corporation bulkWrite AFTER this turn's income
@@ -146,6 +163,7 @@ export interface NppCorpDecision {
   cashFloorLocal: number;
   /** Exact total founding charge, separate from any reinvestment or borrowed cash. */
   foundingCashLocal?: number;
+  foundingCreditLocal?: number;
   sectorUpdates: Array<{
     filter: Filter<CorporateSector> & { _id: ObjectId };
     update: NppSectorUpdateDoc;
@@ -154,28 +172,25 @@ export interface NppCorpDecision {
     stateId: string;
     countryId: string;
     sectorType: CorporationType;
-    industryModel?: ManufacturingIndustryModel | null;
-    mediaDiscriminator?: MediaDiscriminator | null;
     revenue: number;
     profitMargin: number;
     strategyId?: string;
     starterOrder?: SectorBuildOrder;
   }>;
   divestedSectorIds?: ObjectId[];
-  unownedDraws?: Array<{
+  /** Capacity this decision founds, claimed against the market's unmet demand once applied. */
+  demandClaims?: Array<{
     stateId: string;
     sectorType: CorporationType;
-    industryModel?: ManufacturingIndustryModel | null;
-    mediaDiscriminator?: MediaDiscriminator | null;
     units: number;
     countryId: string;
+    /** Extraction recipe, so the claim nets the gap of the resource it mines. */
+    strategyId?: string | null;
   }>;
   strategy?: NppStrategyState;
   reinvestments?: Array<{
     sectorId: ObjectId;
     sectorType: CorporationType;
-    industryModel?: ManufacturingIndustryModel | null;
-    mediaDiscriminator?: MediaDiscriminator | null;
     units: number;
     costAnchor: number;
     costLocal: number;
@@ -187,10 +202,12 @@ export interface NppCorpDecision {
     order: SectorBuildOrder;
     costLocal: number;
     cashContributionLimitLocal: number;
-    /** New-market portion of this order; replacements do not consume unowned headroom. */
+    /** New-market portion of this order; replacements claim no unmet demand. */
     growthUnits: number;
     priority: number;
     fill: number;
+    /** Short-lane growth request (rules/shortageGrowthFinance); ranked under its own cap. */
+    shortageGrowth?: { pressure: number; paybackTurns: number };
   }>;
   shortageCreditRequest?: {
     amountLocal: number;
@@ -212,8 +229,14 @@ export interface NppPlantsContext {
   enabled: boolean;
   /** gameConfig.wholePlantsStage on: builds are sized in whole plants. */
   wholePlants?: boolean;
+  /** producerCaptiveDeliveryStage >= 3: sector profit is read on the management account. */
+  captiveMarketValue?: boolean;
+  /** nppDividendAfterTaxStage >= 2: founding and growth hold while cash is at or under the floor. */
+  holdExpansionAtCashFloor?: boolean;
   year: number;
   eraUnitScale: number;
+  /** Resolved `gameConfig.plantBuildPriceScale`; absent = shipped default. */
+  buildPriceScale?: number;
   preset: string | undefined;
   primeRateOf: (countryId: string) => number;
   costOfLivingOf: (stateId: string) => number | null;
@@ -229,6 +252,8 @@ export interface NppPlantsContext {
    * services) against the building sector's own state.
    */
   commodityStateDemandOf?: (commodity: CommodityType, stateId: string) => number | null;
+  /** Country demand for freight and construction services (country books). */
+  commodityCountryDemandOf?: (commodity: CommodityType, countryId: string) => number | null;
   /**
    * Every sector of a corporation's control group as dominance sectors, set
    * once the group toll stage is on. Absent = price on the corporation alone.
@@ -240,8 +265,17 @@ export interface NppPlantsContext {
   nationalShareOf?: (
     corporationId: ObjectId,
     countryId: string,
-    sectorType: CorporationType,
-    industryModel?: string | null,
-    mediaDiscriminator?: MediaDiscriminator | null
+    sectorType: CorporationType
   ) => number;
+}
+
+/** The sold-share reading world for one decision (rules/fundedSellThrough nppSoldShare). */
+export function soldShareWorldOfDecision(
+  ctx: Pick<NppCorpDecisionContext, "fundedWorldEpoch" | "transitionFirstFundedTurn" | "turn">
+): import("./rules/fundedSellThrough").SoldShareWorld {
+  return {
+    fundedWorldEpoch: ctx.fundedWorldEpoch,
+    firstFundedTurn: ctx.transitionFirstFundedTurn,
+    turn: ctx.turn,
+  };
 }

@@ -1,3 +1,4 @@
+import { withShareCancellationTransaction } from "./shareCancellationTransaction";
 import type { Db, ObjectId } from "mongodb";
 import type { Character, Corporation, ShareOrder } from "@/lib/db/types";
 import type { ImperialCharacter } from "@/lib/db/types/imperialCharacter";
@@ -17,6 +18,10 @@ import { creditShares, creditSharesToCorp } from "@/lib/corporations/shareholder
 import { emitTx } from "@/lib/financialTxLog/emit";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import { cancelFundShareOrder } from "@/lib/indexFunds/fundShareOrders";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { shareOrdersCollection } from "@/lib/db/repositories/shareOrders";
+import { imperialCharactersCollection } from "@/lib/db/repositories/imperialCharacters";
 
 type CancelResult = { ok: true } | { ok: false; error: string };
 
@@ -40,15 +45,6 @@ export function actorMayCancelShareOrder(
   return false;
 }
 
-async function restoreOrderToOpen(db: Db, orderId: ShareOrder["_id"]) {
-  await db
-    .collection<ShareOrder>("shareOrders")
-    .updateOne(
-      { _id: orderId, status: "cancelled" },
-      { $set: { status: "open", updatedAt: new Date() } }
-    );
-}
-
 /**
  * Cancel an open share order and refund the escrow / reserved shares.
  *
@@ -57,6 +53,12 @@ async function restoreOrderToOpen(db: Db, orderId: ShareOrder["_id"]) {
  * - POST /api/corporations/[id]/shares/consolidate        (auto-cancel before restructure)
  */
 export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Promise<CancelResult> {
+  return withShareCancellationTransaction(db, (transactionDb) =>
+    cancelInTransaction(transactionDb, order)
+  );
+}
+
+async function cancelInTransaction(db: Db, order: ShareOrder): Promise<CancelResult> {
   if (order.status !== "open") return { ok: false, error: "Order is not open" };
 
   const now = new Date();
@@ -70,9 +72,7 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
   };
 
   if (order.type === "buy") {
-    const targetCorp = await db
-      .collection<Corporation>("corporations")
-      .findOne({ _id: order.corporationId });
+    const targetCorp = await corporationsCollection(db).findOne({ _id: order.corporationId });
     if (!targetCorp) {
       return { ok: false, error: "Target corporation not found" };
     }
@@ -82,20 +82,11 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
     const currentTurn = await getCurrentTurn(db);
 
     if (order.placerCorporationId) {
-      const placerCorp = await db
-        .collection<Corporation>("corporations")
-        .findOne({ _id: order.placerCorporationId });
-      if (!placerCorp) {
-        // Mirror the orphan-buyer fallback below: if the placer corp has been
-        // dissolved/deleted, the escrow can't be refunded — but leaving the
-        // order open blocks restructures and market maintenance on the target.
-        // Cancel without refund and move on.
-        const claim = await db
-          .collection<ShareOrder>("shareOrders")
-          .updateOne(claimFilter, { $set: { status: "cancelled", updatedAt: now } });
-        if (claim.matchedCount === 0) return { ok: false, error: "Order is not open" };
-        return { ok: true };
-      }
+      const placerCorp = await corporationsCollection(db).findOne({
+        _id: order.placerCorporationId,
+      });
+      if (!placerCorp)
+        return { ok: false, error: "Buyer corporation is missing; escrow remains held" };
 
       const placerFxRate = await getCorpFxRate(db, placerCorp);
       const refundInPlacerCapital = anchorToCorpLiquidCapital(
@@ -104,23 +95,21 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
         placerFxRate
       );
 
-      const claim = await db
-        .collection<ShareOrder>("shareOrders")
-        .updateOne(claimFilter, { $set: { status: "cancelled", updatedAt: now } });
+      const claim = await shareOrdersCollection(db).updateOne(claimFilter, {
+        $set: { status: "cancelled", updatedAt: now },
+      });
       if (claim.matchedCount === 0) return { ok: false, error: "Order is not open" };
 
       try {
-        const refundResult = await db
-          .collection<Corporation>("corporations")
-          .updateOne(
-            { _id: order.placerCorporationId },
-            { $inc: { liquidCapital: refundInPlacerCapital }, $set: { updatedAt: now } }
-          );
+        const refundResult = await corporationsCollection(db).updateOne(
+          { _id: order.placerCorporationId },
+          { $inc: { liquidCapital: refundInPlacerCapital }, $set: { updatedAt: now } }
+        );
         if (refundResult.matchedCount === 0) {
           throw new Error("Buyer corporation not found");
         }
 
-        void emitTx(db, {
+        await emitTx(db, {
           type: "stock_order_refund",
           turn: currentTurn,
           createdAt: now,
@@ -139,8 +128,7 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
           },
         });
       } catch (error) {
-        await restoreOrderToOpen(db, order._id);
-        return { ok: false, error: (error as Error).message || "Failed to refund corporation" };
+        throw error;
       }
 
       return { ok: true };
@@ -157,32 +145,25 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
     }
     const orderCharacterId = order.characterId;
 
-    let charDoc = await db
-      .collection<Character>("characters")
-      .findOne({ _id: orderCharacterId }, { projection: { countryId: 1, name: 1 } });
+    let charDoc:
+      Pick<Character, "countryId" | "name"> | Pick<ImperialCharacter, "countryId" | "name"> | null =
+      await charactersCollection(db).findOne(
+        { _id: orderCharacterId },
+        { projection: { countryId: 1, name: 1 } }
+      );
     let collectionName: "characters" | "imperialCharacters" = "characters";
     if (!charDoc) {
-      const imperialDoc = await db
-        .collection<ImperialCharacter>("imperialCharacters")
-        .findOne({ _id: order.characterId }, { projection: { countryId: 1, name: 1 } });
-      if (imperialDoc) {
-        charDoc = imperialDoc as unknown as Character;
-        collectionName = "imperialCharacters";
-      }
+      charDoc = await imperialCharactersCollection(db).findOne(
+        { _id: orderCharacterId },
+        { projection: { countryId: 1, name: 1 } }
+      );
+      collectionName = "imperialCharacters";
     }
-    if (!charDoc) {
-      // Preserve cleanup flows even when the buyer record has already been deleted.
-      // The escrow is no longer recoverable, but leaving the order open blocks
-      // restructures and market maintenance on an otherwise orphaned document.
-      const claim = await db
-        .collection<ShareOrder>("shareOrders")
-        .updateOne(claimFilter, { $set: { status: "cancelled", updatedAt: now } });
-      if (claim.matchedCount === 0) return { ok: false, error: "Order is not open" };
-      return { ok: true };
-    }
+    if (!charDoc) return { ok: false, error: "Order owner is missing; escrow remains held" };
 
+    const owner = charDoc;
     const forexEnabled = await isForexEnabled();
-    const homeCurrency = getHomeCurrency(charDoc as unknown as { countryId: string });
+    const homeCurrency = getHomeCurrency(owner);
     let charFxRate = 1.0;
     if (forexEnabled) {
       const fxResult = await loadCharacterFxRate(db, homeCurrency);
@@ -193,9 +174,9 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
     }
     const refundInHome = refundAnchor * charFxRate;
 
-    const claim = await db
-      .collection<ShareOrder>("shareOrders")
-      .updateOne(claimFilter, { $set: { status: "cancelled", updatedAt: now } });
+    const claim = await shareOrdersCollection(db).updateOne(claimFilter, {
+      $set: { status: "cancelled", updatedAt: now },
+    });
     if (claim.matchedCount === 0) return { ok: false, error: "Order is not open" };
 
     try {
@@ -210,13 +191,13 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
         throw new Error("Order owner not found");
       }
 
-      void emitTx(db, {
+      await emitTx(db, {
         type: "stock_order_refund",
         turn: currentTurn,
         createdAt: now,
         subjectType: "character",
         subjectId: orderCharacterId,
-        subjectName: (charDoc as unknown as { name?: string }).name ?? "(unknown)",
+        subjectName: owner.name ?? "(unknown)",
         amount: Math.round(refundInHome * 100) / 100,
         currencyCode: homeCurrency,
         counterpartyType: "system",
@@ -230,16 +211,15 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
         },
       });
     } catch (error) {
-      await restoreOrderToOpen(db, order._id);
-      return { ok: false, error: (error as Error).message || "Failed to refund order owner" };
+      throw error;
     }
 
     return { ok: true };
   }
 
-  const claim = await db
-    .collection<ShareOrder>("shareOrders")
-    .updateOne(claimFilter, { $set: { status: "cancelled", updatedAt: now } });
+  const claim = await shareOrdersCollection(db).updateOne(claimFilter, {
+    $set: { status: "cancelled", updatedAt: now },
+  });
   if (claim.matchedCount === 0) return { ok: false, error: "Order is not open" };
 
   try {
@@ -270,8 +250,7 @@ export async function cancelShareOrderAndRefund(db: Db, order: ShareOrder): Prom
       if (!restored) throw new Error("Reserved stock holding changed during cancellation");
     }
   } catch (error) {
-    await restoreOrderToOpen(db, order._id);
-    return { ok: false, error: (error as Error).message || "Failed to restore reserved shares" };
+    throw error;
   }
 
   return { ok: true };

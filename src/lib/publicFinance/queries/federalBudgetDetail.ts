@@ -11,10 +11,8 @@ import type { StateBudget } from "@/lib/db/types/budget";
 import type { State } from "@/lib/db/types/state";
 import type { RegionalBudget } from "@/lib/db/types/regionalBudget";
 import { regionalGrantAmount } from "@/lib/budget/regionalGrantField";
-import type { CentralBank, GameConfig, GameState } from "@/lib/db/types";
+import type { GameConfig, GameState } from "@/lib/db/types";
 import { COUNTRY_CONFIGS, isParliamentarySystem, type CountryId } from "@/lib/constants/countries";
-import { calculateFederalRevenue, loadLatestSourcedImportAggregates } from "@/lib/budget/revenue";
-import { loadFxRatesByCurrency } from "@/lib/currency/corporationCapital";
 import { FISCAL_YEAR_START_TURN_IN_YEAR, calculateFiscalYear } from "@/lib/budget/fiscalYear";
 import { calculateFederalLawAnnualCosts, normalizeFederalSpending } from "@/lib/budget/spending";
 import { federalSurplus } from "@/lib/budget/federalSurplus";
@@ -26,9 +24,29 @@ import { estimateCountryOwnedBudgetNetLocal } from "@/lib/budget/publicEnterpris
 import { readStateOwnershipConcentration } from "@/lib/nationalization/concentration";
 import { nationalLawCountryQuery } from "@/lib/policy/nationalPolicyRecords";
 import { effectiveBorrowingLimit } from "@/lib/budget/borrowingLimit";
+import {
+  summariseFiscalConsolidation,
+  type ConsolidationPackageInput,
+  type FiscalConsolidationSummary,
+} from "@/lib/budget/rules/fiscalStabilizer";
 import { loadDefenseFunding } from "./defenseFunding";
+import { loadBudgetDisplayAccounts } from "./budgetDisplayAccounts";
 import { loadOrganizationContributions } from "./organizationContributions";
 import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { stateBudgetsCollection } from "@/lib/db/repositories/stateBudgets";
+import { legislationTypesCollection } from "@/lib/db/repositories/legislationTypes";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { enactedLawsCollection } from "@/lib/db/repositories/enactedLaws";
+import { federalBudgetSnapshotsCollection } from "@/lib/db/repositories/federalBudgetSnapshots";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { sovereignMaturityLadder } from "@/lib/budget/rules/maturityLadder";
+import { spendingAreaForLaw, type SpendingAreaId } from "@/lib/budget/rules/portfolioSpendingLines";
+import { sovereignBondOutstanding } from "@/lib/bonds/sovereignPrincipal";
+import { regionalBudgetsCollection } from "@/lib/db/repositories/regionalBudgets";
 
 /** One point on the fiscal-year trend series (stat strip compare + debt sparkline). */
 export interface FyHistoryPoint {
@@ -38,26 +56,42 @@ export interface FyHistoryPoint {
   debtToGdp: number;
   gdp: number;
   rating: CreditRating;
+  /** Inputs for the prior close's rate breakdown, when the record carries them. */
+  debtRate?: number;
+  debtInterest?: number;
+  debtPrincipal?: number;
+  investorConfidence?: number;
+  gdpGrowth?: number;
+  inflationRate?: number;
+  imfBailoutActive?: boolean;
 }
 
 type FyHistorySnap = {
   fiscalYear: number;
   budget: {
     revenue: { total: number };
-    spending: { total: number };
+    spending: { total: number; debtInterest?: number };
     debtToGdpRatio: number;
     gdp: number;
     creditRating: CreditRating;
+    debt?: { interestRate?: number; principal?: number };
+    economicFactors?: { gdpGrowth?: number; inflationRate?: number };
+    investorConfidence?: number;
+    imfSovereignBailoutActive?: boolean;
   };
 };
 
 type FyHistoryLive = {
   fiscalYear: number;
   revenue: { total: number };
-  spending: { total: number };
+  spending: { total: number; debtInterest?: number };
   debtToGdpRatio: number;
   gdp: number;
   creditRating: CreditRating;
+  debt?: { interestRate?: number; principal?: number };
+  economicFactors?: { gdpGrowth?: number; inflationRate?: number };
+  investorConfidence?: number;
+  imfSovereignBailoutActive?: boolean;
 };
 
 /**
@@ -78,6 +112,13 @@ export function buildFyHistory(
       debtToGdp: s.budget.debtToGdpRatio,
       gdp: s.budget.gdp,
       rating: s.budget.creditRating,
+      debtRate: s.budget.debt?.interestRate,
+      debtInterest: s.budget.spending.debtInterest,
+      debtPrincipal: s.budget.debt?.principal,
+      investorConfidence: s.budget.investorConfidence,
+      gdpGrowth: s.budget.economicFactors?.gdpGrowth,
+      inflationRate: s.budget.economicFactors?.inflationRate,
+      imfBailoutActive: s.budget.imfSovereignBailoutActive,
     });
   }
   if (live) {
@@ -88,6 +129,13 @@ export function buildFyHistory(
       debtToGdp: live.debtToGdpRatio,
       gdp: live.gdp,
       rating: live.creditRating,
+      debtRate: live.debt?.interestRate,
+      debtInterest: live.spending.debtInterest,
+      debtPrincipal: live.debt?.principal,
+      investorConfidence: live.investorConfidence,
+      gdpGrowth: live.economicFactors?.gdpGrowth,
+      inflationRate: live.economicFactors?.inflationRate,
+      imfBailoutActive: live.imfSovereignBailoutActive,
     });
   }
   return [...byFy.values()].sort((a, b) => a.fy - b.fy);
@@ -106,6 +154,8 @@ export interface SovereignProjection {
   ceilingHeadroom: number | null;
   ceilingHeadroomYears: number | null;
   ceilingStatus: SovereignCeilingStatus;
+  /** Latest austerity package while its approval cost is still fading. */
+  consolidation: FiscalConsolidationSummary | null;
 }
 
 type SovereignProjectionBudget = {
@@ -116,6 +166,7 @@ type SovereignProjectionBudget = {
   debt?: Pick<FederalBudget["debt"], "principal" | "ceiling">;
   revenue?: Pick<FederalBudget["revenue"], "total">;
   spending?: Pick<FederalBudget["spending"], "total">;
+  fiscalConsolidation?: { lastPackage?: ConsolidationPackageInput | null };
 };
 
 function projectCeiling(
@@ -188,6 +239,11 @@ export function projectSovereign(
     marketAccess: locked ? "Locked" : "Open",
     marketAccessUntilTurn: locked ? lockUntil : null,
     ...projectCeiling(budget),
+    consolidation: summariseFiscalConsolidation(
+      budget.fiscalConsolidation?.lastPackage,
+      currentTurn,
+      TURNS_PER_YEAR
+    ),
   };
 }
 
@@ -215,8 +271,7 @@ export async function loadFederalBudgetDetail(params: {
           ? "Macro-Region"
           : COUNTRY_CONFIGS[budgetCountryId].regionLabel;
 
-  const snapshotDocs = await db
-    .collection<FederalBudgetSnapshot>("federalBudgetSnapshots")
+  const snapshotDocs = await federalBudgetSnapshotsCollection(db)
     .find(
       { countryId },
       {
@@ -224,9 +279,16 @@ export async function loadFederalBudgetDetail(params: {
           fiscalYear: 1,
           "budget.revenue.total": 1,
           "budget.spending.total": 1,
+          "budget.spending.debtInterest": 1,
           "budget.debtToGdpRatio": 1,
           "budget.gdp": 1,
           "budget.creditRating": 1,
+          "budget.debt.interestRate": 1,
+          "budget.debt.principal": 1,
+          "budget.economicFactors.gdpGrowth": 1,
+          "budget.economicFactors.inflationRate": 1,
+          "budget.investorConfidence": 1,
+          "budget.imfSovereignBailoutActive": 1,
         },
       }
     )
@@ -239,18 +301,17 @@ export async function loadFederalBudgetDetail(params: {
   const requestedFY = rawFiscalYear ? parseInt(rawFiscalYear, 10) : null;
 
   if (requestedFY && !Number.isNaN(requestedFY)) {
-    const snapshot = await db
-      .collection<FederalBudgetSnapshot>("federalBudgetSnapshots")
-      .findOne({ _id: `${countryId}:FY${requestedFY}` });
+    const snapshot = await federalBudgetSnapshotsCollection(db).findOne({
+      _id: `${countryId}:FY${requestedFY}`,
+    });
     if (!snapshot) return { ok: false as const, status: 404, error: "Snapshot not found" };
 
     const [snapshotGameState, snapshotGameConfig] = await Promise.all([
-      db
-        .collection<GameState>("gameState")
-        .findOne({ _id: "current" }, { projection: { currentYear: 1 } }),
-      db
-        .collection<GameConfig>("gameConfig")
-        .findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } }),
+      gameStateCollection(db).findOne({ _id: "current" }, { projection: { currentYear: 1 } }),
+      gameConfigCollection(db).findOne(
+        { _id: "default" },
+        { projection: { commandEconomyEnabled: 1 } }
+      ),
     ]);
 
     const snapshotCurrencyCode =
@@ -293,22 +354,18 @@ export async function loadFederalBudgetDetail(params: {
   }
 
   const [storedNationalBudgetDoc, gameState, centralBank, gameConfig] = await Promise.all([
-    db.collection<FederalBudget>("federalBudget").findOne({ _id: budgetId }),
-    db
-      .collection<GameState>("gameState")
-      .findOne(
-        { _id: "current" },
-        { projection: { currentTurn: 1, currentYear: 1, startingYear: 1 } }
-      ),
-    db
-      .collection<CentralBank>("centralBanks")
-      .findOne(
-        COUNTRY_CONFIGS[countryId].centralBank.sharedBankId
-          ? { _id: COUNTRY_CONFIGS[countryId].centralBank.sharedBankId }
-          : { countryId },
-        { projection: { primeRate: 1, reserveBalance: 1 } }
-      ),
-    db.collection<GameConfig>("gameConfig").findOne(
+    federalBudgetCollection(db).findOne({ _id: budgetId }),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { currentTurn: 1, currentYear: 1, startingYear: 1 } }
+    ),
+    centralBanksCollection(db).findOne(
+      COUNTRY_CONFIGS[countryId].centralBank.sharedBankId
+        ? { _id: COUNTRY_CONFIGS[countryId].centralBank.sharedBankId }
+        : { countryId },
+      { projection: { primeRate: 1, reserveBalance: 1 } }
+    ),
+    gameConfigCollection(db).findOne(
       { _id: "default" },
       {
         projection: {
@@ -372,56 +429,33 @@ export async function loadFederalBudgetDetail(params: {
       surplus: federalSurplus({ revenue: storedNationalBudget.revenue, spending }),
     };
   } else {
-    // Money wiring (interstate-logistics plan step 5, phase B): mirror the
-    // persisted-budget netting here too, so a page load between turns shows
-    // the same tariff figure `refreshNationalBudgetRevenue` last wrote,
-    // instead of silently reverting to the un-netted GDP proxy on every read.
-    let sourcedImports: { tariffPaidAnchor: number; importValueAnchor: number } | undefined;
-    if (gameConfig?.interstateMoneyWiringEnabled === true) {
-      const sourcedByCountry = await loadLatestSourcedImportAggregates(db, currentTurn);
-      const agg = sourcedByCountry.get(countryId);
-      if (agg) {
-        sourcedImports = { tariffPaidAnchor: agg.tariffPaid, importValueAnchor: agg.importValue };
-      }
-    }
-    const fxByCurrency = sourcedImports ? await loadFxRatesByCurrency(db) : undefined;
-    const recalculatedRevenue = await calculateFederalRevenue(
+    const accounts = await loadBudgetDisplayAccounts(
       db,
-      storedNationalBudget.taxRates,
-      budgetId,
-      undefined,
-      undefined,
-      undefined,
-      fxByCurrency,
-      sourcedImports
+      storedNationalBudget,
+      countryId,
+      currentTurn,
+      gameConfig?.interstateMoneyWiringEnabled === true
     );
-    const spending = normalizeFederalSpending(storedNationalBudget.spending);
     resolvedNationalBudget = {
       ...storedNationalBudget,
       fiscalYear: liveFiscalYear,
-      revenue: recalculatedRevenue,
-      spending,
-      surplus: federalSurplus({ revenue: recalculatedRevenue, spending }),
+      ...accounts,
+      surplus: federalSurplus(accounts),
     };
   }
 
-  const states = await db
-    .collection<State>("states")
-    .find({ countryId: budgetCountryId })
-    .toArray();
+  const states = await statesCollection(db).find({ countryId: budgetCountryId }).toArray();
   // A1 SSOT: national GDP is the live sum of regional gdp, not the fiscal-close
   // snapshot in `budget.gdp`, which runs up to 6.5% behind between rollovers.
   // See lib/budget/gdpDenominator.
   const liveGdpUnits = liveNationalGdpUnits(states);
   const stateIds = states.map((state) => state._id);
   const [stateBudgets, regionalBudgets] = await Promise.all([
-    db
-      .collection<StateBudget>("stateBudgets")
+    stateBudgetsCollection(db)
       .find({ stateId: { $in: stateIds } })
       .toArray(),
     isParliamentarySystem(COUNTRY_CONFIGS[budgetCountryId])
-      ? db
-          .collection<RegionalBudget>("regionalBudgets")
+      ? regionalBudgetsCollection(db)
           .find({ _id: { $in: stateIds } })
           .toArray()
       : Promise.resolve([] as RegionalBudget[]),
@@ -433,12 +467,10 @@ export async function loadFederalBudgetDetail(params: {
     .map((state) => {
       const regionalBudget = regionalBudgetMap.get(state._id);
       const stateBudget = stateBudgetMap.get(state._id);
-      // Table lookup, not an if/else chain with a default: the chain this
-      // replaced ended in `westminsterGrant`, so any country it did not name
-      // read the UK's field and reported DDM 0 instead of failing. DD lost its
-      // Länder grants that way (#1323). `undefined` here means "no grant field
-      // mapped for this country", which falls back to the stateBudgets figure
-      // exactly as a missing regionalBudget does.
+      // Table lookup, not an if/else chain with a default fallback: a chained default
+      // would report DDM 0 instead of the correct figure for unnamed countries.
+      // `undefined` here means "no grant field mapped for this country", which falls
+      // back to the stateBudgets figure exactly as a missing regionalBudget does.
       const federalGrants =
         regionalGrantAmount(budgetCountryId, regionalBudget) ??
         stateBudget?.revenue?.federalGrants ??
@@ -456,10 +488,7 @@ export async function loadFederalBudgetDetail(params: {
     ...nationalLawCountryQuery(budgetCountryId),
     repealedAt: { $exists: false },
   };
-  const enactedLaws = await db
-    .collection<EnactedLaw>("enactedLaws")
-    .find(enactedLawQuery)
-    .toArray();
+  const enactedLaws = await enactedLawsCollection(db).find(enactedLawQuery).toArray();
 
   // Enrich tax statutes with the revenue line they govern: a tax law's
   // legislationType carries `taxRateChange.taxType`, which is a FederalTaxRates /
@@ -469,13 +498,33 @@ export async function loadFederalBudgetDetail(params: {
     new Set(enactedLaws.map((l) => l.legislationTypeId).filter((id): id is string => !!id))
   );
   const revenueTaxTypeByLegId = new Map<string, string>();
+  const spendingAreaByLegId = new Map<string, SpendingAreaId>();
   if (legislationTypeIds.length > 0) {
-    const legislationTypes = await db
-      .collection<{ _id: string; taxRateChange?: { taxType?: string } }>("legislationTypes")
-      .find({ _id: { $in: legislationTypeIds } }, { projection: { "taxRateChange.taxType": 1 } })
+    const legislationTypes = await legislationTypesCollection<{
+      _id: string;
+      taxRateChange?: { taxType?: string };
+      policyDomain?: string;
+      administration?: { primaryPortfolioId?: string };
+    }>(db)
+      .find(
+        { _id: { $in: legislationTypeIds } },
+        {
+          projection: {
+            "taxRateChange.taxType": 1,
+            policyDomain: 1,
+            "administration.primaryPortfolioId": 1,
+          },
+        }
+      )
       .toArray();
     for (const t of legislationTypes) {
       if (t.taxRateChange?.taxType) revenueTaxTypeByLegId.set(t._id, t.taxRateChange.taxType);
+      const area = spendingAreaForLaw({
+        legislationTypeId: t._id,
+        policyDomain: t.policyDomain,
+        portfolioId: t.administration?.primaryPortfolioId,
+      });
+      if (area) spendingAreaByLegId.set(t._id, area);
     }
   }
   const { items: federalLawCosts } = await calculateFederalLawAnnualCosts(
@@ -490,8 +539,12 @@ export async function loadFederalBudgetDetail(params: {
       ? revenueTaxTypeByLegId.get(law.legislationTypeId)
       : undefined;
     const annualCost = annualCostByLawId.get(law._id.toString());
+    const spendingArea = law.legislationTypeId
+      ? spendingAreaByLegId.get(law.legislationTypeId)
+      : undefined;
     return {
       ...law,
+      ...(spendingArea ? { spendingArea } : {}),
       ...(revenueTaxType ? { revenueTaxType } : {}),
       ...(annualCost != null ? { annualCost } : {}),
     };
@@ -508,7 +561,7 @@ export async function loadFederalBudgetDetail(params: {
     // surplus tile counts vs the force's actual upkeep, plus the appropriation
     // pot. Upkeep beyond the line leaves the treasury as debt without touching
     // any spending row, which is the usual reason a balance falls under a
-    // surplus (ticket #1269). Read-only; the turn phase stays the sole writer.
+    // surplus. Read-only; the turn phase stays the sole writer.
     defenseFunding,
     // International organization dues or tribute debited directly from the
     // treasury. These are also read-only; the turn phase remains the sole writer.
@@ -525,6 +578,43 @@ export async function loadFederalBudgetDetail(params: {
   const isFinanceMinister = characterId
     ? await assertTreasuryAuthority(db, budgetCountryId, characterId)
     : false;
+
+  // Outstanding sovereign face by maturity, for the refinancing ladder. One
+  // projected read; the ladder itself is a pure rule.
+  const sovereignBonds = await bondsCollection(db)
+    .find(
+      {
+        issuerType: "sovereign",
+        countryId: budgetCountryId,
+        matured: { $ne: true },
+        defaulted: { $ne: true },
+      },
+      {
+        projection: {
+          issuerType: 1,
+          matured: 1,
+          defaulted: 1,
+          totalIssued: 1,
+          restructureHaircutPercent: 1,
+          couponRate: 1,
+          maturityTurn: 1,
+        },
+      }
+    )
+    .toArray();
+  // Same outstanding face the coupon book charges interest on, so the ladder
+  // adds up to the interest line instead of drifting by restructure haircuts.
+  const maturityLadder = sovereignMaturityLadder(
+    sovereignBonds.map((bond) => ({
+      principal: sovereignBondOutstanding(bond),
+      couponRatePct: bond.couponRate,
+      maturityTurn: bond.maturityTurn,
+    })),
+    {
+      currentTurn,
+      todayRatePct: (resolvedNationalBudget.debt?.interestRate ?? 0) * 100,
+    }
+  );
 
   return {
     ok: true as const,
@@ -559,6 +649,7 @@ export async function loadFederalBudgetDetail(params: {
       fyHistory: buildFyHistory(fyHistorySnaps, resolvedNationalBudget),
       // Live sovereign-default signals for the Sovereign Health panel.
       sovereign: projectSovereign(resolvedNationalBudget, currentTurn),
+      maturityLadder,
       isFinanceMinister,
       currentYear,
       commandEconomyEnabled: gameConfig?.commandEconomyEnabled === true,

@@ -1,38 +1,31 @@
 "use client";
+import { renderExperimentalNavbarView } from "./ExperimentalNavbar.view";
 
 /**
- * ExperimentalNavbar — the redesigned primary navigation, imported from the
- * "AHD Navbar" Claude Design doc. This is now the DEFAULT navbar, selected in
- * NavbarWrapper; the classic {@link Navbar} is used when a player selects the
- * classic interface in Settings → Appearance. The name is kept for continuity.
+ * ExperimentalNavbar: the default primary navigation. The classic {@link Navbar}
+ * is used when a player selects the classic interface in Settings → Appearance.
+ * The name is kept for continuity.
  *
- * Visuals use the app's themed Tailwind tokens (foreground/muted/card/primary…)
- * so it inherits all 11 themes. The desktop bar mirrors the classic {@link Navbar}
- * organization — logo left; text-forward tabs + icon cluster hug the right; a thin
- * underline for the active tab; an inline expanding search — with the top tabs in
- * the production order (Actions · State · Nation · World · Help · Staff). Keeps this
- * redesign's avatar/profile dropdown (notifications folded in) and the improved
- * mobile collapsed bar + slide-down menu.
+ * Visuals use themed Tailwind tokens so it inherits all 11 themes. Desktop bar:
+ * logo left; text tabs + icon cluster right; underline on active tab; inline
+ * expanding search, with tabs in production order (Actions · State · Nation ·
+ * World · Help · Staff). Includes the avatar/profile dropdown and a mobile menu.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+
 import { useTranslations } from "next-intl";
-import Link from "next/link";
-import Image from "next/image";
+
 import { usePathname } from "next/navigation";
 import { useCountryContext } from "@/hooks/useCountryContext";
 import { useActiveCharters } from "@/hooks/useActiveCharters";
 import { useActiveReferendumCampaign } from "@/hooks/useActiveReferendumCampaign";
 import { useActivePresidentElection } from "@/hooks/useActivePresidentElection";
-import { CDN_LOGO_URL } from "@/lib/images/staticCdnAssets";
-import { captureProductEvent } from "@/lib/analytics/capture";
-import { SingleplayerEndTurnButton } from "@/components/singleplayer/SingleplayerEndTurnButton";
+
 import { UniversalSearch } from "./UniversalSearch";
-import { Avatar } from "./Avatar";
-import { CountryFlag } from "@/components/CountryFlag";
+
 import { type CountryId } from "@/lib/constants/countriesCore";
-import { getCountryClientConfig } from "@/lib/constants/countryClientConfig";
+
 import { useEnabledCountries, useCountryDisplayName } from "@/contexts/RegisteredCountriesContext";
 import {
   countryUrl,
@@ -55,21 +48,15 @@ import { visibleWorldNavItems } from "@/components/navbar/worldNavItems";
 import { visibleProfileOrgItems } from "@/components/navbar/profileNavItems";
 import { viewerIsSingleplayerOwner, visibleStaffNavItems } from "@/components/navbar/staffNavItems";
 import {
-  Chevron,
   DropdownPanel,
   MenuLabel,
   MenuRow,
-  NavIcon,
-  NavItemChevron,
-  NavItemLabel,
   isNavActive,
-  navTabClassName,
 } from "@/components/navbar/experimentalNavPrimitives";
 import { ExperimentalUserMenu } from "@/components/navbar/ExperimentalUserMenu";
-import { NavSettingsMenu, NavSettingsIcon } from "@/components/navbar/NavSettingsMenu";
-import { PixelNavIcon } from "@/components/navbar/PixelNavIcon";
+
 import { useToast } from "@/contexts/ToastContext";
-import { useRefetchNav } from "@/contexts/AuthDataContext";
+import { useOptionalAuthMe, useRefetchNav } from "@/contexts/AuthDataContext";
 import {
   applySavedOrder,
   MAX_NAV_PINS,
@@ -79,17 +66,14 @@ import {
   togglePin,
   type NavCustomization,
 } from "@/lib/navigation/navCustomization";
-import { ExperimentalMobileMenu } from "@/components/navbar/ExperimentalMobileMenu";
+
 import dynamic from "next/dynamic";
 
-import {
-  pixelIconForLink,
-  type DesktopNavLink,
-  type DesktopNavMenu,
-} from "@/components/navbar/desktopNavModel";
+import { type DesktopNavLink, type DesktopNavMenu } from "@/components/navbar/desktopNavModel";
 import type { DesktopNavigationLayout } from "@/lib/navigation/desktopNavigationLayout";
 import type { MobileNavigationLayout } from "@/lib/navigation/mobileNavigationLayout";
-import { MobileDock, type DockSheetKey } from "@/components/navbar/MobileDock";
+import { type DockSheetKey } from "@/components/navbar/MobileDock";
+import { buildCampaignNavItems } from "@/components/navbar/campaignNav";
 import { useMobileDockModel } from "@/components/navbar/mobileDockModel";
 import {
   buildDesktopMenus,
@@ -101,7 +85,7 @@ import { SidebarWidget } from "@/components/sidebarWidgets/SidebarWidget";
 import { useSidebarWidgetData } from "@/components/sidebarWidgets/useSidebarWidgetData";
 import { useWidgetSetup } from "@/components/sidebarWidgets/useWidgetSetup";
 import { hasSandboxAccess } from "@/lib/sandbox/access";
-import { Wordmark, WORDMARK } from "@/components/Wordmark";
+
 import type {
   AdminCharacter,
   CharacterProfile,
@@ -111,6 +95,9 @@ import type {
   NavLinkRef,
   OpenKey,
 } from "@/components/navbar/experimentalNavTypes";
+import { campaignManagerHref } from "@/lib/campaignManager/links";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { announceCharacterSwitch } from "@/lib/characterSwitchSignal";
 
 const NavCustomizeDialog = dynamic(
   () =>
@@ -128,7 +115,7 @@ const DesktopMegaMenu = dynamic(
 export interface ExperimentalNavbarProps {
   navigationVariant?: "a" | "b";
   desktopLayout?: DesktopNavigationLayout | null;
-  /** Phone layout for experimental users; null keeps the standard menu. */
+  /** Phone layout; null keeps the standard menu. */
   mobileLayout?: MobileNavigationLayout | null;
   /** Saved pins and group order; used by the grouped-cards layout only. */
   navCustomization?: unknown;
@@ -157,14 +144,13 @@ export interface ExperimentalNavbarProps {
   myUnionId?: string | null;
   adminCharacters?: AdminCharacter[];
   imperialCharacter?: ImperialCharacterNav;
-  conflictsEnabled?: boolean;
   unionsEnabled?: boolean;
   settlementCrisisLive?: boolean;
   activePresidentElectionId?: string;
   activePresidentElectionSeatId?: string;
 }
 
-export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
+function useExperimentalNavbarContext({
   navigationVariant = "a",
   desktopLayout = null,
   mobileLayout = null,
@@ -192,7 +178,6 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   myUnionId,
   adminCharacters,
   imperialCharacter,
-  conflictsEnabled = false,
   unionsEnabled = false,
   settlementCrisisLive = false,
   activePresidentElectionId: _activePresidentElectionId,
@@ -211,7 +196,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   const [searchOpen, setSearchOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileProfileOpen, setMobileProfileOpen] = useState(false);
-  const [mobilePortalReady, setMobilePortalReady] = useState(false);
+  const mobilePortalReady = useSyncExternalStore(subscribeToHydration, clientReady, serverReady);
   const [dockSheet, setDockSheet] = useState<DockSheetKey | null>(null);
   const [mobileSubOpen, setMobileSubOpen] = useState<Partial<Record<MobileSubKey, boolean>>>({});
   const [switchingCharacter, setSwitchingCharacter] = useState(false);
@@ -226,8 +211,9 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   const dropdownPanelRef = useRef<HTMLDivElement>(null);
 
   // Grouped cards is the layout that carries the customisable bar: wide
-  // container, gear menu, pinned destinations and per-group order.
-  const customizableNav = desktopLayout === "cards";
+  // container, gear menu, pinned destinations and per-group order. Pins and
+  // order save to the account, so signed-out visitors see the cards without them.
+  const customizableNav = desktopLayout === "cards" && !!user;
   const { showToast } = useToast();
   const refetchNav = useRefetchNav();
   const widgetSetup = useWidgetSetup();
@@ -290,7 +276,11 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   // The phone app has its own bottom tab bar; two docks stacked would leave
   // little room for the page. The app keeps the standard phone menu.
   const mobileDock = mobileLayout === "dock" && showProfile && !!user && !phoneApp;
-  useEffect(() => setDockSheet(null), [pathname]);
+  const [sheetPath, setSheetPath] = useState(pathname);
+  if (sheetPath !== pathname) {
+    setSheetPath(pathname);
+    setDockSheet(null);
+  }
 
   const nationMenuOpen = open === "nation" || open === "country" || dockSheet === "nation";
   const activeCharters = useActiveCharters(nationMenuOpen || mobileMenuOpen);
@@ -306,8 +296,6 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   const toggleMobileSub = useCallback((key: MobileSubKey) => {
     setMobileSubOpen((cur) => ({ ...cur, [key]: !cur[key] }));
   }, []);
-
-  useEffect(() => setMobilePortalReady(true), []);
 
   useEffect(() => {
     if ((navigationVariant !== "b" && !mobileDock) || (!mobileMenuOpen && !mobileProfileOpen))
@@ -368,7 +356,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   const handleSignOut = useCallback(async () => {
     try {
       const res = await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
-      if (res.ok) window.location.assign("/");
+      if (res.ok) window.location.assign(new URL("/", window.location.origin).href);
     } catch {
       /* ignore */
     }
@@ -384,14 +372,20 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ characterId }),
         });
-        if (res.ok) window.location.reload();
+        if (res.ok) {
+          announceCharacterSwitch({
+            characterId,
+            name: adminCharacters?.find((c) => c.id === characterId)?.name ?? null,
+          });
+          window.location.reload();
+        }
       } catch {
         /* ignore */
       } finally {
         setSwitchingCharacter(false);
       }
     },
-    [switchingCharacter]
+    [switchingCharacter, adminCharacters]
   );
 
   const handleSwitchImperial = useCallback(
@@ -414,12 +408,12 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
     [switchingImperial]
   );
 
-  const countryConf = getCountryClientConfig(pageCountry as CountryId);
   // Country-context awareness (matches the classic nav): the switcher lists the
   // nations actually registered in the current game, named per the active
   // preset/era AND any runtime rename — not every non-coming-soon country with
   // its default name.
   const countryName = useCountryDisplayName();
+  const crisisActionCount = useOptionalAuthMe()?.navData?.crisisActionCount ?? 0;
   const switchableCountries = useEnabledCountries();
 
   const stateLegislatureLabel = stateLegislatureLabelFor(t as unknown as NavTranslator, homeState);
@@ -441,7 +435,13 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   const navItems: ExperimentalNavItem[] = [];
 
   if (showProfile && !isImperialMode) {
-    navItems.push({ label: t("common.actions"), href: "/actions", icon: "Actions" });
+    // The Campaign tab holds Actions and the Campaign Manager (see campaignNav).
+    navItems.push({
+      label: t("campaignMenu.label"),
+      href: "/actions",
+      icon: "Actions",
+      key: "campaign",
+    });
   }
 
   if (showProfile && homeState) {
@@ -478,6 +478,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
       : null;
 
   const nationalDetailSections = buildNationalDetailsSections(pageCountry as CountryId, {
+    homeState,
     activePresidentElection,
     charters: charterEntry,
     hasActiveReferendumCampaign,
@@ -485,12 +486,13 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
   });
 
   const worldSubItems = visibleWorldNavItems({
+    cabinetOffice,
     myCorporationHasGroup,
     countryId: pageCountry,
     myCorporationId,
-    conflictsEnabled,
     unionsEnabled,
     settlementCrisisLive,
+    crisisActionCount,
   });
 
   const profileOrgItems = visibleProfileOrgItems({
@@ -499,14 +501,13 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
     unionsEnabled,
   });
 
-  const staffSubItems =
-    user?.isAdmin || user?.isModerator
-      ? visibleStaffNavItems({
-          isAdmin: !!user?.isAdmin,
-          isModerator: !!user?.isModerator,
-          isSingleplayerOwner: viewerIsSingleplayerOwner(user),
-        })
-      : [];
+  // Empty for non-staff: every staff item is gated on a staff role.
+  const staffSubItems = visibleStaffNavItems({
+    isAdmin: !!user?.isAdmin,
+    isModerator: !!user?.isModerator,
+    isJuniorDev: !!user?.isJuniorDev,
+    isSingleplayerOwner: viewerIsSingleplayerOwner(user),
+  });
 
   // ── Dropdown panels ────────────────────────────────────────────────────────
   const worldMenu = (
@@ -533,7 +534,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
                   <span className="text-body-sm font-medium text-muted">
                     {t("menus.world.headers.leaderboard")}
                   </span>
-                  <span className="rounded-full bg-warning/15 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wide text-warning">
+                  <span className="rounded-full bg-warning/15 px-1.5 py-px text-body-sm font-semibold uppercase tracking-wide text-warning">
                     {t("menus.world.headers.beta")}
                   </span>
                 </div>
@@ -560,6 +561,8 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
               strong={item.id === "legacyLeaderboard"}
               dot={item.primary ? "bg-primary" : undefined}
               nested={item.parentId != null}
+              meta={item.badge ? String(item.badge > 9 ? "9+" : item.badge) : undefined}
+              metaClass="rounded-full bg-error px-1.5 text-body-sm font-semibold text-white"
             >
               {t(item.labelKey)}
             </MenuRow>
@@ -603,7 +606,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
             {t("menus.nation.myParty")} · {currentParty.name}
           </MenuRow>
         )}
-        {userCountry === "US" && (
+        {countryHasFeature("usUi", userCountry) && (
           <MenuRow href="/political-operations" onNavigate={closeAll}>
             {t("menus.nation.myPoliticalOperations")}
           </MenuRow>
@@ -626,7 +629,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
                     }))
                   }
                   aria-expanded={isExpanded}
-                  className="flex w-full items-center justify-between px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-muted/80 transition-colors hover:text-foreground"
+                  className="flex w-full items-center justify-between px-2.5 pb-1 pt-2 text-body-sm font-semibold uppercase tracking-wider text-muted/80 transition-colors hover:text-foreground"
                 >
                   {t(section.titleKey)}
                   {/* Explicit `text-muted` — same fix as CollapsibleNavSection
@@ -662,6 +665,31 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
     </DropdownPanel>
   ) : null;
 
+  const campaignMenu = (
+    <DropdownPanel
+      anchorRef={dropdownAnchorRef}
+      panelRef={dropdownPanelRef}
+      align="left"
+      width="w-[300px]"
+    >
+      {buildCampaignNavItems(t).map((item) => (
+        <MenuRow
+          key={item.id}
+          href={item.href}
+          onNavigate={closeAll}
+          strong={isNavActive(pathname, item.href)}
+        >
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span>{item.label}</span>
+            <span className="text-body-sm font-normal leading-snug text-muted">
+              {item.description}
+            </span>
+          </span>
+        </MenuRow>
+      ))}
+    </DropdownPanel>
+  );
+
   const stateMenu = homeState ? (
     <DropdownPanel
       anchorRef={dropdownAnchorRef}
@@ -695,7 +723,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
       </MenuRow>
       {governorOffice && governorOffice.stateId === homeState.id && (
         <MenuRow
-          href={`/country/${homeState.countryId.toLowerCase()}/region/${homeState.id.toLowerCase()}/office`}
+          href={`${regionUrl(homeState.countryId.toLowerCase(), homeState.id.toLowerCase())}/office`}
           onNavigate={closeAll}
         >
           {t("state.governorOffice")}
@@ -711,7 +739,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
       )}
       {activeElection ? (
         <MenuRow
-          href={`/elections/${activeElection.seatId ?? activeElection.id}`}
+          href={campaignManagerHref({ race: activeElection.id })}
           onNavigate={closeAll}
           metaClass="text-primary"
           meta={t("common.active")}
@@ -749,7 +777,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
         target="_blank"
         rel="noopener noreferrer"
         onClick={closeAll}
-        className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-fg-2 transition-colors hover:bg-white/5"
+        className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-body-sm text-fg-2 transition-colors hover:bg-white/5"
       >
         Discord
       </a>
@@ -758,7 +786,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
         target="_blank"
         rel="noopener noreferrer"
         onClick={closeAll}
-        className="store-purchase-cta flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-fg-2 transition-colors hover:bg-white/5"
+        className="store-purchase-cta flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-body-sm text-fg-2 transition-colors hover:bg-white/5"
       >
         {t("help.patreon")}
       </a>
@@ -767,14 +795,14 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
         target="_blank"
         rel="noopener noreferrer"
         onClick={closeAll}
-        className="store-purchase-cta flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-fg-2 transition-colors hover:bg-white/5"
+        className="store-purchase-cta flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-body-sm text-fg-2 transition-colors hover:bg-white/5"
       >
         {t("help.supporterWall")}
       </a>
       <a
         href={HELP_SUPPORT_EMAIL}
         onClick={closeAll}
-        className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-fg-2 transition-colors hover:bg-white/5"
+        className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-body-sm text-fg-2 transition-colors hover:bg-white/5"
       >
         {t("help.emailSupport")}
       </a>
@@ -786,7 +814,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
             onOpenFeedback();
           }}
           disabled={feedbackCapturing}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-fg-2 transition-colors hover:bg-white/5 disabled:cursor-wait disabled:opacity-70"
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-body-sm text-fg-2 transition-colors hover:bg-white/5 disabled:cursor-wait disabled:opacity-70"
         >
           {feedbackCapturing ? t("common.capturingScreenshot") : t("common.quickSuggest")}
         </button>
@@ -817,7 +845,7 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
             target="_blank"
             rel="noopener noreferrer"
             onClick={closeAll}
-            className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-fg-2 transition-colors hover:bg-white/5"
+            className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-body-sm text-fg-2 transition-colors hover:bg-white/5"
           >
             {t(item.labelKey)}
           </a>
@@ -875,7 +903,6 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
     myCorporationId,
     myCorporationHasGroup,
     myUnionId,
-    conflictsEnabled,
     unionsEnabled,
     settlementCrisisLive,
     nationalDetailSections,
@@ -989,698 +1016,104 @@ export const ExperimentalNavbar = React.memo(function ExperimentalNavbar({
     onClose: () => setDockSheet(null),
     search: <UniversalSearch onNavigate={() => setDockSheet(null)} />,
   });
+  return {
+    kind: "context" as const,
+    context: {
+      NavCustomizeDialog,
+      activeElection,
+      adminCharacters,
+      barRef,
+      cabinetOffice,
+      campaignMenu,
+      characterProfile,
+      charterEntry,
+      clientShell,
+      closeAll,
+      countryName,
+      currentParty,
+      custom,
+      customizableMenus,
+      customizableNav,
+      customizeOpen,
+      dockSheet,
+      dockSheets,
+      dockTabs,
+      dropdownAnchorRef,
+      dropdownPanelRef,
+      experimentVariant,
+      feedbackCapturing,
+      governorOffice,
+      handleSignOut,
+      handleSwitchCharacter,
+      handleSwitchImperial,
+      hasActiveReferendumCampaign,
+      helpMenu,
+      homeState,
+      imperialCharacter,
+      isImperialMode,
+      justiceOffice,
+      desktopMenus,
+      megaPanel,
+      mobileDock,
+      mobileMenuOpen,
+      mobilePortalReady,
+      mobileProfileOpen,
+      mobileSubOpen,
+      nationMenu,
+      navItems,
+      navigationVariant,
+      onOpenFeedback,
+      open,
+      pageCountry,
+      pathname,
+      pinLookup,
+      pinnedLinks,
+      profileDisplayName,
+      profileOrgItems,
+      searchContainerRef,
+      searchOpen,
+      setCustomizeOpen,
+      setDockSheet,
+      setMobileMenuOpen,
+      setMobileProfileOpen,
+      setSearchOpen,
+      showProfile,
+      showWiki,
+      staffMenu,
+      staffSubItems,
+      stateLegislatureLabel,
+      stateMenu,
+      switchableCountries,
+      switchingCharacter,
+      switchingImperial,
+      t,
+      toggle,
+      toggleMobileSub,
+      typedWordmark,
+      unionsEnabled,
+      unreadCount,
+      updateCustom,
+      useDesktopMegaMenu,
+      user,
+      userCountry,
+      userMenu,
+      worldMenu,
+      worldSubItems,
+    },
+  };
+}
+export type ExperimentalNavbarViewContext = Extract<
+  ReturnType<typeof useExperimentalNavbarContext>,
+  { kind: "context" }
+>["context"];
 
-  return (
-    <>
-      <nav
-        data-site-navbar
-        className="ahd-navbar-enter sticky top-0 z-50 border-b pt-[env(safe-area-inset-top,0px)] border-card-border/60 bg-card/50 shadow-panel backdrop-blur-xl"
-        aria-label={t("common.mainNavigation")}
-        data-feedback-ignore="true"
-      >
-        {/* The signature top accent + shimmer is rendered globally by
-            NavbarTopFlair (a fixed strip in NavbarWrapper), matching the design. */}
-        <div ref={barRef}>
-          {/* ── Desktop bar ──────────────────────────────────────────────── */}
-          {/* The full bar needs lg, not md. Its items are `shrink-0` inside an
-              `overflow-visible` row (the dropdown panels have to escape the
-              box), so at 768 they do not compress or wrap — they spill past the
-              container and off the viewport, taking Help and Staff with them.
-              Country labels are the variable: "Northwest Russia" overflows
-              where a shorter nation would fit, so it broke for some players and
-              not others. Below lg the drawer below handles it, and does so
-              already. */}
-          <div
-            className={`mx-auto hidden min-h-[60px] items-center justify-between gap-3 overflow-visible lg:flex ${customizableNav ? "max-w-none px-5 2xl:px-8" : "max-w-7xl px-5"}`}
-          >
-            {/* Brand */}
-            <Link
-              href="/profile"
-              className="flex shrink-0 items-center gap-2.5 transition-opacity hover:opacity-80"
-            >
-              <span className="flex h-[30px] w-[30px] items-center justify-center rounded-full bg-white p-0.5 ring-1 ring-white/10">
-                <Image
-                  src={CDN_LOGO_URL}
-                  priority
-                  unoptimized
-                  alt="A House Divided"
-                  width={30}
-                  height={30}
-                  className="h-full w-full object-contain"
-                />
-              </span>
-              <Wordmark
-                typed={typedWordmark}
-                className={`whitespace-nowrap text-base font-bold tracking-tight text-foreground ${
-                  typedWordmark ? "font-mono" : ""
-                }`}
-              />
-            </Link>
-
-            {user?.singleplayer && !clientShell && <SingleplayerEndTurnButton />}
-
-            {/* Right group — primary tabs + icon cluster hug the right, classic-nav style */}
-            <div className="relative flex min-w-0 flex-1 items-center justify-end gap-2 overflow-visible">
-              {/* Primary nav — text-forward tabs; fade out while the search overlay is open */}
-              <div
-                className={`flex min-w-0 items-center gap-0.5 overflow-visible transition-opacity duration-200 ${searchOpen ? "pointer-events-none opacity-0" : "opacity-100"}`}
-                aria-hidden={searchOpen ? "true" : undefined}
-              >
-                {navItems.map((item) => {
-                  const active = isNavActive(pathname, item.href);
-                  const tabIcon = item.useFlag ? (
-                    <CountryFlag country={pageCountry} size="sm" />
-                  ) : (
-                    <NavIcon name={item.icon} />
-                  );
-                  if (item.key) {
-                    const isOpen = open === item.key;
-                    return (
-                      <div
-                        key={item.label}
-                        className="relative shrink-0"
-                        ref={isOpen ? dropdownAnchorRef : undefined}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggle(item.key!)}
-                          aria-expanded={isOpen}
-                          aria-haspopup={useDesktopMegaMenu ? undefined : "menu"}
-                          className={navTabClassName(active || isOpen)}
-                        >
-                          {tabIcon}
-                          <NavItemLabel>{item.label}</NavItemLabel>
-                          <NavItemChevron open={isOpen} />
-                        </button>
-                        {isOpen &&
-                          (megaPanel ??
-                            (item.key === "state"
-                              ? stateMenu
-                              : item.key === "world"
-                                ? worldMenu
-                                : item.key === "nation"
-                                  ? nationMenu
-                                  : null))}
-                      </div>
-                    );
-                  }
-                  return (
-                    <Link
-                      key={item.label}
-                      href={item.href}
-                      aria-current={active ? "page" : undefined}
-                      data-coach={item.href === "/actions" ? "nav-actions" : undefined}
-                      className={navTabClassName(active)}
-                    >
-                      {tabIcon}
-                      <NavItemLabel>{item.label}</NavItemLabel>
-                    </Link>
-                  );
-                })}
-
-                {pinnedLinks.map(({ key, item }, index) => {
-                  const active = !!item.href && !item.external && isNavActive(pathname, item.href);
-                  // Room for two pins on narrower desktops, all of them on wide screens.
-                  const visibility = index < 2 ? "hidden xl:inline-flex" : "hidden 2xl:inline-flex";
-                  const content = (
-                    <>
-                      <PixelNavIcon
-                        name={item.icon ?? pixelIconForLink(item.id)}
-                        className="mr-1.5 h-4 w-4 shrink-0"
-                      />
-                      <span className="max-w-[11rem] truncate">{item.label}</span>
-                    </>
-                  );
-                  const className = `${navTabClassName(active)} ${visibility}`;
-                  return item.external ? (
-                    <a
-                      key={key}
-                      href={item.href}
-                      target={item.href!.startsWith("mailto:") ? undefined : "_blank"}
-                      rel="noopener noreferrer"
-                      data-nav-pin={key}
-                      className={className}
-                    >
-                      {content}
-                    </a>
-                  ) : (
-                    <Link
-                      key={key}
-                      href={item.href!}
-                      aria-current={active ? "page" : undefined}
-                      data-nav-pin={key}
-                      className={className}
-                    >
-                      {content}
-                    </Link>
-                  );
-                })}
-
-                {!user?.singleplayer && (
-                  <Link
-                    href="/contests"
-                    aria-current={isNavActive(pathname, "/contests") ? "page" : undefined}
-                    className={navTabClassName(isNavActive(pathname, "/contests"))}
-                  >
-                    <NavIcon name="Contests" />
-                    <NavItemLabel>{t("common.contests")}</NavItemLabel>
-                  </Link>
-                )}
-
-                {/* Help — classic-nav order: after World */}
-                <div
-                  className="relative shrink-0"
-                  ref={open === "help" ? dropdownAnchorRef : undefined}
-                >
-                  <button
-                    type="button"
-                    onClick={() => toggle("help")}
-                    aria-expanded={open === "help"}
-                    aria-haspopup={useDesktopMegaMenu ? undefined : "menu"}
-                    className={navTabClassName(open === "help")}
-                  >
-                    <NavIcon name="Help" />
-                    <NavItemLabel>{t("common.help")}</NavItemLabel>
-                    <NavItemChevron open={open === "help"} />
-                  </button>
-                  {open === "help" && (megaPanel ?? helpMenu)}
-                </div>
-
-                {/* Staff — admin/mod only */}
-                {(user?.isAdmin || user?.isModerator) && staffSubItems.length > 0 && (
-                  <div
-                    className="relative shrink-0"
-                    ref={open === "staff" ? dropdownAnchorRef : undefined}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggle("staff")}
-                      aria-expanded={open === "staff"}
-                      aria-haspopup={useDesktopMegaMenu ? undefined : "menu"}
-                      className={navTabClassName(open === "staff")}
-                    >
-                      <NavIcon name="Staff" />
-                      <NavItemLabel>{t("common.staff")}</NavItemLabel>
-                      <NavItemChevron open={open === "staff"} />
-                    </button>
-                    {open === "staff" && (megaPanel ?? staffMenu)}
-                  </div>
-                )}
-              </div>
-
-              {/* Icon cluster */}
-              <div className="relative flex shrink-0 items-center gap-1.5">
-                {/* Country switcher */}
-                <div className="relative" ref={open === "country" ? dropdownAnchorRef : undefined}>
-                  <button
-                    type="button"
-                    onClick={() => toggle("country")}
-                    aria-expanded={open === "country"}
-                    aria-label={t("countrySwitcher.switchNationViewCurrent", {
-                      country: countryName(pageCountry as CountryId),
-                    })}
-                    title={t("countrySwitcher.switchNationView")}
-                    className="flex h-9 items-center gap-2 rounded-lg border border-card-border bg-card px-2.5 text-xs font-medium text-fg-2 transition-colors hover:border-muted/50 hover:text-foreground"
-                  >
-                    <CountryFlag country={pageCountry} size="sm" />
-                    <span>{countryConf.code}</span>
-                    <Chevron open={open === "country"} />
-                  </button>
-                  {open === "country" && (
-                    <DropdownPanel
-                      anchorRef={dropdownAnchorRef}
-                      panelRef={dropdownPanelRef}
-                      align="right"
-                      width="w-64"
-                    >
-                      <MenuLabel>{t("countrySwitcher.switchNationView")}</MenuLabel>
-                      {switchableCountries.map((c) => {
-                        const isCurrent = c === pageCountry;
-                        const isHome = c === userCountry;
-                        return (
-                          <Link
-                            key={c}
-                            href={countryUrl(c)}
-                            onClick={closeAll}
-                            aria-current={isCurrent ? "true" : undefined}
-                            className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-white/5"
-                          >
-                            <CountryFlag country={c} size="sm" />
-                            <span
-                              className={`text-[13px] ${isCurrent ? "font-semibold text-foreground" : "text-fg-2"}`}
-                            >
-                              {countryName(c)}
-                            </span>
-                            <span className="ml-auto flex items-center gap-1.5">
-                              {isHome && (
-                                <span className="text-[10px] font-medium text-muted">
-                                  {t("countrySwitcher.homeBadge")}
-                                </span>
-                              )}
-                              {isCurrent && (
-                                <svg
-                                  className="h-[15px] w-[15px] text-primary"
-                                  viewBox="0 0 24 24"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth={2.6}
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                >
-                                  <path d="M5 13l4 4L19 7" />
-                                </svg>
-                              )}
-                            </span>
-                          </Link>
-                        );
-                      })}
-                    </DropdownPanel>
-                  )}
-                </div>
-
-                {/* Expanding search — grows leftward over the nav tabs (classic-nav behaviour) */}
-                <div
-                  ref={searchContainerRef}
-                  className={`absolute right-full top-1/2 mr-1.5 -translate-y-1/2 overflow-hidden transition-all duration-300 ease-out ${
-                    searchOpen ? "w-[min(26rem,60vw)] opacity-100" : "w-0 opacity-0"
-                  }`}
-                  style={{ pointerEvents: searchOpen ? "auto" : "none" }}
-                >
-                  <UniversalSearch open={searchOpen} onNavigate={() => setSearchOpen(false)} />
-                </div>
-
-                {/* Search toggle */}
-                <button
-                  type="button"
-                  onClick={() => setSearchOpen((v) => !v)}
-                  aria-label={t("common.search")}
-                  aria-expanded={searchOpen}
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-card transition-colors hover:border-muted/50 ${
-                    searchOpen ? "text-foreground" : "text-muted hover:text-foreground"
-                  }`}
-                >
-                  <svg
-                    className="h-[17px] w-[17px]"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={2}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                  </svg>
-                </button>
-
-                {/* Wallet */}
-                {showProfile && (
-                  <Link
-                    href="/portfolio?tab=currency"
-                    aria-label={t("common.wallet")}
-                    aria-current={isNavActive(pathname, "/portfolio") ? "page" : undefined}
-                    className={`flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-card transition-colors hover:border-muted/50 ${isNavActive(pathname, "/portfolio") ? "text-foreground" : "text-muted hover:text-foreground"}`}
-                  >
-                    <svg
-                      className="h-[17px] w-[17px]"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth={2}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" />
-                    </svg>
-                  </Link>
-                )}
-
-                {/* Gear: settings, navigation editor, Ask Keir, theme, sign out */}
-                {user && customizableNav && (
-                  <div className="relative" ref={open === "gear" ? dropdownAnchorRef : undefined}>
-                    <button
-                      type="button"
-                      onClick={() => toggle("gear")}
-                      aria-expanded={open === "gear"}
-                      aria-haspopup="menu"
-                      aria-label={t("settingsMenu.label")}
-                      title={t("settingsMenu.label")}
-                      className={`flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-card transition-colors hover:border-muted/50 ${open === "gear" ? "text-foreground ring-2 ring-primary/40" : "text-muted hover:text-foreground"}`}
-                    >
-                      <NavSettingsIcon />
-                    </button>
-                    {open === "gear" && (
-                      <NavSettingsMenu
-                        anchorRef={dropdownAnchorRef}
-                        panelRef={dropdownPanelRef}
-                        singleplayer={!!user.singleplayer}
-                        closeAll={closeAll}
-                        onEditNavigation={() => setCustomizeOpen(true)}
-                        onSignOut={handleSignOut}
-                      />
-                    )}
-                  </div>
-                )}
-
-                {/* User / avatar dropdown */}
-                <div className="relative" ref={open === "user" ? dropdownAnchorRef : undefined}>
-                  {user ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => toggle("user")}
-                        aria-expanded={open === "user"}
-                        aria-label={t("common.userMenu")}
-                        className={`relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-card-border bg-card transition-opacity hover:opacity-90 ${open === "user" ? "ring-2 ring-primary/40" : ""}`}
-                      >
-                        <Avatar
-                          url={characterProfile?.avatarUrl}
-                          name={profileDisplayName}
-                          size="h-9 w-9"
-                          borderKey={characterProfile?.borderKey}
-                          tintColor={characterProfile?.tintColor}
-                          className="rounded-lg"
-                        />
-                      </button>
-                      {open === "user" && userMenu}
-                    </>
-                  ) : (
-                    <div className="flex items-center gap-2">
-                      <Link
-                        href="/login"
-                        className="text-[13px] font-medium text-muted transition-colors hover:text-foreground"
-                      >
-                        {t("common.signIn")}
-                      </Link>
-                      <Link
-                        href="/register"
-                        className="inline-flex h-9 items-center justify-center rounded-lg bg-primary px-3.5 text-[13px] font-semibold text-white transition-all hover:bg-primary/90"
-                      >
-                        {t("common.register")}
-                      </Link>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* ── Mobile bar ───────────────────────────────────────────────── */}
-          <div className="mx-auto flex h-14 items-center gap-2.5 px-3.5 lg:hidden">
-            <Link href="/profile" className="flex shrink-0 items-center gap-2.5">
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-white p-0.5">
-                <Image
-                  src={CDN_LOGO_URL}
-                  priority
-                  unoptimized
-                  alt="A House Divided"
-                  width={28}
-                  height={28}
-                  className="h-full w-full object-contain"
-                />
-              </span>
-              <Wordmark
-                typed={typedWordmark}
-                className={`whitespace-nowrap text-[15px] font-bold tracking-tight text-foreground ${
-                  typedWordmark ? "font-mono" : ""
-                }`}
-              />
-            </Link>
-            {mobileDock ? (
-              <div className="ml-auto flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setDockSheet((cur) => (cur === "more" ? null : "more"))}
-                  aria-label={t("common.search")}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-card text-foreground transition-colors hover:bg-white/5"
-                >
-                  <PixelNavIcon name="search" className="h-4 w-4" />
-                </button>
-                <Link
-                  href="/notifications"
-                  aria-label={
-                    unreadCount
-                      ? `${t("common.notifications")} (${unreadCount})`
-                      : t("common.notifications")
-                  }
-                  className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-card text-foreground transition-colors hover:bg-white/5"
-                >
-                  <PixelNavIcon name="bell" className="h-4 w-4" />
-                  {unreadCount > 0 && (
-                    <span className="absolute -right-1 -top-1 min-w-[1.1rem] rounded-full border-2 border-card bg-primary px-1 text-center text-[10px] font-bold leading-4 text-white">
-                      {unreadCount > 9 ? "9+" : unreadCount}
-                    </span>
-                  )}
-                </Link>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDockSheet(null);
-                    setMobileProfileOpen((value) => !value);
-                  }}
-                  aria-label={t("common.profile")}
-                  aria-expanded={mobileProfileOpen}
-                  className="relative flex h-9 w-9 items-center justify-center rounded-lg"
-                >
-                  <Avatar
-                    url={characterProfile?.avatarUrl}
-                    name={profileDisplayName}
-                    size="h-9 w-9"
-                    borderKey={characterProfile?.borderKey}
-                    tintColor={characterProfile?.tintColor}
-                    className="rounded-lg"
-                  />
-                </button>
-              </div>
-            ) : (
-              <div className="ml-auto flex items-center gap-1.5">
-                {showProfile && user && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void captureProductEvent("navigation_profile_opened", {
-                        variant: experimentVariant,
-                      });
-                      if (navigationVariant === "a")
-                        void captureProductEvent("navigation_menu_opened", { variant: "control" });
-                      if (navigationVariant === "b") {
-                        setMobileProfileOpen((value) => !value);
-                        setMobileMenuOpen(false);
-                      } else {
-                        setMobileProfileOpen((value) => !value);
-                        setMobileMenuOpen(true);
-                      }
-                    }}
-                    aria-label={t("common.profile")}
-                    aria-expanded={navigationVariant === "b" ? mobileProfileOpen : mobileMenuOpen}
-                    // No clipping or own border: the avatar draws its supporter frame
-                    // around itself, and the clip cut it to a sliver (ticket 1386).
-                    className="relative flex h-9 w-9 items-center justify-center rounded-lg"
-                  >
-                    <Avatar
-                      url={characterProfile?.avatarUrl}
-                      name={profileDisplayName}
-                      size="h-9 w-9"
-                      borderKey={characterProfile?.borderKey}
-                      tintColor={characterProfile?.tintColor}
-                      className="rounded-lg"
-                    />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!mobileMenuOpen)
-                      void captureProductEvent("navigation_menu_opened", {
-                        variant: experimentVariant,
-                      });
-                    setMobileProfileOpen(false);
-                    setMobileMenuOpen((v) => !v);
-                  }}
-                  aria-label={mobileMenuOpen ? t("common.closeMenu") : t("common.openMenu")}
-                  aria-expanded={mobileMenuOpen}
-                  aria-controls="experimental-mobile-menu"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-card text-foreground transition-colors hover:bg-white/5"
-                >
-                  <svg
-                    className="h-[19px] w-[19px]"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={2}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    {mobileMenuOpen ? (
-                      <path d="M6 18L18 6M6 6l12 12" />
-                    ) : (
-                      <path d="M4 6h16M4 12h16M4 18h16" />
-                    )}
-                  </svg>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* ── Mobile menu panel ────────────────────────────────────────── */}
-          {navigationVariant === "a" && mobileMenuOpen && (
-            <ExperimentalMobileMenu
-              navigationVariant={navigationVariant}
-              profileOnly={false}
-              navItems={navItems}
-              pathname={pathname}
-              mobileSubOpen={mobileSubOpen}
-              toggleMobileSub={toggleMobileSub}
-              onClose={() => {
-                setMobileMenuOpen(false);
-                setMobileProfileOpen(false);
-              }}
-              user={user}
-              showProfile={showProfile}
-              characterProfile={characterProfile}
-              profileDisplayName={profileDisplayName}
-              unreadCount={unreadCount}
-              isImperialMode={isImperialMode}
-              adminCharacters={adminCharacters}
-              imperialCharacter={imperialCharacter}
-              switchingCharacter={switchingCharacter}
-              switchingImperial={switchingImperial}
-              handleSwitchCharacter={handleSwitchCharacter}
-              handleSwitchImperial={handleSwitchImperial}
-              currentParty={currentParty}
-              homeState={homeState}
-              activeElection={activeElection}
-              cabinetOffice={cabinetOffice}
-              justiceOffice={justiceOffice}
-              governorOffice={governorOffice}
-              stateLegislatureLabel={stateLegislatureLabel}
-              pageCountry={pageCountry}
-              userCountry={userCountry}
-              switchableCountries={switchableCountries}
-              worldSubItems={worldSubItems}
-              profileOrgItems={profileOrgItems}
-              staffSubItems={staffSubItems}
-              charterEntry={charterEntry}
-              hasActiveReferendumCampaign={hasActiveReferendumCampaign}
-              unionsEnabled={unionsEnabled}
-              showWiki={showWiki}
-              onOpenFeedback={onOpenFeedback}
-              feedbackCapturing={feedbackCapturing}
-              handleSignOut={handleSignOut}
-            />
-          )}
-        </div>
-      </nav>
-      {(navigationVariant === "b" || mobileDock) &&
-        mobilePortalReady &&
-        (mobileMenuOpen || mobileProfileOpen) &&
-        createPortal(
-          <div className="fixed inset-0 z-[70] lg:hidden" data-feedback-ignore="true">
-            <button
-              type="button"
-              className="absolute inset-0 bg-black/60"
-              aria-label={t("common.closeMenu")}
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setMobileProfileOpen(false);
-              }}
-            />
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-label={mobileProfileOpen ? t("common.profile") : t("common.mainNavigation")}
-              className={
-                mobileProfileOpen
-                  ? "absolute right-3 top-[calc(4rem+env(safe-area-inset-top,0px))] w-[min(19rem,calc(100vw-1.5rem))] overflow-hidden rounded-xl border border-card-border bg-card shadow-2xl"
-                  : "absolute inset-y-0 left-0 flex w-[min(21rem,calc(100vw-3rem))] flex-col border-r pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] border-card-border bg-card shadow-2xl"
-              }
-            >
-              {!mobileProfileOpen && (
-                <div className="flex h-14 shrink-0 items-center justify-between border-b border-card-border px-4">
-                  <span
-                    className={`text-base font-semibold text-foreground ${
-                      typedWordmark ? "font-mono" : ""
-                    }`}
-                  >
-                    {WORDMARK}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label={t("common.closeMenu")}
-                    onClick={() => setMobileMenuOpen(false)}
-                    className="rounded-lg px-2 py-1 text-xl text-muted hover:bg-white/5 hover:text-foreground"
-                  >
-                    ×
-                  </button>
-                </div>
-              )}
-              <ExperimentalMobileMenu
-                navigationVariant="b"
-                profileOnly={mobileProfileOpen}
-                navItems={navItems}
-                pathname={pathname}
-                mobileSubOpen={mobileSubOpen}
-                toggleMobileSub={toggleMobileSub}
-                onClose={() => {
-                  setMobileMenuOpen(false);
-                  setMobileProfileOpen(false);
-                }}
-                user={user}
-                showProfile={showProfile}
-                characterProfile={characterProfile}
-                profileDisplayName={profileDisplayName}
-                unreadCount={unreadCount}
-                isImperialMode={isImperialMode}
-                adminCharacters={adminCharacters}
-                imperialCharacter={imperialCharacter}
-                switchingCharacter={switchingCharacter}
-                switchingImperial={switchingImperial}
-                handleSwitchCharacter={handleSwitchCharacter}
-                handleSwitchImperial={handleSwitchImperial}
-                currentParty={currentParty}
-                homeState={homeState}
-                activeElection={activeElection}
-                cabinetOffice={cabinetOffice}
-                justiceOffice={justiceOffice}
-                governorOffice={governorOffice}
-                stateLegislatureLabel={stateLegislatureLabel}
-                pageCountry={pageCountry}
-                userCountry={userCountry}
-                switchableCountries={switchableCountries}
-                worldSubItems={worldSubItems}
-                profileOrgItems={profileOrgItems}
-                staffSubItems={staffSubItems}
-                charterEntry={charterEntry}
-                hasActiveReferendumCampaign={hasActiveReferendumCampaign}
-                unionsEnabled={unionsEnabled}
-                showWiki={showWiki}
-                onOpenFeedback={onOpenFeedback}
-                feedbackCapturing={feedbackCapturing}
-                handleSignOut={handleSignOut}
-              />
-            </div>
-          </div>,
-          document.body
-        )}
-      {mobileDock &&
-        mobilePortalReady &&
-        createPortal(
-          <MobileDock
-            tabs={dockTabs}
-            openSheet={dockSheet}
-            onOpenSheet={setDockSheet}
-            sheets={dockSheets}
-          />,
-          document.body
-        )}
-      {customizeOpen && customizableNav && (
-        <NavCustomizeDialog
-          menus={customizableMenus}
-          pinLookup={pinLookup}
-          custom={custom}
-          onChange={updateCustom}
-          onClose={() => setCustomizeOpen(false)}
-        />
-      )}
-    </>
-  );
+export const ExperimentalNavbar = React.memo(function ExperimentalNavbar(
+  ...args: Parameters<typeof useExperimentalNavbarContext>
+) {
+  const result = useExperimentalNavbarContext(...args);
+  return renderExperimentalNavbarView(result.context);
 });
+
+const subscribeToHydration = () => () => {};
+const clientReady = () => true;
+const serverReady = () => false;

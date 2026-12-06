@@ -70,7 +70,7 @@ units = (sector daily revenue * rate) / basePrice
 
 Under the plants tier, other sectors put the units their plants actually produced on the market (a mothballed plant supplies nothing), and their input demand scales with how much of their capacity they used.
 
-Only **owned** sectors participate. Unowned market share does not contribute supply or demand. What every [corporation](/wiki/corporations) runs, including its strategy and production policy, feeds the totals.
+Sectors that a corporation runs provide the supply and most of the demand, and GDP-driven demand and the stabilizer add to the totals. Demand that no plant serves yet still counts in the totals. What every [corporation](/wiki/corporations) runs, including its strategy and production policy, feeds the totals.
 
 **Cross-currency normalization:** Sector revenues are normalized to the anchor currency (₳) before computing commodity flows, so corporations headquartered in different countries contribute consistently to shared global supply and demand curves.
 
@@ -103,7 +103,7 @@ Raw D/S remains visible on the market screens. Prices and margins use the effect
 
 Beyond sector-level supply and demand, several macroeconomic forces inject additional commodity demand each turn:
 
-**Advertising:** Corporate marketing budgets convert to advertising commodity demand, distributed to the corporation's HQ state, but only as much as the corporation's liquid capital can actually fund for the next turn. The buyer pays only for the advertising that fills, at the clearing price, and that payment settles to the media and entertainment corporations whose offers filled it; unfilled budget stays in the buyer's treasury.
+**Advertising:** Corporate marketing budgets convert to advertising commodity demand, distributed to the corporation's HQ state, but only as much as the corporation's liquid capital can actually fund for the next turn. The buyer pays only for the advertising that fills, at the clearing price, and that payment settles to the media corporations whose offers filled it; unfilled budget stays in the buyer's treasury.
 
 **Healthcare services:** National healthcare budgets (Medicare, NHS, etc.) convert to healthcare_services demand. **1.5%** of annual healthcare spending is spread across turns as demand. Government spending in the [National Budget](/wiki/national-budget) also drives ordnance demand: 0.5% of the annual defense budget becomes weapons procurement.
 
@@ -117,7 +117,7 @@ Beyond sector-level supply and demand, several macroeconomic forces inject addit
 
 ### Retail demand
 
-Retail sectors supply **Consumer Goods**. Demand comes independently from the household consumption ledger, based on population, income, employment, consumer confidence, basket share, and bounded price elasticity (see [Household Demand & Price Level](/wiki/household-economy)). Adding Retail supply does not add Retail demand, so overbuilding lowers seller fill while a genuine shortage rewards new capacity. Commodity prices also feed back into the consumer price level, and push inflation up or down in [National Metrics](/wiki/national-metrics).
+Retail sectors run **stores**. A store makes nothing: it buys groceries, consumer goods and electronics from producers at the market price and resells them to households in its state at cost plus a markup. The default markup is 40%. The configured markup is limited to 10% through 40%. A store pays wages, site bills and running supplies only for the share of its capacity its sales need; idle capacity pays only its upkeep. In the funded producer market, household purchases draw on household wallets (see [Household Demand & Price Level](/wiki/household-economy)). Households spend 60% of their food money, all of their consumer goods money and 70% of their electronics money in stores, and buy everything else direct from producers. A store's capacity limits how much it can resell each turn, and what a state's stores cannot serve is bought direct at the producer price, so overbuilding stores splits the same demand while a genuine shortage of stores rewards new ones. Commodity prices also feed back into the consumer price level, and push inflation up or down in [National Metrics](/wiki/national-metrics).
 
 ## What a price does to your margin
 
@@ -146,7 +146,7 @@ Reference values for a single commodity at rate 1.0:
 
 Each commodity's contribution is soft-capped at **±50pp** before summing. The
 input and surplus legs are capped at **−30pp** and **+30pp**, and their combined
-negative channel is floored at **−15pp** by scaling both legs. These clamps always apply.
+negative channel is floored at **−15pp** by scaling both legs. These clamps govern the legacy margin path. Under the plants model the input modifier is replaced by the actual inputs bill and the surplus modifier is removed.
 
 **Sign convention:**
 - **Buyers** (sectors that consume a commodity): shortage *raises costs* (negative modifier), oversupply *lowers costs* (positive modifier)
@@ -161,7 +161,7 @@ Steel demand is twice supply (D/S 2.0) and electricity demand is 1.5 times suppl
 - Steel input: -40 x 0.2 x ln(2) = **-5.5 points**.
 - Electricity input: -40 x 0.1 x ln(1.5) = **-1.6 points**.
 
-Net: +2.9 points against its base margin. A steel producer facing the same market gets +40 x rate x ln(2), about +27.7 points per unit of rate, so it gains from the same shortage that squeezes the manufacturer. That is why vertical integration works: the same shortage that hurts a steel-consuming sector helps a steel-producing manufacturing or defense sector. A buyer that consumes steel at rate 1.0 sees roughly **-27.7 margin points**, and a seller roughly **+27.7**. If the seller's realized price is also above base, price realization adds revenue on top.
+Net: +2.9 points against its base margin. A steel producer facing the same market gets +40 x rate x ln(2), about +27.7 points per unit of rate, so it gains from the same shortage that squeezes the manufacturer. That is why vertical integration works: the same shortage that hurts a steel-consuming sector helps a steel-producing Manufacturing sector or a Defense sector running Naval Systems. A buyer that consumes steel at rate 1.0 sees roughly **-27.7 margin points**, and a seller roughly **+27.7**. If the seller's realized price is also above base, price realization adds revenue on top.
 
 **Upstream shortages:** If your sector requires Steel and the global steel D/S ratio rises to 2x, your margin takes about -27.7 points per unit of steel rate (-5.5 at a 0.2 rate). Competitors who are vertically integrated (owning both the steel buyer and a steel-producing sector) partially insulate themselves. **Downstream windfalls:** If you are a steel producer and supply tightens, your producing sector benefits from the shortage while your competitors suffer. Timing sector entries to commodity cycles can significantly boost profits.
 
@@ -233,7 +233,7 @@ Under **clearing**, revenue is no longer guaranteed: your output competes for re
 
 - Set an **aggressive posture** to undercut rivals and sell out ahead of them (thinner margin, fuller sales).
 - Set a **premium posture** to skim for margin, accepting the risk of holding unsold output in a glut.
-- In a shortage everyone sells out and premium pricing pays; in a glut, the undercutters clear and the skimmers are left with stock.
+- In a shortage cheaper sellers sell out first, and premium pricing pays only if you still sell enough of your output; in a glut, the undercutters clear and the skimmers are left with stock.
 
 If a sector's goods don't fully sell, its revenue, and therefore its valuation and share price, reflects that. Watch the sold-fraction badge on the sector page to see why. Contracted volume under a [Supply Agreement](/wiki/supply-agreements) leaves the open market first, and the market price sets the contract price band. The loyal slice reserved under [Brand Loyalty](/wiki/brand-loyalty) comes before cheapest-first clearing, and rival prices decide whether you are contested. Your output also feeds the average quality that downstream sectors consume, and input quality is the average quality of what you consume (see [Output Quality](/wiki/output-quality)).
 
@@ -249,7 +249,7 @@ Under **plants**, the deepest tier, a sector's nameplate revenue is no longer a 
 
 Two knock-on effects reach the commodity market directly. Entering a new market is a **build** with a delivery delay, so new supply arrives on a lag rather than the turn it is ordered. And taking share from a rival moves **real capacity** rather than a revenue figure: an attack that succeeds moves whole plants from the rival to you. Supply responds to shortage more slowly and more permanently than under the earlier tiers. See [Corporations](/wiki/corporations) for the build, split and attack mechanics.
 
-When a new tier is switched on, **nothing changes on the first turn**: the new mechanics fade in gradually over time rather than snapping into place, so valuations drift rather than lurch. The intent is a smooth adjustment, not a shock: you have time to adapt your pricing and investment as the new rules take hold.
+When a new tier is switched on, **little changes on the first turn**: a sector with no stored capacity can step its nameplate up by up to 10%, and the rest of the new mechanics fade in gradually over time rather than snapping into place, so valuations drift rather than lurch. The intent is a smooth adjustment, not a shock: you have time to adapt your pricing and investment as the new rules take hold.
 
 ## Strategies, and what you can hold
 
@@ -262,18 +262,20 @@ Each sector type has **4-8 operating strategies** that change which commodities 
 
 ### Extraction strategies
 
-Extraction sectors choose between a **Diversified** strategy (standard) and five **focused** strategies (there is no separate Copper Mining strategy: copper was merged into the Rare Earth Minerals commodity, and the old copper_mining strategy now maps to Rare Earth Minerals Mining):
+Extraction sectors choose between a **Diversified** strategy (standard) and six **focused** strategies plus the tech-unlocked **Hydraulic Fracturing** (there is no separate Copper Mining strategy: copper was merged into the Rare Earth Minerals commodity, and the old copper_mining strategy now maps to Rare Earth Minerals Mining):
 
 | Strategy | Supply rate | vs Diversified | Notes |
 | --- | --- | --- | --- |
 | Diversified | Iron 0.25, Coal 0.22, Oil 0.185, Rare Earth 0.14, Natural Gas 0.185, Timber 0.03 | n/a | Broad coverage; no ordnance demand; strong when no single shortage dominates |
 | Iron & Metals Mining | Iron **0.78** | **~3.1×** iron output | Best when iron is severely scarce (D/S above 2×) |
-| Oil & Gas | Oil **0.58** + Natural Gas **0.32** | **~3.1× / ~1.7×** | Best when oil and/or natural gas are scarce |
+| Oil & Gas | Oil **0.58** + Natural Gas **0.32** | **~3.1× / ~1.7×** | Best when oil is scarce |
+| Natural Gas Focus | Natural Gas **0.58** + Oil **0.32** | **~3.1× / ~1.7×** | Best when natural gas is scarce and oil is not |
+| Hydraulic Fracturing | Oil **0.64** + Natural Gas **0.40** | **~3.5× / ~2.2×** | Unlocked by the Shale Extraction research (2009). Higher output than Oil & Gas for a heavier steel, chemicals and sand bill |
 | Coal Mining | Coal **0.72** | **~3.3×** | Best when coal is scarce |
 | Timber & Forestry | Timber **0.64** | **~21×** | Best when timber is scarce |
 | Rare Earth Minerals Mining | Rare Earth **0.72** | **~5.1×** | Covers the merged copper + rare-earth market; best when that market is scarce |
 
-Focused strategies produce roughly **3 to 5× more** of iron, oil, coal and rare earth than the diversified strategy, about 1.7× the natural gas and about 21× the timber. If a resource is at D/S 2×+ and you have 3+ sectors, focusing beats diversifying on both supply contribution and margin. The Diversified strategy earns a broad surplus bonus across many commodities but caps quickly at the +30pp aggregate ceiling. Note: ordnance demand was removed from the Diversified strategy (blasting costs are now part of the chemicals budget rather than a weapons-system procurement).
+Focused strategies produce roughly **3 to 5× more** of their main resource than the diversified strategy (about 21× for timber). Oil & Gas and Natural Gas Focus each make the other resource as a byproduct, at about 1.7× the diversified rate. If a resource is at D/S 2×+ and you have 3+ sectors, focusing beats diversifying on both supply contribution and margin. The Diversified strategy earns a broad surplus bonus across many commodities but caps quickly at the +30pp aggregate ceiling. Note: ordnance demand was removed from the Diversified strategy (blasting costs are now part of the chemicals budget rather than a weapons-system procurement).
 
 Extraction sectors are further modulated by state resource capacity and active
 extraction contracts. A contract reserves a share of the existing state
@@ -302,8 +304,8 @@ The point for a player is simple: a commodity that stores well can be held throu
 
 | Commodity | Typical suppliers | Typical buyers |
 | --- | --- | --- |
-| Steel & Metals | Manufacturing, Defense | Construction, Automobiles, Defense, Real Estate |
-| Electronics & Semiconductors | Technology, Defense | Manufacturing, Healthcare, Telecommunications, Automobiles |
+| Steel & Metals | Manufacturing (steel-producing strategies), Defense (Naval Systems) | Construction, Defense, Real Estate |
+| Electronics & Semiconductors | Technology, Defense | Manufacturing, Healthcare, Telecommunications |
 | Energy (Electricity) | Energy | All sectors (universal input) |
 | Industrial Chemicals | Chemical Industries | Extraction, Manufacturing, Chemical Industries, Energy, Technology, Defense |
 | Pharmaceuticals | Chemical Industries (Pharmaceuticals and Specialty Chemicals strategies) | Healthcare, Retail |
@@ -312,29 +314,27 @@ The point for a player is simple: a commodity that stores well can be held throu
 | Building Materials | Manufacturing, Construction (some strategies co-produce) | Construction, Real Estate, Telecommunications |
 | Construction Services | Construction | Real Estate, Energy, Extraction, Telecommunications |
 | Healthcare Services | Healthcare | (end consumer / government demand) |
-| Real Estate Services | Real Estate | Manufacturing, Technology, Financial, Healthcare, Automobiles, Logistics |
+| Real Estate Services | Real Estate | Manufacturing, Technology, Financial, Healthcare, Logistics |
 | Software & IT Services | Technology, Telecommunications | Financial, Healthcare, Media, Logistics, Defense |
 | Financial Services | Financial | Real Estate, Construction |
-| Advertising & Media | Media, Entertainment | Retail |
-| Vehicles & Machinery | Automobiles, Defense | Energy, Agriculture, Logistics, Extraction, Construction |
+| Advertising & media | Media | Retail |
+| Vehicles & Machinery | Manufacturing, Defense | Energy, Agriculture, Logistics, Extraction, Construction |
 | Consumer Goods | Retail | (end consumer demand) |
 | Freight & Transportation | Logistics | Manufacturing, Agriculture, Chemical Industries, Extraction |
 | Consulting Services | Logistics | Technology, Financial, Media, Retail |
-| Iron Ore | Extraction | Manufacturing, Automobiles, Defense |
+| Iron Ore | Extraction | Manufacturing, Defense |
 | Coal | Extraction | Energy, Manufacturing |
 | Crude Oil | Extraction | Energy, Chemical Industries |
-| Rare Earth Minerals | Extraction | Technology, Defense, Energy (Renewables), Automobiles (EV), Manufacturing, Construction, Telecommunications |
+| Rare Earth Minerals | Extraction | Technology, Defense, Energy (Wind, Solar), Manufacturing (EV), Construction, Telecommunications |
 | Timber & Lumber | Extraction | Manufacturing, Real Estate, Agriculture, Construction, Retail |
 | Natural Gas | Extraction | Energy, Manufacturing, Chemical Industries, Agriculture, Retail |
 | Ordnance & Weapons Systems | Defense | Government defense budgets, Extraction focused strategies (mining explosives) |
-| Plastics & Polymers | Chemical Industries (Industrial Chemicals co-produces; Plastics strategy maximises output) | Manufacturing, Healthcare, Agriculture, Automobiles, Construction, Retail |
+| Plastics & Polymers | Chemical Industries (Industrial Chemicals co-produces; Plastics strategy maximises output) | Manufacturing, Healthcare, Agriculture, Construction, Retail |
 | **Network Services** | **Telecommunications (all strategies)** | (macro demand from GDP: broadband/connectivity) |
 
 Copper is not a standalone commodity: its market was merged into Rare Earth Minerals, which now covers both and is priced as a demand-weighted blend of the two.
 
-Entertainment Services was retired as a separate commodity. Entertainment companies still operate as media companies and still supply advertising, but there is no separate entertainment commodity to build a strategy around.
-
 You can integrate vertically to insulate yourself (own both the producer and the consumer of a commodity), and lock in supply or demand with a [Supply Agreement](/wiki/supply-agreements).
 
-Applies in every world with private corporations; current worlds run the deepest tier of the market system, which changes the panels you see. Planned economies administer national prices instead of tracking supply and demand. The per-commodity pages, which list suppliers and buyers, are generated from the same constants as the game. Last checked 2026-10-29, version 1.18.0. Exact rules: [Commodities design page](https://docs.lakesidegames.net/design/commodities.html) and [Commodity pricing design page](https://docs.lakesidegames.net/design/commodity-pricing-v2.html)
+Applies in worlds where the market system is switched on; current worlds run the deepest tier of the market system, which changes the panels you see. Planned economies administer national prices instead of tracking supply and demand. The per-commodity pages, which list suppliers and buyers, are generated from the same constants as the game. Last checked 2026-10-29, version 1.18.0. Exact rules: [Commodities design page](https://docs.lakesidegames.net/design/commodities.html) and [Commodity pricing design page](https://docs.lakesidegames.net/design/commodity-pricing-v2.html)
 `;

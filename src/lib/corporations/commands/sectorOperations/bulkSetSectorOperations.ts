@@ -1,6 +1,5 @@
 /** Bulk sector operations apply CEO policies to a country or sector group, with optional cost previews. */
 import type { CountryId } from "@/lib/constants/countries";
-import { isLabourWagesEnabled, isLabourUnionsEnabled } from "@/lib/labour/featureFlag";
 import { loadCollectiveAgreementEffects } from "@/lib/unions/collectiveAgreementEffects";
 import { estimateWageChange } from "@/lib/corporations/rules/bulkWagePreview";
 import { loadValuationFxRates } from "@/lib/currency/corporationCapital";
@@ -14,7 +13,7 @@ import { parseJsonBody } from "@/lib/api/validate";
 import { bulkSectorOperationsSchema } from "@/lib/api/schemas/corporations";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
-import type { Character, Corporation, CorporateSector } from "@/lib/db/types";
+import type { Corporation, CorporateSector } from "@/lib/db/types";
 import {
   OPERATING_SECTOR_TYPE_LABELS,
   type OperatingSectorType,
@@ -26,10 +25,14 @@ import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { fetchSectorMarketSharePercent } from "@/lib/corporations/marketShare";
 import { growthCostFor, resolveCountryPrimeRate } from "@/lib/corporations/sectorGrowthCost";
 import { getSectorTechEffects } from "@/lib/constants/techTree";
-import { isSectorTechTreesEnabled } from "@/lib/corporations/techTree/featureFlag";
+import { loadLegacyTechContext } from "@/lib/corporations/techTree/legacyTechContext";
 import { NEUTRAL_STAT } from "@/lib/stats/statsConstants";
 import { logEconomicAction } from "@/lib/corporations/economicActionLog";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
+import { TURNS_PER_DAY } from "@/lib/constants/turnTime";
+import { ownerRestartFields } from "@/lib/corporations/commands/sectorOperations/ownerRestart";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -76,7 +79,7 @@ export async function bulkSetSectorOperations(request: Request, { params }: Rout
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
 
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     if (body.capacity) {
@@ -85,10 +88,6 @@ export async function bulkSetSectorOperations(request: Request, { params }: Rout
         sectorType,
         preview,
       });
-    }
-
-    if (wageLevel !== undefined && !(await isLabourWagesEnabled())) {
-      return errorResponse(403, "The labour system is not enabled.");
     }
 
     const bulkMode =
@@ -118,7 +117,7 @@ export async function bulkSetSectorOperations(request: Request, { params }: Rout
     const filter: Record<string, unknown> = { corporationId: corporation._id, countryId };
     if (sectorType) filter.sectorType = sectorType;
 
-    const sectors = await db.collection<CorporateSector>("corporateSectors").find(filter).toArray();
+    const sectors = await corporateSectorsCollection(db).find(filter).toArray();
 
     if (sectors.length === 0) {
       return NextResponse.json({ success: true, preview, matchedCount: 0, stateIds: [] });
@@ -149,26 +148,21 @@ export async function bulkSetSectorOperations(request: Request, { params }: Rout
       // CEO Business Acumen lowers growth cost — read once so persisted/projected
       // costs match what the turn engine charges.
       const ceoChar = corporation.ceoId
-        ? await db
-            .collection<Character>("characters")
-            .findOne({ _id: corporation.ceoId }, { projection: { "stats.businessAcumen": 1 } })
+        ? await charactersCollection(db).findOne(
+            { _id: corporation.ceoId },
+            { projection: { "stats.businessAcumen": 1 } }
+          )
         : null;
       const ceoAcumen = ceoChar?.stats?.businessAcumen ?? NEUTRAL_STAT;
-      // Sector tech-tree growth-cost discount — scoped per sector type. Read the
-      // gate once; compute the multiplier per sector synchronously.
-      const techEnabled = await isSectorTechTreesEnabled();
+      // Sector tech-tree growth-cost discount, scoped per sector type.
       const techCorpView = {
         type: corporation.type,
-        industryModel: corporation.industryModel,
-        mediaDiscriminator: corporation.mediaDiscriminator,
         unlockedTechNodeIds: corporation.unlockedTechNodeIds,
         techDecadeLane: corporation.techDecadeLane,
       };
+      const legacyTech = await loadLegacyTechContext(db);
       const techMultFor = (s: CorporateSector) =>
-        techEnabled
-          ? getSectorTechEffects(techCorpView, s.sectorType, s.industryModel, s.mediaDiscriminator)
-              .growthCostMultiplier
-          : 1;
+        getSectorTechEffects(techCorpView, s.sectorType, legacyTech).growthCostMultiplier;
       let projectedTotal = 0;
       let currentTotal = 0;
       for (const s of sectors) {
@@ -214,9 +208,8 @@ export async function bulkSetSectorOperations(request: Request, { params }: Rout
         }
       | undefined;
     if (wageLevel !== undefined) {
-      const floors = (await isLabourUnionsEnabled())
-        ? (await loadCollectiveAgreementEffects(db, await getCurrentTurn(db))).wageFloorBySectorId
-        : new Map<string, number>();
+      const floors = (await loadCollectiveAgreementEffects(db, await getCurrentTurn(db)))
+        .wageFloorBySectorId;
       const fx = await loadValuationFxRates(db);
       const { toCorpCurrency } = buildSectorCurrencyRestatement(corporation, fx);
       let current = 0,
@@ -231,8 +224,9 @@ export async function bulkSetSectorOperations(request: Request, { params }: Rout
           missingCostCount++;
           continue;
         }
-        current += toCorpCurrency(estimate.current, sector);
-        projected += toCorpCurrency(estimate.projected, sector);
+        // laborCost is stored per financial day; the preview is per turn.
+        current += toCorpCurrency(estimate.current, sector) / TURNS_PER_DAY;
+        projected += toCorpCurrency(estimate.projected, sector) / TURNS_PER_DAY;
       }
       wages = {
         wageLevel,
@@ -271,7 +265,7 @@ export async function bulkSetSectorOperations(request: Request, { params }: Rout
       if (clampedPosture !== undefined) set.pricingPosture = clampedPosture;
       return { updateOne: { filter: { _id: s._id }, update: { $set: set } } };
     });
-    await db.collection<CorporateSector>("corporateSectors").bulkWrite(ops);
+    await corporateSectorsCollection(db).bulkWrite(ops);
 
     const typeLabel = sectorType ? OPERATING_SECTOR_TYPE_LABELS[sectorType] : "all sectors";
     const parts: string[] = [];
@@ -338,7 +332,10 @@ async function bulkSetCapacity(
 ) {
   const mode = await getMarketSystemMode();
   if (!isMarketSystemMode(mode) || !marketAtLeast(mode, "plants")) {
-    return errorResponse(400, "Capacity building is not enabled in this world");
+    return errorResponse(
+      400,
+      "Building is switched off in this world right now, so no capacity can be ordered."
+    );
   }
   const mothballed = action === "mothball";
   const filter: Record<string, unknown> = {
@@ -346,7 +343,7 @@ async function bulkSetCapacity(
     countryId: scope.countryId,
   };
   if (scope.sectorType) filter.sectorType = scope.sectorType;
-  const sectors = await db.collection<CorporateSector>("corporateSectors").find(filter).toArray();
+  const sectors = await corporateSectorsCollection(db).find(filter).toArray();
   const needsChange = sectors.filter(
     (s) => (s.mothballed === true) !== mothballed || (s.activeCapacityPercent ?? 100) !== 100
   );
@@ -363,7 +360,8 @@ async function bulkSetCapacity(
   }
 
   const now = new Date();
-  const result = await db.collection<CorporateSector>("corporateSectors").bulkWrite(
+  const currentTurn = await getCurrentTurn(db).catch(() => 0);
+  const result = await corporateSectorsCollection(db).bulkWrite(
     eligible.map((s) => ({
       updateOne: {
         filter: {
@@ -373,7 +371,14 @@ async function bulkSetCapacity(
           constructionPropertyTransition: { $exists: false },
           "constructionFinancing.status": { $nin: ["awaiting_approval", "funding"] },
         },
-        update: { $set: { mothballed, activeCapacityPercent: 100, updatedAt: now } },
+        update: {
+          $set: {
+            mothballed,
+            activeCapacityPercent: 100,
+            updatedAt: now,
+            ...(s.mothballed === true && !mothballed ? ownerRestartFields(currentTurn) : {}),
+          },
+        },
       },
     }))
   );
@@ -385,7 +390,7 @@ async function bulkSetCapacity(
     characterId: corporation.ceoId,
     userId,
     actionType: mothballed ? "mothballSector" : "reactivateSector",
-    turn: await getCurrentTurn(db).catch(() => 0),
+    turn: currentTurn,
     characterName: corporation.name,
     countryId: scope.countryId,
     result: {

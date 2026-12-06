@@ -3,6 +3,7 @@
 import dynamic from "next/dynamic";
 import type { ReactNode } from "react";
 import type { MapOverviewResponse } from "@/lib/map/overviewTypes";
+import type { State } from "@/lib/db/types";
 import { UK_REGIONS, UK_NATIONS } from "@/lib/constants/uk";
 import { BRITISH_ISLES_GEO_URL, UK_REGION_CODES } from "@/lib/maps/britishIslesGeometry";
 import { GERMANY_GEO_URL, GERMANY_REGION_CODES } from "@/lib/maps/germanyGeometry";
@@ -19,6 +20,8 @@ import { cnRegions } from "@/lib/seeds/cn/cnRegions";
 import { brRegions } from "@/lib/seeds/br/brRegions";
 import { ngRegions } from "@/lib/seeds/ng/ngRegions";
 import { NIGERIA_GEO_URL, NG_REGION_CODES } from "@/lib/maps/nigeriaGeometry";
+import { caRegions2027 } from "@/lib/countries/ca/data/caRegions2027";
+import { CANADA_GEO_URL, CA_REGION_CODES } from "@/lib/countries/ca/data/canadaGeometry";
 import { TURNS_PER_YEAR } from "@/lib/constants/turnTime";
 import { calendarTurn } from "@/lib/utils/gameDate";
 import {
@@ -34,9 +37,9 @@ import { MapFallback } from "./MapFallback";
 import type { FreightDemandResponse } from "@/lib/logistics/types";
 import { freightHaulLoadLabel, freightHaulLoadTooltip } from "./freightHaulLoadCopy";
 
-import type { ParliamentaryMapCountryId } from "../mapVariant";
+import type { ParliamentaryMapCountryId } from "@/lib/world/mapVariant";
 
-export { isParliamentaryMapCountry } from "../mapVariant";
+export { isParliamentaryMapCountry } from "@/lib/world/mapVariant";
 export type { ParliamentaryMapCountryId };
 
 export interface MapModeConfig {
@@ -78,12 +81,7 @@ function logisticsRegionData<R extends { id?: string; _id?: string; name: string
     const intensity = entry?.capacity || entry?.total || 0;
     result[id] = entry
       ? {
-          color:
-            intensity > 0
-              ? interpolateGreen(intensity / maxCapacity)
-              : entry.openMarket > 0
-                ? "#c7842a"
-                : "#374151",
+          color: intensity > 0 ? interpolateGreen(intensity / maxCapacity) : "#374151",
           label: freightHaulLoadLabel(entry),
           tooltip: freightHaulLoadTooltip(id, entry),
         }
@@ -110,6 +108,16 @@ export interface MapGameTime {
   preIterationTurns?: number;
 }
 
+export interface MapViewProps {
+  zoom?: number;
+  onZoomChange?: (zoom: number) => void;
+  resetKey?: number;
+  showLabels?: boolean;
+  highlightedRegions?: string[];
+  highlightColor?: string;
+  hideCrowdedLabels?: boolean;
+}
+
 export interface CountryMapConfig {
   countryId: ParliamentaryMapCountryId;
   modes: ReadonlyArray<MapModeConfig>;
@@ -133,11 +141,9 @@ export interface CountryMapConfig {
     gameTime?: MapGameTime;
     /** Live region roster (British-Isles maps); falls back to the static set. */
     regionCodes?: string[];
+    /** Shared atlas controls: zoom, labels, selection highlight and hover card. */
+    mapProps?: MapViewProps;
   }) => ReactNode;
-  aspectRatio: string;
-  /** Optional map container size override (defaults: max 340px wide, min 280px tall). */
-  mapMaxWidth?: string;
-  mapMinHeight?: string;
   /** Computes the per-region color/label/tooltip table for the chosen mode. */
   buildRegionData: (args: BuildRegionDataArgs) => Record<string, MapRegionCell>;
   /** European lean palette (red = left / blue = right) for the legend; must match buildRegionData's leanCell flag. */
@@ -227,6 +233,11 @@ function resourceRegionData<R extends { id?: string; _id?: string; name: string 
 
 const UK_MODES: MapModeConfig[] = [
   { id: "partyOrg", label: "Party org", description: "Leading party organization per region" },
+  {
+    id: "voterRegistration",
+    label: "Voter registration",
+    description: "Leading recorded party registration by region",
+  },
   { id: "commons", label: "Commons", description: "MPs by party per region" },
   { id: "approval", label: "Approval", description: "Government approval heatmap" },
   {
@@ -302,6 +313,11 @@ function buildUKRegionData(args: BuildRegionDataArgs): Record<string, MapRegionC
 
 const DE_MODES: MapModeConfig[] = [
   { id: "partyOrg", label: "Party org", description: "Leading party organization per Land" },
+  {
+    id: "voterRegistration",
+    label: "Voter registration",
+    description: "Leading recorded party registration by region",
+  },
   { id: "bundestag", label: "Bundestag", description: "Bundestag seats by party per Land" },
   { id: "approval", label: "Approval", description: "Government approval heatmap" },
   { id: "lean", label: "Lean", description: "Combined, economic, or social lean per Land" },
@@ -379,6 +395,11 @@ function buildDERegionData(
 
 const JP_MODES: MapModeConfig[] = [
   { id: "partyOrg", label: "Party org", description: "Leading party organization per region" },
+  {
+    id: "voterRegistration",
+    label: "Voter registration",
+    description: "Leading recorded party registration by region",
+  },
   { id: "shugiin", label: "Shugiin", description: "House of Representatives seats by party" },
   { id: "sangiin", label: "Sangiin", description: "House of Councillors seats by party" },
   { id: "governor", label: "Governor", description: "Regional governor by party" },
@@ -490,6 +511,11 @@ export function isPreHKHandover(gameTime: MapGameTime | undefined): boolean {
 
 const CN_MODES: MapModeConfig[] = [
   { id: "partyOrg", label: "Party org", description: "Leading party organization per region" },
+  {
+    id: "voterRegistration",
+    label: "Voter registration",
+    description: "Leading recorded party registration by region",
+  },
   { id: "npc", label: "NPC", description: "National People's Congress seats by party per region" },
   { id: "approval", label: "Approval", description: "Government approval heatmap" },
   { id: "lean", label: "Lean", description: "Combined, economic, or social lean per region" },
@@ -553,6 +579,11 @@ function buildCNRegionData(args: BuildRegionDataArgs): Record<string, MapRegionC
 
 const BR_MODES: MapModeConfig[] = [
   { id: "partyOrg", label: "Party org", description: "Leading party organization per region" },
+  {
+    id: "voterRegistration",
+    label: "Voter registration",
+    description: "Leading recorded party registration by region",
+  },
   { id: "chamber", label: "Chamber", description: "Câmara dos Deputados seats by party" },
   { id: "approval", label: "Approval", description: "Government approval heatmap" },
   { id: "lean", label: "Lean", description: "Combined, economic, or social lean per region" },
@@ -632,6 +663,11 @@ const totalDeMandates = deRegions.reduce((s, r) => s + r.houseDistricts, 0);
 // ---------------------------------------------------------------------------
 const NG_MODES: MapModeConfig[] = [
   { id: "partyOrg", label: "Party org", description: "Leading party organization per zone" },
+  {
+    id: "voterRegistration",
+    label: "Voter registration",
+    description: "Leading recorded party registration by region",
+  },
   { id: "house", label: "House of reps", description: "House of Representatives seats by party" },
   { id: "senate", label: "Senate", description: "Senate seats by party" },
   { id: "governor", label: "Governor", description: "Zone governor by party" },
@@ -645,8 +681,17 @@ const NG_MODES: MapModeConfig[] = [
   },
 ];
 
-function buildNGRegionData(args: BuildRegionDataArgs): Record<string, MapRegionCell> {
-  if (args.mode === "logistics") return logisticsRegionData(ngRegions, args.freightData);
+type ZoneRegion = Pick<State, "_id" | "name" | "houseDistricts" | "stateSenateSeats">;
+
+/**
+ * Party org, lower house, senate, regional executive, approval and lean cells
+ * for a map whose regions are plain region documents (NG zones, CA provinces).
+ */
+function buildZoneRegionData(
+  regions: ReadonlyArray<ZoneRegion>,
+  args: BuildRegionDataArgs
+): Record<string, MapRegionCell> {
+  if (args.mode === "logistics") return logisticsRegionData(regions, args.freightData);
   const result: Record<string, MapRegionCell> = {};
   const partyOrg = args.mapData?.partyOrg ?? {};
   const house = args.mapData?.house ?? {};
@@ -656,7 +701,7 @@ function buildNGRegionData(args: BuildRegionDataArgs): Record<string, MapRegionC
   const lean = args.mapData?.lean ?? {};
   const leanHalf = leanHalfRange(lean, args.leanAxis);
 
-  for (const region of ngRegions) {
+  for (const region of regions) {
     const id = region._id;
     const name = region.name;
     if (args.mode === "sectorBonuses") {
@@ -706,6 +751,30 @@ function buildNGRegionData(args: BuildRegionDataArgs): Record<string, MapRegionC
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// CA — thirteen provinces and territories; House of Commons and Premiers.
+// ---------------------------------------------------------------------------
+const CA_MODES: MapModeConfig[] = [
+  { id: "partyOrg", label: "Party org", description: "Leading party organization per province" },
+  {
+    id: "voterRegistration",
+    label: "Voter registration",
+    description: "Leading recorded party registration by region",
+  },
+  { id: "house", label: "Commons", description: "House of Commons seats by party" },
+  { id: "governor", label: "Premier", description: "Premier by party" },
+  { id: "approval", label: "Approval", description: "Government approval heatmap" },
+  { id: "lean", label: "Lean", description: "Combined, economic, or social lean per province" },
+  { id: "sectorBonuses", label: "Sectors", description: "Sector specialization by province" },
+  {
+    id: "logistics",
+    label: "Logistics",
+    description: "Freight capacity and open logistics market",
+  },
+];
+
+const totalCaCommons = caRegions2027.reduce((s, r) => s + (r.houseDistricts ?? 0), 0);
+
 export const COUNTRY_MAP_CONFIGS: Record<ParliamentaryMapCountryId, CountryMapConfig> = {
   UK: {
     countryId: "UK",
@@ -719,16 +788,18 @@ export const COUNTRY_MAP_CONFIGS: Record<ParliamentaryMapCountryId, CountryMapCo
     })),
     regionListHeading: "All regions",
     headerSubtitle: `${UK_REGIONS.length} regions · ${totalUKConstituencies} Westminster constituencies`,
-    renderPaths: ({ regionData, onRegionClick, regionCodes }) => (
+    renderPaths: ({ regionData, onRegionClick, regionCodes, mapProps }) => (
       <RegionalGeoMap
         zoomable
+        {...mapProps}
         sourceUrl={BRITISH_ISLES_GEO_URL}
         regionCodes={regionCodes ?? [...UK_REGION_CODES]}
         regionData={regionData}
         onRegionClick={onRegionClick}
+        width={960}
+        height={600}
       />
     ),
-    aspectRatio: "280/400",
     buildRegionData: buildUKRegionData,
   },
   DE: {
@@ -749,16 +820,18 @@ export const COUNTRY_MAP_CONFIGS: Record<ParliamentaryMapCountryId, CountryMapCo
       const mandates = regions.reduce((s, r) => s + (DE_MANDATES_BY_ID.get(r.id) ?? 0), 0);
       return `${regions.length} Länder · ${mandates} direct mandates`;
     },
-    renderPaths: ({ regionData, onRegionClick, regionCodes }) => (
+    renderPaths: ({ regionData, onRegionClick, regionCodes, mapProps }) => (
       <RegionalGeoMap
         zoomable
+        {...mapProps}
         sourceUrl={GERMANY_GEO_URL}
         regionCodes={regionCodes ?? [...GERMANY_REGION_CODES]}
         regionData={regionData}
         onRegionClick={onRegionClick}
+        width={960}
+        height={600}
       />
     ),
-    aspectRatio: "280/400",
     buildRegionData: (args) => buildDERegionData(args, deRegions),
   },
   JP: {
@@ -772,16 +845,18 @@ export const COUNTRY_MAP_CONFIGS: Record<ParliamentaryMapCountryId, CountryMapCo
     })),
     regionListHeading: "All regions",
     headerSubtitle: `${JP_REGIONS.length} regions · ${totalShugiin} Shugiin seats`,
-    renderPaths: ({ regionData, onRegionClick, regionCodes }) => (
+    renderPaths: ({ regionData, onRegionClick, regionCodes, mapProps }) => (
       <RegionalGeoMap
         zoomable
+        {...mapProps}
         sourceUrl={JAPAN_GEO_URL}
         regionCodes={regionCodes ?? [...JP_REGION_CODES]}
         regionData={regionData}
         onRegionClick={onRegionClick}
+        width={960}
+        height={600}
       />
     ),
-    aspectRatio: "280/400",
     buildRegionData: buildJPRegionData,
   },
   CN: {
@@ -795,20 +870,18 @@ export const COUNTRY_MAP_CONFIGS: Record<ParliamentaryMapCountryId, CountryMapCo
     })),
     regionListHeading: "All regions",
     headerSubtitle: `${cnRegions.length} regions · ${totalNpcSeats} NPC seats`,
-    renderPaths: ({ regionData, onRegionClick, regionCodes, gameTime }) => (
+    renderPaths: ({ regionData, onRegionClick, regionCodes, gameTime, mapProps }) => (
       <RegionalGeoMap
         zoomable
+        {...mapProps}
         sourceUrl={isPreHKHandover(gameTime) ? CHINA_GEO_URL_PRE_HANDOVER : CHINA_GEO_URL}
         regionCodes={regionCodes ?? [...CN_REGION_CODES]}
         regionData={regionData}
         onRegionClick={onRegionClick}
-        width={480}
-        height={340}
+        width={960}
+        height={600}
       />
     ),
-    aspectRatio: "480/340",
-    mapMaxWidth: "420px",
-    mapMinHeight: "260px",
     buildRegionData: buildCNRegionData,
   },
   BR: {
@@ -822,17 +895,19 @@ export const COUNTRY_MAP_CONFIGS: Record<ParliamentaryMapCountryId, CountryMapCo
     })),
     regionListHeading: "All regions",
     headerSubtitle: `${brRegions.length} regions · ${totalBRChamber} Chamber seats`,
-    renderPaths: ({ regionData, onRegionClick, regionCodes }) => (
+    renderPaths: ({ regionData, onRegionClick, regionCodes, mapProps }) => (
       <RegionalGeoMap
         zoomable
+        {...mapProps}
         sourceUrl={BRAZIL_GEO_URL}
         regionCodes={regionCodes ?? [...BR_REGION_CODES]}
         regionData={regionData}
         onRegionClick={onRegionClick}
         labelOverrides={BR_LABEL_OVERRIDES}
+        width={960}
+        height={600}
       />
     ),
-    aspectRatio: "280/400",
     buildRegionData: buildBRRegionData,
   },
   NG: {
@@ -846,20 +921,43 @@ export const COUNTRY_MAP_CONFIGS: Record<ParliamentaryMapCountryId, CountryMapCo
     })),
     regionListHeading: "All zones",
     headerSubtitle: `${ngRegions.length} geopolitical zones`,
-    renderPaths: ({ regionData, onRegionClick, regionCodes }) => (
+    renderPaths: ({ regionData, onRegionClick, regionCodes, mapProps }) => (
       <RegionalGeoMap
         zoomable
+        {...mapProps}
         sourceUrl={NIGERIA_GEO_URL}
         regionCodes={regionCodes ?? [...NG_REGION_CODES]}
         regionData={regionData}
         onRegionClick={onRegionClick}
-        width={480}
-        height={340}
+        width={960}
+        height={600}
       />
     ),
-    aspectRatio: "480/340",
-    mapMaxWidth: "420px",
-    mapMinHeight: "260px",
-    buildRegionData: buildNGRegionData,
+    buildRegionData: (args) => buildZoneRegionData(ngRegions, args),
+  },
+  CA: {
+    countryId: "CA",
+    modes: CA_MODES,
+    defaultMode: "partyOrg",
+    regions: caRegions2027.map((r) => ({
+      id: r._id,
+      name: r.name,
+      secondaryLabel: `${r.houseDistricts} MPs`,
+    })),
+    regionListHeading: "All provinces and territories",
+    headerSubtitle: `${caRegions2027.length} provinces and territories · ${totalCaCommons} MPs`,
+    renderPaths: ({ regionData, onRegionClick, regionCodes, mapProps }) => (
+      <RegionalGeoMap
+        zoomable
+        {...mapProps}
+        sourceUrl={CANADA_GEO_URL}
+        regionCodes={regionCodes ?? [...CA_REGION_CODES]}
+        regionData={regionData}
+        onRegionClick={onRegionClick}
+        width={960}
+        height={600}
+      />
+    ),
+    buildRegionData: (args) => buildZoneRegionData(caRegions2027, args),
   },
 };

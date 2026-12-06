@@ -1,11 +1,17 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { TX_TTL_TURNS } from "@/lib/db/types/financialTxLog";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import { RetentionMode } from "./policy";
 
 vi.mock("@/lib/mongodb", () => ({ getDb: vi.fn() }));
 vi.mock("@/lib/r2", () => ({ isR2Enabled: vi.fn(() => true) }));
 vi.mock("./archive", () => ({
-  archiveDocs: vi.fn(async () => ({ archivedCount: 9, parts: 1, bytes: 10, keys: ["k"] })),
+  archiveDocs: vi.fn(
+    async (params: { onArchivedBatch?: (rows: Record<string, unknown>[]) => Promise<void> }) => {
+      await params.onArchivedBatch?.([{ _id: "archived", turn: 1 }]);
+      return { archivedCount: 9, parts: 1, bytes: 10, keys: ["k"] };
+    }
+  ),
 }));
 
 import { getDb } from "@/lib/mongodb";
@@ -38,7 +44,7 @@ describe("runRetention — dry run", () => {
     expect(col.deleteMany).not.toHaveBeenCalled();
     expect(archiveDocs).not.toHaveBeenCalled();
     const r = summary.results[0];
-    expect(r.cutoff).toBe(1009 - 168);
+    expect(r.cutoff).toBe(1009 - TX_TTL_TURNS);
     expect(r.wouldDelete).toBe(100);
   });
 });
@@ -124,8 +130,8 @@ describe("runRetention — fast-mode cadence", () => {
       $and: Record<string, { $lt?: Date }>[];
     };
     const cutoffDate = fallback.$and[1].createdAt.$lt as Date;
-    // 168 turns x 30 min = 84 h before now
-    expect(cutoffDate.toISOString()).toBe("2026-10-19T00:00:00.000Z");
+    // TX_TTL_TURNS (720) x 30 min = 360 h before now
+    expect(cutoffDate.toISOString()).toBe("2026-10-07T12:00:00.000Z");
   });
 });
 

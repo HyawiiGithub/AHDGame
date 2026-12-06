@@ -18,12 +18,9 @@ For a finished presidential race with recorded weekly history, choose **Replay t
 
 Open **Nation > Elections**. The board covers the country you opened it from. Use the filters for state or region, office, primary stage and field size, and the toggles for close races and races that have not opened yet. The board is for finding a race and checking its phase. It is not the place to judge your detailed position.
 
-Before entering, confirm:
+Before entering, confirm that you are in the race's country and that declarations are open. Regional races generally require your home region. Nationwide executive races use country-wide eligibility and still enforce executive term limits. In a one-party state, you need an eligible party, and some executive offices are reserved for the ruling party.
 
-- the office matches your home state or region;
-- declarations are still open;
-- you are not already an active candidate elsewhere;
-- you have enough time and campaign resources for both phases.
+You can hold only one active candidacy at a time. A race awaiting its final result can still block a new filing. A sitting US senator can seek re-election only in their current Senate class. A sitting Commons MP with a seat in the region must resign before entering a Commons by-election for that region. Check the entry panel for the race's remaining requirements and leave enough time and campaign funds for both phases.
 
 ### 2. Individual race page
 
@@ -37,7 +34,7 @@ In a **general election**, the page shows live votes, share, trends, persuasion 
 
 ### 3. Campaign page
 
-Open **View Campaign** from the race page. This is where you raise and spend funds, buy upgrades, run actions, assign a manager, and inspect the activity log. The race page tells you where you stand. The campaign page is where you act.
+Presidential candidates switch the race page to **Campaign** mode. This is where you raise and spend funds, buy upgrades, run actions, assign a manager, and inspect the activity log. In every other race you act through your character's own Actions. The race page tells you where you stand. Campaign mode and your Actions are where you act.
 
 ## Primary phase: win your party first
 
@@ -97,17 +94,18 @@ You also receive the highest position bonus you qualify for:
 | Position tier | NPI per turn |
 | --- | ---: |
 | National head of government or executive head of state | +2.5 |
-| Vice president or deputy head of government, presiding officer (Speaker of the House, Bundestag President, NPC Standing Committee chair, Nigerian Speaker and Senate President, President pro tempore), House or Senate majority leader, national party chair | +2.0 |
-| Confirmed cabinet member, governor or minister-president, Supreme Court justice, central bank chair, House or Senate minority leader, CPPCC chair, party vice chair or treasurer | +1.5 |
+| Vice president or deputy head of government, presiding officer (Speaker of the House, Bundestag President, NPC Standing Committee chair, Nigerian Speaker and Senate President, President pro tempore), House or Senate majority leader | +2.0 |
+| Confirmed cabinet member, governor or minister-president, Supreme Court justice, central bank chair, House or Senate minority leader, CPPCC chair | +1.5 |
 | National legislator, ceremonial head of state | +1.0 |
 | Acting cabinet member | +0.75 |
-| State or regional legislator, state party chair | +0.5 |
-| CEO of one of the 10 largest listed corporations in its country by market cap, not on autopilot | +0.3 |
-| CEO of any other listed corporation in the top half of its country by market cap | +0.15 |
+| State or regional legislator | +0.5 |
+| National party chair | +0.2 x (party organization / 50), at most +0.2 |
+| CEO of one of the 10 largest listed corporations in its country by market cap, not on autopilot | +0.2 |
+| CEO of any other listed corporation in the top half of its country by market cap | +0.05 |
 
 A CEO only qualifies after running the same corporation for 12 turns. Running a corporation grants no extra actions.
 
-Position bonuses do not stack with each other. You get your single highest tier, then the local-influence term is added. Holding a seat, a party chair and a cabinet post is not +4.5 NPI per turn.
+Position bonuses do not stack with each other. You get your single highest tier, then the local-influence term is added. Party officers build Party Influence. A national party chair also earns NPI scaled by the party's national organization, reaching the top CEO rate at organization 50. Vice chairs, treasurers and state party chairs earn no NPI from party office. Party officers who also hold a qualifying public office earn that office's tier if it is higher.
 
 The one exception is international leadership. Holding an international organisation's leadership seat (Secretary-General or equivalent) adds **+1.0** on top of your domestic tier.
 
@@ -189,7 +187,7 @@ It depends on the race.
 3. Compare share and trend, not just raw votes.
 4. Select yourself and your nearest opponent in Persuasion Drivers.
 5. Identify one weak driver you can actually change.
-6. Act on the campaign page.
+6. Act through your Actions, or the campaign page in a presidential race.
 7. Recheck after the next turn instead of spending several turns blind.
 8. Save resources for the final four turns when the race is close.
 
@@ -209,5 +207,5 @@ It depends on the race.
 - [Demographics & Targeting](/wiki/demographics-targeting): appeal by voter group.
 - [Campaign Strategy](/wiki/campaign-strategy): advanced spending and timing.
 
-Applies in every era and country with elections. Last checked 2026-10-29, version 1.18.0
+Some elections only run in certain eras and countries. Last checked 2026-10-29, version 1.18.0
 `;

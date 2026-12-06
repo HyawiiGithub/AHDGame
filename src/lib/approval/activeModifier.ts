@@ -20,7 +20,13 @@ export interface ActiveModifier {
    * may be treated as a metric condition by the margin fallbacks or by the chip
    * tooltips.
    */
-  source?: "metric" | "address" | "war" | "banking" | "market" | "cabinet";
+  source?: "metric" | "address" | "war" | "banking" | "market" | "cabinet" | "fiscal";
+  /** Where this effect comes from, in plain words (the law, statement, event or rule behind it). */
+  detail?: string;
+  /** Turn the effect started, when the engine knows it. */
+  sinceTurn?: number;
+  /** First turn the effect no longer applies, when the engine knows it. */
+  expiresTurn?: number;
 }
 
 /**
@@ -34,4 +40,33 @@ export const POSITIVE_MODIFIER_NET_CAP = 8;
 export function netModifierEffect(modifiers: ActiveModifier[]): number {
   const raw = modifiers.reduce((sum, modifier) => sum + modifier.effect, 0);
   return Number.isFinite(raw) ? Math.round(raw * 10) / 10 : 0;
+}
+
+const HEADLINE_MODIFIER_CAP = 8;
+
+/**
+ * Split active modifiers into headline (largest approval impact) and remainder lists
+ * for compact UIs such as the state overview conditions card.
+ */
+export function prioritizeModifiers(
+  modifiers: ActiveModifier[],
+  opts?: { max?: number }
+): { headline: ActiveModifier[]; remainder: ActiveModifier[] } {
+  const max = opts?.max ?? HEADLINE_MODIFIER_CAP;
+  if (modifiers.length <= max) {
+    return { headline: modifiers, remainder: [] };
+  }
+  // Rank by approval impact: the biggest effect on the rating is the biggest driver,
+  // whether or not it also moves profit margins (debt and deficit costs do not).
+  const sorted = [...modifiers].sort((a, b) => {
+    const impact = Math.abs(b.effect) - Math.abs(a.effect);
+    if (impact !== 0) return impact;
+    const margin = Math.abs(b.marginEffect ?? 0) - Math.abs(a.marginEffect ?? 0);
+    if (margin !== 0) return margin;
+    return a.label.localeCompare(b.label);
+  });
+  return {
+    headline: sorted.slice(0, max),
+    remainder: sorted.slice(max),
+  };
 }

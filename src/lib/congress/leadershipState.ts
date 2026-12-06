@@ -4,7 +4,6 @@ import { getGameTime } from "@/lib/time/gameTime";
 import { resolveLeadershipElection, isLeadershipElectionClosed } from "./leadershipElections";
 import type {
   CongressLeader,
-  Character,
   NPP,
   PoliticalParty,
   SenateLeadershipElection,
@@ -20,6 +19,9 @@ import {
   computeCongressLeadershipTally,
   type VoteByParty,
 } from "@/lib/congress/governmentVoteBreakdown";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { congressLeadersCollection } from "@/lib/db/repositories/congressLeaders";
 
 export interface LeaderDisplay {
   characterId: string;
@@ -97,31 +99,41 @@ type ChamberElection = SenateLeadershipElection | HouseLeadershipElection;
 type GameTime = Awaited<ReturnType<typeof getGameTime>>;
 
 /**
- * Reads one role's election, resolving it first when its window has closed so
- * the caller never shows a finished race as still open.
+ * Reads every requested role's election in one query, resolving those whose
+ * window has closed first so the caller never shows a finished race as still
+ * open. Results follow the order of `specs`.
  */
-async function loadFreshElection(
+async function loadFreshElections(
   db: Db,
-  role: LeadershipRoleSpec["role"],
-  leaderRole: LeadershipRole,
+  specs: LeadershipRoleSpec[],
   chamber: "senate" | "house"
-): Promise<{ election: ChamberElection | null; gameTime: GameTime }> {
+): Promise<Array<{ election: ChamberElection | null; gameTime: GameTime }>> {
   const electionCollection =
     chamber === "senate" ? "senateLeadershipElections" : "houseLeadershipElections";
+  const collection = db.collection<ChamberElection>(electionCollection);
+  const roles = specs.map((spec) => spec.role);
 
-  // Use the game clock so the endsAt window matches turn-based resolution
-  // even when real time has drifted.
-  let election = await db.collection<ChamberElection>(electionCollection).findOne({ _id: role });
+  const [docs, gameTime] = await Promise.all([
+    collection.find({ _id: { $in: roles } }).toArray(),
+    // Use the game clock so the endsAt window matches turn-based resolution
+    // even when real time has drifted.
+    getGameTime(),
+  ]);
+  const byRole = new Map<string, ChamberElection>(docs.map((doc) => [String(doc._id), doc]));
 
-  const gameTime = await getGameTime();
-  if (
-    election?.status === "voting" &&
-    isLeadershipElectionClosed(election, gameTime.currentTurn, gameTime.effectiveNow)
-  ) {
-    await resolveLeadershipElection(db, role, leaderRole, chamber, false);
-    election = await db.collection<ChamberElection>(electionCollection).findOne({ _id: role });
-  }
-  return { election, gameTime };
+  return Promise.all(
+    specs.map(async (spec) => {
+      let election = byRole.get(spec.role) ?? null;
+      if (
+        election?.status === "voting" &&
+        isLeadershipElectionClosed(election, gameTime.currentTurn, gameTime.effectiveNow)
+      ) {
+        await resolveLeadershipElection(db, spec.role, spec.leaderRole, chamber, false);
+        election = await collection.findOne({ _id: spec.role });
+      }
+      return { election, gameTime };
+    })
+  );
 }
 
 /**
@@ -134,8 +146,7 @@ async function loadLeaderDisplays(
   leaderRoles: LeadershipRole[],
   partyMap: Map<string, PoliticalParty>
 ): Promise<Map<LeadershipRole, LeaderDisplay>> {
-  const leaderDocs = await db
-    .collection<CongressLeader>("congressLeaders")
+  const leaderDocs = await congressLeadersCollection(db)
     .find({ role: { $in: leaderRoles } })
     .toArray();
   // First doc per role, matching the per-role findOne this replaces.
@@ -148,8 +159,7 @@ async function loadLeaderDisplays(
   if (seated.length === 0) return out;
 
   const holderIds = seated.map((doc) => doc.characterId);
-  const chars = await db
-    .collection<Character>("characters")
+  const chars = await charactersCollection(db)
     .find(
       { _id: { $in: holderIds } },
       { projection: { avatarUrl: 1, homeState: 1, sequentialId: 1, userId: 1 } }
@@ -159,8 +169,7 @@ async function loadLeaderDisplays(
   const nppIds = holderIds.filter((id) => !charById.has(id.toString()));
   const npps =
     nppIds.length > 0
-      ? await db
-          .collection<NPP>("npps")
+      ? await nppsCollection(db)
           .find(
             { _id: { $in: nppIds } },
             { projection: { homeState: 1, avatarUrl: 1, sequentialId: 1 } }
@@ -256,8 +265,7 @@ async function loadNomineeDisplays(db: Db, nomineeIds: ObjectId[]): Promise<Nomi
   const borderByNominee: NomineeDisplay["borderByNominee"] = new Map();
   if (nomineeIds.length === 0) return { avatarByNominee, borderByNominee };
 
-  const nomineeChars = await db
-    .collection<Character>("characters")
+  const nomineeChars = await charactersCollection(db)
     .find({ _id: { $in: nomineeIds } }, { projection: { _id: 1, avatarUrl: 1, userId: 1 } })
     .toArray();
   for (const c of nomineeChars) avatarByNominee.set(c._id.toString(), c.avatarUrl);
@@ -274,8 +282,7 @@ async function loadNomineeDisplays(db: Db, nomineeIds: ObjectId[]): Promise<Nomi
   const foundCharIds = new Set(nomineeChars.map((c) => c._id.toString()));
   const nppNomineeIds = nomineeIds.filter((id) => !foundCharIds.has(id.toString()));
   if (nppNomineeIds.length > 0) {
-    const nppDocs = await db
-      .collection<NPP>("npps")
+    const nppDocs = await nppsCollection(db)
       .find({ _id: { $in: nppNomineeIds } }, { projection: { _id: 1, avatarUrl: 1 } })
       .toArray();
     for (const npp of nppDocs) {
@@ -300,9 +307,7 @@ export async function buildLeadershipElectionStates(
   specs: LeadershipRoleSpec[],
   viewer: LeadershipViewer
 ): Promise<LeadershipElectionState[]> {
-  const fresh = await Promise.all(
-    specs.map((spec) => loadFreshElection(db, spec.role, spec.leaderRole, chamber))
-  );
+  const fresh = await loadFreshElections(db, specs, chamber);
   const leaders = await loadLeaderDisplays(
     db,
     specs.map((spec) => spec.leaderRole),

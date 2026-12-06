@@ -5,17 +5,21 @@
  */
 import type { Db, ObjectId } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
-import type { ElectedOfficial } from "@/lib/db/types";
-import type { Corporation } from "@/lib/db/types/corporation";
 import type { GovernmentFormation } from "@/lib/db/types/governmentFormation";
 import type { LeadershipRole } from "@/lib/db/types/leadership";
 import type { ParliamentaryGovernment } from "@/lib/db/types/parliamentaryGovernment";
-import type { StatePartyOrg } from "@/lib/db/types/statePartyOrg";
 import type { CeoNiTier } from "@/lib/actions/positionNiBonus";
 import { loadOrganizationHeads } from "@/lib/internationalOrganizations/orgHeadAgenda";
 import { resolveOppositionLeaderFromState } from "@/lib/parliament/oppositionLeader";
 import { getLowerChamberOfficeType } from "@/lib/legislature/chamberOfficeType";
 import type { PoliticalParty } from "@/lib/db/types/party";
+import type { ElectedOfficial } from "@/lib/db/types/officials";
+import type { AccountabilityGovernmentRows } from "@/lib/government/accountability";
+import { getElectedOfficialsCollection } from "@/lib/db/collections/electedOfficials";
+import { getPoliticalPartiesCollection } from "@/lib/db/collections/politicalParties";
+import { getCorporationsCollection } from "@/lib/db/collections/corporations";
+import { governmentFormationsCollection } from "@/lib/db/repositories/governmentFormations";
+import { parliamentaryGovernmentsCollection } from "@/lib/db/repositories/parliamentaryGovernments";
 
 /** CEOs of the largest listed corporations in a country earn the major tier. */
 export const MAJOR_CEO_RANK = 10;
@@ -49,25 +53,27 @@ export interface OppositionRoles {
  * resolution itself stays in `resolveOppositionLeader` so this cannot diverge
  * from the plaque the executive hub renders.
  */
-export async function loadOppositionRoles(db: Db): Promise<OppositionRoles> {
+export async function loadOppositionRoles(
+  db: Db,
+  sharedRows?: AccountabilityGovernmentRows
+): Promise<OppositionRoles> {
   const [formations, governments] = await Promise.all([
-    db
-      .collection<GovernmentFormation>("governmentFormations")
-      .find(
-        {},
-        {
-          projection: {
-            _id: 1,
-            countryId: 1,
-            governingPartyId: 1,
-            coalitionPartyIds: 1,
-            coalitionId: 1,
-          },
-        }
-      )
-      .toArray(),
-    db
-      .collection<ParliamentaryGovernment>("parliamentaryGovernments")
+    sharedRows?.formations ??
+      governmentFormationsCollection(db)
+        .find(
+          {},
+          {
+            projection: {
+              _id: 1,
+              countryId: 1,
+              governingPartyId: 1,
+              coalitionPartyIds: 1,
+              coalitionId: 1,
+            },
+          }
+        )
+        .toArray(),
+    parliamentaryGovernmentsCollection(db)
       .find({}, { projection: { _id: 1, governingPartyId: 1, coalitionPartyIds: 1 } })
       .toArray(),
   ]);
@@ -86,16 +92,29 @@ export async function loadOppositionRoles(db: Db): Promise<OppositionRoles> {
   }
   const lowerOfficeTypes = [...new Set(lowerOfficeByCountry.values())];
   const [officials, partyDocs] = await Promise.all([
-    db
-      .collection<ElectedOfficial>("electedOfficials")
+    sharedRows?.officials ??
+      (await getElectedOfficialsCollection(db))
+        .find(
+          { countryId: { $in: countryIds }, officeType: { $in: lowerOfficeTypes } },
+          { projection: { countryId: 1, officeType: 1, party: 1, seatsHeld: 1 } }
+        )
+        .toArray(),
+    (await getPoliticalPartiesCollection(db))
       .find(
-        { countryId: { $in: countryIds }, officeType: { $in: lowerOfficeTypes } },
-        { projection: { countryId: 1, officeType: 1, party: 1, seatsHeld: 1 } }
+        { countryId: { $in: countryIds } },
+        {
+          projection: {
+            _id: 1,
+            countryId: 1,
+            sequentialId: 1,
+            chairId: 1,
+            viceChairId: 1,
+            shadowCabinet: 1,
+            name: 1,
+            abbreviation: 1,
+          },
+        }
       )
-      .toArray(),
-    db
-      .collection<PoliticalParty>("politicalParties")
-      .find({ countryId: { $in: countryIds } })
       .toArray(),
   ]);
   const seatTallyByCountry = new Map<string, Record<string, number>>();
@@ -120,22 +139,24 @@ export async function loadOppositionRoles(db: Db): Promise<OppositionRoles> {
   const parlGovByCountry = new Map<string, ParliamentaryGovernment>();
   for (const government of governments) parlGovByCountry.set(String(government._id), government);
 
-  for (const countryId of countries) {
-    const key = countryId as string;
-    const opposition = await resolveOppositionLeaderFromState(
-      db,
-      countryId,
-      seatTallyByCountry.get(key) ?? {},
-      partiesByCountry.get(key) ?? new Map(),
-      formationByCountry.get(key) ?? null,
-      parlGovByCountry.get(key) ?? null
-    );
-    if (!opposition) continue;
-    leaderIds.add(opposition.chairId.toString());
-    for (const appointment of Object.values(opposition.partyDoc?.shadowCabinet ?? {})) {
-      if (appointment?.characterId) shadowCabinetIds.add(appointment.characterId.toString());
-    }
-  }
+  await Promise.all(
+    [...countries].map(async (countryId) => {
+      const key = countryId as string;
+      const opposition = await resolveOppositionLeaderFromState(
+        db,
+        countryId,
+        seatTallyByCountry.get(key) ?? {},
+        partiesByCountry.get(key) ?? new Map(),
+        formationByCountry.get(key) ?? null,
+        parlGovByCountry.get(key) ?? null
+      );
+      if (!opposition?.chairId) return;
+      leaderIds.add(opposition.chairId.toString());
+      for (const appointment of Object.values(opposition.partyDoc?.shadowCabinet ?? {})) {
+        if (appointment?.characterId) shadowCabinetIds.add(appointment.characterId.toString());
+      }
+    })
+  );
   return { leaderIds, shadowCabinetIds };
 }
 
@@ -144,17 +165,21 @@ export async function loadOppositionRoles(db: Db): Promise<OppositionRoles> {
  * `congressLeaders`; map them back onto their leadership roles.
  */
 export async function loadPresidingOfficerRoles(
-  db: Db
+  db: Db,
+  officials?: ElectedOfficial[]
 ): Promise<{ characterId: ObjectId; role: LeadershipRole }[]> {
-  const rows = await db
-    .collection<ElectedOfficial>("electedOfficials")
-    .find(
-      { officeType: { $in: ["speaker", "senatePresident"] }, characterId: { $ne: null } },
-      { projection: { characterId: 1, officeType: 1 } }
+  const rows =
+    officials ??
+    (await (
+      await getElectedOfficialsCollection(db)
     )
-    .toArray();
+      .find(
+        { officeType: { $in: ["speaker", "senatePresident"] }, characterId: { $ne: null } },
+        { projection: { characterId: 1, officeType: 1 } }
+      )
+      .toArray());
   return rows.flatMap((row) =>
-    row.characterId
+    row.characterId && (row.officeType === "speaker" || row.officeType === "senatePresident")
       ? [
           {
             characterId: row.characterId,
@@ -165,15 +190,6 @@ export async function loadPresidingOfficerRoles(
         ]
       : []
   );
-}
-
-/** Character ids of every seated state party chair. */
-export async function loadStatePartyChairIds(db: Db): Promise<Set<string>> {
-  const rows = await db
-    .collection<StatePartyOrg>("statePartyOrg")
-    .find({ chairId: { $ne: null } }, { projection: { chairId: 1 } })
-    .toArray();
-  return new Set(rows.flatMap((r) => (r.chairId ? [r.chairId.toString()] : [])));
 }
 
 /**
@@ -197,8 +213,9 @@ export interface CeoCandidate {
  * most the standard tier: the major tier is for running it yourself.
  */
 export async function loadCeoCandidates(db: Db): Promise<Map<string, CeoCandidate>> {
-  const corps = await db
-    .collection<Corporation>("corporations")
+  const corps = await (
+    await getCorporationsCollection(db)
+  )
     .find(
       { isPrivate: { $ne: true }, imfInstitution: { $ne: true } },
       {

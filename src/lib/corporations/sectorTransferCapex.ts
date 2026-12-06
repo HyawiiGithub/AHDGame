@@ -1,42 +1,47 @@
+import {
+  mergeFundedInventory,
+  splitFundedInventory,
+} from "@/lib/nationalization/rules/fundedOwnership";
+import type {
+  ProducerInventoryState,
+  ProducerGenerationStamp,
+} from "@/lib/db/types/producerEconomy";
+
 /**
  * Plant-state transfer rules for sector ownership changes (P3b).
  *
- * Under the plants tier a sector doc carries real, paid-for capital state:
- * `capitalStock` (built capacity), `buildQueue` (capacity paid for but not yet
- * online), `mothballed`, and `plantsStartTurn` (the governor ramp anchor).
+ * Under the plants tier a sector carries real, paid-for capital state:
+ * `capitalStock`, `buildQueue`, `mothballed`, and `plantsStartTurn`.
  * `constructionInProgressAnchor` is derived from `buildQueue` by sectorTurn.
  *
- * Every path that moves a sector between corps falls into one of two shapes:
+ * Every path that moves a sector between corps is one of three shapes:
  *
- *   - REASSIGN — the doc itself is re-pointed at a new `corporationId`. The
- *     plant state rides along for free; nothing here is needed.
- *   - MERGE — the incoming doc is folded into a sector the receiver already
- *     operates in that (state, sectorType) and then DELETED. Without an
- *     explicit fold, every field above is destroyed: the buyer pays a
- *     book/NPV price that included in-flight construction and receives
- *     nothing, and the paid orders disappear from the world's balance
- *     sheet. {@link mergeSectorPlantFields} is that fold.
- *
- * A third shape, CARVE, splits one sector into two (privatization spin-outs):
- * {@link carveSectorPlantFields} allocates capacity by the whole facility
- * counts assigned to each owner. The divisible revenue and worker legs retain
- * their requested transaction fraction.
+ *   - REASSIGN: doc re-pointed at a new `corporationId`; plant state rides
+ *     along, nothing here needed.
+ *   - MERGE: incoming doc folded into an existing (state, sectorType) sector
+ *     and DELETED. Without an explicit fold, every field above is destroyed:
+ *     the buyer pays for in-flight construction and receives nothing.
+ *     {@link mergeSectorPlantFields} is that fold.
+ *   - CARVE: splits one sector (privatization spin-outs);
+ *     {@link carveSectorPlantFields} allocates capacity by whole facility
+ *     counts, while divisible revenue and worker legs keep the requested
+ *     transaction fraction.
  *
  * FX CONTRACT: `costPaidAnchor` is already ₳. Callers re-denominate `revenue`
- * and `currentGrowthCost` when a sector crosses corp currencies; they must not
- * re-denominate paid build orders. Nothing in this module touches an FX rate.
+ * and `currentGrowthCost` when a sector crosses corp currencies, but must not
+ * re-denominate paid build orders. Nothing here touches an FX rate.
  */
 import { mergedActiveCapacityPercent } from "@/lib/corporations/investment/rules";
 import type { CorporateSector, SectorBuildOrder } from "@/lib/db/types/corporation";
 import type { CorporationType } from "@/lib/constants/corporations";
-import type { MediaDiscriminator } from "@/lib/constants/corporations";
 import { seedPlantLedger, splitWholePlantCount } from "@/lib/corporations/plantLedger";
+import { clampProductionPolicy } from "@/lib/utils/productionPolicy";
 
 /** The plant-state subset of a sector doc. Structural so projections fit. */
 export interface SectorPlantFields {
+  producerInventory?: ProducerInventoryState;
+  producerCapacity?: ProducerGenerationStamp;
   sectorType?: CorporationType | null;
-  industryModel?: string | null;
-  mediaDiscriminator?: MediaDiscriminator | null;
   /** Decides plant size alongside the lane (vehicle recipes build vehicle plants). */
   strategyId?: string | null;
   capitalStock?: number | null;
@@ -44,6 +49,7 @@ export interface SectorPlantFields {
   operatingCapacityTurn?: number | null;
   plantCount?: number | null;
   plantUnitRemainder?: number | null;
+  plantWearUnits?: number | null;
   /**
    * P5 paid basis of `capitalStock`, in ₳. Moves PRO-RATA with the capacity in
    * every transfer: a merge sums it (both plants keep the cash that bought
@@ -74,11 +80,14 @@ export interface SectorPlantFields {
 
 /** The `$set` fragment a merge/carve produces. Keys match the sector doc. */
 export interface SectorPlantFieldsUpdate {
+  producerInventory?: ProducerInventoryState;
+  producerCapacity?: ProducerGenerationStamp;
   capitalStock: number;
   operatingCapacityUnits?: number;
   operatingCapacityTurn?: number | null;
   plantCount: number;
   plantUnitRemainder: number;
+  plantWearUnits?: number;
   capacityBookAnchor: number;
   buildQueue: SectorBuildOrder[];
   mothballed: boolean;
@@ -179,12 +188,6 @@ export function mergeSectorPlantFields(
   survivor: SectorPlantFields,
   incoming: SectorPlantFields
 ): SectorPlantFieldsUpdate {
-  if ((survivor.industryModel ?? null) !== (incoming.industryModel ?? null)) {
-    throw new Error("Cannot merge plant ledgers across different industry models");
-  }
-  if ((survivor.mediaDiscriminator ?? null) !== (incoming.mediaDiscriminator ?? null)) {
-    throw new Error("Cannot merge plant ledgers across different media models");
-  }
   const activePercent = mergedActiveCapacityPercent([survivor, incoming]);
   const mergedQueue = [...queue(survivor), ...queue(incoming)].sort(
     (a, b) => a.onlineTurn - b.onlineTurn
@@ -199,8 +202,6 @@ export function mergeSectorPlantFields(
     ? seedPlantLedger(
         {
           sectorType,
-          industryModel: survivor.industryModel ?? incoming.industryModel,
-          mediaDiscriminator: survivor.mediaDiscriminator ?? incoming.mediaDiscriminator,
           strategyId: survivor.strategyId ?? incoming.strategyId,
         },
         capitalStock
@@ -208,6 +209,9 @@ export function mergeSectorPlantFields(
     : null;
   return {
     capitalStock,
+    ...(survivor.plantWearUnits != null || incoming.plantWearUnits != null
+      ? { plantWearUnits: num(survivor.plantWearUnits) + num(incoming.plantWearUnits) }
+      : {}),
     ...(survivor.operatingCapacityUnits != null || incoming.operatingCapacityUnits != null
       ? {
           operatingCapacityUnits:
@@ -238,6 +242,15 @@ export function mergeSectorPlantFields(
     // The incoming doc is deleted next, so its pile is summed per commodity
     // into the survivor or it disappears with the row.
     ...inventoryFragment([survivor, incoming]),
+    ...(mergeFundedInventory(survivor.producerInventory, incoming.producerInventory)
+      ? {
+          producerInventory: mergeFundedInventory(
+            survivor.producerInventory,
+            incoming.producerInventory
+          ),
+          producerCapacity: survivor.producerCapacity ?? incoming.producerCapacity,
+        }
+      : {}),
   };
 }
 
@@ -257,6 +270,7 @@ export function identitySectorPlantFields(sector: SectorPlantFields): SectorPlan
     : null;
   return {
     capitalStock: num(sector.capitalStock),
+    ...(sector.plantWearUnits == null ? {} : { plantWearUnits: num(sector.plantWearUnits) }),
     operatingCapacityUnits: num(sector.operatingCapacityUnits ?? sector.capitalStock),
     operatingCapacityTurn: sector.operatingCapacityTurn ?? null,
     plantCount: ledger?.plantCount ?? count(sector),
@@ -269,22 +283,24 @@ export function identitySectorPlantFields(sector: SectorPlantFields): SectorPlan
     plantsStartTurn: typeof sector.plantsStartTurn === "number" ? sector.plantsStartTurn : null,
     legacyRevenueShadow: shadow(sector),
     ...inventoryFragment([sector]),
+    ...(sector.producerInventory
+      ? { producerInventory: sector.producerInventory, producerCapacity: sector.producerCapacity }
+      : {}),
   };
 }
 
 /**
  * Slice `fraction` of a sector's plant state off for a carve (privatization
- * spin-out), leaving `1 − fraction` behind on the source row.
+ * spin-out), leaving `1 - fraction` behind.
  *
- * Capacity and its paid basis follow the fraction of canonical whole
- * facilities assigned to this leg. Build orders remain divisible and follow
- * the requested transaction fraction in BOTH legs,
- * `unitsOrdered` and `costPaidAnchor`, so each half's CIP is derived from its
- * own queue and the two halves still conserve the order's paid cost.
+ * Capacity and paid basis follow the fraction of canonical whole facilities
+ * assigned to this leg. Build orders are divisible and follow the requested
+ * transaction fraction in BOTH legs, `unitsOrdered` and `costPaidAnchor`, so
+ * each half's CIP derives from its own queue and the two halves conserve paid
+ * cost.
  *
- * `plantsStartTurn` and `mothballed` are COPIED, not split: the ramp anchor and
- * the idle flag describe the plant's history and operating state, and both
- * halves inherit the same history.
+ * `plantsStartTurn` and `mothballed` are COPIED, not split: they describe
+ * plant history and operating state, so both halves inherit them.
  */
 export function carveSectorPlantFields(
   sector: SectorPlantFields,
@@ -312,6 +328,9 @@ export function carveSectorPlantFields(
     : null;
   return {
     capitalStock,
+    ...(sector.plantWearUnits == null
+      ? {}
+      : { plantWearUnits: num(sector.plantWearUnits) * stockFraction }),
     ...(sector.operatingCapacityUnits != null
       ? {
           operatingCapacityUnits: num(sector.operatingCapacityUnits) * stockFraction,
@@ -337,7 +356,16 @@ export function carveSectorPlantFields(
     // must still sum to the original one.
     legacyRevenueShadow: sourceShadow === null ? null : sourceShadow * f,
     // The pile follows the capacity, so the two halves still sum to the original.
-    ...inventoryFragment([sector], stockFraction),
+    ...inventoryFragment([sector], openingPlantCount > 0 ? stockFraction : f),
+    ...(sector.producerInventory
+      ? {
+          producerInventory: splitFundedInventory(
+            sector.producerInventory,
+            openingPlantCount > 0 ? stockFraction : f
+          ).moved,
+          producerCapacity: sector.producerCapacity,
+        }
+      : {}),
   };
 }
 
@@ -356,13 +384,16 @@ export function hasPlantState(sector: SectorPlantFields): boolean {
 /** Convenience: read the plant subset off a full sector doc. */
 export function readSectorPlantFields(sector: Partial<CorporateSector>): SectorPlantFields {
   return {
+    producerInventory: sector.producerInventory,
+    producerCapacity: sector.producerCapacity,
     sectorType: sector.sectorType,
-    industryModel: sector.industryModel,
+    strategyId: sector.strategyId,
     capitalStock: sector.capitalStock,
     operatingCapacityUnits: sector.operatingCapacityUnits,
     operatingCapacityTurn: sector.operatingCapacityTurn,
     plantCount: sector.plantCount,
     plantUnitRemainder: sector.plantUnitRemainder,
+    plantWearUnits: sector.plantWearUnits,
     capacityBookAnchor: sector.capacityBookAnchor,
     buildQueue: sector.buildQueue,
     mothballed: sector.mothballed,
@@ -371,5 +402,52 @@ export function readSectorPlantFields(sector: Partial<CorporateSector>): SectorP
     legacyRevenueShadow: sector.legacyRevenueShadow,
     inventoryUnits: sector.inventoryUnits,
     inventoryValueAnchor: sector.inventoryValueAnchor,
+  };
+}
+
+/** The operating figures a merge sums or revenue-weights, apart from plant state. */
+export interface SectorOperatingFields {
+  revenue: number;
+  workers: number;
+  profitMargin: number;
+  currentGrowthCost?: number | null;
+  productionPolicyLevel?: number | null;
+  negativeProductionSustainedTurns?: number | null;
+}
+
+/**
+ * Operating `$set` fragment for folding `incoming` into `survivor`: revenue,
+ * workers and growth cost add up, and margin, production policy and sustained
+ * negative-production turns are revenue-weighted. Revenue is in the sector's
+ * host currency on both sides, so nothing is converted.
+ */
+export function mergeSectorOperatingFields(
+  survivor: SectorOperatingFields,
+  incoming: SectorOperatingFields
+): {
+  revenue: number;
+  workers: number;
+  profitMargin: number;
+  currentGrowthCost: number;
+  productionPolicyLevel: number;
+  negativeProductionSustainedTurns: number;
+} {
+  const incomingRevenue = Math.round(incoming.revenue ?? 0);
+  const revenue = survivor.revenue + incomingRevenue;
+  const weigh = (a: number | null | undefined, b: number | null | undefined) =>
+    revenue > 0 ? ((a ?? 0) * survivor.revenue + (b ?? 0) * incomingRevenue) / revenue : (a ?? 0);
+  return {
+    revenue,
+    workers: survivor.workers + incoming.workers,
+    profitMargin:
+      revenue > 0 ? weigh(survivor.profitMargin, incoming.profitMargin) : survivor.profitMargin,
+    currentGrowthCost:
+      (survivor.currentGrowthCost ?? 0) + Math.round(incoming.currentGrowthCost ?? 0),
+    productionPolicyLevel: clampProductionPolicy(
+      Math.round(weigh(survivor.productionPolicyLevel, incoming.productionPolicyLevel))
+    ),
+    negativeProductionSustainedTurns: Math.round(
+      weigh(survivor.negativeProductionSustainedTurns, incoming.negativeProductionSustainedTurns)
+    ),
   };
 }

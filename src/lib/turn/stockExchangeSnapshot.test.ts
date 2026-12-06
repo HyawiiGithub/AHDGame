@@ -1,3 +1,4 @@
+import { TURNS_PER_DAY } from "@/lib/constants/turnTime";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   generateStockExchangeSnapshots,
@@ -34,8 +35,9 @@ import { getPublicShareQuote, getRoundedPublicMarketCap } from "@/lib/corporatio
 describe("stockExchangeSnapshot", () => {
   let mockDb: Db;
   let mockCollection: ReturnType<typeof vi.fn<(name: string) => any>>;
-  let mockUpdateOne: ReturnType<typeof vi.fn>;
-  let intradayBulkWrite: ReturnType<typeof vi.fn>;
+  let mockUpdateOne: ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+  let intradayBulkWrite: ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+  let snapshotBulkWrite: ReturnType<typeof vi.fn<(...args: any[]) => any>>;
 
   const createMockChain = (result: any[]) => ({
     find: vi.fn().mockReturnThis(),
@@ -54,12 +56,19 @@ describe("stockExchangeSnapshot", () => {
     resetCorpFxRateCacheForTests();
     mockUpdateOne = vi.fn();
     intradayBulkWrite = vi.fn().mockResolvedValue({ ok: 1 });
+    snapshotBulkWrite = vi.fn().mockImplementation(async (ops) => {
+      for (const op of ops) {
+        const { filter, update, upsert } = op.updateOne;
+        mockUpdateOne(filter, update, { upsert });
+      }
+      return { ok: 1 };
+    });
     // Default collection mock: returns an empty chain (find/sort/project/aggregate/toArray).
     // Individual tests override with `.mockReturnValueOnce(createMockChain([...]))` for the
     // collections they care about; any collection not covered falls through to this default
     // empty chain, so new upstream fetches (e.g. federalBudget for tax-rate lookups) don't
     // blow up pre-existing tests.
-    mockCollection = vi.fn().mockImplementation(() => ({
+    mockCollection = vi.fn().mockImplementation((name) => ({
       find: vi.fn().mockReturnThis(),
       sort: vi.fn().mockReturnThis(),
       project: vi.fn().mockReturnThis(),
@@ -69,7 +78,7 @@ describe("stockExchangeSnapshot", () => {
       findOne: vi.fn().mockResolvedValue(null),
       updateOne: mockUpdateOne,
       updateMany: vi.fn().mockResolvedValue({ matchedCount: 0, modifiedCount: 0 }),
-      bulkWrite: intradayBulkWrite,
+      bulkWrite: name === "stockExchangeSnapshots" ? snapshotBulkWrite : intradayBulkWrite,
     }));
 
     mockDb = {
@@ -146,6 +155,55 @@ describe("stockExchangeSnapshot", () => {
       sequentialId: 1,
       ...overrides,
     });
+
+    it.each([true, false])(
+      "reads settled income rather than repricing operations, with loan proof %s",
+      async (complete) => {
+        const corp = createCorporation({ liquidCurrencyCode: "USD", marketingBudget: 1e9 });
+        mockCollection
+          .mockReturnValueOnce(createMockChain([corp]))
+          .mockReturnValueOnce(createMockChain([]))
+          .mockReturnValueOnce(
+            createMockChain([
+              createSector({ corporationId: corp._id, revenue: 1e12, profitMargin: 90 }),
+            ])
+          )
+          .mockReturnValueOnce(
+            createMockChain([
+              {
+                _id: corp._id,
+                settled: {
+                  turn: 99,
+                  sharePrice: 100,
+                  totalShares: 1000,
+                  financial: {
+                    currencyCode: "USD",
+                    fxRateAtWrite: 1,
+                    income: 500,
+                    revenue: 1000,
+                    ...(complete ? { settledBankLoanInterestPaid: 50 } : {}),
+                    settledBondCouponIncome: 20,
+                    settledBondInterestPaid: 10,
+                    dividendIncomeReceived: 5,
+                  },
+                },
+              },
+            ])
+          );
+        vi.mocked(getPublicShareQuote).mockReturnValue(100);
+        vi.mocked(getRoundedPublicMarketCap).mockReturnValue(100000);
+        await generateStockExchangeSnapshots(100, mockDb);
+        const listing = mockUpdateOne.mock.calls
+          .map((call) => call[1]?.$set?.listings?.[0])
+          .find(Boolean);
+        expect(listing).toMatchObject({
+          totalRevenue: 1000 * TURNS_PER_DAY,
+          income: complete ? 465 * TURNS_PER_DAY : null,
+          incomeBasis: complete ? "settled" : "unavailable",
+          incomeTurn: 99,
+        });
+      }
+    );
 
     it("returns early when no corporations exist", async () => {
       mockCollection.mockReturnValue(createMockChain([]));
@@ -461,7 +519,10 @@ describe("stockExchangeSnapshot", () => {
         states: createMockChain([createState()]),
         exchangeRates: createMockChain([]),
         corporateGroups: createMockChain([]),
-        stockExchangeSnapshots: Object.assign(createMockChain([]), { updateOne: mockUpdateOne }),
+        stockExchangeSnapshots: Object.assign(createMockChain([]), {
+          updateOne: mockUpdateOne,
+          bulkWrite: snapshotBulkWrite,
+        }),
         marketIndexIntraday: Object.assign(createMockChain([]), {
           bulkWrite: intradayBulkWrite,
         }),
@@ -581,12 +642,12 @@ describe("stockExchangeSnapshot", () => {
       const atOrBeforeBounds = branches
         .map((branch) => branch[0].$match.turn?.$lte)
         .filter((bound) => bound != null);
-      expect(atOrBeforeBounds).toEqual([99, 76, 52]);
+      expect(atOrBeforeBounds).toEqual([99, 100, 76, 52]);
       // No at-or-before branch reads a whole turn window: each is a $lte bound.
-      for (const branch of branches.slice(0, 3)) {
+      for (const branch of branches.slice(0, 4)) {
         expect(branch[0].$match.turn?.$gte).toBeUndefined();
       }
-      const earliestBranch = branches[3];
+      const earliestBranch = branches[4];
       expect(earliestBranch[0].$match.turn).toEqual({ $gte: 52 });
       expect(earliestBranch[1].$sort).toEqual({ corporationId: -1, turn: 1 });
     });
@@ -671,6 +732,18 @@ describe("stockExchangeSnapshot", () => {
 
       await generateStockExchangeSnapshots(100, mockDb);
 
+      expect(snapshotBulkWrite).toHaveBeenCalledOnce();
+      expect(snapshotBulkWrite).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({
+            updateOne: expect.objectContaining({ filter: { _id: "nyse" } }),
+          }),
+          expect.objectContaining({
+            updateOne: expect.objectContaining({ filter: { _id: "global" } }),
+          }),
+        ]),
+        { ordered: false }
+      );
       // One batched intraday write now covers all venues and global sectors.
       expect(mockUpdateOne).toHaveBeenCalledTimes(ALL_EXCHANGES.length + 1);
       expect(intradayBulkWrite).toHaveBeenCalledWith(
@@ -944,6 +1017,34 @@ describe("stockExchangeSnapshot", () => {
         expect(listing.avgSectorGrowth).toBe(5); // (4 + 6) / 2
       }
     });
+
+    it("reads the sector's current growth rather than the CEO's target", async () => {
+      const corpId = new ObjectId();
+      mockCollection
+        .mockReturnValueOnce(createMockChain([createCorporation({ _id: corpId })]))
+        .mockReturnValueOnce(createMockChain([createCharacter()]))
+        .mockReturnValueOnce(
+          createMockChain([
+            createSector({ corporationId: corpId, targetGrowthRate: 0, currentGrowthRate: 3 }),
+          ])
+        )
+        .mockReturnValueOnce(createMockChain([]))
+        .mockReturnValueOnce(createMockChain([])) // stateMetrics
+        .mockReturnValueOnce(createMockChain([createState()])) // allStates
+        .mockReturnValueOnce(createMockChain([])) // subsidies
+        .mockReturnValueOnce(createMockChain([])) // bonds
+        .mockReturnValueOnce(createMockChain([])); // HQ states
+
+      vi.mocked(getPublicShareQuote).mockReturnValue(100);
+      vi.mocked(getRoundedPublicMarketCap).mockReturnValue(100000);
+
+      await generateStockExchangeSnapshots(100, mockDb);
+
+      const updateCall = mockUpdateOne.mock.calls.find((c) => c[0]?._id === "global");
+      if (updateCall) {
+        expect(updateCall[1]?.$set?.listings?.[0].avgSectorGrowth).toBe(3);
+      }
+    });
   });
 
   describe("generateWealthListSnapshots", () => {
@@ -986,8 +1087,10 @@ describe("stockExchangeSnapshot", () => {
         .mockReturnValueOnce(createMockChain([{ _id: "NY", name: "New York" }]))
         .mockReturnValueOnce(createMockChain([]))
         .mockReturnValueOnce(createMockChain([]))
+        .mockReturnValueOnce(createMockChain([])) // FX cache world epoch
         .mockReturnValueOnce(createMockChain([])) // exchangeRates (loadValuationFxRates)
         .mockReturnValueOnce(createMockChain([])) // gameState preset (loadValuationFxRates)
+        .mockReturnValueOnce(createMockChain([])) // corporations held by corporations (withHeldStakeIssuers)
         .mockReturnValueOnce(createMockChain([])) // indexFundPositions (loadFundValueByCharacter)
         .mockReturnValueOnce(
           createMockChain([
@@ -1055,6 +1158,7 @@ describe("stockExchangeSnapshot", () => {
     it("returns early when no corporations have shareholders", async () => {
       mockCollection
         .mockReturnValueOnce(createMockChain([])) // corporations
+        .mockReturnValueOnce(createMockChain([])) // FX cache world epoch
         .mockReturnValueOnce(createMockChain([])) // exchangeRates (loadValuationFxRates)
         .mockReturnValueOnce(createMockChain([])) // gameState preset (loadValuationFxRates)
         .mockReturnValue({ updateOne: mockUpdateOne });
@@ -1084,6 +1188,7 @@ describe("stockExchangeSnapshot", () => {
             }),
           ])
         )
+        .mockReturnValueOnce(createMockChain([])) // FX cache world epoch
         .mockReturnValueOnce(createMockChain([])) // exchangeRates (loadValuationFxRates)
         .mockReturnValueOnce(createMockChain([])) // gameState preset (loadValuationFxRates)
         .mockReturnValueOnce(
@@ -1133,6 +1238,7 @@ describe("stockExchangeSnapshot", () => {
 
       mockCollection
         .mockReturnValueOnce(createMockChain(corps))
+        .mockReturnValueOnce(createMockChain([])) // FX cache world epoch
         .mockReturnValueOnce(createMockChain([])) // exchangeRates (loadValuationFxRates)
         .mockReturnValueOnce(createMockChain([])) // gameState preset (loadValuationFxRates)
         .mockReturnValueOnce(createMockChain([createCharacter({ _id: charId, name: "Investor" })]));
@@ -1166,6 +1272,7 @@ describe("stockExchangeSnapshot", () => {
             },
           ])
         )
+        .mockReturnValueOnce(createMockChain([])) // FX cache world epoch
         .mockReturnValueOnce(createMockChain([])) // exchangeRates (loadValuationFxRates)
         .mockReturnValueOnce(createMockChain([])) // gameState preset (loadValuationFxRates)
         .mockReturnValueOnce(

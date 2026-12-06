@@ -1,6 +1,5 @@
 /** CEO loan quotes for a paid sector build; no lender reads while disabled. */
 import { NextResponse } from "next/server";
-import type { CentralBank, Corporation } from "@/lib/db/types";
 import { requireBasicAuth } from "@/lib/api/requireAuth";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
@@ -11,6 +10,8 @@ import { effectiveBankRatesFromPrime } from "@/lib/banking/rules/rates";
 import { getBankId } from "@/lib/centralBank/helpers";
 import { getCountryIdForCurrency, type CurrencyCode } from "@/lib/constants/currencies";
 import { resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 const noStore = { "Cache-Control": "private, no-store" };
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -25,23 +26,20 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     const resolved = await resolveCorporation(db, id);
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
     const currency = resolveCorpLiquidCurrencyCode(corporation) as CurrencyCode | undefined;
     if (!currency)
       return errorResponse(409, "The corporation's liquid currency is unavailable", {
         headers: noStore,
       });
-    const centralBank = await db
-      .collection<CentralBank>("centralBanks")
-      .findOne(
-        { _id: getBankId(getCountryIdForCurrency(currency)) },
-        { projection: { primeRate: 1 } }
-      );
+    const centralBank = await centralBanksCollection(db).findOne(
+      { _id: getBankId(getCountryIdForCurrency(currency)) },
+      { projection: { primeRate: 1 } }
+    );
     if (typeof centralBank?.primeRate !== "number" || !Number.isFinite(centralBank.primeRate))
       return errorResponse(409, "The currency's loan rate is unavailable", { headers: noStore });
-    const banks = await db
-      .collection<Corporation>("corporations")
+    const banks = await corporationsCollection(db)
       .find(
         {
           _id: { $ne: corporation._id },

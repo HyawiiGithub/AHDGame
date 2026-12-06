@@ -23,6 +23,9 @@ export const FRESH_PLANTS_CONFIG_UNSET: Readonly<Record<string, "">> = Object.fr
   // Legacy market recovery ladder (price memory damping, margin trim relief,
   // service labour relief): patches for the old formula market.
   marketRecoveryStage: "",
+  // Live rollback override for the plant build price scale; a fresh world uses
+  // the code default.
+  plantBuildPriceScale: "",
   // Launch-safety governor on the plants tier: cap, ramp and every glide field.
   // A rebuilt plants economy starts clean, with no deviation cap to glide off.
   marketGovernorCap: "",
@@ -39,24 +42,88 @@ export const FRESH_PLANTS_CONFIG_UNSET: Readonly<Record<string, "">> = Object.fr
   // opening that moves the rebuilt economy onto the funded path.
   producerMarketLiveFromTurn: "",
   producerDemandPlanStage: "",
+  // Demand curve stage, switched on deliberately.
+  producerDemandCurveStage: "",
+  // Staffing tightness counts jobseekers, switched on deliberately.
+  labourStaffingSlackStage: "",
   producerSpilloverStage: "",
+  producerOwnSitesFirstStage: "",
+  // Own shipments first on owned freight, switched on deliberately.
+  ownFreightFirstStage: "",
   producerSpilloverShare: "",
   producerPublicCarryStage: "",
   producerPublicCarryShare: "",
+  // Soft price ceiling stage, switched on deliberately.
+  producerSoftPriceCeilingStage: "",
+  // Carry release stage, switched on deliberately.
+  producerPublicCarryReleaseStage: "",
   producerRunPaceDrop: "",
   producerConversionPaceShare: "",
   producerHouseholdIncomeFloor: "",
+  // Consumer-driven economy modular switches; all opt-in (default 0).
+  producerConsumerEconomyStage: "",
+  producerConsumerEconomyStartTurn: "",
+  producerExtractionRebalanceStage: "",
+  producerExtractionRebalanceStartTurn: "",
+  producerJointValueCostStage: "",
+  producerStateBudgetsStage: "",
+  producerHouseholdBankDepositsStage: "",
+  producerIncomeTiersStage: "",
+  producerFloatIncomeStage: "",
+  producerExternalConsumerStage: "",
+  producerWholeUnitOrdersStage: "",
+  producerPublicTransitStage: "",
+  producerDemandScaleRampStage: "",
+  producerDemandScaleRampPaused: "",
+  producerDemandScaleRampMax: "",
+  producerDemandScaleRampHoldTurns: "",
+  producerDemandScaleRampPlateaus: "",
+  producerDemandScaleRampConserveM2: "",
+  producerDemandScaleRampMaxRise: "",
+  producerDemandScaleRampMaxLead: "",
+  producerDemandScaleRampGlideShare: "",
   producerStockCover: "",
   producerCreditRunTurns: "",
   producerCreditStuckTurns: "",
   producerClearingReferenceStage: "",
   producerFundedBookStage: "",
+  producerNationalPublicDemandStage: "",
+  producerPublicHomeFirstStage: "",
+  producerPublicFairShareStage: "",
   producerProcurementSpillStage: "",
   producerProcurementSpillShare: "",
+  producerWageShareStage: "",
+  producerWageShareTarget: "",
+  producerWageShareSurplusCap: "",
+  producerLabourWageStage: "",
+  producerLabourWageNaturalRate: "",
+  producerLabourWageSlackRate: "",
+  producerLabourWageMaxShare: "",
+  producerLabourWageFloorShare: "",
+  producerLabourWageStep: "",
+  minimumWageLawStage: "",
   producerShortageGrowthStage: "",
   producerCaptiveDeliveryStage: "",
   producerJointRunStage: "",
+  producerRunPlanStage: "",
+  producerSalesAdvancePriceStage: "",
+  producerZombieRestartStage: "",
+  producerHouseholdIncomeSpendStage: "",
+  producerHouseholdSavingsDrawShare: "",
+  producerShortageAskStage: "",
+  producerShortageAskMaxStep: "",
+  producerSalesAdvanceRevenueShare: "",
+  nppInsolvencyGraceTurns: "",
+  producerAskBuyerTieStage: "",
+  // Seller preference stage, switched on deliberately.
+  producerSellerPreferenceStage: "",
   producerFundedRestartStage: "",
+  nppShortageGrowthFinanceStage: "",
+  nppGrowthPerProductFillStage: "",
+  nppDividendAfterTaxStage: "",
+  nppShortageGrowthFinanceCandidateLimit: "",
+  nppShortageGrowthFinanceMaxPaybackTurns: "",
+  nppShortageGrowthFinanceMaxExposureProfitTurns: "",
   producerIdleRetireStage: "",
   decommissionGrantShare: "",
   producerLowUseCostStage: "",
@@ -64,7 +131,18 @@ export const FRESH_PLANTS_CONFIG_UNSET: Readonly<Record<string, "">> = Object.fr
   fundedHeadcountStage: "",
   equityCashoutLimitsStage: "",
   fundedValuationStage: "",
+  fundedValuationOwnSiteCreditStage: "",
   marketAdjustmentStage: "",
+  wideEconomyStage: "",
+  wideEconomyPricingStage: "",
+  wideEconomySurplusStage: "",
+  newHouseholdIncomeStage: "",
+  householdSpendingPowerStage: "",
+  householdSpendingPowerShare: "",
+  householdSpendingPowerRampTurns: "",
+  householdSpendingPowerStartTurn: "",
+  // Retired store changeover schedule; a reset clears any value left from it.
+  storeTransition: "",
 });
 
 /**
@@ -72,6 +150,8 @@ export const FRESH_PLANTS_CONFIG_UNSET: Readonly<Record<string, "">> = Object.fr
  * true of every plants economy, not a steer applied to the old one.
  */
 export const FRESH_PLANTS_CONFIG_KEPT: Readonly<Record<string, string>> = Object.freeze({
+  turnResilienceStage:
+    "operator switch for how the turn runner recovers from failures, not an economy rule",
   commodityFixStage:
     "acts on the legacy warm-up turns only: it closes the formula-demand treadmill there; funded turns price by the funded rule (updateScarcityMultiplierFunded) regardless of the stage",
   strengthUpkeepStage: "plant strength upkeep is a standing cost rule",
@@ -80,14 +160,24 @@ export const FRESH_PLANTS_CONFIG_KEPT: Readonly<Record<string, string>> = Object
   groupSizeCostsStage: "management overhead and concentration rules on groups",
   soeSizeCostScale: "state-owned size cost rule",
   dominanceRunningCostScale: "running dominance cost rule",
+  fundedRevenueEffects: "standing rule: fit, policy and event legs move sold revenue",
+  fundedMonopolyCharge: "standing rule: monopoly charge cuts sold revenue",
+  fundedDominanceCost: "standing rule: state dominance raises operating costs",
   honestBalanceSheetsStage: "debt counted in credit and share price",
   wholePlantsStage:
     "plants are whole units of capacity; a rebuilt economy keeps counting, building and wearing whole plants",
   managementOverheadPpPerDoubling: "management overhead rule",
   ceoSalaryVoteNetIncomeShare: "governance rule on CEO pay",
   commandEconomySecondEconomyTolerance: "era regime setting, rewritten per preset",
+  producerTariffStage:
+    "fresh-world flag (FRESH_WORLD_GAME_CONFIG_FLAGS): import tariffs are a standing trade rule of every plants economy",
+  producerDemandFloorStage:
+    "fresh-world flag (FRESH_WORLD_GAME_CONFIG_FLAGS): a rebuilt economy starts with almost no plants, so it needs the demand floor to have anything to build into",
+  defenceBoardStage:
+    "fresh-world flag (FRESH_WORLD_GAME_CONFIG_FLAGS): the defence requirements board is a standing procurement rule of every new world, not a steer on the old economy",
   producerShortageBuildFactor: "fresh-world setting written by the reset (FRESH_PLANTS_SETTINGS)",
   producerPriceMaxMove: "fresh-world setting written by the reset (FRESH_PLANTS_SETTINGS)",
+  producerScarcityMaxMove: "fresh-world setting written by the reset (FRESH_PLANTS_SETTINGS)",
   producerPriceMaxMultiplier: "fresh-world setting written by the reset (FRESH_PLANTS_SETTINGS)",
   marketGovernorRampTurns:
     "fresh-world setting written by the reset (FRESH_PLANTS_SETTINGS): the legacy-to-plants ramp is complete",
@@ -95,6 +185,8 @@ export const FRESH_PLANTS_CONFIG_KEPT: Readonly<Record<string, string>> = Object
     "switched off explicitly by FRESH_PLANTS_INTERVENTIONS_OFF: a rebuilt economy gets no transition package",
   producerMarketShadowEnabled:
     "telemetry switch; the shadow must keep running so the rebuilt economy can be classified for its opening",
+  storeMarkup:
+    "operator setting for the markup stores add on household purchases; a standing market rule of every economy",
   economyPauseUntilTurn:
     "scheduled economy-only pause window: it describes the rebuilt world, not the economy being deleted, so the fresh-world update must not clear it",
 });
@@ -119,20 +211,16 @@ const FRESH_PLANTS_INTERVENTIONS_OFF = Object.freeze({
 } as const satisfies Partial<GameConfig>);
 
 /**
- * Funded-market settings a rebuilt economy starts with (owner 2026-10-25,
- * chosen on the fresh-economy test arms: arm D grew every turn to 8.4M anchor
- * revenue by funded turn 23 with an 18% losing share and median prices 2.4x
- * base, where 6%/10x crashed mid-run and 3%/5x crashed by turn 8). A seeded
- * world starts far short of real demand: short plants build in a quarter of
- * the time, and prices move at most 2% a turn up to 3x.
- *
- * The legacy-to-plants governor ramp is finished on a rebuilt plants world
- * (owner 2026-10-30): a ramp of 1 turn. Unsetting it fell back to the 240-turn
- * default and brought the old running dominance tolls back.
+ * Funded-market settings a rebuilt economy starts with. A seeded world
+ * starts far short of real demand: short plants build in a quarter of the
+ * time, published prices move at most 4% a turn up to 3x while scarcity memory
+ * moves at most 2.5% a turn, and the governor ramp finishes in one turn.
+ * Unsetting the ramp falls back to a 240-turn default.
  */
 const FRESH_PLANTS_SETTINGS = Object.freeze({
   producerShortageBuildFactor: 0.25,
-  producerPriceMaxMove: 0.02,
+  producerPriceMaxMove: 0.04,
+  producerScarcityMaxMove: 0.025,
   producerPriceMaxMultiplier: 3,
   marketGovernorRampTurns: 1,
 } as const satisfies Partial<GameConfig>);

@@ -1,7 +1,6 @@
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import type {
-  Corporation,
   NationalizeProvision,
   PrivatizeProvision,
   DesignateStrategicSectorProvision,
@@ -11,6 +10,7 @@ import { OPERATING_SECTOR_TYPES, type OperatingSectorType } from "@/lib/constant
 import { CARVE_FRACTION_MIN, CARVE_FRACTION_MAX } from "./constants";
 import { isStateOwned } from "./nationalCorporation";
 import { isPrivateEnterpriseBlocked } from "@/lib/economy/queries/privateEnterpriseGate";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 type NatProvision = NationalizeProvision | PrivatizeProvision | DesignateStrategicSectorProvision;
 
@@ -39,7 +39,7 @@ export async function validateNationalizationProvisions(
     return fail("A state-ownership bill must contain at least one provision.");
   }
 
-  const corps = db.collection<Corporation>("corporations");
+  const corps = corporationsCollection(db);
   const out: NatProvision[] = [];
 
   for (const raw of rawProvisions) {
@@ -73,7 +73,12 @@ export async function validateNationalizationProvisions(
         const fraction = r.sectorCarveFraction ?? 1;
         if (!(fraction > 0 && fraction <= 1)) return fail("Sector carve fraction must be 0–100%.");
         const scope = r.sectorScope ?? "all";
-        if (!["all", "corporations", "unowned", "npp_unowned"].includes(scope)) {
+        if (scope === "unowned") {
+          return fail(
+            "There is no unowned market to take. Choose which corporations to take from."
+          );
+        }
+        if (!["all", "corporations", "npp_unowned"].includes(scope)) {
           return fail("Invalid sector nationalization scope.");
         }
         out.push({

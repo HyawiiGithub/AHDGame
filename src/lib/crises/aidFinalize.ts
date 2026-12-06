@@ -1,12 +1,19 @@
+import { ensureGovernmentApproval } from "@/lib/approval/ensureGovernmentApproval";
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
+import { approvalDeltaUpdate } from "@/lib/approval/rules/adjustment";
 import { type Db } from "mongodb";
 import type { Bill } from "@/lib/db/types";
 import type { CrisisAidCommitment } from "@/lib/db/types/crisisAid";
 import { AID_FAILED_PENALTY, AID_PENALTY_TURNS } from "@/lib/constants/crises";
-import { creditTreasury } from "@/lib/budget/treasurySpend";
+import { refundTreasurySpend } from "@/lib/budget/treasurySpend";
 import { applyEffectsForCrisis } from "@/lib/crises/interactionEngine";
 import { applyCrisisEffects } from "@/lib/crises/applyEffects";
 import { logWireEvent } from "@/lib/wireEvent";
 import type { CrisisEffect } from "@/lib/db/types/crisis";
+import { billsCollection } from "@/lib/db/repositories/bills";
+import { governmentApprovalsCollection } from "@/lib/db/repositories/governmentApprovals";
+import type { Document } from "mongodb";
+import { crisisAidCommitmentsCollection } from "@/lib/db/repositories/crisisAidCommitments";
 
 /**
  * Classify a bill status as a resolved aid outcome, or null if still in flight.
@@ -31,12 +38,11 @@ function negate(effects: CrisisEffect[]): CrisisEffect[] {
 }
 
 async function incApproval(db: Db, countryId: string, delta: number): Promise<void> {
-  await db
-    .collection("governmentApprovals")
-    .updateOne(
-      { _id: countryId as unknown as import("mongodb").ObjectId },
-      { $inc: { approvalRating: delta } }
-    );
+  await ensureGovernmentApproval(db, [countryId]);
+  await governmentApprovalsCollection<Document & { _id: string }>(db).updateOne(
+    { _id: countryId },
+    approvalDeltaUpdate(delta)
+  );
 }
 
 /** Finalize a single resolved commitment: pass = stands; fail = clawback + penalty. */
@@ -48,32 +54,25 @@ async function finalizeCrisisAid(
 ): Promise<void> {
   const now = new Date();
   if (passed) {
-    await db
-      .collection<CrisisAidCommitment>("crisisAidCommitments")
-      .updateOne(
-        { _id: commitment._id, status: "pending" },
-        { $set: { status: "passed", resolvedAt: now, updatedAt: now } }
-      );
-    await logWireEvent(
-      "crisis_aid_passed",
-      `Emergency aid from ${commitment.senderCountryId} was approved.`,
-      {
-        href: `/world/crises/${commitment.crisisId.toString()}`,
-      }
+    const claimed = await crisisAidCommitmentsCollection(db).updateOne(
+      { _id: commitment._id, status: "pending" },
+      { $set: { status: "passed", resolvedAt: now, updatedAt: now } }
+    );
+    if (claimed.matchedCount === 0) return;
+    await afterCommit(db, () =>
+      logWireEvent(
+        "crisis_aid_passed",
+        `Emergency aid from ${commitment.senderCountryId} was approved.`,
+        {
+          href: `/world/crises/${commitment.crisisId.toString()}`,
+        }
+      )
     );
     return;
   }
 
-  // Clawback: reverse provisional effects, refund treasury, apply penalty.
-  await applyEffectsForCrisis(db, commitment.crisisId, negate(commitment.recoveryEffects));
-  await applyCrisisEffects(db, negate(commitment.senderEffects), [], [commitment.senderCountryId]);
-  await creditTreasury(db, commitment.senderCountryId, commitment.treasuryDebited, {
-    resyncDerived: true,
-    witness: { flow: "crisis_aid", site: "crises/aidFinalize" },
-  });
-  await incApproval(db, commitment.senderCountryId, -AID_FAILED_PENALTY);
-
-  await db.collection<CrisisAidCommitment>("crisisAidCommitments").updateOne(
+  // Claim the clawback first, so a failure below cannot repeat the reversal next turn.
+  const claimed = await crisisAidCommitmentsCollection(db).updateOne(
     { _id: commitment._id, status: "pending" },
     {
       $set: {
@@ -85,12 +84,25 @@ async function finalizeCrisisAid(
       },
     }
   );
-  await logWireEvent(
-    "crisis_aid_failed",
-    `${commitment.senderCountryId}'s aid bill failed; the pledge was clawed back.`,
-    {
-      href: `/world/crises/${commitment.crisisId.toString()}`,
-    }
+  if (claimed.modifiedCount === 0) return;
+
+  // The refund reverses the pledge's own keyed spend, so it lands once.
+  await refundTreasurySpend(db, commitment.senderCountryId, commitment.treasuryDebited, {
+    flow: "crisis_aid",
+    key: `crisis-aid:${commitment.crisisId.toString()}:${commitment.senderCountryId}`,
+    site: "crises/aidFinalize",
+  });
+  await applyEffectsForCrisis(db, commitment.crisisId, negate(commitment.recoveryEffects));
+  await applyCrisisEffects(db, negate(commitment.senderEffects), [], [commitment.senderCountryId]);
+  await incApproval(db, commitment.senderCountryId, -AID_FAILED_PENALTY);
+  await afterCommit(db, () =>
+    logWireEvent(
+      "crisis_aid_failed",
+      `${commitment.senderCountryId}'s aid bill failed; the pledge was clawed back.`,
+      {
+        href: `/world/crises/${commitment.crisisId.toString()}`,
+      }
+    )
   );
 }
 
@@ -99,18 +111,15 @@ export async function processCrisisAidResolutions(
   db: Db,
   currentTurn: number
 ): Promise<{ passed: number; failed: number }> {
-  const pending = await db
-    .collection<CrisisAidCommitment>("crisisAidCommitments")
-    .find({ status: "pending" })
-    .toArray();
+  const pending = await crisisAidCommitmentsCollection(db).find({ status: "pending" }).toArray();
   let passed = 0;
   let failed = 0;
   for (const c of pending) {
-    const bill = await db.collection<Bill>("bills").findOne({ _id: c.billId });
+    const bill = await billsCollection(db).findOne({ _id: c.billId });
     if (!bill) continue;
     const outcome = isResolvedBillStatus(bill.status);
     if (!outcome) continue;
-    await finalizeCrisisAid(db, c, outcome === "passed", currentTurn);
+    await withSessionDb(db, (tx) => finalizeCrisisAid(tx, c, outcome === "passed", currentTurn));
     if (outcome === "passed") passed++;
     else failed++;
   }
@@ -118,23 +127,48 @@ export async function processCrisisAidResolutions(
 }
 
 /** Reverse expired failed-vote approval penalties exactly once. */
-export async function reverseCrisisAidPenalties(db: Db, currentTurn: number): Promise<number> {
-  const due = await db
-    .collection<CrisisAidCommitment>("crisisAidCommitments")
+async function reverseCrisisAidPenaltiesInTransaction(
+  db: Db,
+  currentTurn: number
+): Promise<number> {
+  const due = await crisisAidCommitmentsCollection(db)
     .find({
       status: "failed",
       penaltyReversed: { $ne: true },
       approvalPenaltyExpiresTurn: { $lte: currentTurn },
     })
     .toArray();
-  for (const c of due) {
-    await incApproval(db, c.senderCountryId, AID_FAILED_PENALTY);
-    await db
-      .collection<CrisisAidCommitment>("crisisAidCommitments")
-      .updateOne(
-        { _id: c._id, penaltyReversed: { $ne: true } },
-        { $set: { penaltyReversed: true, updatedAt: new Date() } }
-      );
-  }
+  if (due.length === 0) return 0;
+  const claimed = await crisisAidCommitmentsCollection(db).bulkWrite(
+    due.map((c) => ({
+      updateOne: {
+        filter: { _id: c._id, penaltyReversed: { $ne: true } },
+        update: { $set: { penaltyReversed: true, updatedAt: new Date() } },
+      },
+    }))
+  );
+  if (typeof claimed?.matchedCount === "number" && claimed.matchedCount !== due.length)
+    throw new Error("Aid penalty expiry changed during reversal");
+  const totals = new Map<string, number>();
+  for (const c of due)
+    totals.set(c.senderCountryId, (totals.get(c.senderCountryId) ?? 0) + AID_FAILED_PENALTY);
+  await ensureGovernmentApproval(db, [...totals.keys()]);
+  await governmentApprovalsCollection<Document & { _id: string }>(db).bulkWrite(
+    [...totals].map(([countryId, delta]) => ({
+      updateOne: {
+        filter: { _id: countryId },
+        update: approvalDeltaUpdate(delta),
+      },
+    }))
+  );
   return due.length;
+}
+
+export async function reverseCrisisAidPenalties(
+  db: Db,
+  ...args: Parameters<typeof reverseCrisisAidPenaltiesInTransaction> extends [Db, ...infer Rest]
+    ? Rest
+    : never
+) {
+  return withSessionDb(db, (tx) => reverseCrisisAidPenaltiesInTransaction(tx, ...args));
 }

@@ -8,12 +8,11 @@ import type {
   ClassifiedItem,
   ItemImportance,
   ItemTag,
-  TagFilter,
 } from "./changelogTypes";
 
 // ─── Classification ───────────────────────────────────────────────────────────
 
-export function classifyTag(text: string): ItemTag {
+function classifyTag(text: string): ItemTag {
   const lower = text.toLowerCase();
   const be = BE_SIGNALS.filter((s) => lower.includes(s.toLowerCase())).length;
   const fe = FE_SIGNALS.filter((s) => lower.includes(s.toLowerCase())).length;
@@ -23,7 +22,7 @@ export function classifyTag(text: string): ItemTag {
   return "backend"; // default ambiguous → backend
 }
 
-export function classifyImportance(text: string, sectionHeading: string): ItemImportance {
+function classifyImportance(text: string, sectionHeading: string): ItemImportance {
   if (sectionHeading === "Added" || sectionHeading === "Changed") return "major";
   if (sectionHeading === "Refactored" || sectionHeading === "Technical") return "minor";
   // "Fixed" and others: check for major signals
@@ -185,14 +184,6 @@ export function formatDate(dateStr: string): string {
   return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 
-export function itemMatchesTagFilter(tag: ItemTag, filter: TagFilter): boolean {
-  if (filter === "all") return true;
-  if (filter === "both") return tag === "both";
-  if (filter === "frontend") return tag === "frontend" || tag === "both";
-  if (filter === "backend") return tag === "backend" || tag === "both";
-  return true;
-}
-
 // ─── Markdown renderer ────────────────────────────────────────────────────────
 
 export function renderMarkdownText(text: string): (string | React.ReactElement)[] {
@@ -212,7 +203,7 @@ export function renderMarkdownText(text: string): (string | React.ReactElement)[
       parts.push(
         <code
           key={match.index}
-          className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs font-mono text-emerald-400"
+          className="rounded bg-zinc-800 px-1.5 py-0.5 text-body-sm font-mono text-emerald-400"
         >
           {match[3]}
         </code>

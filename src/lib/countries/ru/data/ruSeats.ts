@@ -1,21 +1,16 @@
 /**
- * RU (Soviet Union) seat apportionment constants — spec D11.
+ * RU (Soviet Union) seat apportionment constants.
  *
  * The Soviet of the UNION has no map here: its apportionment is
  * `region.houseDistricts` (ruRegions1953 / ruRegions), invariant-tested in
- * sovietSeatMap.test.ts — a parallel map would drift.
+ * sovietSeatMap.test.ts. A parallel map would drift.
  *
  * The Soviet of NATIONALITIES is republic-weighted, not population-weighted:
- * 25 seats per union republic a macro-region groups, plus 11 per autonomous
- * republic, with an in-game floor of 20 per region so every region has
- * contestable seats. The real formula's autonomous-oblast (5) and national-
- * okrug (1) tiers are omitted: the 14-region model does not represent those
- * entities. Ukraine, Byelorussia and the Baltics used to be RU regions and are
- * absent now: they are their own countries, and their 125 combined Nationalities
- * seats (25 + 25 + 75) left with them, taking the total from 640 to 515.
- * The Karelo-Finnish SSR is abstracted as the Karelian ASSR
- * under NWR. One table serves both Cold-War presets: the formula is
- * population-independent.
+ * 25 seats per union republic, 11 per autonomous republic, 20-per-region floor.
+ * Autonomous-oblast (5) and national-okrug (1) tiers are omitted because the
+ * 14-region model does not represent them. The Karelo-Finnish SSR is
+ * abstracted as the Karelian ASSR under NWR. One table serves both Cold-War
+ * presets: the formula is population-independent.
  */
 
 /** Soviet of Nationalities seats per region. Total: 515. */
@@ -39,3 +34,14 @@ export const RU_NATIONALITIES_SEATS: Record<string, number> = {
   CAS: 111, // Uzbek + Turkmen + Tajik + Kirghiz SSRs (100) + Karakalpak ASSR (11)
   MOL: 25, // Moldavian SSR
 };
+
+/** Include a republic only when the Cold War roster actually contains it. */
+export function nationalitiesSeatsForRegions(regionIds: readonly string[], preset?: string) {
+  if (preset !== "1953-default" && preset !== "1979-default") return RU_NATIONALITIES_SEATS;
+  const present = new Set(regionIds);
+  const republics = ["SU_UKR", "SU_BLR", "SU_EE", "SU_LV", "SU_LT"];
+  return {
+    ...RU_NATIONALITIES_SEATS,
+    ...Object.fromEntries(republics.filter((id) => present.has(id)).map((id) => [id, 25])),
+  };
+}

@@ -1,3 +1,4 @@
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
 /**
  * Cabinet Nomination Lifecycle
  *
@@ -9,7 +10,7 @@ import { getIncompatibleOfficeHolders } from "@/lib/cabinet/officeCompatibility"
 
 import { initialMinisterialActionFields } from "@/lib/cabinet/ministerialActionPool";
 import { getDb } from "@/lib/mongodb";
-import { ObjectId, type AnyBulkWriteOperation } from "mongodb";
+import { ObjectId, type Db, type AnyBulkWriteOperation } from "mongodb";
 import { createNotifications, type NotificationInput } from "@/lib/notifications";
 import { getCabinetPositionById } from "@/lib/constants";
 import { isDirectAppointmentSeat } from "@/lib/constants/cabinetMechanics";
@@ -17,7 +18,8 @@ import { didPass } from "@/lib/billLifecycleHelpers";
 import { computeCabinetNominationTally } from "@/lib/congress/governmentVoteBreakdown";
 import { getOfficeLabel } from "@/lib/utils/officeTitle";
 import { getGameState } from "@/lib/gameState";
-import { resetCabinetSettingCooldowns } from "@/lib/db/collections/cabinetSettings";
+import { getCabinetSettingsCollection } from "@/lib/db/collections/cabinetSettings";
+import { CABINET_SETTING_COOLDOWN_UNSET } from "@/lib/cabinet/settingCooldowns";
 import { getExecutiveOfficialFilter } from "@/lib/elections/executiveOfficeFilters";
 import { expireLapsedActingAppointments } from "@/lib/cabinet/actingExpiry";
 import {
@@ -37,14 +39,19 @@ import type { OfficeType } from "@/lib/db/types/character";
 import type { CountryId } from "@/lib/constants/countries";
 import { captureOfficeTransition } from "@/lib/analytics/officeTransitionAnalytics";
 import { cabinetOfficeTypeForCountry } from "@/lib/actions/officeActionBonus";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { cabinetMembersCollection } from "@/lib/db/repositories/cabinetMembers";
+import { cabinetNominationsCollection } from "@/lib/db/repositories/cabinetNominations";
 
 /**
  * NPP vote based on party lines: same party as nominee -> for; opposite -> against.
  * Independent/minor party nominee: slight support (55% for).
  *
- * Exported (not just cabinet-internal) so other Senate-confirmation lifecycles
- * built on the same machinery — e.g. SCOTUS justice confirmation, #3598 — reuse
- * this exact party-line behavior instead of re-implementing it.
+ * Exported so other Senate-confirmation lifecycles (e.g. SCOTUS justice
+ * confirmation) reuse this exact party-line behavior instead of re-implementing it.
  */
 export function nppCabinetVote(
   nppParty: string | undefined,
@@ -88,8 +95,7 @@ async function castNPPCabinetVotes(
 ): Promise<void> {
   const nppOfficials =
     preload?.nppOfficials ??
-    (await db
-      .collection<ElectedOfficial>("electedOfficials")
+    (await electedOfficialsCollection(db)
       .find({
         countryId: nomination.countryId ?? "US",
         officeType: { $in: ["senate", "house"] },
@@ -106,8 +112,7 @@ async function castNPPCabinetVotes(
       const nppIds = nppOfficials
         .map((o) => o.nppId)
         .filter((id): id is ObjectId => id instanceof ObjectId);
-      return db
-        .collection<NPP>("npps")
+      return nppsCollection(db)
         .find({ _id: { $in: nppIds } }, { projection: { party: 1 } })
         .toArray()
         .then((npps) => new Map(npps.map((n) => [n._id.toString(), n])));
@@ -117,7 +122,7 @@ async function castNPPCabinetVotes(
   const presidentParty =
     preload?.presidentParty ??
     (
-      await db.collection<ElectedOfficial>("electedOfficials").findOne({
+      await electedOfficialsCollection(db).findOne({
         countryId: nomination.countryId ?? "US",
         officeType: "president",
         characterId: { $ne: null },
@@ -178,7 +183,7 @@ async function castNPPCabinetVotes(
   }
 
   if (voteOps.length > 0) {
-    await db.collection<CabinetNomination>("cabinetNominations").bulkWrite(voteOps);
+    await cabinetNominationsCollection(db).bulkWrite(voteOps);
   }
 }
 
@@ -186,18 +191,20 @@ async function seatConfirmedVicePresident(
   db: Awaited<ReturnType<typeof import("@/lib/mongodb").getDb>>,
   nom: CabinetNomination,
   now: Date,
-  currentTurn: number
+  currentTurn: number,
+  nomineeUserId: ObjectId | undefined
 ): Promise<void> {
   const countryId = nom.countryId ?? "US";
 
   // VP nominations are character-only (no NPP vice presidents): the VP
   // nominate route accepts nomineeCharacterId alone. Bail defensively rather
   // than seating a null holder.
-  if (!nom.nomineeCharacterId) return;
+  const nomineeCharacterId = nom.nomineeCharacterId;
+  if (!nomineeCharacterId) return;
 
   // Clear the nominee's other seats so they don't hold two offices simultaneously.
-  await db.collection<ElectedOfficial>("electedOfficials").updateMany(
-    { characterId: nom.nomineeCharacterId, officeType: { $nin: ["president", "vicePresident"] } },
+  await electedOfficialsCollection(db).updateMany(
+    { characterId: nomineeCharacterId, officeType: { $nin: ["president", "vicePresident"] } },
     {
       $set: {
         characterId: null,
@@ -210,25 +217,23 @@ async function seatConfirmedVicePresident(
   );
 
   // Clear any existing VP holder's currentOffice.
-  const existingVp = await db
-    .collection<ElectedOfficial>("electedOfficials")
-    .findOne(getExecutiveOfficialFilter(countryId, "vicePresident"));
+  const existingVp = await electedOfficialsCollection(db).findOne(
+    getExecutiveOfficialFilter(countryId, "vicePresident")
+  );
   if (existingVp?.characterId) {
-    await db
-      .collection<Character>("characters")
-      .updateOne(
-        { _id: existingVp.characterId },
-        { $set: { currentOffice: null, updatedAt: now } }
-      );
+    await charactersCollection(db).updateOne(
+      { _id: existingVp.characterId },
+      { $set: { currentOffice: null, updatedAt: now } }
+    );
   }
 
   // Seat the nominee as VP in electedOfficials.
-  await db.collection<ElectedOfficial>("electedOfficials").updateOne(
+  await electedOfficialsCollection(db).updateOne(
     getExecutiveOfficialFilter(countryId, "vicePresident"),
     {
       $set: {
         countryId,
-        characterId: nom.nomineeCharacterId,
+        characterId: nomineeCharacterId,
         characterName: nom.nomineeCharacterName,
         party: nom.nomineeParty,
         isNPP: false,
@@ -249,14 +254,24 @@ async function seatConfirmedVicePresident(
     partyCountryId: countryId,
     date: now,
   };
-  await db.collection<Character>("characters").updateOne(
-    { _id: nom.nomineeCharacterId },
+  await charactersCollection(db).updateOne(
+    { _id: nomineeCharacterId },
     {
       $set: { currentOffice: vpOffice, updatedAt: now },
       $push: { careerHistory: vpCareer },
     }
   );
-  if (existingVp?.characterId && !existingVp.characterId.equals(nom.nomineeCharacterId)) {
+  await afterCommit(db, async () => {
+    try {
+      if (nomineeUserId) {
+        const { checkOfficeHeldAchievements } = await import("@/lib/achievements/triggers");
+        await checkOfficeHeldAchievements(nomineeUserId, nomineeCharacterId, "vicePresident");
+      }
+    } catch (e) {
+      console.error("VP achievement check failed:", e);
+    }
+  });
+  if (existingVp?.characterId && !existingVp.characterId.equals(nomineeCharacterId)) {
     await captureOfficeTransition({
       db,
       officeType: "vicePresident",
@@ -269,7 +284,7 @@ async function seatConfirmedVicePresident(
       turn: currentTurn,
     });
   }
-  if (!existingVp?.characterId?.equals(nom.nomineeCharacterId)) {
+  if (!existingVp?.characterId?.equals(nomineeCharacterId)) {
     await captureOfficeTransition({
       db,
       officeType: "vicePresident",
@@ -296,12 +311,11 @@ export async function processCabinetNominationLifecycle(
   await expireUnansweredCabinetNominationChoices(db, now, currentTurn);
 
   // Pre-fetch US NPP officials and NPPs once. This preload is US-scoped and is
-  // ONLY reused for US nominations below; non-US nominations (e.g. NG) resolve
-  // their own country-scoped NPP officials/president inside castNPPCabinetVotes
-  // so foreign votes maps are not polluted with US NPP senators. See ticket #923.
+  // ONLY reused for US nominations below; non-US nominations resolve their own
+  // country-scoped NPP officials/president inside castNPPCabinetVotes so foreign
+  // votes maps are not polluted with US NPP senators.
   const [nppOfficials, president] = await Promise.all([
-    db
-      .collection<ElectedOfficial>("electedOfficials")
+    electedOfficialsCollection(db)
       .find({
         countryId: "US",
         officeType: { $in: ["senate", "house"] },
@@ -309,17 +323,18 @@ export async function processCabinetNominationLifecycle(
         nppId: { $exists: true },
       })
       .toArray(),
-    db
-      .collection<ElectedOfficial>("electedOfficials")
-      .findOne({ countryId: "US", officeType: "president", characterId: { $ne: null } }),
+    electedOfficialsCollection(db).findOne({
+      countryId: "US",
+      officeType: "president",
+      characterId: { $ne: null },
+    }),
   ]);
   const nppIds = nppOfficials
     .map((o) => o.nppId)
     .filter((id): id is ObjectId => id instanceof ObjectId);
   const npps =
     nppIds.length > 0
-      ? await db
-          .collection<NPP>("npps")
+      ? await nppsCollection(db)
           .find({ _id: { $in: nppIds } }, { projection: { party: 1 } })
           .toArray()
       : [];
@@ -332,8 +347,7 @@ export async function processCabinetNominationLifecycle(
 
   // ── A. NPP catch-up votes on active nominations ─────────────────────────────
   // Turn-number first, date fallback for legacy nominations.
-  const activeNominations = await db
-    .collection<CabinetNomination>("cabinetNominations")
+  const activeNominations = await cabinetNominationsCollection(db)
     .find({
       status: "active",
       $or: [
@@ -344,13 +358,44 @@ export async function processCabinetNominationLifecycle(
     .toArray();
 
   for (const nom of activeNominations) {
-    const preload = (nom.countryId ?? "US") === "US" ? cabinetPreload : undefined;
+    const preload = countryHasFeature("usLib", nom.countryId ?? "US") ? cabinetPreload : undefined;
     await castNPPCabinetVotes(db, nom, preload);
   }
 
   // ── B. Close expired votes ───────────────────────────────────────────────
-  const expired = await db
-    .collection<CabinetNomination>("cabinetNominations")
+  const pending = await cabinetNominationsCollection(db)
+    .find(
+      {
+        status: "active",
+        $or: [
+          { votingEndsOnTurn: { $lte: currentTurn + 1 } },
+          { votingEndsOnTurn: { $exists: false }, votingEndsAt: { $lte: now } },
+        ],
+      },
+      { projection: { _id: 1 } }
+    )
+    .toArray();
+  const expiredCount =
+    pending.length > 0
+      ? await withSessionDb(db, (tx) => resolveExpiredCabinetNominations(tx, now, currentTurn))
+      : 0;
+
+  // Acting appointments lapse on the same cadence as confirmations resolve, so
+  // they share this phase rather than adding one to the registry (whose result
+  // indices are computed by arithmetic).
+  await expireLapsedActingAppointments(db, currentTurn);
+
+  return {
+    nominationsProcessed: activeNominations.length + expiredCount,
+  };
+}
+
+async function resolveExpiredCabinetNominations(
+  db: Db,
+  now: Date,
+  currentTurn: number
+): Promise<number> {
+  const expired = await cabinetNominationsCollection(db)
     .find({
       status: "active",
       $or: [
@@ -374,8 +419,7 @@ export async function processCabinetNominationLifecycle(
     }));
   const priorCabinetMembers =
     cabinetMemberFilters.length > 0 || cabinetNomineeFilters.length > 0
-      ? await db
-          .collection<CabinetMember>("cabinetMembers")
+      ? await cabinetMembersCollection(db)
           .find(
             {
               $or: [
@@ -386,7 +430,6 @@ export async function processCabinetNominationLifecycle(
             { projection: { countryId: 1, positionId: 1, characterId: 1, nppId: 1, party: 1 } }
           )
           .toArray()
-          .catch(() => [])
       : [];
   const priorCabinetBySeat = new Map(
     priorCabinetMembers.map((member) => [`${member.countryId}:${member.positionId}`, member])
@@ -407,6 +450,19 @@ export async function processCabinetNominationLifecycle(
   const notificationInputs: NotificationInput[] = [];
 
   const nominationUpdates: AnyBulkWriteOperation<CabinetNomination>[] = [];
+  const memberOps: AnyBulkWriteOperation<CabinetMember>[] = [];
+  const characterOps: AnyBulkWriteOperation<Character>[] = [];
+  const settingKeys = new Set<string>();
+  const participantIds = expired.flatMap((nom) => [
+    ...(nom.proposedByPresidentId ? [nom.proposedByPresidentId] : []),
+    ...(nom.nomineeCharacterId ? [nom.nomineeCharacterId] : []),
+  ]);
+  const participants = await charactersCollection(db)
+    .find({ _id: { $in: participantIds } }, { projection: { _id: 1, userId: 1 } })
+    .toArray();
+  const participantsById = new Map(
+    participants.map((character) => [character._id.toString(), character])
+  );
 
   for (const nom of expired) {
     // Decide from the seat-weighted recompute scoped to the country's current
@@ -443,18 +499,13 @@ export async function processCabinetNominationLifecycle(
       !!nom.nomineeCharacterId &&
       bankHolders.has(nom.nomineeCharacterId.toString());
     // Remember the ballot result: a winner blocked only by a bank office is
-    // offered the seat instead of being rejected outright (ticket #1713).
+    // offered the seat instead of being rejected outright.
     const votePassed = passed;
     if (blockedByBankOffice) passed = false;
 
-    // Both branches notify the same two people, so read each once per
-    // nomination and share the call site: a duplicated read here counts as a
-    // new per-row Mongo operation in the turn-code architecture review.
-    const presidentChar = await db
-      .collection<Character>("characters")
-      .findOne({ _id: nom.proposedByPresidentId });
+    const presidentChar = participantsById.get(nom.proposedByPresidentId?.toString() ?? "");
     const nomineeChar = nom.nomineeCharacterId
-      ? await db.collection<Character>("characters").findOne({ _id: nom.nomineeCharacterId })
+      ? (participantsById.get(nom.nomineeCharacterId.toString()) ?? null)
       : null;
     const posName = isVpNomination
       ? "Vice President"
@@ -510,7 +561,7 @@ export async function processCabinetNominationLifecycle(
     } else if (passed) {
       // VP nominations seat the character as VP; all other positions create a CabinetMember.
       if (nom.positionId === "vicePresident") {
-        await seatConfirmedVicePresident(db, nom, now, currentTurn);
+        await seatConfirmedVicePresident(db, nom, now, currentTurn, nomineeChar?.userId);
       } else {
         // Confirm: create or replace cabinet member
         const oldSeatHolder = priorCabinetBySeat.get(`${nom.countryId ?? "US"}:${nom.positionId}`);
@@ -519,11 +570,9 @@ export async function processCabinetNominationLifecycle(
           : undefined;
         const nominationNation = (nom.countryId ?? "US") as CountryId;
         const nominationOffice = cabinetOfficeTypeForCountry(nominationNation);
-        await db
-          .collection<CabinetMember>("cabinetMembers")
-          // Country-scoped: position ids are not unique across countries, so an
-          // unscoped delete here could evict another country's seat holder.
-          .deleteOne({ countryId: nom.countryId, positionId: nom.positionId });
+        memberOps.push({
+          deleteOne: { filter: { countryId: nom.countryId, positionId: nom.positionId } },
+        });
 
         // Vacate any seat the nominee already holds in this cabinet. The
         // cabinetMembers_countryId_characterId_roleSlot unique index allows
@@ -533,9 +582,14 @@ export async function processCabinetNominationLifecycle(
         // nomination stays active forever, failing the whole phase. A
         // Senate-confirmed move vacates the old office.
         if (nom.nomineeCharacterId) {
-          await db
-            .collection<CabinetMember>("cabinetMembers")
-            .deleteMany({ countryId: nom.countryId, characterId: nom.nomineeCharacterId });
+          memberOps.push({
+            deleteMany: {
+              filter: {
+                countryId: nom.countryId,
+                characterId: nom.nomineeCharacterId,
+              },
+            },
+          });
         }
 
         const member: Omit<CabinetMember, "_id"> & {
@@ -562,13 +616,11 @@ export async function processCabinetNominationLifecycle(
           createdAt: now,
           updatedAt: now,
         };
-        await db
-          .collection<CabinetMember>("cabinetMembers")
-          .insertOne(member as unknown as CabinetMember);
+        memberOps.push({ insertOne: { document: member } });
 
         // Clear the predecessor's setting cooldowns so the new secretary can change
         // settings immediately (cabinetSettings is keyed by position, not holder).
-        await resetCabinetSettingCooldowns(db, nom.countryId ?? "US", nom.positionId);
+        settingKeys.add(`${nom.countryId ?? "US"}_${nom.positionId}`);
 
         // Add career history entry for cabinet confirmation.
         // Only US flows through the cabinetNominations lifecycle (Senate
@@ -578,7 +630,7 @@ export async function processCabinetNominationLifecycle(
         // leftover from an earlier design that routed DE through
         // nominations; removing it keeps the parliamentary appointment
         // flow uniform across UK/JP/DE/CN.
-        if (nom.countryId === "US" && nom.nomineeCharacterId) {
+        if (countryHasFeature("usLib", nom.countryId) && nom.nomineeCharacterId) {
           const cabinetOffice: OfficeType = { type: "usCabinet", positionId: nom.positionId };
           const careerEvent: CareerEvent = {
             type: "appointed",
@@ -588,9 +640,12 @@ export async function processCabinetNominationLifecycle(
             partyCountryId: nom.countryId,
             date: now,
           };
-          await db
-            .collection<Character>("characters")
-            .updateOne({ _id: nom.nomineeCharacterId }, { $push: { careerHistory: careerEvent } });
+          characterOps.push({
+            updateOne: {
+              filter: { _id: nom.nomineeCharacterId },
+              update: { $push: { careerHistory: careerEvent } },
+            },
+          });
         }
         const outgoing = new Map(
           [oldSeatHolder, nomineeOldSeat]
@@ -637,24 +692,26 @@ export async function processCabinetNominationLifecycle(
         }
       }
 
-      await db.collection<CabinetNomination>("cabinetNominations").updateOne(
-        { _id: nom._id },
-        {
-          $set: {
-            status: "confirmed",
-            confirmedAt: now,
-            updatedAt: now,
-            votesFor: reTally.votesFor,
-            votesAgainst: reTally.votesAgainst,
-            votesAbstain: reTally.votesAbstain,
-            ...(nom.positionId === "vicePresident" && {
-              houseVotesFor: reTally.houseVotesFor,
-              houseVotesAgainst: reTally.houseVotesAgainst,
-              houseVotesAbstain: reTally.houseVotesAbstain,
-            }),
+      nominationUpdates.push({
+        updateOne: {
+          filter: { _id: nom._id },
+          update: {
+            $set: {
+              status: "confirmed",
+              confirmedAt: now,
+              updatedAt: now,
+              votesFor: reTally.votesFor,
+              votesAgainst: reTally.votesAgainst,
+              votesAbstain: reTally.votesAbstain,
+              ...(nom.positionId === "vicePresident" && {
+                houseVotesFor: reTally.houseVotesFor,
+                houseVotesAgainst: reTally.houseVotesAgainst,
+                houseVotesAbstain: reTally.houseVotesAbstain,
+              }),
+            },
           },
-        }
-      );
+        },
+      });
 
       // Notify President and nominee
       const confirmTitle = isVpNomination ? "VP Confirmed" : "Cabinet Confirmed";
@@ -685,11 +742,9 @@ export async function processCabinetNominationLifecycle(
         });
       }
     } else {
-      // Rejected — either at the ballot or because the nominee took an office
-      // that cannot be held with a cabinet seat while the vote was open. The
-      // reason is recorded and sent to the nominee as well as the president:
-      // a nominee who won the vote must not learn of the outcome from an empty
-      // seat and no notice (ticket #1713).
+      // Rejected at the ballot or because the nominee took an incompatible
+      // office while the vote was open. The reason is recorded and sent to the
+      // nominee as well as the president.
       const rejectionReason: CabinetNominationRejectionReason = blockedByBankOffice
         ? "incompatible_bank_office"
         : "senate_vote";
@@ -753,18 +808,18 @@ export async function processCabinetNominationLifecycle(
     }
   }
 
+  if (memberOps.length > 0) await cabinetMembersCollection(db).bulkWrite(memberOps);
+  if (characterOps.length > 0) await charactersCollection(db).bulkWrite(characterOps);
+  if (settingKeys.size > 0)
+    await getCabinetSettingsCollection(db).updateMany(
+      { _id: { $in: [...settingKeys] } },
+      { $unset: { ...CABINET_SETTING_COOLDOWN_UNSET } }
+    );
   if (nominationUpdates.length > 0) {
-    await db.collection<CabinetNomination>("cabinetNominations").bulkWrite(nominationUpdates);
+    await cabinetNominationsCollection(db).bulkWrite(nominationUpdates);
   }
 
-  await createNotifications(notificationInputs);
+  await afterCommit(db, () => createNotifications(notificationInputs));
 
-  // Acting appointments lapse on the same cadence as confirmations resolve, so
-  // they share this phase rather than adding one to the registry (whose result
-  // indices are computed by arithmetic).
-  await expireLapsedActingAppointments(db, currentTurn);
-
-  return {
-    nominationsProcessed: activeNominations.length + expired.length,
-  };
+  return expired.length;
 }

@@ -15,6 +15,8 @@ import {
   buildPartyChairMaps,
   resolvePartyChairPrimaryRole,
   scorePrimaryCandidate,
+  describeRegionalPrimaryScore,
+  type RegionalPrimaryScoreBreakdown,
 } from "@/lib/primaryScore";
 import { parseSeatId } from "@/lib/seats/seatId";
 
@@ -26,10 +28,16 @@ export interface EnrichedCandidate {
   party: string;
   partyName: string;
   partyColor: string;
+  /** The displayed party's abbreviation, when the party doc is loaded. */
+  partyAbbr?: string;
   partyEcon: number;
   partySocial: number;
   isNPP: boolean;
   nppId: string | null;
+  /** Character ObjectId hex, for routes that act on the character (null for an NPP). */
+  characterDbId?: string | null;
+  /** NPP ObjectId hex, for routes that act on the NPP (null for a player). */
+  nppDbId?: string | null;
   economicPosition: number;
   socialPosition: number;
   favorability: number;
@@ -41,7 +49,9 @@ export interface EnrichedCandidate {
    */
   infamy?: number;
   primaryScore: number;
+  primaryScoreBreakdown?: RegionalPrimaryScoreBreakdown;
   sharePct: number;
+  primaryVotesCounted?: number;
   enteredAt: Date;
   constituencyId?: string;
   japanShugiinListOrder?: number;
@@ -57,6 +67,8 @@ export interface EnrichedCandidate {
   runningMateId?: string | null;
   runningMateCharacterId?: string | null;
   runningMateName?: string | null;
+  pendingRunningMateCharacterId?: string | null;
+  pendingRunningMateName?: string | null;
   campaignId?: string | null;
   campaignFunds?: number | null;
   campaignColor?: string | null;
@@ -99,20 +111,19 @@ export interface EnrichmentDependencies {
    */
   states?: Map<string, State>;
   /**
-   * Optional. The seatId of the election being enriched (e.g. `US-senate-TX-2`).
-   * When provided, the local region is parsed from this seatId and used to
-   * look up the state in `states` for state-aware alignment. Omit for races
-   * without a single regional electorate (e.g. presidential).
+   * Optional seatId of the election being enriched (e.g. `US-senate-TX-2`).
+   * When provided, the local region is parsed from it to look up the state
+   * for state-aware alignment. Omit for races without a single regional electorate.
    */
   electionSeatId?: string | null;
   /**
    * When true (ended / historical elections), labels and colours use the
-   * candidacy-row party (`ElectionCandidate.party`) instead of the character's
-   * live `character.party`. Prevents party switches after the race from
-   * recolouring old results. In-progress races leave this false so the UI
-   * still tracks live affiliation. (#939)
+   * candidacy-row party instead of the character's live party, so party
+   * switches after the race do not recolour old results. In-progress races
+   * leave this false to track live affiliation.
    */
   preferBallotParty?: boolean;
+  includePrimaryScoreBreakdown?: boolean;
 }
 
 export function enrichElectionCandidates(deps: EnrichmentDependencies): EnrichedCandidate[] {
@@ -130,6 +141,7 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
     states,
     electionSeatId,
     preferBallotParty = false,
+    includePrimaryScoreBreakdown = false,
   } = deps;
 
   // Resolve state-of-race lean for state-level alignment in calcPrimaryScore.
@@ -158,7 +170,7 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
   const electionCandidateById = new Map(candidates.map((c) => [c._id.toString(), c]));
   // nppEndorsements.candidateId is the character/NPP identity id (see
   // getEndorsementTargetId); playerEndorsements.candidateId is the
-  // electionCandidates row id (ticket #868). Both get normalized to row id
+  // electionCandidates row id. Both get normalized to row id
   // below so `endorsementsByCandidate` has one consistent key space.
   const rowIdByIdentityId = new Map(
     candidates.map((c) => [c.characterId.toString(), c._id.toString()])
@@ -228,7 +240,7 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
     // Ballot / primary mechanics use the candidate row (entry-time party).
     // In-progress races: labels follow current character/NPP party so UI matches
     // profile after leaving/joining a party. Ended races: keep the ballot
-    // party so historical maps/results are not recoloured by later switches (#939).
+    // party so historical maps/results are not recoloured by later switches.
     const charForDisplay = !c.isNPP ? charMap.get(c.characterId.toString()) : undefined;
     const nppForDisplay = c.isNPP && c.nppId ? nppMap.get(c.nppId.toString()) : undefined;
     const displayPartyKey = preferBallotParty
@@ -274,7 +286,7 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
       ? undefined
       : (charMap.get(c.characterId.toString())?.infamy ?? 0);
 
-    const primaryScore = scorePrimaryCandidate({
+    const scoreInputs = {
       isPresidential: isPresident,
       isNPP: Boolean(c.isNPP),
       hasPlayerInParty: partiesWithPlayerCandidate.has(c.party),
@@ -292,7 +304,12 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
       infamy: candidateInfamy,
       stateEconLean: raceStateEconLean,
       stateSocialLean: raceStateSocialLean,
-    });
+    };
+    const primaryScoreBreakdown =
+      includePrimaryScoreBreakdown && !isPresident
+        ? describeRegionalPrimaryScore(scoreInputs)
+        : undefined;
+    const primaryScore = primaryScoreBreakdown?.score ?? scorePrimaryCandidate(scoreInputs);
 
     const char = c.isNPP ? undefined : charMap.get(c.characterId.toString());
     // Resolve npp early so avatarUrl can fall back to the NPP's own portrait
@@ -308,6 +325,11 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
       ? nppMap.get(c.russianRunningMateNppId.toString())
       : null;
     const runningMateName = runningMateChar?.name ?? runningMateNpp?.name ?? null;
+    // Invited but not yet accepted: shown to the nominee and the invitee.
+    const pendingRunningMateCharacterId = c.pendingRunningMateId?.toString() ?? null;
+    const pendingRunningMateName = c.pendingRunningMateId
+      ? (charMap.get(c.pendingRunningMateId.toString())?.name ?? null)
+      : null;
 
     const campaignInfo = campaignByCandidate.get(c.characterId?.toString() ?? "");
 
@@ -323,10 +345,13 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
       party: displayPartyKey,
       partyName,
       partyColor,
+      partyAbbr: displayParty?.abbreviation,
       partyEcon,
       partySocial,
       isNPP: c.isNPP ?? false,
       nppId: nppIdForUrl,
+      characterDbId: c.isNPP ? null : (c.characterId?.toString() ?? null),
+      nppDbId: npp?._id?.toString() ?? c.nppId?.toString() ?? null,
       economicPosition: econ,
       socialPosition: social,
       favorability,
@@ -334,6 +359,7 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
       nationalInfluence: nationalInfluence ?? 0,
       infamy: candidateInfamy,
       primaryScore,
+      ...(primaryScoreBreakdown && { primaryScoreBreakdown }),
       sharePct: 0, // Will be computed in grouping step
       enteredAt: c.enteredAt,
       ...(c.constituencyId ? { constituencyId: c.constituencyId } : {}),
@@ -345,6 +371,8 @@ export function enrichElectionCandidates(deps: EnrichmentDependencies): Enriched
       runningMateId,
       runningMateCharacterId,
       runningMateName,
+      pendingRunningMateCharacterId,
+      pendingRunningMateName,
       campaignId: campaignInfo?.id ?? null,
       campaignFunds: campaignInfo?.funds ?? null,
       campaignColor: campaignInfo?.color ?? null,
@@ -376,6 +404,7 @@ export interface PartyGroup {
   partySocial: number;
   hasCompetitivePrimary: boolean;
   candidates: EnrichedCandidate[];
+  primaryShareBasis?: "counted" | "estimate";
 
   /**
    * Presidential primaries only: projected delegates per candidate id, awarded

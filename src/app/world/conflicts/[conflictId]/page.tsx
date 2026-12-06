@@ -5,7 +5,6 @@ import { frontSupportFor } from "@/lib/navair/frontSupport";
 import { loadNavairChannels } from "@/lib/db/collections/navairChannels";
 import type { NavairUnit } from "@/lib/navair/types";
 import { notFound } from "next/navigation";
-import { requireConflictsEnabled } from "../_coldwar/gate";
 import { entityName } from "@/app/world/international-organizations/entityLabel";
 import { getDb } from "@/lib/mongodb";
 import { getConflictByNumber } from "@/lib/db/collections/conflicts";
@@ -67,8 +66,8 @@ const MOMENTUM_WINDOW = 60;
 /** How many events the momentum track marks, newest first. */
 const MOMENTUM_MARKS = 5;
 
-// One conflict's public record, at /world/conflicts/<conflictId>. Gated by
-// `conflictsEnabled`. Works for a RESOLVED conflict too — that is the historical
+// One conflict's public record, at /world/conflicts/<conflictId>.
+// Works for a RESOLVED conflict too — that is the historical
 // point — so the lookup does not filter on status.
 //
 // THE FOG RULE: everything a tier may not see is omitted HERE, on the server.
@@ -79,7 +78,6 @@ export default async function ConflictRecordPage({
 }: {
   params: Promise<{ conflictId: string }>;
 }) {
-  await requireConflictsEnabled();
   const { conflictId } = await params;
 
   // This dynamic segment would otherwise swallow any unmatched path under
@@ -135,9 +133,13 @@ export default async function ConflictRecordPage({
   // A nation that cannot fund its upkeep settles toward a suppressed readiness baseline.
   // Every recovery figure below is quoted against it, so the record never promises a
   // recovery the turn processor will not deliver.
-  const viewerArrearsRatio = viewerCountry
-    ? (await getDefenseAppropriation(db, viewerCountry)).arrearsRatio
-    : 0;
+  const viewerAppropriation = viewerCountry
+    ? await getDefenseAppropriation(db, viewerCountry)
+    : null;
+  const viewerArrearsRatio = viewerAppropriation?.arrearsRatio ?? 0;
+  // Same reasoning, second component: an unmet materiel reserve suppresses the baseline
+  // too, so the record must quote it or promise a climb the tick will not deliver.
+  const viewerArsenalSuppression = viewerAppropriation?.arsenalSuppression ?? 0;
   // The department-wide readiness setting scales the SAME baseline (ticket #1140), so the
   // record has to quote against it for the same reason it quotes against the arrears.
   const viewerDefensePosition = viewerCountry
@@ -180,10 +182,7 @@ export default async function ConflictRecordPage({
       getMilitaryCommands(db, viewerCountry),
       loadGeneralsById(db, viewerCountry),
     ]);
-    // Postings held by someone the country's roster no longer contains are not real
-    // postings: they cannot fight, the assignments PUT drops them on the next save,
-    // and counting them here would have the page name a Theater Commander it then
-    // could not list. Filtered once so every reader below agrees.
+    // Postings held by someone not on the country's roster are not real: they cannot fight, the assignments PUT drops them, and counting them would name a Theater Commander the page then could not list. Filter once so every reader agrees.
     const liveAssignments = org.conflictAssignments.filter(
       (a) => generalsById[a.generalCharacterId]
     );
@@ -333,16 +332,9 @@ export default async function ConflictRecordPage({
           .sort((a, b) => Number(b.inCharge) - Number(a.inCharge) || a.name.localeCompare(b.name))
       : null;
 
-  // The opposing side's state members are the only legal targets here; the declare
-  // route re-checks side membership against the same rosters, so this only shapes the
-  // picker. (It used to re-check a global bloc table, which is what let an East German
-  // player be offered NATO targets here and then refused by the route.)
-  //
-  // The enemy FACTION is a legal target too, and in a proxy war it is the ONLY one:
-  // those rosters start empty and a faction is never enrolled into one, so building
-  // the picker from `countries` alone leaves a player who joined the war with
-  // nothing to attack — while the declare route would have accepted the faction
-  // perfectly well.
+  // The enemy faction is a legal target and in a proxy war the only one:
+  // its roster starts empty and it is never enrolled in one, so building from
+  // `countries` alone leaves the player nothing to attack.
   const enemySide = ownSide === "A" ? doc.sideB : doc.sideA;
   const enemyCountries = [
     ...enemySide.countries,
@@ -536,7 +528,12 @@ export default async function ConflictRecordPage({
       };
     }
     const own = unitsOf(countries);
-    const rdy = forceReadiness(own, viewerArrearsRatio, viewerReadinessTier);
+    const rdy = forceReadiness(
+      own,
+      viewerArrearsRatio,
+      viewerReadinessTier,
+      viewerArsenalSuppression
+    );
     return {
       divisions: own.length,
       personnel: own.reduce((s, u) => s + u.personnel, 0),
@@ -639,7 +636,12 @@ export default async function ConflictRecordPage({
   // Through the shared helper, not a second copy of its `?? 72` fallback: the baseline a
   // posture settles at is one rule, and this is the tick's own — including the arrears
   // suppression, without which this counts formations that will never actually climb.
-  const recovering = recoveringCount(ownAtFront, viewerArrearsRatio, viewerReadinessTier);
+  const recovering = recoveringCount(
+    ownAtFront,
+    viewerArrearsRatio,
+    viewerReadinessTier,
+    viewerArsenalSuppression
+  );
   if (recovering > 0) {
     pending.push({
       text: `${recovering} formation${recovering === 1 ? "" : "s"} recovering readiness`,
@@ -798,6 +800,7 @@ export default async function ConflictRecordPage({
     navalAir: extras.navalAir,
     arrearsRatio: viewerArrearsRatio,
     readinessTier: viewerReadinessTier,
+    arsenalSuppression: viewerArsenalSuppression,
   };
 
   return <ConflictRecord conflict={conflict} />;

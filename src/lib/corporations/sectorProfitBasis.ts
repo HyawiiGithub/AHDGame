@@ -1,34 +1,19 @@
 /**
- * ONE plants-aware sector profit / book-value basis.
+ * The single plants-aware sector profit / book-value basis. Callers pass the
+ * currency code and rate right for their call site (corp-liquid currency for
+ * credit paths, sector-host currency for the listing path); this module owns
+ * the profit identity `dailyProfit = revenue × margin − growthCost` and the
+ * plants rule.
  *
- * Every "what is this sector worth" surface (credit model, bond issuance,
- * dissolution salvage, listing quotes, nationalization compensation) used to
- * re-derive the same expression independently:
- *
- *     dailyProfit = revenue × margin − growthCost
- *
- * ...each with its own FX discipline and its own way of getting `growthCost`
- * (recompute it from `calculateDailyGrowthCost`, or read the persisted
- * `currentGrowthCost`). Under the plants tier (marketSystemMode >= "plants")
- * the growth slider no longer buys capacity — capacity is bought with explicit
- * build orders and capitalized as construction-in-progress — so the growth cost
- * is vestigial and DEDUCTING it is a phantom charge that makes every sector
- * look permanently less valuable than it is.
- *
- * This module is the single place that knows that. Callers keep owning their FX
- * discipline (they pass the currency code + rate that is right for their call
- * site — corp-liquid currency for the credit paths, sector-host currency for
- * the listing path); this module owns the profit identity and the plants rule.
- *
- * Below "plants" every function here is behaviour-identical to the expression
- * it replaced.
+ * Under the plants tier (marketSystemMode >= "plants") capacity is bought with
+ * explicit build orders and capitalized as construction-in-progress, so the
+ * growth cost is vestigial and deducting it is a phantom charge. Below
+ * "plants" every function here is behaviour-identical to the expression it
+ * replaced.
  */
 import { calculateDailyGrowthCost, GROWTH_RATE_TURNS_PER_YEAR } from "@/lib/constants/corporations";
-import {
-  capacityPricePerUnit,
-  revenuePerCapacityUnitForStrategy,
-} from "@/lib/constants/capacityEconomy";
-import type { CorporationType, MediaDiscriminator } from "@/lib/constants/corporations";
+import { capacityPricePerUnit } from "@/lib/constants/capacityEconomy";
+import type { CorporationType } from "@/lib/constants/corporations";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import type { SectorBuildOrder } from "@/lib/db/types";
 import { readCorpEconomicAnchor } from "@/lib/currency/corpEconomyFields";
@@ -82,12 +67,9 @@ export type SectorGrowthCostBasis =
 
 export interface SectorProfitBasisOptions {
   /**
-   * True when marketSystemMode >= "plants". When true the growth-cost
-   * deduction is dropped: growth spend no longer buys capacity, so charging
-   * for it in a valuation is a phantom expense.
-   *
-   * Callers that genuinely cannot resolve the mode (pure/synchronous contexts)
-   * may pass `false`, which reproduces the legacy behaviour exactly.
+   * When true, the growth-cost deduction is dropped: growth spend no longer
+   * buys capacity, so charging it in a valuation is a phantom expense.
+   * Callers that cannot resolve the mode may pass `false`.
    */
   plantsEnabled: boolean;
   growthCost: SectorGrowthCostBasis;
@@ -176,67 +158,7 @@ export function sectorDailyProfitAnchor(
 
 // ─── Economic scale (cost/fee bases) ────────────────────────────────────────
 
-/**
- * A sector's ECONOMIC SCALE in its own stored units — "how big is this thing",
- * for pricing a fee against.
- *
- * Under plants `revenue` is what the market actually cleared, scaled by the ramp
- * and driven to exactly 0 by mothballing. Any COST computed as a fraction of it
- * therefore collapses to 0 for a plant that is temporarily cold — and several
- * were: unlocking a tech node and busting a union both became FREE for a corp
- * that mothballed its capacity first, then unmothballed it afterwards. The
- * capacity never left the balance sheet; only the number the fee was priced
- * against did.
- *
- * The scale is therefore `max(revenue, capacity nameplate)` under plants: the
- * nameplate is `capitalStock` priced through the sector's own strategy mix,
- * which is the figure `sectorTurn` restates `revenue` from before fill and ramp.
- * A running sector is unaffected (its revenue is at or near nameplate); a cold
- * one is priced on the plant it still owns.
- *
- * UNITS, and the reason this takes no FX rate: `revenue` is stored in the
- * sector's host-state currency, while the nameplate is computed from ₳-native
- * constants. Mixing them is only sound because callers use this for a scale-free
- * FRACTION (fee = scale × rate) in the same currency the revenue was in. Do not
- * use it as an ₳ quantity — for that, take the anchor of the result at the call
- * site exactly as you would have taken the anchor of `revenue`.
- *
- * Returns `revenue` unchanged below plants, so every caller is byte-identical
- * there.
- */
-export function sectorEconomicScale(
-  sector: {
-    sectorType: CorporationType;
-    industryModel?: string | null;
-    mediaDiscriminator?: MediaDiscriminator | null;
-    revenue?: number | null;
-    capitalStock?: number | null;
-    strategyId?: string | null;
-  },
-  plantsEnabled: boolean,
-  unitScale: number
-): number {
-  const revenue =
-    typeof sector.revenue === "number" && Number.isFinite(sector.revenue)
-      ? Math.max(0, sector.revenue)
-      : 0;
-  if (!plantsEnabled) return revenue;
-  const stock =
-    typeof sector.capitalStock === "number" && Number.isFinite(sector.capitalStock)
-      ? Math.max(0, sector.capitalStock)
-      : 0;
-  if (!(stock > 0)) return revenue;
-  const nameplate =
-    stock *
-    revenuePerCapacityUnitForStrategy(
-      sector.sectorType,
-      sector.strategyId,
-      unitScale,
-      sector.industryModel,
-      sector.mediaDiscriminator
-    );
-  return Number.isFinite(nameplate) ? Math.max(revenue, nameplate) : revenue;
-}
+export { sectorEconomicScale } from "./rules/sectorEconomicScale";
 
 // ─── Construction in progress (CIP) ─────────────────────────────────────────
 
@@ -288,9 +210,8 @@ export function sumConstructionInProgressAnchor(
 
 /** The sector fields the book-value basis reads. */
 export interface SectorBookValueInput extends SectorCapexFields {
+  producerInventory?: import("@/lib/db/types/producerEconomy").ProducerInventoryState;
   sectorType: CorporationType;
-  industryModel?: string | null;
-  mediaDiscriminator?: MediaDiscriminator | null;
   /**
    * Production method the capacity runs. Capacity is priced at the RPU of the
    * product it makes, so the list-price fallback below must read the same
@@ -316,8 +237,6 @@ export interface SectorBookValueInput extends SectorCapexFields {
 export function sectorCapacityListValueAnchor(
   sector: {
     sectorType: CorporationType;
-    industryModel?: string | null;
-    mediaDiscriminator?: MediaDiscriminator | null;
     strategyId?: string | null;
     capitalStock?: number | null;
   },
@@ -334,9 +253,7 @@ export function sectorCapacityListValueAnchor(
     sector.sectorType,
     typeof year === "number" && Number.isFinite(year) ? year : Number.NaN,
     unitScale,
-    sector.strategyId ?? null,
-    sector.industryModel,
-    sector.mediaDiscriminator
+    sector.strategyId ?? null
   );
   return capacity * pricePerUnit;
 }
@@ -376,22 +293,11 @@ export function sectorCapacityBookAnchor(
 }
 
 /**
- * Book value of a sector, in ₳ (D11).
- *
- *     book = capacityBookAnchor × BOOK_DEPRECIATION_FACTOR
- *            + constructionInProgressAnchor
- *
- * `capacityBookAnchor` is the depreciated PAID basis of the owned capacity (see
- * {@link sectorCapacityBookAnchor}); the turn processor scales it down in step
- * with `capitalStock` every turn, so no extra age term is needed here — see
- * {@link BOOK_DEPRECIATION_FACTOR}. CIP is cash paid for capacity not yet
- * delivered, at the price it was actually charged.
- *
- * Both legs are therefore cash the corp really spent, which is what makes the
- * D11 claim true: a sector that is built and then immediately liquidated
- * recovers `salvageFraction × build cost` and never more. Exits cannot mint.
- *
- * Returns 0 for a sector with no capacity and no build in flight.
+ * Book value of a sector, in ₳ (D11): capacityBookAnchor *
+ * BOOK_DEPRECIATION_FACTOR + constructionInProgressAnchor. capacityBookAnchor
+ * is already depreciated in step with capitalStock each turn, so no age term
+ * here. Both legs are cash actually spent, so a built-then-liquidated sector
+ * recovers at most salvageFraction * build cost: exits cannot mint.
  */
 export function sectorBookValueAnchor(
   sector: SectorBookValueInput,

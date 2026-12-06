@@ -1,3 +1,4 @@
+import { sectorDeliveryLimited } from "./deliveryLimited";
 import { outputPlacementRatios, revenuePlacementRatios } from "@/lib/market/rules/outputPlacement";
 import {
   commodityMixWeights,
@@ -15,12 +16,16 @@ import type { MarketContext } from "@/lib/market/marketContext";
 import type { buildCorporationLookups } from "./buildLookups";
 import {
   computeBrandLoyaltyUpdates,
+  computeFundedBrandLoyaltyUpdates,
   type CorpLoyaltyInput,
   type CorpLoyaltyUpdate,
+  type FundedCorpLoyaltyInput,
+  type FundedLoyaltySectorInput,
   type LoyaltySectorInput,
 } from "./brandLoyaltyTurn";
+import { fundedTakenShare } from "@/lib/turn/npp/rules/fundedSellThrough";
 import {
-  getEffectiveStrategyRatesForOperatingModel,
+  getEffectiveStrategyRates,
   plannedEconomyMediaSupplyFactor,
 } from "@/lib/constants/sectorStrategies";
 import { isPlannedEconomy } from "@/lib/constants/commandEconomy";
@@ -41,7 +46,7 @@ import {
   type SupplyAgreementDemandSector,
 } from "./settleSupplyAgreements";
 import { computeContractProductionTargets } from "./contractProductionDemand";
-import { FREIGHT_CLASS_BY_COMMODITY, type FreightClass } from "@/lib/logistics/freightClass";
+import type { FreightClass } from "@/lib/logistics/freightClass";
 import { contractScopeKeysFor } from "./loadSettleableSupplyAgreements";
 import {
   fxRateForSectorHostFromMap,
@@ -81,6 +86,8 @@ import { getManufacturingProductKind } from "@/lib/products/manufacturingCatalog
 import { isLegalManufacturingProductForPlant } from "@/lib/products/rules/manufacturingEligibility";
 import { getMediaProductKind } from "@/lib/products/mediaProductCatalog";
 import { mediaProductOfferAvailability } from "@/lib/products/rules/mediaProductSales";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { clearingFillMeasured } from "./sectorTelemetry";
 
 /**
  * Clearing pre-pass for the corporation turn, extracted from index.ts so the
@@ -101,7 +108,6 @@ export interface ClearingPrePassInput {
   turn: number | undefined;
   currentYear: number | undefined;
   commandEconomyEnabled: boolean;
-  freightSettlementActive: boolean;
   supplyAgreementsEnabled: boolean;
   settleableAgreements: SettleableSupplyAgreement[] | undefined;
   contractedByCorpCommodity: Map<string, Map<string, number>> | undefined;
@@ -122,6 +128,11 @@ export interface ClearingPrePassInput {
    * Absent or false on legacy turns, which are unchanged.
    */
   fundedProducerTurn?: boolean;
+  /**
+   * The funded world's epoch on a funded producer turn. Brand loyalty then
+   * scores what plants really sold (computeFundedBrandLoyaltyUpdates).
+   */
+  fundedWorldEpoch?: string;
 }
 
 /**
@@ -137,7 +148,14 @@ export interface ClearingPrePassInput {
 export const FUNDED_TURN_INTERNAL_SUPPLY_COMMODITIES: ReadonlySet<CommodityType> =
   new Set<CommodityType>(["advertising"]);
 
+type FundedAdProducts = ReadonlyMap<
+  string,
+  import("@/lib/politicalMedia/market").FundedAdvertisingProduct
+>;
 export interface ClearingPrePassResult {
+  settleFundedAds?: (
+    products: FundedAdProducts
+  ) => ClearingPrePassResult["politicalMediaSettlementPlans"];
   clearingInvariantBreaches: string[];
   brandLoyaltyUpdates: CorpLoyaltyUpdate[];
   contractedByCorpCommodity: Map<string, Map<string, number>> | undefined;
@@ -155,7 +173,6 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
     turn,
     currentYear,
     commandEconomyEnabled,
-    freightSettlementActive,
     supplyAgreementsEnabled,
     settleableAgreements,
     contractSettlementByCorp,
@@ -168,7 +185,9 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
     politicalMediaOrders = [],
     treasuryCashLedgerEnabled,
     fundedProducerTurn = false,
+    fundedWorldEpoch,
   } = input;
+  const fundedLoyaltyEpoch = fundedProducerTurn ? fundedWorldEpoch : undefined;
   let { contractedByCorpCommodity } = input;
   // The era price table depends only on the world's unit scale. Every offer leg
   // in this pass (and every per-commodity mix weight) reads it, so it is built
@@ -181,17 +200,22 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
       (c) => c.internalSupplyPolicy && c.internalSupplyPolicy.priority !== "market"
     );
   let buyerDemandByCorpCommodity: Map<string, Map<string, number>> | undefined;
+  let settleFundedAds: ClearingPrePassResult["settleFundedAds"];
   let politicalMediaSettlementPlans: ClearingPrePassResult["politicalMediaSettlementPlans"] = [];
   // Brand loyalty (A2, shadow-safe): per-sector meta captured during the
   // clearing-input build, joined to clearing results after the pass.
   const loyaltySectorMeta = new Map<
     string,
-    { corpId: string; revenueAnchor: number; commodities: string[] }
+    {
+      corpId: string;
+      revenueAnchor: number;
+      commodities: string[];
+      /** Funded turn, non-media: funded sell-through, null with no current sale. */
+      fundedFill?: number | null;
+    }
   >();
   const sectorCorpId = new Map<string, string>();
-  // Clearing book invariant breaches (issue #2054) for this turn's warning
-  // channel. Deterministic text per book, so a retried or replayed turn
-  // records each breach exactly once downstream.
+  // Clearing invariant breaches for this turn's warning channel. Deterministic text per book so replays record each breach once downstream.
   const clearingInvariantBreaches: string[] = [];
   let brandLoyaltyUpdates: CorpLoyaltyUpdate[] = [];
   if (market.clearingEnabled) {
@@ -206,6 +230,7 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
     // the book ~7× in aggregate and every seller's fill collapses (~0.13
     // corporate mean fill in a market whose flows cleared 88%).
     const clearingInputs: SectorClearingInput[] = [];
+    const contractSupplyRatesBySectorId = new Map<string, Partial<Record<CommodityType, number>>>();
     const supplyAgreementDemandSectors: Array<SupplyAgreementDemandSector & { sectorId: string }> =
       [];
     // Market partition (era worlds): each sector clears in its HOME COUNTRY's
@@ -237,23 +262,9 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
      */
     const deliveryLimitedForSector = (
       stateId: string | undefined,
-      supplyRates: Partial<Record<CommodityType, number>>
-    ): { fraction: number; freightClass: FreightClass | null } => {
-      if (!freightSettlementActive || !stateId) return { fraction: 0, freightClass: null };
-      const byCommodity = lookups.stateDeliveryLimitedRatioByState?.get(stateId);
-      if (!byCommodity) return { fraction: 0, freightClass: null };
-      let ratio = 0;
-      let freightClass: FreightClass | null = null;
-      for (const commodity of Object.keys(supplyRates) as CommodityType[]) {
-        if (!((supplyRates[commodity] ?? 0) > 0)) continue;
-        const candidate = byCommodity.get(commodity) ?? 0;
-        if (candidate > ratio) {
-          ratio = candidate;
-          freightClass = FREIGHT_CLASS_BY_COMMODITY[commodity];
-        }
-      }
-      return { fraction: Math.max(0, Math.min(1, ratio)), freightClass };
-    };
+      supplyRates: Partial<Record<CommodityType, number>>,
+      corpId?: string
+    ) => sectorDeliveryLimited(lookups, stateId, supplyRates, corpId);
     for (const [corpId, sectors] of lookups.sectorsByCorp) {
       const corp = lookups.corpById.get(corpId);
       // Owner identity is one fact per corporation, read by every offer leg
@@ -273,41 +284,26 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
         );
         const sectorEmbargoSupplyFactor =
           embargoSupplyFactorFor(sector) *
-          plannedEconomyMediaSupplyFactor(
-            sector.sectorType,
-            plannedEconomy,
-            sector.mediaDiscriminator
-          );
+          plannedEconomyMediaSupplyFactor(sector.sectorType, plannedEconomy);
         const militaryRetainedFraction = 1 - freshMilitaryDiversion(sector, turn ?? 0);
-        const baseRates = getEffectiveStrategyRatesForOperatingModel(
+        const baseRates = getEffectiveStrategyRates(
           sector.sectorType,
           sector.strategyId ?? "standard",
           sector.transitionFromStrategyId,
           sector.transitionStartTurn,
           turn ?? 0,
-          sector.industryModel,
-          sector.mediaDiscriminator,
           lookups.preset,
           lookups.hardwareInputReliefStartTurn
         );
         // Same remap the world ledger applies (computeRawSupplyDemand): bloc
-        // media offers state broadcasting, not advertising. If the offer and
-        // the ledger disagree on the commodity, clearing's lagged-supply
-        // reconciliation misfires.
-        // A sector cannot offer a resource its state has no reserves of. Every
-        // other consumer of the supply mix already filters on state capacity
-        // (sectorTurn, the world supply ledger, the sector page), but the
-        // clearing OFFER did not, so an extraction sector in a resource-poor
-        // state put all six extraction legs on the book. The missing legs land
-        // in a book with no supply and no demand, clear at zero, and are still
-        // rate-weighted into `soldFraction`, which is what the sector page
-        // thresholds "this market is oversupplied" on. Every DD extraction
-        // sector sat at 0.435-0.498 against a 0.5 threshold and so read as
-        // permanently oversupplied on output it could never have made.
-        //
-        // The capacity filter culls what the state cannot extract. The helper
-        // no-ops for non-extraction sectors and for states with no capacity
-        // document, so nothing else moves.
+        // media offers state broadcasting, not advertising; disagreement makes
+        // clearing's lagged-supply reconciliation misfire. A sector cannot offer a
+        // resource its state has no reserves of; every other consumer of the supply
+        // mix filters on state capacity, so the OFFER must too. Missing legs land in
+        // a book with no supply and no demand, clear at zero, and are still
+        // rate-weighted into `soldFraction`, which the sector page thresholds
+        // "oversupplied" on. The helper no-ops for non-extraction sectors and for
+        // states with no capacity document.
         const rates = {
           ...baseRates,
           supply: applyExtractionResourceCapacityToSupply(
@@ -316,6 +312,33 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
             lookups.stateResourceCapacityByState.get(sector.stateId)
           ),
         };
+        if (
+          fundedProducerTurn &&
+          sector.sectorType !== "media" &&
+          !supplyAgreementsEnabled &&
+          !internalSupplyEnabled
+        ) {
+          if (brandLoyaltyEnabled) {
+            const sectorId = sector._id.toString();
+            const hostCode = resolveSectorHostCurrencyCode(sector, corp);
+            const hostRate = fxRateForSectorHostFromMap(
+              sector,
+              corp,
+              lookups.exchangeRatesByCurrency
+            );
+            loyaltySectorMeta.set(sectorId, {
+              corpId,
+              revenueAnchor: readCorpEconomicAnchor(sector.revenue, hostCode, hostRate),
+              commodities: Object.keys(rates.supply ?? {}).filter(
+                (commodity) => (rates.supply?.[commodity as CommodityType] ?? 0) > 0
+              ),
+              ...(fundedLoyaltyEpoch
+                ? { fundedFill: fundedTakenShare(sector, fundedLoyaltyEpoch, turn ?? 0) }
+                : {}),
+            });
+          }
+          continue;
+        }
         // The output mix's weights are one table per sector, and the era price
         // table is one per world. Rebuilding either inside the commodity loops
         // below made every offer leg recompute the whole mix.
@@ -342,7 +365,6 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
             sectorId: sector._id.toString(),
             corporationId: corpId,
             sectorType: sector.sectorType,
-            industryModel: sector.industryModel,
             strategyId: sector.strategyId,
             capitalStock: sector.capitalStock ?? 0,
             plantCount: sector.plantCount ?? 0,
@@ -399,6 +421,8 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
           ? scaleManufacturedSectorOutput(exactProductOutput, productOfferScale)
           : null;
         const sectorId = sector._id.toString();
+        if (supplyAgreementsEnabled)
+          contractSupplyRatesBySectorId.set(sectorId, rates.supply ?? {});
         // countryId is backfilled onto every sector in buildLookups (from
         // stateCountryMap, "US" fallback), so the cast is total in practice.
         if (clearingGroupBySector) {
@@ -416,8 +440,6 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
             sectorId,
             corporationId: corpId,
             sectorType: sector.sectorType,
-            industryModel: sector.industryModel,
-            mediaDiscriminator: sector.mediaDiscriminator,
             revenueAnchor,
             strategyId: sector.strategyId,
             transitionFromStrategyId: sector.transitionFromStrategyId,
@@ -430,38 +452,19 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
             ...(sector.stateId ? { stateId: sector.stateId } : {}),
           });
         }
-        // PRODUCTION SINK for the supply-agreement shortfall leg, filled HERE
-        // rather than from clearing's offered `s.units`.
+        // Production sink for the supply-agreement shortfall leg, read from
+        // sector.producedUnits rather than clearing's offered `s.units`. Those
+        // differ: the offer excludes EXTRACTION (it stays on nameplate for
+        // lagged-supply normalization), so sourcing the sink from the offer let
+        // extraction suppliers' contract damages be assessed off a nameplate
+        // while the sink looked plants-clean. Reading producedUnits keeps the
+        // sink measured production for every sector type and the no-plants
+        // guard means what it says. Same plantsSupplyScaledUnits legs as the
+        // offer and world supply ledger.
         //
-        // The two are not the same number and must not be conflated.
-        // `computeSupplyAgreementSettlements` throws if a sink arrives without
-        // plants, because outside plants the offer is the post-normalization
-        // revenue nameplate and damages assessed off a bookkeeping figure are
-        // exactly what that guard exists to stop. Sourcing the sink from the
-        // clearing offer defeated the guard from the other side: EXTRACTION is
-        // deliberately excluded from the `producedUnits` offer below (it stays
-        // on the nameplate so the lagged-supply normalization can reconcile it),
-        // so extraction suppliers, the dominant commodity suppliers in the
-        // world, had their contract damages assessed off precisely that
-        // nameplate while the sink looked plants-clean.
-        //
-        // Reading `sector.producedUnits` directly keeps the sink measured
-        // production for EVERY sector type, so the guard means what it says and
-        // no sector type is quietly exempt from contract discipline. The same
-        // `plantsSupplyScaledUnits` legs the offer and the world supply ledger
-        // apply are applied here, and the propose-time capacity validator now
-        // sizes `volumeCap` against the same scaled quantity.
-        //
-        // A mothballed sector contributes nothing and gets no entry, which the
-        // settlement reads as zero produced (its documented meaning), a cold
-        // plant owes damages on its whole contracted volume.
-        // The achievable ceiling is accumulated for EVERY sector including
-        // mothballed ones. A cold plant produces nothing and gets no entry in
-        // the produced map (its documented "zero produced" meaning), but its
-        // ceiling is still its full capacity because mothballing is the operator's
-        // own choice and must keep owing damages on the whole contracted
-        // volume. Skipping it here would hand back the exact exploit the
-        // damages leg exists to close.
+        // Mothballed sectors: no produced entry (zero produced), but their
+        // full ceiling is still accumulated. Mothballing is the operator's
+        // choice and must keep owing damages on the whole contracted volume.
         if (supplyAgreementsEnabled && market.plantsEnabled) {
           const achievableScaled = plantsSupplyScaledUnits({
             producedUnits: sector.contractAchievableUnits,
@@ -524,6 +527,20 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
           // Only a sector that contributed an entry publishes the corp's book;
           // a corp with none keeps the map as it found it.
           if (producedByKey.size > 0) producedByCorpCommodity.set(corpId, producedByKey);
+        }
+        if (fundedProducerTurn && sector.sectorType !== "media") {
+          if (brandLoyaltyEnabled)
+            loyaltySectorMeta.set(sectorId, {
+              corpId,
+              revenueAnchor,
+              commodities: Object.keys(rates.supply ?? {}).filter(
+                (commodity) => (rates.supply?.[commodity as CommodityType] ?? 0) > 0
+              ),
+              ...(fundedLoyaltyEpoch
+                ? { fundedFill: fundedTakenShare(sector, fundedLoyaltyEpoch, turn ?? 0) }
+                : {}),
+            });
+          continue;
         }
         const clearingInput: SectorClearingInput = {
           sectorId,
@@ -601,49 +618,32 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
           // every other clearing input). Null for a sector that has never run a
           // plants turn, the book falls back to the revenue nameplate.
           //
-          // `producedUnits` carries the REVENUE-side production legs, so the
-          // legs the supply ledger applies on top of the same units and
-          // sectorTurn's productionFactor does not (natcorpScale ×
-          // outputMultiplier × embargoSupplyFactor, plus the arsenal-retention
-          // share for output shipped to a state arsenal under a defence
-          // contract) are applied here, through the SAME shared helper the
-          // ledger uses. Without them the offer is not ledger-consistent, and
-          // clearing exempts these units from the lagged-supply normalization
-          // precisely on the claim that it is: a high-output-policy sector
-          // would under-offer by up to 15%, an embargoed one over-offered
-          // against a ledger that had already written those units off, and a
-          // contracted one over-offered output the arsenal had already taken,
-          // with nothing left to reconcile any of it.
+          // `producedUnits` carries the REVENUE-side production legs, so the supply
+          // legs the ledger applies on top (natcorpScale × outputMultiplier ×
+          // embargoSupplyFactor, plus the arsenal-retention share) must be applied here
+          // through the SAME shared helper the ledger uses. Otherwise the offer is not
+          // ledger-consistent and clearing exempts it from lagged-supply normalization
+          // on that false claim.
           //
-          // The arsenal leg reads `freshMilitaryDiversion` exactly like the
-          // ledger's sector rows do (same staleness window, same turn), so a
-          // diversion cannot be fresh on one side and expired on the other.
-          // `producedUnits` itself is gross physical output in both places;
-          // the matching cash-side deduction lives in sectorTurn's revenue
-          // leg, so nothing here double-applies.
+          // The arsenal leg reads `freshMilitaryDiversion` exactly like the ledger's
+          // sector rows (same staleness window, same turn). `producedUnits` is gross
+          // physical output in both places; the matching cash-side deduction lives in
+          // sectorTurn's revenue leg, so nothing double-applies.
           //
-          // EXTRACTION IS EXCLUDED from the clearing offer's `producedUnits`,
-          // matching computeRawSupplyDemand's deliberate `st !== "extraction"`
-          // exclusion. Under plants the sector's revenue is restated to the
-          // capacity nameplate (sectorTurn), so world supply for extraction
-          // still comes from the legacy revenue derivation with the geological
-          // rationing applied exactly once. `producedUnits` for extraction is a
-          // DIFFERENT number (rationed by the plants hard-min lambda ×
-          // throughput × policy), so offering it would flag the seller
-          // `realUnits` and switch OFF the normalization that is the only thing
-          // reconciling those two figures. Leaving it undefined keeps extraction
-          // on the nameplate offer and inside the normalization pass.
+          // EXTRACTION IS EXCLUDED, matching computeRawSupplyDemand's deliberate
+          // `st !== "extraction"` exclusion: under plants extraction's revenue is
+          // restated to the capacity nameplate, and `producedUnits` for extraction is a
+          // different (rationed) number. Offering it would set `realUnits` and switch
+          // OFF the normalization that reconciles the two. Leaving it undefined keeps
+          // extraction on the nameplate offer inside that pass.
           //
-          // Contracts still need the plants figure: `contractFillUnits` carries
-          // the same scaled plants chain without setting realUnits or replacing
-          // the nameplate offer (issue #4452 / ticket 1611).
+          // Contracts still need the plants figure: `contractFillUnits` carries the
+          // same scaled plants chain without setting realUnits or replacing the
+          // nameplate offer.
           //
-          // MOTHBALLED is checked EXPLICITLY, matching the ledger's
-          // `plantsMothballed` guard in constants/commodities. It is not
-          // redundant: without it this site depends on `producedUnits` having
-          // been persisted as 0 by a prior sectorTurn, a value written
-          // elsewhere. If that ever stops holding, a cold plant would offer
-          // units the ledger has already excluded, and `realUnits` offers are
+          // MOTHBALLED is checked EXPLICITLY, matching the ledger's `plantsMothballed`
+          // guard. Without it this site depends on `producedUnits` having been persisted
+          // as 0 by a prior sectorTurn, and a cold plant offering `realUnits` would be
           // exempt from the normalization that would otherwise catch it.
           ...(market.plantsEnabled && sector.mothballed !== true
             ? (() => {
@@ -651,12 +651,7 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
                   producedUnits: sector.producedUnits,
                   isNatcorp,
                   embargoSupplyFactor: sectorEmbargoSupplyFactor,
-                  // Arsenal-retention leg (issue #2054): the world supply
-                  // ledger multiplies this same share out of supply, so an
-                  // offer built without it sits in a larger basis and trips
-                  // the clearing invariant while depressing fills. Absent (no
-                  // fresh diversion) retains everything: non-contracted
-                  // sectors are byte-identical to before.
+                  // World supply ledger multiplies this share out of supply, so omitting it leaves the offer in a larger basis and trips the clearing invariant while depressing fills. Absent (no fresh diversion) retains everything, byte-identical to before.
                   militaryRetainedFraction,
                 });
                 return sector.sectorType === "extraction"
@@ -667,30 +662,26 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
         };
         // Placement limits sales of each output independently. An unsold
         // byproduct must not erase another commodity's delivered own supply.
-        if (freightSettlementActive) {
-          clearingInput.offerPlacementByCommodity = outputPlacementRatios(
-            clearingInput.supplyRates,
-            lookups.statePlacementRatioByState?.get(sector.stateId)
-          );
-          clearingInput.revenuePlacementByCommodity = outputPlacementRatios(
-            clearingInput.supplyRates,
-            revenuePlacementRatios(
-              lookups.statePlacementRatioByState?.get(sector.stateId),
-              lookups.stateDeliveryLimitedRatioByState?.get(sector.stateId)
-            )
-          );
-        }
-        if (freightSettlementActive) {
-          const deliveryLimit = deliveryLimitedForSector(sector.stateId, rates.supply ?? {});
-          deliveryLimitedBySectorId.set(sectorId, deliveryLimit.fraction);
-          deliveryLimitedClassBySectorId.set(sectorId, deliveryLimit.freightClass);
-        }
+        clearingInput.offerPlacementByCommodity = outputPlacementRatios(
+          clearingInput.supplyRates,
+          lookups.statePlacementRatioByState?.get(sector.stateId)
+        );
+        clearingInput.revenuePlacementByCommodity = outputPlacementRatios(
+          clearingInput.supplyRates,
+          revenuePlacementRatios(
+            lookups.statePlacementRatioByState?.get(sector.stateId),
+            lookups.stateDeliveryLimitedRatioByState?.get(sector.stateId)
+          )
+        );
+        const deliveryLimit = deliveryLimitedForSector(sector.stateId, rates.supply ?? {}, corpId);
+        deliveryLimitedBySectorId.set(sectorId, deliveryLimit.fraction);
+        deliveryLimitedClassBySectorId.set(sectorId, deliveryLimit.freightClass);
         const sectorCountryId =
           lookups.stateCountryMap?.get(sector.stateId) ??
           (sector as { countryId?: string }).countryId;
         const fairnessDoctrineApplies =
           market.mediaFairnessDoctrineEnabled === true &&
-          sectorCountryId === "US" &&
+          countryHasFeature("usTurn", sectorCountryId) &&
           isFairnessDoctrineBroadcastOutlet(sector.sectorType, sector.strategyId ?? "");
         if (
           lookups.editorialAudienceLeanByState &&
@@ -711,6 +702,9 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
             commodities: Object.keys(rates.supply ?? {}).filter(
               (c) => (rates.supply?.[c as keyof typeof rates.supply] ?? 0) > 0
             ),
+            ...(fundedLoyaltyEpoch && sector.sectorType !== "media"
+              ? { fundedFill: fundedTakenShare(sector, fundedLoyaltyEpoch, turn ?? 0) }
+              : {}),
           });
         }
       }
@@ -729,10 +723,6 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
         buyerDemandByCorpCommodity,
       });
       if (market.plantsEnabled && contractedByCorpCommodity.size > 0) {
-        const supplyRatesBySectorId = new Map<string, Partial<Record<CommodityType, number>>>();
-        for (const input of clearingInputs) {
-          supplyRatesBySectorId.set(input.sectorId, input.supplyRates);
-        }
         market.contractProductionTargetBySectorId = computeContractProductionTargets({
           reservations: contractedByCorpCommodity,
           sectors: [...lookups.sectorsByCorp.values()].flatMap((sectors) =>
@@ -741,7 +731,7 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
               corporationId: sector.corporationId.toString(),
               stateId: sector.stateId,
               capacityUnits: sector.operatingCapacityUnits ?? sector.capitalStock,
-              supplyRates: supplyRatesBySectorId.get(sector._id.toString()) ?? {},
+              supplyRates: contractSupplyRatesBySectorId.get(sector._id.toString()) ?? {},
               mothballed: sector.mothballed,
             }))
           ),
@@ -768,7 +758,7 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
           const sectorType = sectorTypeBySectorId.get(input.sectorId);
           if (!stateId || !corporationId || sectorType !== "media") continue;
           if (
-            lookups.stateCountryMap?.get(stateId) !== "US" ||
+            !countryHasFeature("usTurn", lookups.stateCountryMap?.get(stateId)) ||
             lookups.corpById.get(corporationId)?.countryOwnerId
           )
             continue;
@@ -803,33 +793,22 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
           (sector.editorialAdvertisingAvailability ?? 1) * censorshipAvailability;
       }
     }
-    // Book-sanity invariant (issue #2054): the diagnostic reports the RAW
-    // revenue/base nameplate. A modest excess over lagged supply is EXPECTED
-    // and benign, the supply ledger applies scale/haircut factors the
-    // nameplate omits, and clearing reconciles the book down to supply (so
-    // fills are not depressed). Only a post-normalization breach of the
-    // canonical-basis invariant signals a genuine defect: both sides now
-    // build plants units through one basis, so a residual excess means the
-    // book and the ledger drifted apart and fills ARE depressed. Breaches go
-    // to the turn warning channel (and the health snapshot's warningCount),
-    // not just the worker log.
+    // Book-sanity invariant: the diagnostic reports RAW revenue/base nameplate.
+    // A modest excess over lagged supply is expected and benign, since the supply
+    // ledger applies scale/haircut factors the nameplate omits and clearing
+    // reconciles the book down to supply. Only a post-normalization breach of the
+    // canonical-basis invariant signals a real defect (book and ledger drifted
+    // apart, fills are depressed). Breaches go to the turn warning channel, not
+    // just the worker log.
     const bookViolations: string[] = clearingInvariantBreaches;
-    // Telemetry only, and only while settlement is active: sectorTurn writes it
+    // Telemetry only: sectorTurn writes it
     // beside the fill it is NOT part of, so a player can read "nobody wanted it"
     // apart from "it could not get there". Carries the delivery-attributed
     // share alone, never the whole offer haircut.
-    if (freightSettlementActive) {
-      market.deliveryLimitedBySectorId = deliveryLimitedBySectorId;
-      market.deliveryLimitedClassBySectorId = deliveryLimitedClassBySectorId;
-    }
+    market.deliveryLimitedBySectorId = deliveryLimitedBySectorId;
+    market.deliveryLimitedClassBySectorId = deliveryLimitedClassBySectorId;
     const groupSupply = market.groupSupplyEnabled
-      ? buildGroupSupplyContext(
-          lookups,
-          turn ?? 0,
-          freightSettlementActive,
-          settleableAgreements,
-          input.groupMembership
-        )
+      ? buildGroupSupplyContext(lookups, turn ?? 0, settleableAgreements, input.groupMembership)
       : undefined;
     market.groupSupplyCommittedInputsBySector = groupSupply?.committedOutputBySector
       ? committedInputsBySector(groupSupply.buyersByCommodity)
@@ -841,7 +820,6 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
     market.groupSupplyInputsBySector = groupSupply?.inputAllocationsBySector;
     const internalSupply = internalSupplyEnabled
       ? buildInternalSupplyContext({
-          freightSettlementActive,
           lookups,
           market,
           sectors: supplyAgreementDemandSectors,
@@ -966,7 +944,8 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
               plantsEnabled: market.plantsEnabled,
               clearingBasePrices: eraBasePrices,
             });
-        if (!(raw > 0)) continue;
+        if (!(raw > 0) && !(fundedProducerTurn && (input.supplyRates.advertising ?? 0) > 0))
+          continue;
         const real =
           hasExactUnits || (market.plantsEnabled && typeof input.producedUnits === "number");
         rawOffers.set(input.sectorId, { input, raw, group, real });
@@ -1042,32 +1021,41 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
         });
       }
 
-      const political = settlePoliticalAdMarket({
-        orders: politicalMediaOrders
-          .filter((order) => !order.settlementPlan)
-          .map((order) => ({
-            orderId: order.orderId,
-            countryId: order.identity.countryId,
-            stateId: order.identity.targetStateId,
-            createdTurn: order.identity.createdTurn,
-            budgetAnchor: order.identity.requestedAnchor,
-          })),
-        fallbackTreasuryByCountry,
-        persistedPlans: politicalMediaOrders
-          .filter(
-            (order) => order.settlementPlan && order.settlementPlan.plannedTurn === (turn ?? 0)
-          )
-          .map((order) => ({ orderId: order.orderId, plan: order.settlementPlan! })),
-        offers: adOffers,
-        mediaOwnership,
-        clearingBySectorId: market.clearingBySectorId ?? new Map(),
-        clearingEnabled: market.clearingEnabled,
-        qualityPremiumEnabled: qualityPremiumPricingEnabled,
-        turn: turn ?? 0,
-      });
-      market.clearingBySectorId = political.clearingBySectorId;
-      market.politicalAdSellerPayoutLocalByCorpId = political.sellerPayoutLocalByCorpId;
-      politicalMediaSettlementPlans = political.settlementPlans;
+      const settleAds = (fundedProducts?: FundedAdProducts) => {
+        const political = settlePoliticalAdMarket({
+          fundedProducts,
+          orders: politicalMediaOrders
+            .filter((order) => !order.settlementPlan)
+            .map((order) => ({
+              orderId: order.orderId,
+              countryId: order.identity.countryId,
+              stateId: order.identity.targetStateId,
+              createdTurn: order.identity.createdTurn,
+              budgetAnchor: order.identity.requestedAnchor,
+              // A presidential campaign's media budget buys national airtime;
+              // player targeted ads stay regional.
+              countryWide: order.identity.source === "campaign_maintenance",
+            })),
+          fallbackTreasuryByCountry,
+          persistedPlans: politicalMediaOrders
+            .filter(
+              (order) => order.settlementPlan && order.settlementPlan.plannedTurn === (turn ?? 0)
+            )
+            .map((order) => ({ orderId: order.orderId, plan: order.settlementPlan! })),
+          offers: adOffers,
+          mediaOwnership,
+          clearingBySectorId: market.clearingBySectorId ?? new Map(),
+          clearingEnabled: market.clearingEnabled,
+          qualityPremiumEnabled: qualityPremiumPricingEnabled,
+          turn: turn ?? 0,
+        });
+        market.clearingBySectorId = political.clearingBySectorId;
+        market.politicalAdSellerPayoutLocalByCorpId = political.sellerPayoutLocalByCorpId;
+        market.politicalAdSellerPayoutLocalBySectorId = political.sellerPayoutLocalBySectorId;
+        return political.settlementPlans;
+      };
+      if (fundedProducerTurn) settleFundedAds = settleAds;
+      else politicalMediaSettlementPlans = settleAds();
     }
 
     if (lookups.editorialAudienceLeanByState) {
@@ -1121,15 +1109,57 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
       );
     }
 
+    // A sector that cleared against no prior-turn book measured nothing; tag it
+    // so the telemetry writer leaves its fill unrecorded (see marketTelemetry).
+    for (const clearing of market.clearingBySectorId?.values() ?? []) {
+      if (!clearingFillMeasured(clearing, lookups.initializedLaggedBooks))
+        Object.assign(clearing, { fillMeasured: false });
+    }
+
     // Brand loyalty (A2): roll up per-corp posture/fill/contest from the clearing
     // results and advance each corp's loyalty. Shadow-safe, the resulting
     // brandLoyalty/brandPostureNorm are persisted, but nothing READS them until
     // the slice pre-pass (A2b, brandLoyaltySliceEnabled) is turned on.
-    if (brandLoyaltyEnabled) {
+    if (brandLoyaltyEnabled && fundedLoyaltyEpoch) {
+      // Funded turn: fill is what each plant really sold. Media advertising
+      // still settles in this pass, so its clearing fill is its real sale.
+      const byCorp = new Map<string, FundedCorpLoyaltyInput>();
+      for (const [sectorId, meta] of loyaltySectorMeta) {
+        let fill: number | null | undefined = meta.fundedFill;
+        if (fill === undefined) {
+          const clearing = market.clearingBySectorId?.get(sectorId);
+          fill =
+            clearing && clearingFillMeasured(clearing, lookups.initializedLaggedBooks)
+              ? clearing.soldFraction
+              : null;
+        }
+        // No current sale on record: no loyalty signal from this sector.
+        if (fill == null) continue;
+        let entry = byCorp.get(meta.corpId);
+        if (!entry) {
+          const corp = lookups.corpById.get(meta.corpId);
+          entry = {
+            corpId: meta.corpId,
+            priorLoyalty: corp?.brandLoyalty,
+            priorNorm: corp?.brandPostureNorm,
+            sectors: [],
+          };
+          byCorp.set(meta.corpId, entry);
+        }
+        (entry.sectors as FundedLoyaltySectorInput[]).push({
+          revenueAnchor: meta.revenueAnchor,
+          fill,
+          commodities: meta.commodities,
+        });
+      }
+      brandLoyaltyUpdates = computeFundedBrandLoyaltyUpdates([...byCorp.values()]);
+    } else if (brandLoyaltyEnabled) {
       const byCorp = new Map<string, CorpLoyaltyInput>();
       for (const [sectorId, meta] of loyaltySectorMeta) {
         const clearing = market.clearingBySectorId?.get(sectorId);
         if (!clearing) continue;
+        // No prior-turn book to clear against: the zero fill is not a signal.
+        if (!clearingFillMeasured(clearing, lookups.initializedLaggedBooks)) continue;
         let entry = byCorp.get(meta.corpId);
         if (!entry) {
           const corp = lookups.corpById.get(meta.corpId);
@@ -1149,6 +1179,8 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
         });
       }
       brandLoyaltyUpdates = computeBrandLoyaltyUpdates([...byCorp.values()]);
+    }
+    if (brandLoyaltyEnabled) {
       // Keep the in-memory corp docs consistent with the just-computed values so
       // the corporationHistory snapshot (built later from corpById) charts the
       // CURRENT turn's loyalty, not last turn's.
@@ -1167,6 +1199,7 @@ export function runClearingPrePass(input: ClearingPrePassInput): ClearingPrePass
     contractedByCorpCommodity,
     buyerDemandByCorpCommodity,
     politicalMediaSettlementPlans,
+    settleFundedAds,
   };
 }
 

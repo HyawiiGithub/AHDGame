@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { performance } from "node:perf_hooks";
 import type { Corporation, CorporateSector } from "@/lib/db/types/corporation";
 import { ObjectId, type Db } from "mongodb";
 import { createInMemoryDb } from "@/lib/test-utils/inMemoryDb";
@@ -9,7 +10,9 @@ import { collectBalances } from "@/lib/ledger/balanceSnapshot";
 import { reconcileLedger } from "@/lib/ledger/reconcile";
 import type { LedgerEntry } from "@/lib/ledger/types";
 import { snapshotMoneySupply } from "@/lib/moneySupply/snapshot";
-import { settleProducerTurn } from "./settlement";
+import { compareProducerInventory, settleProducerTurn } from "./settlement";
+import type { StageTimings } from "./stageTimings";
+import { decodeReceipt, encodeReceipt } from "./receiptStorage";
 import { CAPITAL_DEPRECIATION_PER_TURN } from "@/lib/market/capital";
 import { TURNS_PER_DAY } from "@/lib/constants/turnTime";
 import { prepareProducerSector } from "@/lib/turn/corporation/producerSectorPlan";
@@ -200,6 +203,339 @@ function corporationById(memory: ReturnType<typeof createInMemoryDb>, id: string
 }
 
 describe("frozen producer turn settlement", () => {
+  it("replays absolute coalesced sector streaks after a partial publication", async () => {
+    const { memory, input, db } = fixture();
+    const sector = memory.collection("corporateSectors").docs[0];
+    sector.producerZeroSalesTurns = 3;
+    sector.fundedLowSaleTurns = 4;
+    sector.mothballed = true;
+    sector.strategyId = "sample";
+    input.sectorTailFields = (_result, opening) => {
+      const current = opening.get(sectorId)!;
+      expect(current.producerZeroSalesTurns).toBe(3);
+      expect(current.fundedLowSaleTurns).toBe(4);
+      return {
+        [sectorId]: {
+          "producerSettlement.zeroSalesCounted": true,
+          demandThrottleFactor: 0.5,
+          throughputFactor: 0.75,
+          throughputBindingInput: "energy",
+          producerZeroSalesTurns: current.producerZeroSalesTurns! + 1,
+          fundedLowSaleTurns: current.fundedLowSaleTurns! + 1,
+          lastDecommission: { turn: 1, retiredBookAnchor: 2, grantAnchor: 0 },
+        },
+      };
+    };
+    const faulty = withInjectedCrash(memory, {
+      collection: "corporateSectors",
+      op: "bulkWrite",
+      onCall: 1,
+      afterWrite: true,
+    });
+    await expect(settleProducerTurn(faulty.db, input)).rejects.toThrow("crash");
+    expect(sector.producerZeroSalesTurns).toBe(4);
+    input.sectorTailFields = () => {
+      throw new Error("Frozen streaks must be reused");
+    };
+    const result = await settleProducerTurn(db, input);
+    expect(result.sectorTailCoalesced).toBe(true);
+    expect(sector.producerZeroSalesTurns).toBe(4);
+    expect(sector.fundedLowSaleTurns).toBe(5);
+    expect(sector).toMatchObject({ producerSettlement: { zeroSalesCounted: true } });
+    expect(sector.lastDecommission).toEqual({ turn: 1, retiredBookAnchor: 2, grantAnchor: 0 });
+  });
+  it("accepts equivalent legacy inventory books while rejecting changed stock", () => {
+    const countryInventory = {
+      outputStock: [{ commodity: "construction_services", book: "country:US", units: 4 }],
+    };
+    const legacyInventory = {
+      outputStock: [{ commodity: "construction_services", book: "state:OH", units: 4 }],
+    };
+
+    expect(compareProducerInventory(countryInventory, countryInventory)).toBe("exact");
+    expect(compareProducerInventory(legacyInventory, countryInventory)).toBe("equivalent");
+    expect(
+      compareProducerInventory(
+        { outputStock: [{ ...legacyInventory.outputStock[0], units: 3 }] },
+        countryInventory
+      )
+    ).toBe("different");
+    expect(
+      compareProducerInventory(
+        {
+          inputStock: [{ commodity: "software", units: 0, value: 0 }],
+          outputStock: [{ commodity: "software", book: "world", units: 0 }],
+        },
+        { inputStock: [], outputStock: [] }
+      )
+    ).toBe("equivalent");
+    expect(
+      compareProducerInventory(
+        { inputStock: [{ commodity: "software", units: 0, value: 4 }], outputStock: [] },
+        { inputStock: [], outputStock: [] }
+      )
+    ).toBe("different");
+  });
+
+  it("resumes a frozen receipt without a cash-change witness", async () => {
+    const { memory, input, db } = fixture();
+    const faulty = withInjectedCrash(memory, {
+      collection: "producerEconomyTurns",
+      op: "insertOne",
+      onCall: 1,
+      afterWrite: true,
+    });
+    await expect(settleProducerTurn(faulty.db, input)).rejects.toThrow("crash");
+    const record = memory.collection("producerEconomyTurns").docs[0] as unknown as {
+      payload: string;
+      digest: string;
+    };
+    const frozen = (await decodeReceipt(db, record)) as { result: { cashChanges?: unknown } };
+    delete frozen.result.cashChanges;
+    const encoded = encodeReceipt(frozen);
+    expect(encoded.chunks).toHaveLength(0);
+    Object.assign(record, { payload: encoded.payload, digest: encoded.digest });
+    const result = await settleProducerTurn(db, input);
+    expect(result.cashChanges).toBeUndefined();
+    expect(memory.collection("corporations").docs[0].liquidCapital).toBe(1030);
+    await settleProducerTurn(db, input);
+    expect(memory.collection("corporations").docs[0].liquidCapital).toBe(1030);
+    expect(memory.collection("ledgerEntries").docs).toHaveLength(1);
+  });
+
+  it.each(["shadow", "enforced"] as const)(
+    "freezes the %s grid report across an interrupted first funded settlement",
+    async (mode) => {
+      const { memory, input, db } = fixture();
+      input.production.electricityNetwork = {
+        version: "test",
+        year: 2027,
+        mode,
+        links: [],
+        notes: [],
+      };
+      input.production.producers[0].outputs[0].commodity = "energy";
+      input.production.households = [];
+      input.production.countryOfProducer = () => "US";
+      input.production.externalOrders = [
+        {
+          id: "overseas",
+          accountId: "households",
+          commodity: "energy",
+          book: "world",
+          countryId: "JP",
+          units: 10,
+          maximumUnitPrice: 3,
+        },
+      ];
+      const faulty = withInjectedCrash(memory, {
+        collection: "ledgerEntries",
+        op: "insertOne",
+        onCall: 1,
+        afterWrite: true,
+      });
+      await expect(settleProducerTurn(faulty.db, input)).rejects.toThrow("crash");
+      const frozen = structuredClone(memory.collection("producerEconomyTurns").docs[0]);
+      expect(frozen.electricityNetwork).toMatchObject({ mode });
+      expect(frozen.electricityReport).toMatchObject({
+        off: { delivered: 10 },
+        grid: { delivered: 0 },
+      });
+      input.production.electricityNetwork = {
+        ...input.production.electricityNetwork,
+        mode: mode === "shadow" ? "enforced" : "off",
+      };
+      const first = await settleProducerTurn(db, input);
+      const wallets = structuredClone(memory.collection("producerEconomyAccounts").docs);
+      expect(await settleProducerTurn(db, input)).toEqual(first);
+      expect(memory.collection("producerEconomyAccounts").docs).toEqual(wallets);
+      expect(memory.collection("producerEconomyTurns").docs[0].electricityReport).toEqual(
+        frozen.electricityReport
+      );
+      expect(memory.collection("ledgerEntries").docs).toHaveLength(1);
+      expect(first.tradeReceipt.tradeCount).toBe(mode === "shadow" ? 1 : 0);
+    }
+  );
+
+  it.each(
+    [null, false, true].flatMap((afterWrite) => [false, true].map((grid) => ({ afterWrite, grid })))
+  )("conserves first-funded mixed-currency cash and retries: %j", async ({ afterWrite, grid }) => {
+    const { memory, input, db } = fixture();
+    if (grid)
+      input.production.electricityNetwork = {
+        version: "fx-test",
+        year: 2027,
+        mode: "enforced",
+        notes: [],
+        links: [
+          {
+            id: "US-TR",
+            from: "US",
+            to: "TR",
+            capacity: 20,
+            loss: 0.1,
+            name: "Synthetic cable",
+            source: "test",
+          },
+        ],
+      };
+    input.production.countryOfProducer = () => "US";
+    if (grid) input.production.producers[0].outputs[0].commodity = "energy";
+    const large = 6e12;
+    const rate = 33.891;
+    memory.seed("producerEconomyAccounts", [
+      {
+        _id: "public",
+        worldEpoch: "example",
+        currency: "TRY",
+        cash: large * rate,
+        kind: "publicBuyer",
+        countryId: "TR",
+      },
+    ]);
+    input.production.accounts = [...input.production.accounts, { id: "public", cash: large }];
+    input.bindings = [
+      ...input.bindings,
+      {
+        kind: "economyAccount",
+        accountId: "public",
+        economyAccountId: "public",
+        currency: "TRY",
+        localPerAnchor: rate,
+        openingCashLocal: large * rate,
+      },
+    ];
+    input.production.households = [];
+    input.production.producers[0].outputs[0].policy = { kind: "manual", unitPrice: 0.37 };
+    input.production.externalOrders = [
+      {
+        id: "procurement",
+        accountId: "public",
+        commodity: grid ? "energy" : "goods",
+        countryId: "TR",
+        book: "world",
+        units: grid ? 9 : 10,
+        maximumUnitPrice: grid ? 0.37 / 0.9 : 0.37,
+      },
+    ];
+    input.close = () => ({
+      transfers: [
+        {
+          reason: "operating_income",
+          fromAccountId: "public",
+          toAccountId: "households",
+          amountAnchor: 0.11,
+        },
+      ],
+    });
+    if (afterWrite != null) {
+      const faulty = withInjectedCrash(memory, {
+        collection: "ledgerEntries",
+        op: "insertOne",
+        onCall: 1,
+        afterWrite,
+      });
+      await expect(settleProducerTurn(faulty.db, input)).rejects.toThrow("crash");
+    }
+    const first = await settleProducerTurn(db, input);
+    expect(first.cashChanges).toBeDefined();
+    expect(first.producers[0].revenue).toBeCloseTo(3.7, 10);
+    expect(memory.collection("corporations").docs[0].liquidCapital).toBeCloseTo(977.4, 10);
+    expect(memory.collection("corporations").docs[0].bankCharter).toEqual({
+      cashReserves: 9000,
+      totalLoans: 6000,
+      totalDeposits: 8000,
+    });
+    expect(
+      memory.collection("producerEconomyAccounts").docs.find((w) => w._id === "public")!.cash
+    ).toBe(large * rate - 3.81 * rate);
+    const beforeRetry = structuredClone(memory.collection("producerEconomyAccounts").docs);
+    input.close = () => {
+      throw new Error("A frozen close must never be recomputed");
+    };
+    const repeated = await settleProducerTurn(db, input);
+    expect(repeated).toEqual(first);
+    expect(memory.collection("producerEconomyAccounts").docs).toEqual(beforeRetry);
+    expect(memory.collection("ledgerEntries").docs).toHaveLength(1);
+    const entry = memory.collection("ledgerEntries").docs[0] as unknown as LedgerEntry;
+    expect(
+      Math.abs(entry.legs.reduce((sum, leg) => sum + (leg.anchorAmount ?? 0), 0))
+    ).toBeLessThan(1e-7);
+    expect(memory.collection("producerEconomyTurns").docs).toHaveLength(1);
+  });
+
+  it("expires before claiming a receipt or changing money or plant state", async () => {
+    const { db, input, memory } = fixture();
+    const before = structuredClone(memory.collection("corporations").docs);
+    const sites = structuredClone(memory.collection("corporateSectors").docs);
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (elapsed += 10));
+    try {
+      await expect(settleProducerTurn(db, { ...input, executionBudgetMs: 1 })).rejects.toThrow(
+        "execution deadline"
+      );
+      expect(memory.collection("producerEconomyTurns").docs).toHaveLength(0);
+      expect(memory.collection("corporations").docs).toEqual(before);
+      expect(memory.collection("corporateSectors").docs).toEqual(sites);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("does not discard a fully computed market when the deadline passes during receipt work", async () => {
+    const { db, input, memory } = fixture();
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (elapsed += 1));
+    try {
+      // The deadline expires after clearing finishes, while the receipt is encoded and staged.
+      const result = await settleProducerTurn(db, {
+        ...input,
+        executionBudgetMs: 100_000,
+        close: () => {
+          elapsed += 1_000_000;
+          return { transfers: [] };
+        },
+      });
+      expect(result.close).toBeDefined();
+      expect(memory.collection("producerEconomyTurns").docs).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("freezes a runtime cutoff's actual pass count and retains diagnostics and warnings on retry", async () => {
+    const { db, input, memory } = fixture();
+    input.production.maximumPlanningPasses = 64;
+    input.planningBudgetMs = 0;
+    input.production.producers = [
+      {
+        ...input.production.producers[0],
+        inputs: [{ commodity: "energy", book: "world", unitsPerOutput: 1, maximumUnitPrice: 1 }],
+      },
+    ];
+    const first = await settleProducerTurn(db, input);
+    expect(first.planning).toMatchObject({
+      passes: 1,
+      maximumPasses: 64,
+      stopReason: "runtime_limit",
+      converged: false,
+    });
+    expect(first.turnWarnings?.[0]).toContain("plant");
+    const record = await db
+      .collection<{ payload: string; digest: string }>("producerEconomyTurns")
+      .findOne({});
+    if (!record) throw new Error("Missing frozen receipt");
+    const frozen = (await decodeReceipt(db, record)) as {
+      request: { maximumPlanningPasses: number };
+    };
+    expect(frozen.request.maximumPlanningPasses).toBe(1);
+    expect(frozen.request).not.toHaveProperty("households");
+    expect(frozen.request).toHaveProperty("accounts");
+    expect(frozen.request).toHaveProperty("producers");
+    const settled = JSON.stringify(memory.collection("corporateSectors").docs);
+    const repeated = await settleProducerTurn(db, { ...input, planningBudgetMs: 30_000 });
+    expect(repeated).toEqual(first);
+    expect(JSON.stringify(memory.collection("corporateSectors").docs)).toEqual(settled);
+  });
+
   it("settles a real finance-sector plan with the common quote and a physical branch allocation", async () => {
     const { memory, input, db } = fixture();
     await db.collection<CorporateSector>("corporateSectors").updateOne(
@@ -270,6 +606,42 @@ describe("frozen producer turn settlement", () => {
     const { memory, input, db } = fixture();
     memory.collection("corporateSectors").docs[0].capitalStock = openingDailyUnits + 1;
     await expect(settleProducerTurn(db, input)).rejects.toThrow("physical opening");
+    expect(memory.collection("producerEconomyTurns").docs).toHaveLength(0);
+    expect(memory.collection("corporations").docs[0].liquidCapital).toBe(1000);
+  });
+
+  it("settles when the stored opening still lists empty rows the plan dropped", async () => {
+    // A store plans with no output stock while its stored image still lists a
+    // zero-unit row. Retrying cannot clear that, so it must not stop the turn.
+    const { memory, input, db } = fixture();
+    memory.collection("corporateSectors").docs[0].producerInventory = {
+      worldEpoch: "example",
+      turn: 0,
+      inputStock: [{ commodity: "software", units: 0, value: 0 }],
+      outputStock: [{ commodity: "software", book: "world", units: 0 }],
+    };
+    const result = await settleProducerTurn(db, input);
+    expect(result.producers[0]).toMatchObject({ producedUnits: 10, revenue: 30 });
+    expect(memory.collection("corporations").docs[0].liquidCapital).toBe(1030);
+    expect(memory.collection("corporateSectors").docs[0]).toMatchObject({
+      producerCapacity: { worldEpoch: "example", turn: 1 },
+      producerSettlement: { worldEpoch: "example", turn: 1, revenue: 30 },
+      producerInventory: { worldEpoch: "example", turn: 1, inputStock: [] },
+    });
+    expect(memory.collection("producerEconomyTurns").docs[0].status).toBe("settled");
+  });
+
+  it("still refuses a dropped stored row that holds stock, naming the sector", async () => {
+    const { memory, input, db } = fixture();
+    memory.collection("corporateSectors").docs[0].producerInventory = {
+      worldEpoch: "example",
+      turn: 0,
+      inputStock: [],
+      outputStock: [{ commodity: "software", book: "world", units: 2 }],
+    };
+    await expect(settleProducerTurn(db, input)).rejects.toThrow(
+      `Producer inventory opening changed or was not reconciled: sector ${sectorId}`
+    );
     expect(memory.collection("producerEconomyTurns").docs).toHaveLength(0);
     expect(memory.collection("corporations").docs[0].liquidCapital).toBe(1000);
   });
@@ -692,5 +1064,70 @@ describe("frozen producer turn settlement", () => {
     memory.collection("corporateSectors").docs[0].corporationId = new ObjectId(thirdOwnerId);
     await expect(settleProducerTurn(db, input)).rejects.toThrow("nowhere to book its cash");
     expect(memory.collection("ledgerEntries").docs).toHaveLength(0);
+  });
+});
+
+describe("producer turn stage timings", () => {
+  async function settle(sink?: StageTimings) {
+    vi.useFakeTimers({ toFake: ["Date"] }); // createdAt is inside the digest
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      const { db, input } = fixture();
+      const result = await settleProducerTurn(db, { ...input, stageTimingsMs: sink });
+      const record = await db
+        .collection<{ digest: string; stageTimingsMs?: StageTimings }>("producerEconomyTurns")
+        .findOne({});
+      return { result, record: record! };
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("records finite whole-millisecond stages without changing the result or digest", async () => {
+    const sink: StageTimings = {};
+    const timed = await settle(sink);
+    const plain = await settle();
+    expect(timed.result).toEqual(plain.result);
+    expect(timed.record.digest).toBe(plain.record.digest);
+    const stored = timed.record.stageTimingsMs!;
+    for (const key of [
+      "verifyOpeningPayablesMs",
+      "advanceEconomyMs",
+      "validateTargetsMs",
+      "encodeReceiptMs",
+      "verifyPhysicalAndCashMs",
+      "stageChunksMs",
+      "insertReceiptMs",
+      "settleTransitionMs",
+      "publishPayablesMs",
+      "sectorBulkWriteMs",
+      "economySetupMs",
+      "planningTrialMs",
+      "planningPassMs",
+      "planningPasses",
+      "planningTrialRuns",
+      "finalClearingMs",
+      "finalClearingTrialRuns",
+      "settleTotalMs",
+    ])
+      expect(stored, key).toHaveProperty(key);
+    for (const value of Object.values(stored))
+      for (const n of Array.isArray(value) ? value : [value]) {
+        expect(Number.isInteger(n)).toBe(true);
+        expect(n).toBeGreaterThanOrEqual(0);
+      }
+    expect(stored.finalClearingTrialRuns).toBeGreaterThanOrEqual(1);
+    expect(stored.planningPasses).toBe(timed.result.planning?.passes);
+    expect(plain.record.stageTimingsMs).toBeDefined(); // the record always carries its own
+  });
+
+  it("skips timings on a replay of a settled turn", async () => {
+    const { db, input } = fixture();
+    await settleProducerTurn(db, input);
+    const turns = db.collection<{ stageTimingsMs?: StageTimings }>("producerEconomyTurns");
+    const first = (await turns.findOne({}))!.stageTimingsMs;
+    const sink: StageTimings = {};
+    await settleProducerTurn(db, { ...input, stageTimingsMs: sink });
+    expect((await turns.findOne({}))!.stageTimingsMs).toEqual(first);
   });
 });

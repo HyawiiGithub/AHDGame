@@ -14,6 +14,7 @@ import messages from "../../../messages/en/corporations.json";
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SectorsTab from "./SectorsTab";
+import { siteStatement } from "@/lib/corporations/rules/siteStatement";
 import type { SectorDetail } from "./CorporationPageTypes";
 
 vi.mock("./ExpandMarketModal", () => ({
@@ -135,6 +136,29 @@ describe("media advertising output on corporation sector cards", () => {
     expect(screen.getByText("137/day (10% factor)")).toBeTruthy();
   });
 
+  it("marks a modifier-stack margin as an estimate and leaves realized margins alone", () => {
+    const { rerender } = render(
+      <SectorsTab
+        {...baseProps}
+        sectors={[
+          sector({ _id: "m1", sectorType: "manufacturing", effectiveMarginModelled: true }),
+        ]}
+        isCeo={false}
+      />
+    );
+    expect(screen.getAllByTestId("modelled-margin-mark").length).toBeGreaterThan(0);
+    rerender(
+      <SectorsTab
+        {...baseProps}
+        sectors={[
+          sector({ _id: "m1", sectorType: "manufacturing", effectiveMarginModelled: false }),
+        ]}
+        isCeo={false}
+      />
+    );
+    expect(screen.queryByTestId("modelled-margin-mark")).toBeNull();
+  });
+
   it("shows zero planned-economy campaign output and its factor", () => {
     const { container } = render(
       <SectorsTab
@@ -160,7 +184,6 @@ describe("media advertising output on corporation sector cards", () => {
 
 function sector(over: Partial<SectorDetail> & Pick<SectorDetail, "_id" | "sectorType">) {
   return {
-    industryModel: null,
     stateId: "OH",
     stateName: "Ohio",
     sectorLabel: "Sector",
@@ -218,7 +241,7 @@ const mixedSectors = [
   sector({
     _id: "s3",
     sectorType: "energy",
-    strategyId: "renewables",
+    strategyId: "solar",
     stateId: "NM",
     stateName: "New Mexico",
     displayName: "Albuquerque Solar",
@@ -227,17 +250,52 @@ const mixedSectors = [
 
 /** Pick a division from the sector type select. */
 function pickType(value: string) {
-  // The select value is the full model-aware identity
-  // (sectorType:industryModel:mediaDiscriminator). These fixtures are
-  // legacy-shaped sectors, so both model fields are empty.
-  fireEvent.change(screen.getByLabelText("Sector type"), {
-    target: { value: value.includes(":") ? value : `${value}::` },
-  });
+  fireEvent.change(screen.getByLabelText("Sector type"), { target: { value } });
 }
 
 describe("SectorsTab type select and dossier", () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it.each([
+    {
+      lock: { reason: "diffusion", opensYear: 2036 } as const,
+      label: " (Opens in Canada in 2036)",
+    },
+    { lock: { reason: "tech" } as const, label: " (Requires research)" },
+    { lock: undefined, label: "" },
+  ])("shows the right availability for a production method ($label)", ({ lock, label }) => {
+    const onStrategyChange = vi.fn();
+    render(
+      <SectorsTab
+        {...baseProps}
+        isCeo
+        onStrategyChange={onStrategyChange}
+        sectors={[
+          sector({
+            sectorType: "logistics",
+            _id: "ontario-logistics",
+            stateId: "ON",
+            stateName: "Ontario",
+            countryId: "CA",
+            strategyId: "standard",
+            methodLocks: lock ? { autonomous_freight: lock } : undefined,
+          }),
+        ]}
+      />
+    );
+
+    const pickers = screen.getAllByRole("combobox", { name: /Operating strategy/ });
+    for (const picker of pickers) {
+      const option = within(picker).getByRole("option", {
+        name: `Autonomous Freight${label}`,
+      });
+      expect((option as HTMLOptionElement).disabled).toBe(!!lock);
+      fireEvent.change(picker, { target: { value: "autonomous_freight" } });
+      expect((picker as HTMLSelectElement).value).toBe(lock ? "standard" : "autonomous_freight");
+    }
+    expect(onStrategyChange).not.toHaveBeenCalled();
   });
 
   it("lists every owned type and shows every sector until one is picked", () => {
@@ -270,9 +328,7 @@ describe("SectorsTab type select and dossier", () => {
     ).toBeTruthy();
 
     expect(screen.getByRole("heading", { name: "Manufacturing plants" })).toBeTruthy();
-    expect((screen.getByLabelText("Sector type") as HTMLSelectElement).value).toBe(
-      "manufacturing::"
-    );
+    expect((screen.getByLabelText("Sector type") as HTMLSelectElement).value).toBe("manufacturing");
   });
 
   it("filters the table to the chosen type", () => {
@@ -377,9 +433,7 @@ describe("SectorsTab type select and dossier", () => {
     ).toBeTruthy();
 
     pickType("shipbuilding");
-    expect((screen.getByLabelText("Sector type") as HTMLSelectElement).value).toBe(
-      "shipbuilding::"
-    );
+    expect((screen.getByLabelText("Sector type") as HTMLSelectElement).value).toBe("shipbuilding");
     expect(screen.getAllByText("Bath Yards").length).toBeGreaterThan(0);
     expect(screen.queryAllByText("Cleveland Works")).toHaveLength(0);
     // No dossier and no strategy panel: there is nothing known to describe.
@@ -395,37 +449,6 @@ describe("SectorsTab type select and dossier", () => {
     expect(screen.queryByRole("button", { name: "Switch ▾" })).toBeNull();
     // The dossier is not CEO-only: an outsider still gets the briefing.
     expect(screen.getByText("Manufacturing division")).toBeTruthy();
-  });
-});
-
-describe("SectorsTab folded media lanes", () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  const mediaSectors = [
-    sector({ _id: "m1", sectorType: "media", displayName: "Daily Courier" }),
-    sector({
-      _id: "m2",
-      sectorType: "media",
-      mediaDiscriminator: "entertainment",
-      displayName: "Lakeshore Studios",
-    }),
-  ];
-
-  it("groups entertainment media apart from ordinary media with its own label", () => {
-    render(<SectorsTab {...baseProps} sectors={mediaSectors} isCeo />);
-    const select = screen.getByLabelText("Sector type") as HTMLSelectElement;
-    expect(within(select).getByRole("option", { name: /Entertainment media/ })).toBeTruthy();
-    expect(within(select).getByRole("option", { name: /^Media/ })).toBeTruthy();
-
-    pickType("media::entertainment");
-    expect(screen.getAllByText("Lakeshore Studios").length).toBeGreaterThan(0);
-    expect(screen.queryAllByText("Daily Courier")).toHaveLength(0);
-
-    pickType("media::");
-    expect(screen.getAllByText("Daily Courier").length).toBeGreaterThan(0);
-    expect(screen.queryAllByText("Lakeshore Studios")).toHaveLength(0);
   });
 });
 
@@ -563,5 +586,182 @@ describe("SectorsTab plants columns", () => {
     expect(screen.getAllByText("No depots yet").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Not running yet").length).toBeGreaterThan(0);
     expect(screen.queryByText("0 / 0 plants")).toBeNull();
+  });
+});
+
+describe("SectorsTab quick mothball (suggestion 412)", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("mothballs a running sector from its row", () => {
+    const onMothballSector = vi.fn();
+    render(
+      <SectorsTab
+        {...baseProps}
+        sectors={[sector({ _id: "s1", sectorType: "manufacturing" })]}
+        isCeo
+        onMothballSector={onMothballSector}
+      />
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Mothball" })[0]!);
+    expect(onMothballSector).toHaveBeenCalledWith("s1", "mothball");
+  });
+
+  it("offers Reactivate on a mothballed sector", () => {
+    const onMothballSector = vi.fn();
+    render(
+      <SectorsTab
+        {...baseProps}
+        sectors={[sector({ _id: "s1", sectorType: "manufacturing", mothballed: true })]}
+        isCeo
+        onMothballSector={onMothballSector}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Mothball" })).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Reactivate" })[0]!);
+    expect(onMothballSector).toHaveBeenCalledWith("s1", "reactivate");
+  });
+
+  it("shows no mothball control below the plants tier", () => {
+    render(
+      <SectorsTab
+        {...baseProps}
+        plantsMode={false}
+        sectors={[sector({ _id: "s1", sectorType: "manufacturing" })]}
+        isCeo
+        onMothballSector={vi.fn()}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Mothball" })).toBeNull();
+  });
+
+  it("marks the control busy while its request is in flight", () => {
+    render(
+      <SectorsTab
+        {...baseProps}
+        sectors={[sector({ _id: "s1", sectorType: "manufacturing" })]}
+        isCeo
+        onMothballSector={vi.fn()}
+        mothballingSectorIds={new Set(["s1"])}
+      />
+    );
+    const busy = screen.getAllByRole("button", { name: "Mothballing…" });
+    expect(busy.length).toBeGreaterThan(0);
+    for (const b of busy) {
+      expect(b.getAttribute("aria-busy")).toBe("true");
+      expect((b as HTMLButtonElement).disabled).toBe(true);
+    }
+  });
+
+  it("shows no mothball control to a viewer who is not the CEO", () => {
+    render(
+      <SectorsTab
+        {...baseProps}
+        sectors={[sector({ _id: "s1", sectorType: "manufacturing" })]}
+        isCeo={false}
+        onMothballSector={vi.fn()}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Mothball" })).toBeNull();
+  });
+});
+
+describe("SectorsTab plants total reconciliation", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const withStatement = (id: string, input: Parameters<typeof siteStatement>[0]) =>
+    sector({
+      _id: id,
+      sectorType: "manufacturing",
+      displayName: `Works ${id}`,
+      siteStatement: siteStatement(input),
+    });
+
+  it("explains the gap when internal supply charges have no matching income in the table", () => {
+    render(
+      <SectorsTab
+        {...baseProps}
+        isCeo
+        sectors={[
+          withStatement("a", { revenue: 1000, totalCost: 400, charge: 300 }),
+          withStatement("b", { revenue: 2000, totalCost: 900, charge: 200 }),
+        ]}
+      />
+    );
+    const note = screen.getByTestId("sector-total-reconciliation");
+    expect(note.textContent).toMatch(/^Rows add to /);
+    expect(note.getAttribute("title")).toMatch(/charged .* for supplies from your other sites/);
+    expect(screen.getByText("Internal transfers excluded")).toBeTruthy();
+  });
+
+  it("shows no reconciliation when internal income and charges offset", () => {
+    render(
+      <SectorsTab
+        {...baseProps}
+        isCeo
+        sectors={[
+          withStatement("a", { revenue: 1000, totalCost: 400, income: 300 }),
+          withStatement("b", { revenue: 2000, totalCost: 900, charge: 300 }),
+        ]}
+      />
+    );
+    expect(screen.queryByTestId("sector-total-reconciliation")).toBeNull();
+  });
+
+  describe("sprawl rules sentence", () => {
+    const manySectors = Array.from({ length: 16 }, (_, i) =>
+      sector({ _id: `s${i}`, sectorType: "manufacturing", displayName: `Plant ${i}` })
+    );
+
+    it.each([undefined, null, Number.NaN])(
+      "never prints NaN when logistics strength is %s",
+      (value) => {
+        const { container } = render(
+          <SectorsTab
+            {...baseProps}
+            isCeo={false}
+            sectors={manySectors}
+            logisticsStrength={value as number | null | undefined}
+          />
+        );
+        const text = container.textContent ?? "";
+        expect(text).toContain("raises the threshold");
+        expect(text).not.toContain("NaN");
+        expect(text).not.toContain("now ");
+      }
+    );
+
+    it("shows the corporation's own threshold and rate when strength is known", () => {
+      const { container } = render(
+        <SectorsTab {...baseProps} isCeo={false} sectors={manySectors} logisticsStrength={100} />
+      );
+      const text = container.textContent ?? "";
+      expect(text).toContain("threshold is now 23");
+      expect(text).toContain("the base of 15, plus 8 from your Logistics & Operations strength");
+      expect(text).toContain("with 16 owned");
+      expect(text).not.toContain("NaN");
+    });
+  });
+});
+
+describe("SectorsTab primary action placement", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("puts the CEO's new-sector button ahead of the lead panels", () => {
+    render(
+      <SectorsTab
+        {...baseProps}
+        isCeo
+        leadPanels={<section data-testid="lead-panel">Product studio</section>}
+      />
+    );
+    const action = screen.getByRole("button", { name: /New sector/ });
+    const panel = screen.getByTestId("lead-panel");
+    expect(action.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });

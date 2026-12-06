@@ -23,10 +23,10 @@ import { ROSTER_BY_KEY } from "@/lib/constants/alignmentRoster";
 import type { CountryId } from "@/lib/constants/countries";
 import type { InternationalOrganizationId } from "@/lib/constants/internationalOrganizations";
 import { getAlignmentPlaysCollection } from "@/lib/db/collections";
-import type { GameState } from "@/lib/db/types";
+
 import { resolveGameYear } from "@/lib/era/era";
-import { isIntOrgAlignmentEnabled } from "../featureFlag";
 import { loadAlignmentTopology } from "../topology";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
 
 /**
  * Queue the alignment pull an aid package earns. Returns whether one was
@@ -40,21 +40,15 @@ export async function queueAidAlignmentPull(params: {
   amountUsd: number;
   amountLocal: number;
   turn: number;
+  sourceResolutionId?: ObjectId;
 }): Promise<boolean> {
   const { db, organizationId, recipient, amountUsd, amountLocal, turn } = params;
   if (!(amountUsd > 0)) return false;
 
-  const gs = await db
-    .collection<GameState>("gameState")
-    .findOne(
-      { _id: "current" },
-      { projection: { currentYear: 1, startingYear: 1, currentTurn: 1, intOrgAlignmentEnabled: 1 } }
-    );
-  // Fail-closed, and never queue a row the phase will not run: with the gate off
-  // the alignment phase does nothing at all, so an insert here would sit pending
-  // forever.
-  if (!(await isIntOrgAlignmentEnabled(gs ?? {}))) return false;
-
+  const gs = await gameStateCollection(db).findOne(
+    { _id: "current" },
+    { projection: { currentYear: 1, startingYear: 1, currentTurn: 1 } }
+  );
   const year = (gs ? resolveGameYear(gs) : null) ?? new Date().getFullYear();
   // No channel means this organisation carries no influence this era — the aid
   // still pays, it simply buys no alignment.
@@ -65,8 +59,8 @@ export async function queueAidAlignmentPull(params: {
   if (!(recipient in ROSTER_BY_KEY)) return false;
 
   const plays = await getAlignmentPlaysCollection(db);
-  await plays.insertOne({
-    _id: new ObjectId(),
+  const play = {
+    _id: params.sourceResolutionId ?? new ObjectId(),
     organizationId,
     // The bloc pays as a body; there is no single sponsoring member behind a
     // voted package, so the recipient stands as the counterparty on the row.
@@ -77,8 +71,11 @@ export async function queueAidAlignmentPull(params: {
     turn,
     resolvedTurn: null,
     appliedPoints: null,
-    source: "aid",
+    source: "aid" as const,
     createdAt: new Date(),
-  });
+  };
+  if (params.sourceResolutionId)
+    await plays.updateOne({ _id: play._id }, { $setOnInsert: play }, { upsert: true });
+  else await plays.insertOne(play);
   return true;
 }

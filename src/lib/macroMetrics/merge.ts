@@ -23,28 +23,46 @@
 import type { Db, Filter } from "mongodb";
 import type { StateMetrics } from "@/lib/db/types";
 import type { MacroMetricsDoc } from "@/lib/db/types/macroMetrics";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
 
 /** findOne the macro store and project it to the legacy shape. */
 export async function findMergedRegionMetrics(
   db: Db,
   filter: Record<string, unknown>
 ): Promise<StateMetrics | null> {
-  const macro = await db
-    .collection<MacroMetricsDoc>("macroMetrics")
-    .findOne(filter as Filter<MacroMetricsDoc>);
+  const macro = await macroMetricsCollection<MacroMetricsDoc>(db).findOne(
+    filter as Filter<MacroMetricsDoc>
+  );
   return mergeRegionMetrics(macro);
 }
+
+const MERGED_REGION_METRICS_PROJECTION = {
+  _id: 1,
+  countryId: 1,
+  lastUpdated: 1,
+  labourEmployment: 1,
+  economic: 1,
+  population: 1,
+  economicModel: 1,
+  independenceDesire: 1,
+  governance: 1,
+} as const;
 
 /** find the macro store and project each region to the legacy shape. */
 export async function findMergedRegionMetricsMany(
   db: Db,
-  filter: Record<string, unknown>
+  filter: Record<string, unknown>,
+  options?: { projectFields?: boolean }
 ): Promise<StateMetrics[]> {
-  const macro = await db
-    .collection<MacroMetricsDoc>("macroMetrics")
-    .find(filter as Filter<MacroMetricsDoc>)
-    .toArray();
-  return macro
+  const collection = macroMetricsCollection<MacroMetricsDoc>(db);
+  const macro = options?.projectFields
+    ? await collection.find(filter as Filter<MacroMetricsDoc>, {
+        projection: MERGED_REGION_METRICS_PROJECTION,
+      })
+    : await collection.find(filter as Filter<MacroMetricsDoc>);
+  if (typeof macro.batchSize === "function") macro.batchSize(1000);
+  const rows = await macro.toArray();
+  return rows
     .map((doc) => mergeRegionMetrics(doc))
     .filter((doc): doc is StateMetrics => doc != null);
 }

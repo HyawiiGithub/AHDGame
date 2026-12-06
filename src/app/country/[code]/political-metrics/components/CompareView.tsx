@@ -33,12 +33,13 @@ export function CompareView({
   initialCategoryId?: string;
   onBack: () => void;
 }) {
-  const [selected, setSelected] = useState<Record<PoliticalMetricsCountryId, boolean>>({
-    US: true,
-    UK: true,
-    RU: true,
-    DD: true,
-  });
+  const [selected, setSelected] = useState<Record<PoliticalMetricsCountryId, boolean>>(
+    () =>
+      Object.fromEntries(POLITICAL_METRIC_COUNTRY_IDS.map((id) => [id, true])) as Record<
+        PoliticalMetricsCountryId,
+        boolean
+      >
+  );
   const [openCategory, setOpenCategory] = useState<string | null>(initialCategoryId ?? null);
   const [byCountry, setByCountry] = useState<
     Partial<Record<PoliticalMetricsCountryId, CountryPoliticalMetricsResponse | null>>
@@ -74,7 +75,7 @@ export function CompareView({
       </div>
 
       <div className="flex flex-wrap items-center gap-3 rounded-lg border border-card-border bg-card p-4 shadow-card">
-        <h2 className="flex-1 text-heading-lg font-bold text-foreground">Country comparison</h2>
+        <h2 className="flex-1 text-heading font-bold text-foreground">Country comparison</h2>
         <div className="flex flex-wrap gap-2">
           {POLITICAL_METRIC_COUNTRY_IDS.map((id) => {
             const on = selected[id];

@@ -1,21 +1,31 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
+import { transferFundedSite } from "./fundedSiteTransfer";
+import { moveProducerLiabilities } from "./producerLiabilities";
+import {
+  prepareConstructionBorrowerTransfers,
+  securedSiteMergeRefusal,
+  settleConstructionBorrowerTransfers,
+} from "@/lib/banking/constructionBorrowerTransfer";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
-import type { CorporateSector, UnownedSector } from "@/lib/db/types";
+import type { CorporateSector } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import type { CorporationType } from "@/lib/constants/corporations";
 import { resolveNationalCorporationForSector } from "./nationalCorporation";
 import { writeCorpEconomicLocal } from "@/lib/currency/corpEconomyFields";
 import { resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
-import type { ExchangeRate } from "@/lib/db/types";
+
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { getMarketSystemModeForDb, marketAtLeast } from "@/lib/market/featureFlag";
-import { computeSectorImpliedUnits } from "@/lib/market/unownedHeadroom";
+import { computeSectorImpliedUnits } from "@/lib/market/sectorImpliedUnits";
 import {
   mergeSectorPlantFields,
   readSectorPlantFields,
 } from "@/lib/corporations/sectorTransferCapex";
 import { seedPlantLedger } from "@/lib/corporations/plantLedger";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
 
 const DEFAULT_PROFIT_MARGIN = 20;
 const DEFAULT_GROWTH_RATE = 1;
@@ -34,13 +44,13 @@ async function loadFxRateForCountry(
   db: Db,
   countryId: CountryId
 ): Promise<{ code: CurrencyCode | undefined; rate: number }> {
-  const direct = await db.collection<ExchangeRate>("exchangeRates").findOne({ countryId });
+  const direct = await exchangeRatesCollection(db).findOne({ countryId });
   if (direct && direct.rate > 0) {
     return { code: direct.currencyCode, rate: direct.rate };
   }
   const code = COUNTRY_CURRENCY_MAP[countryId];
   if (!code) return { code: undefined, rate: 1 };
-  const doc = await db.collection<ExchangeRate>("exchangeRates").findOne({ currencyCode: code });
+  const doc = await exchangeRatesCollection(db).findOne({ currencyCode: code });
   return { code, rate: doc?.rate && doc.rate > 0 ? doc.rate : 1 };
 }
 
@@ -54,8 +64,6 @@ export async function incrementNatCorpSectorRevenue(
     countryId: CountryId;
     stateId: string;
     sectorType: CorporationType;
-    industryModel?: CorporateSector["industryModel"];
-    mediaDiscriminator?: CorporateSector["mediaDiscriminator"];
     revenueDelta: number;
   }
 ): Promise<"inc" | "insert" | "noop"> {
@@ -63,13 +71,7 @@ export async function incrementNatCorpSectorRevenue(
   if (revenueDeltaAnchor <= 0) return "noop";
 
   const now = new Date();
-  const corp = await resolveNationalCorporationForSector(
-    db,
-    params.countryId,
-    params.sectorType,
-    params.industryModel,
-    params.mediaDiscriminator
-  );
+  const corp = await resolveNationalCorporationForSector(db, params.countryId, params.sectorType);
 
   // Convert ₳-denominated seed revenue into the natcorp's local currency before
   // persisting. corporateSectors.revenue is stored in liquidCurrencyCode units;
@@ -88,7 +90,7 @@ export async function incrementNatCorpSectorRevenue(
   // price` every turn — so a revenue-only seed is erased on the next tick and
   // the natcorp receives nothing. The quantity therefore has to land on
   // capacity. `computeSectorImpliedUnits` is the same ₳ → units conversion the
-  // engine's `impliedOutputUnits` and the unowned headroom derivation use, so
+  // engine's `impliedOutputUnits` uses, so
   // the units are commensurable with `capitalStock`. It takes ₳, NOT the
   // local-currency figure — `capitalStock` is currency-free.
   //
@@ -106,7 +108,7 @@ export async function incrementNatCorpSectorRevenue(
   // restatement of that same quantity. Below plants the capacity delta is 0 and
   // every write is byte-identical to the pre-P3b behaviour.
   const plantsEnabled = marketAtLeast(await getMarketSystemModeForDb(db), "plants");
-  // Dynamic import: budgets.ts reaches this module through seedUnownedSectors,
+  // Dynamic import: budgets.ts reaches this module through the seed path,
   // and a static gdpAnchorRate import would close the same init cycle
   // publicEnterpriseRevenue documents (gdpAnchorRate → countryReadinessContract
   // → budgets → … → here).
@@ -115,19 +117,15 @@ export async function incrementNatCorpSectorRevenue(
         params.sectorType,
         revenueDeltaAnchor,
         null,
-        await (await import("@/lib/currency/gdpAnchorRate")).loadWorldEraUnitScale(db),
-        params.industryModel,
-        params.mediaDiscriminator
+        await (await import("@/lib/currency/gdpAnchorRate")).loadWorldEraUnitScale(db)
       )
     : 0;
 
-  const sectors = db.collection<CorporateSector>("corporateSectors");
+  const sectors = corporateSectorsCollection(db);
   const existing = await sectors.findOne({
     corporationId: corp._id,
     stateId: params.stateId,
     sectorType: params.sectorType,
-    industryModel: params.industryModel ?? null,
-    mediaDiscriminator: params.mediaDiscriminator ?? null,
   });
 
   if (existing) {
@@ -158,8 +156,6 @@ export async function incrementNatCorpSectorRevenue(
     countryId: params.countryId,
     stateId: params.stateId,
     sectorType: params.sectorType,
-    ...(params.industryModel ? { industryModel: params.industryModel } : {}),
-    ...(params.mediaDiscriminator ? { mediaDiscriminator: params.mediaDiscriminator } : {}),
     revenue: revenueDeltaLocal,
     ...(capacityUnitsDelta > 0 ? { capitalStock: capacityUnitsDelta } : {}),
     ...(capacityUnitsDelta > 0 ? seedPlantLedger(params, capacityUnitsDelta) : {}),
@@ -174,69 +170,11 @@ export async function incrementNatCorpSectorRevenue(
   return "insert";
 }
 
-/** Move an unowned doc's revenue into the National Corporation and delete the doc. */
-export async function absorbUnownedDocIntoNatCorp(
-  db: Db,
-  doc: Pick<
-    UnownedSector,
-    | "_id"
-    | "stateId"
-    | "sectorType"
-    | "industryModel"
-    | "mediaDiscriminator"
-    | "countryId"
-    | "revenue"
-  >,
-  opts?: { revenueOverride?: number; dryRun?: boolean }
-): Promise<number> {
-  const revenue = Math.round(opts?.revenueOverride ?? doc.revenue ?? 0);
-  if (revenue <= 0) {
-    if (!opts?.dryRun) {
-      await db.collection<UnownedSector>("unownedSectors").deleteOne({ _id: doc._id });
-    }
-    return 0;
-  }
-
-  if (!opts?.dryRun) {
-    await incrementNatCorpSectorRevenue(db, {
-      countryId: doc.countryId,
-      stateId: doc.stateId,
-      sectorType: doc.sectorType as CorporationType,
-      industryModel: doc.industryModel as CorporateSector["industryModel"],
-      mediaDiscriminator: doc.mediaDiscriminator,
-      revenueDelta: revenue,
-    });
-    await db.collection<UnownedSector>("unownedSectors").deleteOne({ _id: doc._id });
-  }
-  return revenue;
-}
-
-/** Apply a revenue multiplier by absorbing the boosted amount into the National Corporation. */
-export async function boostUnownedDocIntoNatCorp(
-  db: Db,
-  doc: Pick<
-    UnownedSector,
-    | "_id"
-    | "stateId"
-    | "sectorType"
-    | "industryModel"
-    | "mediaDiscriminator"
-    | "countryId"
-    | "revenue"
-  >,
-  multiplier: number
-): Promise<number> {
-  const boosted = Math.round((doc.revenue ?? 0) * multiplier);
-  return absorbUnownedDocIntoNatCorp(db, doc, { revenueOverride: boosted });
-}
-
 export type OwnedSectorMergeInput = Pick<
   CorporateSector,
   | "_id"
   | "stateId"
   | "sectorType"
-  | "industryModel"
-  | "mediaDiscriminator"
   | "countryId"
   | "revenue"
   | "workers"
@@ -253,111 +191,94 @@ export async function absorbOwnedSectorIntoNatCorp(
   sector: OwnedSectorMergeInput,
   opts?: { dryRun?: boolean }
 ): Promise<number> {
-  const revenue = Math.round(sector.revenue ?? 0);
-  const sectors = db.collection<CorporateSector>("corporateSectors");
-  const plantsEnabled = marketAtLeast(await getMarketSystemModeForDb(db), "plants");
-
-  // PLANT STATE decides whether this row is empty — not `revenue`.
-  //
-  // Under plants `revenue` is DERIVED from `capitalStock`, and a MOTHBALLED
-  // sector reports 0 while holding its whole capital stock and any outstanding
-  // CIP / queued build orders. The old `revenue <= 0` branch below deleted such
-  // a row outright, so an admin heal quietly incinerated real, paid-for plant
-  // and the National Corporation received nothing. The `Pick` this function
-  // takes does not carry the plant fields, so they are read from the live doc
-  // rather than trusted from the caller's projection.
-  //
-  // Below plants the lookup is skipped entirely and every path here is
-  // byte-identical to the previous behaviour.
-  const donorPlant = plantsEnabled
-    ? await sectors.findOne(
-        { _id: sector._id },
+  if (opts?.dryRun) {
+    const source = await corporateSectorsCollection(db).findOne({ _id: sector._id });
+    return Math.max(0, Math.round(source?.revenue ?? 0));
+  }
+  return withSessionDb(db, async (db) => {
+    const sectors = corporateSectorsCollection(db);
+    const source = await sectors.findOne({ _id: sector._id, corporationId: sector.corporationId });
+    if (!source) return 0;
+    const corp = await resolveNationalCorporationForSector(
+      db,
+      source.countryId,
+      source.sectorType as CorporationType
+    );
+    if (source.corporationId.equals(corp._id)) return 0;
+    const existing = await sectors.findOne({
+      corporationId: corp._id,
+      stateId: source.stateId,
+      sectorType: source.sectorType,
+    });
+    if (!source.producerInventory) {
+      const refusal = await securedSiteMergeRefusal(db, [source], corp._id);
+      if (refusal) throw new Error(refusal);
+    }
+    const now = new Date(),
+      key = `captured-heal:${source._id.toHexString()}:${corp._id.toHexString()}`;
+    const prepared = await prepareConstructionBorrowerTransfers(db, {
+      sectors: [source],
+      toId: corp._id,
+      toCurrency: resolveCorpLiquidCurrencyCode(corp),
+      operationKey: key,
+    });
+    if (!prepared.ok) throw new Error(prepared.error);
+    let resultingId = source._id;
+    if (source.producerInventory) {
+      resultingId = await transferFundedSite(db, {
+        source,
+        toId: corp._id,
+        fraction: 1,
+        key,
+        acquired: { ...prepared.plan.setFor(source._id), updatedAt: now },
+      });
+    } else if (existing && !existing._id.equals(source._id)) {
+      const merged = mergeSectorPlantFields(
+        readSectorPlantFields(existing),
+        readSectorPlantFields(source)
+      );
+      const written = await sectors.updateOne(
+        { _id: existing._id, corporationId: corp._id },
         {
-          projection: {
-            capitalStock: 1,
-            buildQueue: 1,
-            mothballed: 1,
-            activeCapacityPercent: 1,
-            plantsStartTurn: 1,
-            legacyRevenueShadow: 1,
+          $inc: {
+            revenue: source.revenue ?? 0,
+            workers: source.workers ?? 0,
+            currentGrowthCost: source.currentGrowthCost ?? 0,
           },
+          $set: { ...merged, updatedAt: now },
         }
-      )
-    : null;
-  const donorHasPlant =
-    donorPlant != null &&
-    (() => {
-      const p = readSectorPlantFields(donorPlant);
-      return (
-        (typeof p.capitalStock === "number" && p.capitalStock > 0) ||
-        (Array.isArray(p.buildQueue) && p.buildQueue.length > 0)
       );
-    })();
-
-  if (revenue <= 0 && !donorHasPlant && !opts?.dryRun) {
-    await sectors.deleteOne({ _id: sector._id });
-    return 0;
-  }
-  if (opts?.dryRun) return Math.max(0, revenue);
-
-  const now = new Date();
-  const corp = sector.industryModel
-    ? await resolveNationalCorporationForSector(
-        db,
-        sector.countryId,
-        sector.sectorType as CorporationType,
-        sector.industryModel,
-        sector.mediaDiscriminator
-      )
-    : await resolveNationalCorporationForSector(
-        db,
-        sector.countryId,
-        sector.sectorType as CorporationType,
-        sector.industryModel,
-        sector.mediaDiscriminator
+      if (written.matchedCount !== 1) throw new Error("Captured-market receiver changed");
+      const deleted = await sectors.deleteOne({
+        _id: source._id,
+        corporationId: source.corporationId,
+      });
+      if (deleted.deletedCount !== 1) throw new Error("Captured-market donor changed");
+      resultingId = existing._id;
+      await moveProducerLiabilities(db, {
+        fromId: source.corporationId,
+        toId: corp._id,
+        sites: new Map([
+          [source._id.toHexString(), { producerId: resultingId.toHexString(), fraction: 1 }],
+        ]),
+      });
+    } else {
+      const moved = await sectors.updateOne(
+        { _id: source._id, corporationId: source.corporationId },
+        {
+          $set: { corporationId: corp._id, ...prepared.plan.setFor(source._id), updatedAt: now },
+        }
       );
-  const existing = await sectors.findOne({
-    corporationId: corp._id,
-    stateId: sector.stateId,
-    sectorType: sector.sectorType,
-    mediaDiscriminator: sector.mediaDiscriminator ?? null,
-    ...(sector.industryModel !== undefined || sector.sectorType === "manufacturing"
-      ? { industryModel: sector.industryModel ?? null }
-      : {}),
+      if (moved.matchedCount !== 1) throw new Error("Captured-market site changed");
+      await moveProducerLiabilities(db, {
+        fromId: source.corporationId,
+        toId: corp._id,
+        sites: new Map([
+          [source._id.toHexString(), { producerId: resultingId.toHexString(), fraction: 1 }],
+        ]),
+      });
+    }
+    await settleConstructionBorrowerTransfers(db, prepared.plan);
+    return Math.max(0, Math.round(source.revenue ?? 0));
   });
-
-  if (existing && !existing._id.equals(sector._id)) {
-    // MERGE — the donor row is DELETED immediately below, so anything not
-    // folded into the survivor here is destroyed. The revenue/worker/growth
-    // legs were folded; the PLANT state was not, so under plants every merged
-    // heal silently burned the donor's capacity and queued build costs.
-    // `mergeSectorPlantFields` sums capacity, concatenates the queues in landing
-    // order, ANDs `mothballed` and keeps the EARLIER ramp anchor.
-    // the same fold `ownershipTransition` and `repairDuplicateSectors` use.
-    const merged =
-      plantsEnabled && donorPlant
-        ? mergeSectorPlantFields(readSectorPlantFields(existing), readSectorPlantFields(donorPlant))
-        : null;
-    await sectors.updateOne(
-      { _id: existing._id },
-      {
-        $inc: {
-          revenue,
-          workers: sector.workers ?? 0,
-          currentGrowthCost: sector.currentGrowthCost ?? 0,
-        },
-        $set: {
-          ...(merged ? { ...merged } : {}),
-          updatedAt: now,
-        },
-      }
-    );
-    await sectors.deleteOne({ _id: sector._id });
-  } else {
-    await sectors.updateOne(
-      { _id: sector._id },
-      { $set: { corporationId: corp._id, updatedAt: now } }
-    );
-  }
-  return revenue;
 }

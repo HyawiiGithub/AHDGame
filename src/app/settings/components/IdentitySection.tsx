@@ -28,6 +28,7 @@ interface CharacterData {
 }
 
 interface Props {
+  expectedUserId?: string;
   character: CharacterData;
   onCharacterUpdate: (updates: Partial<CharacterData>) => void;
 }
@@ -44,6 +45,7 @@ function ProviderCard({
   icon,
   onUnlink,
   unlinkBlockedReason,
+  expectedUserId,
 }: {
   provider: string;
   isLinked: boolean;
@@ -56,6 +58,7 @@ function ProviderCard({
   icon: React.ReactNode;
   onUnlink: () => void;
   unlinkBlockedReason?: string;
+  expectedUserId?: string;
 }) {
   const t = useTranslations("settings");
   const [unlinking, setUnlinking] = useState(false);
@@ -97,14 +100,14 @@ function ProviderCard({
             />
           )}
           <div className="flex-1">
-            <p className="text-sm font-medium text-foreground">{displayName}</p>
-            <p className="text-xs text-muted">{subtitle}</p>
+            <p className="text-body font-medium text-foreground">{displayName}</p>
+            <p className="text-body-sm text-muted">{subtitle}</p>
           </div>
           <button
             onClick={handleUnlink}
             disabled={unlinking || !!unlinkBlockedReason}
             title={unlinkBlockedReason}
-            className="rounded-xl bg-error/10 border border-error/20 px-4 py-2 text-sm font-medium text-error transition-colors hover:bg-error/20 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="rounded-xl bg-error/10 border border-error/20 px-4 py-2 text-body font-medium text-error transition-colors hover:bg-error/20 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {unlinking ? (
               <span className="flex items-center gap-2">
@@ -118,9 +121,10 @@ function ProviderCard({
         </div>
       ) : (
         <form action={linkUrl} method="GET" className="inline-block">
+          {expectedUserId && <input type="hidden" name="expectedUserId" value={expectedUserId} />}
           <button
             type="submit"
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium text-white transition-colors ${brandColor}`}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-body font-medium text-white transition-colors ${brandColor}`}
           >
             {icon}
             {t("identity.link", { provider })}
@@ -128,7 +132,7 @@ function ProviderCard({
         </form>
       )}
       {isLinked && unlinkBlockedReason && (
-        <p className="text-sm text-muted" role="status">
+        <p className="text-body text-muted" role="status">
           {unlinkBlockedReason}
         </p>
       )}
@@ -170,7 +174,7 @@ const AppleIcon = (
   </svg>
 );
 
-export function IdentitySection({ character, onCharacterUpdate }: Props) {
+export function IdentitySection({ character, onCharacterUpdate, expectedUserId }: Props) {
   const t = useTranslations("settings");
   const [discordRequired, setDiscordRequired] = useState<boolean | null>(null);
   const [requirementLoadFailed, setRequirementLoadFailed] = useState(false);
@@ -194,22 +198,22 @@ export function IdentitySection({ character, onCharacterUpdate }: Props) {
 
   return (
     <>
-      <p className="text-sm text-muted mb-6">{t("identity.intro")}</p>
+      <p className="text-body text-muted mb-6">{t("identity.intro")}</p>
 
       <div className="space-y-4">
         {/* Google — in development, show disabled card */}
-        <div className="flex items-center gap-4 p-4 rounded-xl border border-card-border/50 bg-card/50 opacity-60">
+        <div className="flex items-center gap-4 p-4 rounded-xl border border-card-border/50 bg-card opacity-60">
           <div className="flex h-12 w-12 items-center justify-center rounded-full bg-card-muted border border-card-border">
             {GoogleIcon}
           </div>
           <div className="flex-1">
             <div className="flex items-center gap-2">
-              <p className="text-sm font-medium text-muted">Google</p>
-              <span className="rounded-full bg-warning/20 border border-warning/30 px-2 py-0.5 text-[10px] font-semibold text-warning">
+              <p className="text-body font-medium text-muted">Google</p>
+              <span className="rounded-full bg-warning/20 border border-warning/30 px-2 py-0.5 text-body-sm font-semibold text-warning">
                 {t("identity.comingSoon")}
               </span>
             </div>
-            <p className="text-xs text-muted/70">{t("identity.googleDev")}</p>
+            <p className="text-body-sm text-muted/70">{t("identity.googleDev")}</p>
           </div>
         </div>
 
@@ -220,13 +224,14 @@ export function IdentitySection({ character, onCharacterUpdate }: Props) {
           displayName={character.discordUsername}
           subtitle={t("identity.discordLinked")}
           linkUrl="/api/auth/discord"
+          expectedUserId={expectedUserId}
           unlinkUrl="/api/auth/discord/unlink"
           unlinkBlockedReason={
             requirementLoadFailed
               ? t("identity.discordRequirementFailed")
               : discordRequired === null
                 ? t("identity.discordRequirementLoading")
-                : discordRequired
+                : discordRequired && !character.appleId?.trim()
                   ? t("identity.discordUnlinkRequired")
                   : undefined
           }

@@ -1,7 +1,12 @@
 "use client";
+import type { Feature, FeatureCollection, Geometry, MultiLineString } from "geojson";
+import type { Topology, GeometryCollection } from "topojson-specification";
+import type { RegionOverlayShard } from "@/lib/maps/regionOverlay";
+import { fetchMapJson, reportMapLoadFailure } from "@/lib/maps/mapLoad";
+import { useWorldMapState } from "@/app/world/components/useWorldMapState";
 
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
-import { useRouter } from "next/navigation";
+import { useRef, useEffect, useCallback, useMemo, useState } from "react";
+
 import {
   WORLD_GEO_URL,
   SVG_W,
@@ -9,25 +14,22 @@ import {
   TRANSLATE,
   ORTHO_SCALE,
   ANIM_DURATION,
-  MAP_COLORS,
   easeInOutCubic,
 } from "../worldConstants";
 import { WORLD_COUNTRY_ISO_TO_ID, WORLD_MAPPED_COUNTRIES } from "@/lib/worldCountryRegistry";
 import MapControls from "./MapControls";
 import WorldMapTooltip from "./WorldMapTooltip";
 import MapSVGContent, { BACKGROUND_LAYER_KEY } from "./MapSVGContent";
-import { buildTierLookup, isTierInteractive } from "@/components/landing/countryTiers";
-import { buildBlocLookup, buildBlocPalette, hasBlocData } from "../worldBlocs";
-import type { BlocMapData } from "@/lib/world/blocMembership";
-import { REGION_SHARDS } from "@/lib/maps/regionManifest";
+import { isTierInteractive } from "@/components/landing/countryTiers";
+
+import { REGION_SHARDS, SOVIET_REPUBLIC_LOOKUP_SHARD } from "@/lib/maps/regionManifest";
 import { computeRegionBlobs, selectStructuralOverlayShards } from "@/lib/maps/regionOverlay";
 import { WORLD_OVERLAY_OWNER_FOLD } from "@/lib/maps/germanyGeometry";
 import { VIETNAM_BASE_FEATURE_ID, VIETNAM_GEO_URL } from "@/lib/maps/vietnamGeometry";
 import { HISTORICAL_GEO_URL } from "@/lib/maps/historicalGeometry";
 import { simplifyForGlobe } from "@/lib/maps/simplifyForGlobe";
 import GlobeMetricPanel from "./GlobeMetricPanel";
-import type { CountryAccessMap } from "../page";
-import { useWorldMetricFilter } from "../WorldMetricFilterContext";
+
 import {
   getCategoryAverageLabel,
   getMapTooltipAccessDisplay,
@@ -35,238 +37,78 @@ import {
 } from "../worldMetricHighlight";
 import { getMetricFilterHighlight } from "../worldMetricFilterHighlight";
 import { type CountryId } from "@/lib/constants/countriesCore";
-import { useActivePreset, useCountryDisplayName } from "@/contexts/RegisteredCountriesContext";
-import type { WorldEntityMapSnapshot } from "@/lib/world/worldEntityMap";
-import { backgroundMacroFeatureIds } from "@/lib/world/worldEntityMapInspection";
+
 import BackgroundMacroInspector from "./BackgroundMacroInspector";
+import CountryComparePanel from "./CountryComparePanel";
 
-export default function WorldMapSVG({
-  countryAccess,
-  worldEntities,
-  blocMapData,
-}: {
-  countryAccess: CountryAccessMap;
-  worldEntities: WorldEntityMapSnapshot;
-  blocMapData: BlocMapData;
-}) {
-  const router = useRouter();
-  const [selectedMacro, setSelectedMacro] = useState<string | null>(null);
-  const inspectableFeatureIds = useMemo(
-    () => backgroundMacroFeatureIds(worldEntities),
-    [worldEntities]
-  );
-  const inspectableFeatureIdsRef = useRef(inspectableFeatureIds);
-  useEffect(() => {
-    inspectableFeatureIdsRef.current = inspectableFeatureIds;
-  }, [inspectableFeatureIds]);
-  const preset = useActivePreset();
-  const countryName = useCountryDisplayName();
-  const { metricFilter, setMetricFilter, worldMetrics, partyData, corpsData, countryIdToIso } =
-    useWorldMetricFilter();
-  const blocsAvailable = hasBlocData(preset, blocMapData.customBlocs.length);
+export default function WorldMapSVG(...args: Parameters<typeof useWorldMapState>) {
+  const prepared = useWorldMapState(...args);
+  const {
+    activeBlocLookup,
+    activeTierLookup,
+    blocLookup,
+    blocLookupRef,
+    blocPalette,
+    blocsAvailable,
+    cardRef,
+    compareCountryIds,
+    compareMode,
+    corpsData,
+    countryAccess,
+    countryIdToIso,
+    countryName,
+    getCountryColor,
+    graticuleRef,
+    hovered,
+    inspectableFeatureIds,
+    inspectableFeatureIdsRef,
+    isAnimating,
+    isDragging,
+    isFullscreen,
+    isLoaded,
+    livePathsRef,
+    metricFilter,
+    partyData,
+    pathRefsMap,
+    paths,
+    router,
+    selectedMacro,
+    setCompareMode,
+    setHovered,
+    setIsAnimating,
+    setIsDragging,
+    setIsFullscreen,
+    setIsLoaded,
+    setMetricFilter,
+    setPaths,
+    setSelectedMacro,
+    setTooltipPos,
+    setViewMode,
+    sphereRef,
+    svgRef,
+    tierLookupRef,
+    toggleCompareCountry,
+    tooltipPos,
+    useTierRendering,
+    viewMode,
+    warBorderPathRef,
+    worldEntities,
+    worldMetrics,
+  } = prepared.context;
 
-  useEffect(() => {
-    if (metricFilter.type === "blocs" && !blocsAvailable) setMetricFilter({ type: "none" });
-  }, [blocsAvailable, metricFilter.type, setMetricFilter]);
+  // Lookup form for the renderer: the globe strokes both comparison picks so the
+  // two sides stay visible while the panel is open.
+  const comparedCountryIds = useMemo(() => new Set(compareCountryIds), [compareCountryIds]);
 
-  // --- React state ---
-  const [viewMode, setViewMode] = useState<"map" | "globe">("globe");
-  const [hovered, setHovered] = useState<string | null>(null);
-  const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
-  const [isAnimating, setIsAnimating] = useState(false);
-  const [isLoaded, setIsLoaded] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-  const [paths, setPaths] = useState<Map<string, string | null>>(new Map());
-  const [isFullscreen, setIsFullscreen] = useState(false);
-
-  // --- Four-tier / bloc coloring -------------------------------------------
-  // Tier rosters come straight from the era's world-entity manifest snapshot
-  // (already fetched server-side for this page), so /world never maintains a
-  // second hand-written list the way the landing bundle has to.
-  const { economicPowerFeatureIds, battlegroundFeatureIds } = useMemo(() => {
-    const economic: string[] = [];
-    const battleground: string[] = [];
-    for (const [featureId, item] of Object.entries(worldEntities.byFeatureId)) {
-      if (item.simulationTier === "full-autonomous") economic.push(featureId);
-      else if (item.simulationTier === "sphere-macro") battleground.push(featureId);
-    }
-    return { economicPowerFeatureIds: economic, battlegroundFeatureIds: battleground };
-  }, [worldEntities]);
-
-  /**
-   * Feature id → tier, built once per era rather than per path per frame. An
-   * absent key means Background Nations. Active aggregate records opt into
-   * inspection separately; unsimulated land remains in the merged inert path.
-   */
-  const tierLookup = useMemo(
-    () =>
-      buildTierLookup(
-        ISO_TO_COUNTRY_ID,
-        countryAccess,
-        battlegroundFeatureIds,
-        economicPowerFeatureIds
-      ),
-    [countryAccess, battlegroundFeatureIds, economicPowerFeatureIds]
-  );
-
-  /**
-   * Bloc colours come from the live roll, scoped to what the globe already draws
-   * as interactive — so a country the era names but no alliance has claimed
-   * reads as non-aligned, while a background non-member stays out of it.
-   */
-  const blocLookup = useMemo(
-    () =>
-      buildBlocLookup({
-        presetId: preset,
-        membership: blocMapData.membership,
-        customBlocCount: blocMapData.customBlocs.length,
-        interactiveFeatureIds: [...tierLookup]
-          .filter(([, tier]) => isTierInteractive(tier))
-          .map(([featureId]) => featureId),
-      }),
-    [preset, blocMapData, tierLookup]
-  );
-  const blocPalette = useMemo(
-    () => buildBlocPalette(blocMapData.customBlocs, blocMapData.membership),
-    [blocMapData]
-  );
-
-  /**
-   * Tier rendering owns the map in the two "structural" modes. The data
-   * heatmaps (overall / category / metric / party / corps) still need every
-   * feature individually paintable, so they fall back to the legacy path.
-   */
-  const useTierRendering = metricFilter.type === "none" || metricFilter.type === "blocs";
-  const activeTierLookup = useTierRendering ? tierLookup : undefined;
-  const activeBlocLookup = metricFilter.type === "blocs" ? blocLookup : undefined;
-  const tierLookupRef = useRef(activeTierLookup);
-  tierLookupRef.current = activeTierLookup;
-  // Mirrored into a ref for the same reason as the tier lookup: the per-frame
-  // updater below runs outside React and must not close over a stale value.
-  const blocLookupRef = useRef(activeBlocLookup);
-  blocLookupRef.current = activeBlocLookup;
-
-  /** Convert a 0-100 score to a heatmap color (red→yellow→green) */
-  const scoreToColor = (score: number): string => {
-    // 0 = deep red, 50 = yellow-orange, 100 = green
-    if (score >= 75) {
-      // green range
-      const t = (score - 75) / 25;
-      return `rgba(34, ${160 + Math.round(t * 40)}, ${80 + Math.round(t * 20)}, 0.85)`;
-    }
-    if (score >= 50) {
-      // yellow-green
-      const t = (score - 50) / 25;
-      return `rgba(${180 - Math.round(t * 146)}, ${140 + Math.round(t * 20)}, ${40 + Math.round(t * 40)}, 0.85)`;
-    }
-    if (score >= 25) {
-      // orange-yellow
-      const t = (score - 25) / 25;
-      return `rgba(${220 - Math.round(t * 40)}, ${80 + Math.round(t * 60)}, 30, 0.8)`;
-    }
-    // red range
-    const t = score / 25;
-    return `rgba(${160 + Math.round(t * 60)}, ${30 + Math.round(t * 50)}, 30, 0.75)`;
-  };
-
-  /** Convert corps count to intensity color (light → dark blue) */
-  const corpsCountToColor = (count: number, maxCount: number): string => {
-    if (maxCount <= 0) return "rgba(59, 130, 246, 0.2)";
-    const t = Math.min(1, count / maxCount);
-    // Light blue (low) → deep blue (high)
-    const r = Math.round(219 - t * 160);
-    const g = Math.round(234 - t * 130);
-    const b = Math.round(254 - t * 40);
-    const alpha = 0.4 + t * 0.55;
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-  };
-
-  const getCountryColor = useCallback(
-    (id: string, defaultColor: string) => {
-      // Econ-only tint when no filter is active.
-      if (metricFilter.type === "none") {
-        const countryId = ISO_TO_COUNTRY_ID[id];
-        if (countryId && countryAccess[countryId]) {
-          // Every country in `countryAccess` is registered, so "not enabled for
-          // players" is exactly the econ-only tier. Intentionally NOT gated on
-          // `status` — a "beta" country can sit here too.
-          if (!countryAccess[countryId].enabledForPlayers) {
-            return MAP_COLORS.econOnly;
-          }
-        }
-        return defaultColor;
-      }
-
-      if (metricFilter.type === "party") {
-        return partyData[id]?.partyColor || defaultColor;
-      }
-
-      if (metricFilter.type === "corps") {
-        const entry = corpsData?.countries[id];
-        if (!entry) return defaultColor;
-        return corpsCountToColor(entry.count, corpsData?.maxCount ?? 1);
-      }
-
-      // All other filters require world metrics data
-      const country = worldMetrics?.countries[id];
-      if (!country?.hasData) return defaultColor;
-
-      if (metricFilter.type === "overall") {
-        if (country.overallScore === null) return defaultColor;
-        return scoreToColor(country.overallScore);
-      }
-
-      if (metricFilter.type === "category") {
-        const catScore = country.categoryScores[metricFilter.categoryId];
-        if (catScore === null || catScore === undefined) return defaultColor;
-        return scoreToColor(catScore);
-      }
-
-      if (metricFilter.type === "metric") {
-        const metricEntry = country.categories[metricFilter.categoryId]?.[metricFilter.metricId];
-        if (metricEntry?.score === null || metricEntry?.score === undefined) return defaultColor;
-        return scoreToColor(metricEntry.score);
-      }
-
-      return defaultColor;
-    },
-    [metricFilter, worldMetrics, partyData, corpsData, countryAccess]
-  );
-
-  // --- Refs (no re-renders) ---
-  const cardRef = useRef<HTMLDivElement>(null);
-  const svgRef = useRef<SVGSVGElement>(null);
-  const pathRefsMap = useRef<Map<string, SVGPathElement>>(new Map());
-  /**
-   * The `d` string most recently WRITTEN to each path by the imperative loop.
-   *
-   * React state (`paths`) goes stale the moment the globe rotates, because
-   * rotation updates the DOM directly and deliberately skips React. Without
-   * this, any re-render — a hover, a tooltip — would repaint every country from
-   * the stale state and snap the globe back to where it was at the last sync,
-   * which is why hover used to force a full `syncPathsState()` reprojection.
-   */
-  const livePathsRef = useRef<Map<string, string | null>>(new Map());
-  const sphereRef = useRef<SVGCircleElement>(null);
-  const graticuleRef = useRef<SVGPathElement>(null);
-  const warBorderPathRef = useRef<SVGPathElement>(null);
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const warBorderFeatureRef = useRef<any>(null);
+  const warBorderFeatureRef = useRef<Feature | null>(null);
   const warBorderInitialDRef = useRef<string>("");
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const featuresRef = useRef<any[]>([]);
+  const featuresRef = useRef<Feature[]>([]);
   const centroidsRef = useRef<Map<string, [number, number]>>(new Map());
-  // Countries whose landmass is fully drawn by a region-overlay `bi:` blob — their
-  // base countries-110m feature is hidden so its internal borders (e.g. the
-  // UK↔Republic line across Ireland) don't bleed through the overlay. (The `bi:`
-  // id prefix is historical — originally British Isles, now any manifest shard.)
+  // Countries fully drawn by a region-overlay `bi:` blob: their base countries-110m feature is hidden so its internal borders don't bleed through the overlay. `bi:` is now any manifest shard, not just British Isles.
   const biCoveredRef = useRef<Set<string>>(new Set());
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const graticuleDataRef = useRef<any>(null);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const d3Ref = useRef<any>(null);
+  const graticuleDataRef = useRef<MultiLineString | null>(null);
+  const d3Ref = useRef<typeof import("d3-geo") | null>(null);
   const eeScaleRef = useRef(148);
 
   const viewModeRef = useRef<"map" | "globe">("globe");
@@ -367,28 +209,35 @@ export default function WorldMapSVG({
         warBorderPathRef.current.style.opacity = "0";
       }
     }
-  }, []);
+  }, [
+    blocLookupRef,
+    graticuleRef,
+    inspectableFeatureIdsRef,
+    livePathsRef,
+    pathRefsMap,
+    sphereRef,
+    tierLookupRef,
+    warBorderPathRef,
+  ]);
 
   /**
    * Publish the geometry the imperative loop already drew into React state,
-   * WITHOUT reprojecting anything.
+   * without reprojecting anything.
    *
-   * This is what hover and drag-release use. Both used to call
-   * `syncPathsState()`, which re-ran `d3.geoPath` over every feature — a full
-   * world reprojection per mouse-enter, on top of the re-render — even though
-   * neither changes the projection at all. Hover only changes a stroke.
+   * Hover and drag-release use this. Reprojecting the whole world on every
+   * mouse-enter is wasted work, since neither changes the projection.
    */
   const commitLivePaths = useCallback(() => {
     if (!livePathsRef.current.size) return;
     setPaths(new Map(livePathsRef.current));
-  }, []);
+  }, [livePathsRef, setPaths]);
 
   const selectMacro = useCallback(
     (entityId: string | null) => {
       commitLivePaths();
       setSelectedMacro(entityId);
     },
-    [commitLivePaths]
+    [commitLivePaths, setSelectedMacro]
   );
 
   // --- Sync React paths state with current projection (view/zoom changes) ---
@@ -444,23 +293,34 @@ export default function WorldMapSVG({
     }
 
     setPaths(newPaths);
-  }, []);
+  }, [graticuleRef, livePathsRef, pathRefsMap, setPaths, sphereRef, warBorderPathRef]);
+
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   // --- Load d3-geo + topojson data on mount ---
   useEffect(() => {
     let cancelled = false;
+    setLoadFailed(false);
 
     async function load() {
-      const [d3, topojson] = await Promise.all([import("d3-geo"), import("topojson-client")]);
+      const [d3, topojson] = await Promise.all([import("d3-geo"), import("topojson-client")]).catch(
+        (err) => {
+          reportMapLoadFailure("chunk", "d3-geo,topojson-client", err);
+          throw err;
+        }
+      );
       if (cancelled) return;
       d3Ref.current = d3;
 
-      const resp = await fetch(WORLD_GEO_URL);
-      const topo = await resp.json();
+      const topo = await fetchMapJson<Topology<{ countries: GeometryCollection }>>(
+        WORLD_GEO_URL,
+        undefined,
+        "world-topology"
+      );
       if (cancelled) return;
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const geojson = (topojson as any).feature(topo, topo.objects.countries);
+      const geojson: FeatureCollection<Geometry> = topojson.feature(topo, topo.objects.countries);
 
       // The two Vietnams. Static features rather than a region shard, because
       // the shard machinery resolves owners from `states` and neither is a full
@@ -468,9 +328,12 @@ export default function WorldMapSVG({
       // not exist in 1953, and leaving it would draw an uncoloured background
       // country underneath both halves.
       try {
-        const vnResp = await fetch(VIETNAM_GEO_URL, { cache: "no-store" });
-        if (vnResp.ok) {
-          const vn = await vnResp.json();
+        {
+          const vn = await fetchMapJson<FeatureCollection<Geometry>>(
+            VIETNAM_GEO_URL,
+            { cache: "no-store" },
+            "world-vietnam"
+          );
           if (vn?.features?.length) {
             geojson.features = geojson.features.filter(
               (f: { id?: unknown }) => String(f.id) !== VIETNAM_BASE_FEATURE_ID
@@ -491,48 +354,56 @@ export default function WorldMapSVG({
       }
 
       // Region overlay: geometrically UNION each owning country's regions into one
-      // blob so it reads as a single nation — one national outline, no internal
-      // region lines — and a region that changes country (NI reunifying; the
-      // eastern Länder under DD in 1979) moves between blobs, the internal border
-      // vanishing as they fuse. A true union (not an arc merge) is required because
-      // some source regions come from independently-digitized datasets whose shared
-      // borders don't share vertices; an arc merge leaves those as coincident lines.
+      // blob so it reads as a single nation: one national outline, no internal region
+      // lines, and a region that changes country moves between blobs, the internal
+      // border vanishing as they fuse. A true union (not an arc merge) is required
+      // because some source regions come from independently digitized datasets whose
+      // shared borders don't share vertices; an arc merge leaves coincident lines.
       // Structural shards feed this loop (splits + multi-base silhouettes). Pure
       // homeland-detail shards keep their countries-110m base. Region codes are
-      // globally disjoint, so each owner's blob falls out (UK/IE, DE/DD, USSR, …).
-      // Appended AFTER the country features so they draw on top.
+      // globally disjoint, so each owner's blob falls out. Appended AFTER country
+      // features so they draw on top.
       //
       // A source is only overlaid when EVERY one of its regions is owned. Hiding a
-      // base country polygon (biCovered) but leaving part of it un-blobbed would
-      // show the hidden background through the gap — e.g. mid-reset, before East
-      // Germany's Länder seed, the west is DE-owned but the east is ownerless, which
-      // would render East Germany as ocean. A partially-owned source is skipped so
-      // its base polygon (e.g. unified Germany) draws normally until seeding
-      // completes. The British Isles is always fully seeded; Germany can be
-      // transiently partial mid-reset (same for any future split shard).
+      // base polygon (biCovered) but leaving part un-blobbed shows the hidden
+      // background through the gap (e.g. mid-reset, before East Germany's Länder
+      // seed, would render East Germany as ocean). A partially-owned source is
+      // skipped so its base polygon draws normally until seeding completes.
       try {
         // Only overlay shards flagged mergeable — a shard whose regions don't union
         // cleanly (Brazil) keeps its clean base polygon (manifest worldOverlay:false).
         // Ownership is fetched FIRST so we can skip downloading homeland-detail
         // shards that structural mode will not overlay — that download+parse was
         // the main first-open hitch on mobile (USA/France/Japan/… GeoJSON).
-        const candidateShards = REGION_SHARDS.filter((s) => s.worldOverlay !== false);
+        const candidateShards = [...REGION_SHARDS, SOVIET_REPUBLIC_LOOKUP_SHARD].filter(
+          (s) => s.worldOverlay !== false
+        );
         const [pcMod, ownResp] = await Promise.all([
           import("polygon-clipping"),
-          fetch("/api/maps/region-ownership", { cache: "no-store" }).then((r) => r.json()),
+          fetchMapJson<{ ownership?: Record<string, string> }>(
+            "/api/maps/region-ownership",
+            { cache: "no-store" },
+            "world-ownership"
+          ),
         ]);
         const ownership: Record<string, string> = ownResp?.ownership ?? {};
         const overlayShards = selectStructuralOverlayShards(candidateShards, ownership);
         const shardGeos = cancelled
           ? []
           : await Promise.all(
-              overlayShards.map((s) => fetch(s.url, { cache: "no-store" }).then((r) => r.json()))
+              overlayShards.map((s) =>
+                fetchMapJson<RegionOverlayShard>(s.url, { cache: "no-store" }, "world-shard")
+              )
             );
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const sources: any[] = shardGeos;
+        const sources: Pick<RegionOverlayShard, "features">[] = shardGeos;
         if (!cancelled && sources.some((s) => s?.features?.length)) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const polygonClipping: any = (pcMod as any).default ?? pcMod;
+          const polygonClipping: Parameters<typeof computeRegionBlobs>[3] = {
+            union: (poly, ...rest) =>
+              (pcMod.default ?? pcMod).union(
+                poly as import("polygon-clipping").Polygon,
+                ...(rest as import("polygon-clipping").Polygon[])
+              ),
+          };
           // Structural overlays only: splits (DE/DD) and multi-base silhouettes
           // (USSR, YU, …). Single-homeland detail shards (USA/France/Japan/…) stay
           // on their countries-110m polygons — at globe scale the extra coastline
@@ -569,7 +440,7 @@ export default function WorldMapSVG({
               )
             );
             if (!coordinates.length) continue;
-            const blob = {
+            const blob: Feature<Geometry> = {
               type: "Feature",
               id: `bi:${owner}`,
               properties: { ownerCountryId: owner },
@@ -582,19 +453,17 @@ export default function WorldMapSVG({
           // Covered bases are not mounted in the DOM — drop them from the
           // projection loop so we don't pay geoPath for geometry nobody draws.
           if (coveredBases.size) {
-            geojson.features = geojson.features.filter(
-              (f: { id?: unknown; properties?: { name?: string } }) => {
-                const id = String(f.id);
-                if (id.startsWith("bi:")) return true;
-                const countryId = WORLD_COUNTRY_ISO_TO_ID[id];
-                const featureName = f.properties?.name;
-                return (
-                  !coveredBases.has(id) &&
-                  !(countryId && coveredBases.has(countryId)) &&
-                  !(featureName && coveredBases.has(featureName))
-                );
-              }
-            );
+            geojson.features = geojson.features.filter((f) => {
+              const id = String(f.id);
+              if (id.startsWith("bi:")) return true;
+              const countryId = WORLD_COUNTRY_ISO_TO_ID[id];
+              const featureName = f.properties?.name;
+              return (
+                !coveredBases.has(id) &&
+                !(countryId && coveredBases.has(countryId)) &&
+                !(featureName && coveredBases.has(featureName))
+              );
+            });
             featuresRef.current = geojson.features;
           }
         }
@@ -602,31 +471,25 @@ export default function WorldMapSVG({
         // overlay is best-effort — the base country map still renders without it
       }
 
-      // The historical territories — protectorates, trust territories and
-      // international zones that sit INSIDE a modern country and so have no ISO
-      // numeric of their own. Unlike Vietnam these do NOT replace a base feature:
-      // the Saar is drawn on top of Germany and Zanzibar on top of Tanzania, and
-      // dropping the host would erase a country that very much exists in 1953.
+      // Historical territories (protectorates, trust territories, international
+      // zones) that sit inside a modern country and have no ISO numeric.
+      // They do NOT replace a base feature: the Saar draws on top of Germany,
+      // Zanzibar on top of Tanzania.
       //
-      // ⚠️ Appended LAST — after the region-overlay blobs, not merely after the base
-      // countries. d3 draws in array order, so appending earlier buried the two whose
-      // host HAS a region shard (the Saar is one of Germany's Länder; Trieste sits
-      // inside Italy's macro-regions) under their host's blob, and they disappeared.
-      // Every step above this point only appends to `geojson.features` or replaces it
-      // wholesale, so this is the one position nothing later can cover or filter out.
+      // ⚠️ Appended LAST, after the region-overlay blobs. d3 draws in array
+      // order, and appending earlier buried territories whose host has a region
+      // shard under the host's blob. Placed after the overlay's try/catch so a
+      // failed overlay does not also drop these.
       //
-      // Placed AFTER the overlay's try/catch rather than inside it: that block
-      // swallows its own failures, so control reaches here whether or not the
-      // overlay rendered, and a failed overlay must not also cost us these.
-      //
-      // This ordering bites in the HEATMAP modes. In the structural modes these are
-      // background-tier and merged into one silhouette drawn before every individual
-      // path, so they are not separately visible there at any position — see the
-      // tier note in historicalGeometry.
+      // Only visible in HEATMAP modes; in structural modes they are
+      // background-tier and merged into a silhouette.
       try {
-        const histResp = await fetch(HISTORICAL_GEO_URL, { cache: "no-store" });
-        if (histResp.ok) {
-          const hist = await histResp.json();
+        {
+          const hist = await fetchMapJson<FeatureCollection<Geometry>>(
+            HISTORICAL_GEO_URL,
+            { cache: "no-store" },
+            "world-historical"
+          );
           for (const f of hist?.features ?? []) {
             geojson.features.push(f);
             // The centroid pass ran before these existed, so each one is set here —
@@ -664,7 +527,11 @@ export default function WorldMapSVG({
       setIsLoaded(true);
     }
 
-    load();
+    load().catch((err) => {
+      if (cancelled) return;
+      reportMapLoadFailure("world-load", WORLD_GEO_URL, err);
+      setLoadFailed(true);
+    });
 
     return () => {
       cancelled = true;
@@ -672,16 +539,15 @@ export default function WorldMapSVG({
       if (dragFrameRef.current) cancelAnimationFrame(dragFrameRef.current);
       if (autoRotateRef.current) cancelAnimationFrame(autoRotateRef.current);
     };
-  }, []);
+  }, [livePathsRef, setIsLoaded, setPaths, loadAttempt]);
 
   // --- Auto-rotation loop (runs only while the globe is on screen and idle) ---
   useEffect(() => {
     if (!isLoaded) return;
     const card = cardRef.current;
 
-    // The loop reprojects the world every frame, so it must not run for a globe
-    // nobody is looking at. Scrolling the map out of view or backgrounding the
-    // tab previously kept a full-rate d3 reprojection running forever.
+    // The loop reprojects every frame, so skip it when the globe is off
+    // screen or the tab is backgrounded.
     let onScreen = true;
     const observer =
       card && typeof IntersectionObserver !== "undefined"
@@ -723,7 +589,7 @@ export default function WorldMapSVG({
       observer?.disconnect();
       if (autoRotateRef.current) cancelAnimationFrame(autoRotateRef.current);
     };
-  }, [isLoaded, imperativeUpdate]);
+  }, [isLoaded, imperativeUpdate, cardRef]);
 
   /**
    * Switching between a structural view (Blocs / Tiers) and a data heatmap
@@ -752,7 +618,7 @@ export default function WorldMapSVG({
 
     el.addEventListener("wheel", handler, { passive: false });
     return () => el.removeEventListener("wheel", handler);
-  }, [isLoaded, imperativeUpdate]);
+  }, [isLoaded, imperativeUpdate, cardRef]);
 
   // --- Animated projection transition ---
   const startTransition = useCallback(
@@ -878,7 +744,15 @@ export default function WorldMapSVG({
 
       animFrameRef.current = requestAnimationFrame(animate);
     },
-    [syncPathsState]
+    [
+      graticuleRef,
+      pathRefsMap,
+      setIsAnimating,
+      setViewMode,
+      sphereRef,
+      syncPathsState,
+      warBorderPathRef,
+    ]
   );
 
   // --- Mouse handlers ---
@@ -1057,6 +931,20 @@ export default function WorldMapSVG({
 
   const handleCountryClick = (id: string) => {
     if (isAnimatingRef.current) return;
+
+    // Comparison mode turns the globe into a picker: a click chooses a side
+    // instead of opening the nation, so two countries can be read side by side
+    // without leaving the map.
+    if (compareMode) {
+      const picked = id.startsWith("bi:")
+        ? (id.slice(3).split(":")[0] as CountryId)
+        : (ISO_TO_COUNTRY_ID[id] as CountryId | undefined);
+      if (picked) {
+        toggleCompareCountry(picked);
+        return;
+      }
+    }
+
     if (inspectableFeatureIds.has(id)) {
       selectMacro(worldEntities.byFeatureId[id].entityId);
       return;
@@ -1089,7 +977,7 @@ export default function WorldMapSVG({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [isFullscreen]);
+  }, [isFullscreen, setIsFullscreen]);
 
   // Trigger re-render of paths when entering/exiting fullscreen
   useEffect(() => {
@@ -1100,9 +988,8 @@ export default function WorldMapSVG({
     }
   }, [isFullscreen, isLoaded, syncPathsState]);
 
-  // A region-overlay blob is `bi:<ownerCountryId>` — resolve it to the owner's base
-  // ISO so the tooltip shows the OWNING country (hovering the USSR's acquired
-  // Länder reads "Soviet Union", not nothing).
+  // A region-overlay blob is `bi:<ownerCountryId>`; resolve it to the owner's
+  // base ISO so the tooltip shows the owning country.
   const hoveredIso = hovered
     ? hovered.startsWith("bi:")
       ? countryIdToIso(hovered.slice(3).split(":")[0] as CountryId)
@@ -1111,7 +998,11 @@ export default function WorldMapSVG({
   const hoveredMapped = hoveredIso ? WORLD_MAPPED_COUNTRIES[hoveredIso] : null;
   const hoveredMacro =
     hovered && inspectableFeatureIds.has(hovered) ? worldEntities.byFeatureId[hovered] : null;
-  const hoveredIsoCountryId = hoveredIso ? ISO_TO_COUNTRY_ID[hoveredIso] : undefined;
+  const hoveredIsoCountryId = hovered?.startsWith("bi:")
+    ? (hovered.slice(3).split(":")[0] as CountryId)
+    : hoveredIso
+      ? ISO_TO_COUNTRY_ID[hoveredIso]
+      : undefined;
   // Era-aware tooltip label (e.g. "West Germany" in 1979) when the hovered base
   // country maps to a CountryId; otherwise fall back to the static registry label.
   const hoveredLabel = hoveredMacro
@@ -1154,14 +1045,16 @@ export default function WorldMapSVG({
         }
       : tooltipFilterHighlight;
 
-  const showTooltipClickHint = Boolean(
-    hoveredMapped?.path &&
-    hoveredIsoCountryId &&
-    // Latent world-map countries (e.g. RU) render on the globe via
-    // WORLD_COUNTRY_ISO_TO_ID but are absent from the registered countryAccess
-    // map — guard so hovering them doesn't throw.
-    hoveredIsoCountryId in countryAccess
-  );
+  const showTooltipClickHint = compareMode
+    ? Boolean(hoveredIsoCountryId)
+    : Boolean(
+        hoveredMapped?.path &&
+        hoveredIsoCountryId &&
+        // Latent world-map countries (e.g. RU) render on the globe via
+        // WORLD_COUNTRY_ISO_TO_ID but are absent from the registered countryAccess
+        // map — guard so hovering them doesn't throw.
+        hoveredIsoCountryId in countryAccess
+      );
 
   // Only the DATA heatmaps count as an active filter. Blocs and Tiers are
   // structural views handled by tierLookup/blocLookup, not by getCountryColor.
@@ -1195,6 +1088,8 @@ export default function WorldMapSVG({
           viewMode={viewMode}
           isAnimating={isAnimating}
           isFullscreen={isFullscreen}
+          compareMode={compareMode}
+          onCompareToggle={() => setCompareMode(!compareMode)}
           onViewChange={startTransition}
           onFullscreenToggle={() => setIsFullscreen((v) => !v)}
           zoomRef={zoomRef}
@@ -1207,7 +1102,20 @@ export default function WorldMapSVG({
             className={`w-full flex items-center justify-center text-muted text-body ${isFullscreen ? "h-full" : ""}`}
             style={isFullscreen ? undefined : { aspectRatio: `${SVG_W}/${SVG_H}` }}
           >
-            Loading map...
+            {loadFailed ? (
+              <span className="text-center">
+                The map could not be loaded.{" "}
+                <button
+                  type="button"
+                  className="underline hover:text-foreground"
+                  onClick={() => setLoadAttempt((n) => n + 1)}
+                >
+                  Try again
+                </button>
+              </span>
+            ) : (
+              "Loading map..."
+            )}
           </div>
         )}
 
@@ -1242,6 +1150,7 @@ export default function WorldMapSVG({
             countryAccess={countryAccess}
             worldEntities={worldEntities}
             biCoveredCountries={biCoveredRef.current}
+            comparedCountryIds={comparedCountryIds}
           />
         )}
 
@@ -1257,6 +1166,7 @@ export default function WorldMapSVG({
                 : undefined
             }
             showClickHint={showTooltipClickHint}
+            clickHint={compareMode ? "Click to compare" : undefined}
           />
         )}
 
@@ -1270,6 +1180,7 @@ export default function WorldMapSVG({
           blocPalette={blocPalette}
         />
       </div>
+      <CountryComparePanel fullscreen={isFullscreen} />
       <BackgroundMacroInspector
         snapshot={worldEntities}
         selectedEntityId={selectedMacro}

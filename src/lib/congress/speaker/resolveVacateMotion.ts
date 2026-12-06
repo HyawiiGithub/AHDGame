@@ -1,6 +1,6 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
 import type { Db } from "@/lib/mongodb";
 import type { HouseComposition } from "@/lib/congress/houseComposition";
-import type { SpeakerVacateMotion } from "@/lib/db/types";
 import { getGameTime } from "@/lib/time/gameTime";
 import {
   isLeadershipElectionClosed,
@@ -9,6 +9,7 @@ import {
 import { computeCongressLeadershipTally } from "@/lib/congress/governmentVoteBreakdown";
 import { openSpeakerElection } from "./openSpeakerElection";
 import { autoVoteNppsForVacateMotion } from "./autoVoteNppsForVacate";
+import { speakerVacateMotionsCollection } from "@/lib/db/repositories/speakerVacateMotions";
 
 /** Absolute majority of the chamber needed to carry a motion to vacate. */
 export function vacateThreshold(totalSeats: number): number {
@@ -32,7 +33,15 @@ export async function resolveSpeakerVacateMotion(
   house: HouseComposition,
   force = false
 ): Promise<boolean> {
-  const motions = db.collection<SpeakerVacateMotion>("speakerVacateMotions");
+  return withSessionDb(db, (tx) => resolveSpeakerVacateMotionInTransaction(tx, house, force));
+}
+
+async function resolveSpeakerVacateMotionInTransaction(
+  db: Db,
+  house: HouseComposition,
+  force = false
+): Promise<boolean> {
+  const motions = speakerVacateMotionsCollection(db);
   const motion = await motions.findOne({ _id: "current" });
   if (!motion || motion.status !== "voting") return false;
 

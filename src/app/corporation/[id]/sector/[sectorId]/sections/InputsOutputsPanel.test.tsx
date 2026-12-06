@@ -64,6 +64,130 @@ const commodities: CommoditiesData = {
 
 const plants = { fillRate: 0.9 } as PlantsData;
 
+describe("InputsOutputsPanel own supply", () => {
+  const panel = (ownSupply: CommodityFlow["ownSupply"], inputAvailability = 0.7) =>
+    render(
+      <InputsOutputsPanel
+        commodities={{
+          ...commodities,
+          demands: [
+            flow({
+              commodity: "pharmaceuticals",
+              label: "Pharmaceuticals",
+              icon: "Rx",
+              inputAvailability,
+              ownSupply,
+            }),
+          ],
+        }}
+        plants={plants}
+        countryId="JP"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+      />
+    );
+
+  it("says where own output is made and why it did not reach a short plant", () => {
+    const { container } = panel({
+      sourceStateIds: ["HOK"],
+      sourceStateNames: ["Hokkaido"],
+      reasons: ["no_route", "agreement_reserved"],
+    });
+    const note = container.querySelector("[data-own-supply-note]");
+    expect(note?.textContent).toContain("Pharmaceuticals, made in Hokkaido");
+    expect(note?.textContent).toContain("None of it was hauled to this region");
+    expect(note?.textContent).toContain("A supply agreement covers part");
+    expect(note?.textContent).not.toMatch(/[–—]/);
+  });
+
+  it("points a market-first company at its supply policy", () => {
+    panel({
+      sourceStateIds: ["HOK", "KAN"],
+      sourceStateNames: ["Hokkaido", "Kanto"],
+      reasons: ["market_priority"],
+    });
+    expect(screen.getByText(/made in Hokkaido and Kanto/)).toBeTruthy();
+    expect(screen.getByText(/Choose own plants first/)).toBeTruthy();
+  });
+
+  it("gives funded reasons: own output used up, and how much was made", () => {
+    const { container } = panel({
+      sourceStateIds: ["HOK"],
+      sourceStateNames: ["Hokkaido"],
+      reasons: ["used_by_own_sites", "made_only"],
+      output: { made: 48, ownSites: 48, soldOutside: 0 },
+    });
+    const note = container.querySelector("[data-own-supply-note]");
+    expect(note?.textContent).toContain(
+      "Your own output of Pharmaceuticals was fully used by your other sites."
+    );
+    expect(note?.textContent).toContain("Your sites made only 48 a day.");
+    expect(note?.textContent).not.toContain("hauled");
+    expect(note?.textContent).not.toMatch(/[\u2013\u2014]/);
+  });
+
+  it("names an explicit open market choice and what outside buyers took", () => {
+    panel({
+      sourceStateIds: ["HOK"],
+      sourceStateNames: ["Hokkaido"],
+      reasons: ["sold_first", "made_only"],
+      output: { made: 48, ownSites: 8, soldOutside: 40 },
+    });
+    expect(screen.getByText(/outside buyers took 40 a day/)).toBeTruthy();
+  });
+
+  it("stays quiet once the input is fully covered", () => {
+    const { container } = panel(
+      { sourceStateIds: ["HOK"], sourceStateNames: ["Hokkaido"], reasons: ["no_route"] },
+      1
+    );
+    expect(container.querySelector("[data-own-supply-notes]")).toBeNull();
+  });
+
+  it("folds several short inputs into one collapsed block", () => {
+    const ownSupply = {
+      sourceStateIds: ["HOK"],
+      sourceStateNames: ["Hokkaido"],
+      reasons: ["no_route" as const],
+    };
+    const { container } = render(
+      <InputsOutputsPanel
+        commodities={{
+          ...commodities,
+          demands: [
+            flow({
+              commodity: "pharmaceuticals",
+              label: "Pharmaceuticals",
+              icon: "Rx",
+              inputAvailability: 0.7,
+              ownSupply,
+            }),
+            flow({
+              commodity: "plastics",
+              label: "Plastics",
+              icon: "Pl",
+              inputAvailability: 0.6,
+              ownSupply,
+            }),
+          ],
+        }}
+        plants={plants}
+        countryId="JP"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+      />
+    );
+    const blocks = container.querySelectorAll("details[data-own-supply-notes]");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]!.querySelector("summary")?.textContent).toContain(
+      "makes Pharmaceuticals and Plastics too"
+    );
+    expect(blocks[0]!.querySelectorAll("[data-own-supply-note]")).toHaveLength(2);
+  });
+});
+
 describe("InputsOutputsPanel layout", () => {
   it("pairs an applied throttle with its recorded input, not the world projection", () => {
     const throttled: CommoditiesData = {
@@ -106,8 +230,37 @@ describe("InputsOutputsPanel layout", () => {
     );
 
     const callout = screen.getByText("Iron Ore").closest("p");
-    expect(callout?.textContent).toContain("never cuts you below 85%");
+    expect(callout?.textContent).toContain("never takes that limit below 85%");
     expect(callout?.textContent).not.toContain("50%");
+  });
+
+  it("quotes the run meter's input slice, not the availability throttle, as what the plants lost", () => {
+    const throttled: CommoditiesData = {
+      ...commodities,
+      throughput: { bindingInput: "iron", applied: 0.958, projected: 0.5, floor: 0.85 },
+    };
+    render(
+      <InputsOutputsPanel
+        commodities={throttled}
+        plants={
+          {
+            fillRate: 0.15,
+            capacityUnits: 52620,
+            producedUnits: 14699.9,
+            soldUnits: 8000,
+            idleCauses: [{ cause: "inputs", units: 39106 }],
+          } as PlantsData
+        }
+        countryId="US"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+      />
+    );
+
+    const callout = screen.getByText("Iron Ore").closest("p");
+    expect(callout?.textContent).toContain("It held 74% of your capacity idle");
+    expect(callout?.textContent).not.toContain("ran at");
   });
 
   it("does not call a projected shortage the cause of a throttle that has not been applied", () => {
@@ -268,5 +421,332 @@ describe("InputsOutputsPanel layout", () => {
     expect(within(row("Vehicles & Machinery")).getByText("3.6")).toBeTruthy();
     expect(within(row("Vehicles & Machinery")).getByText(/950/)).toBeTruthy();
     expect(within(row("Vehicles & Machinery")).queryByText(/1,000/)).toBeNull();
+  });
+});
+
+describe("sold share beside own-site use", () => {
+  it("does not show private settlement details to other viewers", () => {
+    render(
+      <InputsOutputsPanel
+        commodities={commodities}
+        plants={plants}
+        countryId="US"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+        isCeo={false}
+      />
+    );
+    expect(screen.queryByLabelText("Last settled sales")).toBeNull();
+  });
+
+  it("labels real production per day and distinguishes a market price from revenue", () => {
+    const { container } = render(
+      <InputsOutputsPanel
+        isCeo
+        commodities={{
+          ...commodities,
+          supplies: [
+            flow({
+              commodity: "energy",
+              label: "Electricity",
+              icon: "kW",
+              unit: "kWh",
+              units: 999,
+              marketPrice: 12,
+              settledLanePrices: [{ book: "state:CA", price: 8 }],
+              settledSales: {
+                produced: 2,
+                offered: 3,
+                sold: 0,
+                ownSites: 3,
+                unsold: 0,
+                revenue: 0,
+              },
+            }),
+          ],
+        }}
+        plants={plants}
+        countryId="US"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+      />
+    );
+    const row = container.querySelector("#io-outputs")?.closest("section");
+    expect(screen.getByLabelText("Last settled sales").textContent).toContain(
+      "0% of offers sold externally"
+    );
+    expect(screen.getByLabelText("Last settled sales").textContent).toContain(
+      "Amounts are per turn"
+    );
+    expect(screen.getByLabelText("Last settled sales").textContent).toContain("2 kWh made");
+    expect(screen.getByLabelText("Last settled sales").textContent).toContain("3 kWh offered");
+    expect(screen.getByLabelText("Last settled sales").textContent).toContain(
+      "3 kWh sent to own sites"
+    );
+    expect(screen.getByLabelText("Last settled sales").textContent).toContain(
+      "Clearing price (state:CA lane average): $8/kWh"
+    );
+    expect(row?.textContent).toContain("48 kWh/day");
+    expect(row?.textContent).toContain("Market $12/unit");
+    fireEvent.click(screen.getByText("Supplied your own sites"));
+    expect(screen.getByText("0 sold outside · $0 sales")).toBeTruthy();
+  });
+
+  it("names who bought an outside sale and why the price sat under the regional price", () => {
+    render(
+      <InputsOutputsPanel
+        commodities={{
+          ...commodities,
+          supplies: [
+            {
+              ...commodities.supplies[0],
+              commodity: "energy",
+              label: "Electricity",
+              icon: "kW",
+              unit: "kWh",
+              units: 100,
+              marketPrice: 117,
+              settledSales: {
+                produced: 10,
+                offered: 10,
+                sold: 10,
+                ownSites: 0,
+                unsold: 0,
+                revenue: 1067.8,
+              },
+              outsideBuyers: {
+                buyers: [
+                  { kind: "households", name: "Households", delivered: 70, requested: 80 },
+                  {
+                    kind: "publicBuyer",
+                    name: "Government procurement",
+                    delivered: 5,
+                    requested: 5,
+                  },
+                ],
+                price: {
+                  askUnitPrice: 100,
+                  paidUnitPrice: 106.78,
+                  bookUnitPrice: 106,
+                  regionalUnitPrice: 117,
+                  gapShare: -0.0873,
+                  belowRegional: "ask_below_regional",
+                },
+              },
+            },
+          ],
+        }}
+        plants={plants}
+        countryId="US"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+      />
+    );
+    fireEvent.click(screen.getByText("100% of offers sold"));
+    expect(screen.getByText(/Households: 70(\.0)? a day/)).toBeTruthy();
+    expect(screen.getByText(/Government procurement: 5(\.0)? a day/)).toBeTruthy();
+    expect(screen.getByText(/Your ask was under the regional price/)).toBeTruthy();
+  });
+
+  it("shows the own-site value next to the sold share", () => {
+    render(
+      <InputsOutputsPanel
+        commodities={{
+          ...commodities,
+          supplies: [
+            flow({
+              commodity: "advertising",
+              label: "Advertising & Media",
+              icon: "Ad",
+              soldFraction: 0.7,
+              ownSite: { units: 30, share: 0.3, valueAnchor: 1234 },
+            }),
+          ],
+        }}
+        plants={plants}
+        countryId="US"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+      />
+    );
+    expect(
+      screen.getByText(/70% of units offered sold · .*worth about .*1,?234.* to your sites/)
+    ).toBeTruthy();
+  });
+});
+
+describe("short input rows", () => {
+  const healthcare: CommoditiesData = {
+    supplies: [],
+    demands: [
+      flow({
+        commodity: "pharmaceuticals",
+        label: "Pharmaceuticals",
+        icon: "Rx",
+        inputAvailability: 1,
+      }),
+      flow({
+        commodity: "real_estate_services",
+        label: "Real Estate Services",
+        icon: "RE",
+        inputAvailability: 0.286,
+      }),
+    ],
+    commodityMarginModifier: 0,
+    throughput: { bindingInput: "real_estate_services", applied: 0.286, projected: 0.286 },
+  };
+  const idlePlants = {
+    fillRate: 0.39,
+    capacityUnits: 2470,
+    producedUnits: 967.56,
+    idleCauses: [{ cause: "inputs", units: 1502 }],
+  } as PlantsData;
+  const renderPanel = (c: CommoditiesData, p: PlantsData) =>
+    render(
+      <InputsOutputsPanel
+        commodities={c}
+        plants={p}
+        countryId="US"
+        isExtraction={false}
+        forexEnabled={false}
+        exchangeRates={{}}
+      />
+    );
+
+  it("marks only the input that ran short and links its sellers", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true, offers: [{ side: "sell", own: false }] }),
+      })
+    );
+    const { container } = renderPanel(healthcare, idlePlants);
+    const marked = container.querySelectorAll("[data-short-input]");
+    expect(Array.from(marked).map((n) => n.getAttribute("data-short-input"))).toEqual([
+      "real_estate_services",
+    ]);
+    expect(within(marked[0] as HTMLElement).getByText("Ran short")).toBeTruthy();
+    const link = await within(marked[0] as HTMLElement).findByText("1 seller offering");
+    expect(link.getAttribute("href")).toBe("/commodity/real_estate_services/offers");
+  });
+
+  it("marks the engine's binding input when the world market shows full cover", () => {
+    const c: CommoditiesData = {
+      ...healthcare,
+      demands: healthcare.demands.map((d) => ({ ...d, inputAvailability: 1 })),
+    };
+    const { container } = renderPanel(c, idlePlants);
+    expect(container.querySelector("[data-short-input='real_estate_services']")).not.toBeNull();
+    expect(container.querySelector("[data-short-input='pharmaceuticals']")).toBeNull();
+  });
+
+  it("shows needed, arrived, missing and the blocker from the plant's own receipt", () => {
+    const c: CommoditiesData = {
+      ...healthcare,
+      demands: healthcare.demands.map((d) =>
+        d.commodity === "pharmaceuticals"
+          ? {
+              ...d,
+              inputAvailability: 0.5,
+              inputReceipt: {
+                turn: 7,
+                neededPerDay: 240,
+                arrivedPerDay: 144,
+                missingPerDay: 96,
+                blocker: "price_above_limit" as const,
+              },
+            }
+          : {
+              ...d,
+              inputAvailability: 1,
+              inputReceipt: {
+                turn: 7,
+                neededPerDay: 10,
+                arrivedPerDay: 10,
+                missingPerDay: 0,
+              },
+            }
+      ),
+    };
+    const { container } = renderPanel(c, idlePlants);
+    const marked = container.querySelectorAll("[data-short-input]");
+    expect(Array.from(marked).map((n) => n.getAttribute("data-short-input"))).toEqual([
+      "pharmaceuticals",
+    ]);
+    const detail = container.querySelector("[data-short-detail='pharmaceuticals']")!;
+    expect(detail.textContent).toContain("needed 240");
+    expect(detail.textContent).toContain("arrived 144");
+    expect(detail.textContent).toContain("missing 96");
+    expect(detail.textContent).toContain("above your limit");
+  });
+
+  it("says so when inputs stopped the run but no input row is short", () => {
+    const c: CommoditiesData = {
+      ...healthcare,
+      demands: healthcare.demands.map((d) => ({ ...d, inputAvailability: 1 })),
+      throughput: { bindingInput: null, applied: null, projected: 1 },
+    };
+    const { container } = renderPanel(c, idlePlants);
+    expect(container.querySelector("[data-short-input]")).toBeNull();
+    expect(container.querySelector("[data-unmarked-input-stop]")).not.toBeNull();
+  });
+
+  it("marks nothing and stays quiet when no input ran short", () => {
+    const c: CommoditiesData = {
+      ...healthcare,
+      demands: healthcare.demands.map((d) => ({ ...d, inputAvailability: 1 })),
+      throughput: { bindingInput: null, applied: 1, projected: 1 },
+    };
+    const { container } = renderPanel(c, { fillRate: 1 } as PlantsData);
+    expect(container.querySelector("[data-short-input]")).toBeNull();
+    expect(container.querySelector("[data-unmarked-input-stop]")).toBeNull();
+  });
+
+  describe("own-site input split", () => {
+    const rowText = (ownSitePerDay: number | undefined) => {
+      const c: CommoditiesData = {
+        ...healthcare,
+        demands: healthcare.demands.map((d) => ({
+          ...d,
+          inputAvailability: 1,
+          inputReceipt: {
+            turn: 7,
+            neededPerDay: d.units,
+            arrivedPerDay: d.units,
+            missingPerDay: 0,
+            ...(ownSitePerDay !== undefined ? { ownSitePerDay } : {}),
+          },
+        })),
+        throughput: { bindingInput: null, applied: 1, projected: 1 },
+      };
+      const { container } = renderPanel(c, { fillRate: 1 } as PlantsData);
+      return container.querySelectorAll("[data-own-site-split]");
+    };
+
+    it("keeps the plain row when no units came from own sites", () => {
+      expect(rowText(undefined).length).toBe(0);
+      expect(rowText(0).length).toBe(0);
+    });
+
+    it("splits own-site and bought units on a mixed row", () => {
+      const first = healthcare.demands[0];
+      const rows = rowText(first.units / 2);
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows[0].textContent).toContain("From your own sites");
+      expect(rows[0].textContent).toContain("no charge");
+      expect(rows[0].textContent).toContain("Bought:");
+    });
+
+    it("shows only market worth when everything came from own sites", () => {
+      const rows = rowText(1e9);
+      expect(rows[0].textContent).toContain("From your own sites");
+      expect(rows[0].textContent).toContain("at market");
+      expect(rows[0].textContent).not.toContain("Bought:");
+    });
   });
 });

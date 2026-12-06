@@ -4,7 +4,6 @@ import { requireAuthWithCharacter } from "@/lib/api/requireAuth";
 import { parseJsonBody } from "@/lib/api/validate";
 import { draftCharterSchema } from "@/lib/api/schemas/charters";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
-import type { PoliticalParty, Character, StatePartyOrg } from "@/lib/db/types";
 import { resolvePartyTier } from "@/lib/parties/partyTier";
 import { ObjectId } from "mongodb";
 import { getPartyHex } from "@/lib/utils/politics";
@@ -12,6 +11,17 @@ import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { draftCharter } from "@/lib/charters/draftCharter";
 import { getPartyFrontiers } from "@/lib/parties/partyFrontier";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import type { Document } from "mongodb";
+import { statePartyOrgCollection } from "@/lib/db/repositories/statePartyOrg";
+import {
+  countDisplayedPartyPlayers,
+  type PartyPlayerUser,
+} from "@/lib/parties/rules/displayedPlayers";
+import { usersCollection } from "@/lib/db/repositories/users";
+import { loadPartyOrganizationByRegion } from "@/lib/registration/partyOrganization";
 
 // GET /api/country/[code]/parties — Return all political parties in the country with member counts and leadership
 // Auth: public
@@ -21,6 +31,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
     const db = await getDb();
     const { searchParams } = new URL(request.url);
     const includeOrg = searchParams.get("includeOrg") === "1";
+    const includeRegionalOrg = searchParams.get("includeRegionalOrg") === "1";
 
     const { code } = await params;
     const countryId = code.toUpperCase() as CountryId;
@@ -33,8 +44,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
     // active, joinable, or merge-targetable party in the country listing.
     const partyFilter = { countryId, isDefunct: { $ne: true } };
 
-    const parties = await db
-      .collection<PoliticalParty>("politicalParties")
+    const parties = await politicalPartiesCollection(db)
       .find(partyFilter)
       .sort({ isDefault: -1, name: 1 })
       .toArray();
@@ -52,8 +62,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
 
     // Live member counts: players (non-banned) and NPPs, aggregated per party
     const orgAggPromise = includeOrg
-      ? db
-          .collection<StatePartyOrg>("statePartyOrg")
+      ? statePartyOrgCollection(db)
           .aggregate<{ _id: string; totalOrg: number }>([
             {
               $match: {
@@ -67,9 +76,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
           .toArray()
       : Promise.resolve([]);
 
-    const [leaders, bannedUserDocs, nppAgg, orgAgg, allCharsInParties] = await Promise.all([
-      db
-        .collection<Character>("characters")
+    const [leaders, nppAgg, orgAgg, partyMembers, orgByRegion] = await Promise.all([
+      charactersCollection(db)
         .find(
           { _id: { $in: leaderIds } },
           {
@@ -84,13 +92,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
           }
         )
         .toArray(),
-      // fetch banned user IDs so we can exclude their characters
-      db
-        .collection("users")
-        .find({ isBanned: true }, { projection: { _id: 1 } })
-        .toArray(),
-      db
-        .collection("npps")
+      nppsCollection<Document>(db)
         .aggregate<{ _id: string; count: number }>([
           {
             $match: {
@@ -104,23 +106,37 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
         ])
         .toArray(),
       orgAggPromise,
-      db
-        .collection<Character>("characters")
+      charactersCollection(db)
         .find(
           { party: { $in: partyIdStrings }, countryId },
           { projection: { _id: 1, party: 1, userId: 1 } }
         )
         .toArray(),
+      includeRegionalOrg
+        ? loadPartyOrganizationByRegion(db, countryId, partyIdStrings)
+        : Promise.resolve(new Map<string, Record<string, number>>()),
     ]);
 
-    // Build banned character set
-    const bannedUserIds = new Set(bannedUserDocs.map((u: { _id: ObjectId }) => u._id.toString()));
-    // Build accurate player counts excluding banned users
-    const playerCountMap = new Map<string, number>();
-    for (const char of allCharsInParties) {
-      if (bannedUserIds.has(char.userId.toString())) continue;
-      playerCountMap.set(char.party, (playerCountMap.get(char.party) ?? 0) + 1);
-    }
+    // Same rule as the party HQ roster: unbanned and active players only.
+    const memberUsers = partyMembers.length
+      ? await usersCollection<Document>(db)
+          .find(
+            {
+              _id: {
+                $in: [...new Set(partyMembers.map((c) => c.userId.toString()))].map(
+                  (id) => new ObjectId(id)
+                ),
+              },
+            },
+            { projection: { _id: 1, isBanned: 1, lastActivity: 1, createdAt: 1 } }
+          )
+          .toArray()
+      : [];
+    const playerCountMap = countDisplayedPartyPlayers(
+      partyMembers,
+      new Map(memberUsers.map((u) => [u._id.toString(), u as PartyPlayerUser])),
+      new Date()
+    );
 
     const nppCountMap = new Map(nppAgg.map((r) => [r._id, r.count]));
 
@@ -145,6 +161,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
       const nppCount = nppCountMap.get(partyIdStr) ?? 0;
       return {
         id: partyIdStr,
+        ...(includeRegionalOrg ? { organizationByRegion: orgByRegion.get(partyIdStr) ?? {} } : {}),
         ...(frontiers
           ? {
               frontierRegions: frontiers.get(partyIdStr),

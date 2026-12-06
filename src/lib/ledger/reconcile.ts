@@ -2,7 +2,6 @@ import * as Sentry from "@sentry/nextjs";
 import { ObjectId, type Db } from "mongodb";
 import { accountCurrency, accountKind, isRealAccount } from "@/lib/ledger/accounts";
 import { epsilonFor, isAnchorBalanced, nativeImbalance } from "@/lib/ledger/epsilon";
-import { LEDGER_ENTRIES_COLLECTION } from "@/lib/ledger/emit";
 import { loadBalanceSnapshot, loadPreForexBalanceCheckpoint } from "@/lib/ledger/balanceSnapshot";
 import type {
   BalanceSnapshot,
@@ -15,6 +14,8 @@ import type {
   StockVsFlowFinding,
   TrialBalanceFinding,
 } from "@/lib/ledger/types";
+import { ledgerReconciliationsCollection } from "@/lib/db/repositories/ledgerReconciliations";
+import { ledgerEntriesCollection } from "@/lib/db/repositories/ledgerEntries";
 
 export const LEDGER_RECONCILIATIONS_COLLECTION = "ledgerReconciliations";
 
@@ -48,18 +49,16 @@ export interface ReconcileInput {
 }
 
 /**
- * Pure reconciler — no DB. Given this turn's ledger entries and the opening /
+ * Pure reconciler, no DB. Given this turn's ledger entries and the opening /
  * closing authoritative-balance snapshots, produce a green/amber/red report.
  *
  * 1. Trial balance (Invariant #1): every entry sums to ~0 in ₳; single-currency
- *    entries also net to ~0 natively (the t841 catch). Violation → red.
- * 2. Stock-vs-flow: per real account, Σ primary-leg ₳ vs actual balance delta.
- *    Divergence (incl. accounts that moved with NO legs) → amber, and drives the
- *    Phase 3 coverage sweep. Expected to be noisy until coverage lands.
- * 3. Money supply: per currency, Σ mints − Σ sinks by reason. Reported; the big
- *    `unattributed` bucket is the Phase 3 backlog.
- *
- * See docs/plans/2026-07-05-shadow-ledger-plan.md §2.
+ *    entries also net to ~0 natively. Violation -> red.
+ * 2. Stock-vs-flow: per real account, sum of primary-leg ₳ vs actual balance
+ *    delta. Divergence (incl. accounts that moved with no legs) -> amber.
+ *    Expected to be noisy until coverage lands.
+ * 3. Money supply: per currency, sum of mints minus sum of sinks by reason.
+ *    Reported; the large `unattributed` bucket is known backlog.
  */
 export function reconcileLedger(input: ReconcileInput): ReconcileReport {
   const { turn, entries } = input;
@@ -104,6 +103,7 @@ export function reconcileLedger(input: ReconcileInput): ReconcileReport {
       ...Object.keys(input.closingBalances),
       ...ledgerDelta.keys(),
     ]);
+    const lifecycleHintFor = classifyAccountLifecycle(input.openingBalances, input.closingBalances);
     for (const account of accounts) {
       if (!isRealAccount(account)) continue;
       const actualDelta = cashMovementDelta(input, account);
@@ -118,7 +118,7 @@ export function reconcileLedger(input: ReconcileInput): ReconcileReport {
         divergence,
         uninstrumented: Math.abs(led) < eps && Math.abs(actualDelta) >= eps,
         candidateEmitSites: [...(emitSitesByAccount.get(account) ?? [])],
-        lifecycleHint: lifecycleHintFor(account, input),
+        lifecycleHint: lifecycleHintFor(account),
       });
     }
     stockFindings.sort((a, b) => Math.abs(b.divergence) - Math.abs(a.divergence));
@@ -255,52 +255,43 @@ function rateForAccount(
  * pre-forex rate. After it, flows are valued at the closing rate.
  */
 /**
- * Account-lifecycle evidence for a divergent account, read off the snapshot
- * key pair (#992). Pure hint: callers must still treat the finding as
+ * Account-lifecycle evidence for a divergent account from the snapshot
+ * key pair. Pure hint: callers must still treat the finding as
  * unexplained divergence, never as reconciled.
  */
-function lifecycleHintFor(
-  account: string,
-  input: ReconcileInput
-): StockVsFlowFinding["lifecycleHint"] {
-  const hasOpening = account in input.openingBalances;
-  const hasClosing = account in input.closingBalances;
-  if (!hasOpening && hasClosing) {
-    // Same balance re-keyed under another currency reads as created + closed;
-    // report the conversion, which is the actionable evidence.
-    return hasRefUnderOtherCurrency(account, counterpartSide(input, "opening"))
-      ? "currency_rekey"
-      : "created";
-  }
-  if (hasOpening && !hasClosing) {
-    return hasRefUnderOtherCurrency(account, counterpartSide(input, "closing"))
-      ? "currency_rekey"
-      : "closed";
-  }
-  return undefined;
+function classifyAccountLifecycle(
+  opening: Record<string, number>,
+  closing: Record<string, number>
+): (account: string) => StockVsFlowFinding["lifecycleHint"] {
+  let openingPrefixes: Set<string> | undefined;
+  let closingPrefixes: Set<string> | undefined;
+  return (account) => {
+    const hasOpening = account in opening;
+    const hasClosing = account in closing;
+    if (hasOpening === hasClosing) return undefined;
+    const first = account.indexOf(":");
+    const last = account.lastIndexOf(":");
+    const prefix = first !== last ? account.slice(0, last + 1) : undefined;
+    if (hasClosing) {
+      openingPrefixes ??= accountPrefixes(opening);
+      return prefix && openingPrefixes.has(prefix) ? "currency_rekey" : "created";
+    }
+    closingPrefixes ??= accountPrefixes(closing);
+    return prefix && closingPrefixes.has(prefix) ? "currency_rekey" : "closed";
+  };
 }
 
-/**
- * The snapshot holding the re-keyed counterpart: when an account is missing
- * from the opening pair side, its old-currency key (if any) sits in the
- * opening snapshot, and vice versa.
- */
-function counterpartSide(
-  input: ReconcileInput,
-  missing: "opening" | "closing"
-): Record<string, number> {
-  return missing === "opening" ? input.openingBalances : input.closingBalances;
-}
-
-/** True when kind+ref exists under a different trailing currency segment. */
-function hasRefUnderOtherCurrency(account: string, side: Record<string, number>): boolean {
-  const first = account.indexOf(":");
-  const last = account.lastIndexOf(":");
-  if (first === -1 || last === -1 || first === last) return false;
-  const kind = account.slice(0, first);
-  const ref = account.slice(first + 1, last);
-  const prefix = `${kind}:${ref}:`;
-  return Object.keys(side).some((other) => other !== account && other.startsWith(prefix));
+function accountPrefixes(balances: Record<string, number>): Set<string> {
+  const prefixes = new Set<string>();
+  for (const account of Object.keys(balances)) {
+    // References can contain delimiters. Keep every prefix the counterpart lookup can match.
+    const first = account.indexOf(":");
+    if (first < 0) continue;
+    for (let end = account.indexOf(":", first + 1); end >= 0; end = account.indexOf(":", end + 1)) {
+      prefixes.add(account.slice(0, end + 1));
+    }
+  }
+  return prefixes;
 }
 
 function cashMovementDelta(input: ReconcileInput, account: string): number {
@@ -357,17 +348,14 @@ export async function reconcileTurn(
   opts: { skipStockVsFlow?: boolean; savingsAccountsMode?: string | null } = {}
 ): Promise<ReconcileReport | null> {
   try {
-    const entries = await db
-      .collection<LedgerEntry>(LEDGER_ENTRIES_COLLECTION)
-      // Reconciliation is intentionally shadow-only. Its three checks need
-      // the entry identity, origin and legs, not the write timestamp/source
-      // reference or denormalized `balanced` flag on every entry this turn.
-      .find({ turn }, { projection: { _id: 1, txType: 1, emitSite: 1, legs: 1 } })
-      .toArray();
-
-    const closing = await loadBalanceSnapshot(db, turn);
-    const opening = await loadBalanceSnapshot(db, turn - 1);
-    const preForex = await loadPreForexBalanceCheckpoint(db, turn);
+    const [entries, closing, opening, preForex] = await Promise.all([
+      ledgerEntriesCollection<LedgerEntry>(db)
+        .find({ turn }, { projection: { _id: 1, txType: 1, emitSite: 1, legs: 1 } })
+        .toArray(),
+      loadBalanceSnapshot(db, turn),
+      loadBalanceSnapshot(db, turn - 1),
+      loadPreForexBalanceCheckpoint(db, turn),
+    ]);
     // No opening snapshot (first shadow turn) or an explicit rebaseline epoch →
     // stock-vs-flow would alarm on the whole world; skip it for this turn.
     const skipStockVsFlow = opts.skipStockVsFlow || !opening || Boolean(closing?.rebaselined);
@@ -389,7 +377,7 @@ export async function reconcileTurn(
     });
 
     const doc: LedgerReconciliation = { ...report, _id: new ObjectId() };
-    await db.collection<LedgerReconciliation>(LEDGER_RECONCILIATIONS_COLLECTION).insertOne(doc);
+    await ledgerReconciliationsCollection<LedgerReconciliation>(db).insertOne(doc);
 
     if (report.trialBalance.status === "red") {
       Sentry.captureMessage(
@@ -414,7 +402,8 @@ export async function reconcileTurn(
 
 /** Fetch the most recent persisted reconciliation (for the ops-dash / Watchtower section). */
 export async function loadLatestReconciliation(db: Db): Promise<LedgerReconciliation | null> {
-  return db
-    .collection<LedgerReconciliation>(LEDGER_RECONCILIATIONS_COLLECTION)
-    .findOne({}, { sort: { turn: -1 } });
+  return ledgerReconciliationsCollection<LedgerReconciliation>(db).findOne(
+    {},
+    { sort: { turn: -1 } }
+  );
 }

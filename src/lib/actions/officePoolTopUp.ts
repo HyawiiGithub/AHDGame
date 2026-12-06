@@ -1,7 +1,8 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
+import { fenceEconomicTurn } from "@/lib/api/withAtomicEconomicCommand";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
 import type { Db, ObjectId } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
-import type { Character, ElectedOfficial, GovernorOfficeState } from "@/lib/db/types";
-import type { SupremeCourtSeat } from "@/lib/db/types/scotus";
 import { MINISTERIAL_ACTION_CAP } from "@/lib/constants/cabinetMechanicsTypes";
 import { initialVpActionFields, VP_ACTION_CAP } from "@/lib/constants/vicePresidentActions";
 import { initialJusticeActionFields, JUSTICE_ACTION_CAP } from "@/lib/constants/justiceActions";
@@ -20,6 +21,10 @@ import {
   officePoolTopUpBlock,
   type OfficePoolKind,
 } from "./officePoolTopUpRules";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { supremeCourtSeatsCollection } from "@/lib/db/repositories/supremeCourtSeats";
+import { governorOfficeStateCollection } from "@/lib/db/repositories/governorOfficeState";
 
 export { OFFICE_POOL_TOP_UP_AP_COST } from "./officePoolTopUpRules";
 export type { OfficePoolKind } from "./officePoolTopUpRules";
@@ -73,12 +78,10 @@ async function resolveMinisterialPool(
   }
   if (usesSharedMinisterialPool(countryId, member)) {
     const pool = await ensureUkSharedPool(db, member.characterId, now);
-    const stamp = await db
-      .collection<Character>("characters")
-      .findOne(
-        { _id: member.characterId },
-        { projection: { sharedMinisterialActionTopUpTurn: 1 } }
-      );
+    const stamp = await charactersCollection(db).findOne(
+      { _id: member.characterId },
+      { projection: { sharedMinisterialActionTopUpTurn: 1 } }
+    );
     const holderId = member.characterId;
     return {
       ok: true,
@@ -119,18 +122,20 @@ async function resolveVpPool(
   characterId: ObjectId,
   countryId: CountryId
 ): Promise<Resolution> {
-  const vp = await db
-    .collection<ElectedOfficial>("electedOfficials")
-    .findOne({ countryId, officeType: "vicePresident" });
+  const vp = await electedOfficialsCollection(db).findOne({
+    countryId,
+    officeType: "vicePresident",
+  });
   if (!vp) return { ok: false, status: 404, error: "No vice-president office found" };
   if (!sameId(vp.characterId, characterId)) {
     return { ok: false, status: 403, error: "Only the sitting vice-president can buy actions" };
   }
   // Legacy VP docs without a pool are backfilled to the cap, as the action route does.
   if (vp.vpActionsRemaining == null) {
-    await db
-      .collection<ElectedOfficial>("electedOfficials")
-      .updateOne({ _id: vp._id }, { $set: initialVpActionFields() });
+    await electedOfficialsCollection(db).updateOne(
+      { _id: vp._id },
+      { $set: initialVpActionFields() }
+    );
   }
   return {
     ok: true,
@@ -152,9 +157,7 @@ async function resolveJusticePool(
   countryId: CountryId,
   seatNumber: number
 ): Promise<Resolution> {
-  const seat = await db
-    .collection<SupremeCourtSeat>("supremeCourtSeats")
-    .findOne({ countryId, seatNumber });
+  const seat = await supremeCourtSeatsCollection(db).findOne({ countryId, seatNumber });
   if (!seat) return { ok: false, status: 404, error: "Court seat not found" };
   if (!sameId(seat.justiceCharacterId, characterId)) {
     return {
@@ -164,9 +167,10 @@ async function resolveJusticePool(
     };
   }
   if (seat.justiceActionsRemaining == null) {
-    await db
-      .collection<SupremeCourtSeat>("supremeCourtSeats")
-      .updateOne({ _id: seat._id }, { $set: initialJusticeActionFields() });
+    await supremeCourtSeatsCollection(db).updateOne(
+      { _id: seat._id },
+      { $set: initialJusticeActionFields() }
+    );
   }
   return {
     ok: true,
@@ -197,9 +201,7 @@ async function resolveGubernatorialPool(
   if (!isHolder) {
     return { ok: false, status: 403, error: "Only the sitting office-holder can buy actions" };
   }
-  const office = await db
-    .collection<GovernorOfficeState>("governorOfficeState")
-    .findOne({ countryId, stateId });
+  const office = await governorOfficeStateCollection(db).findOne({ countryId, stateId });
   if (!office?._id) return { ok: false, status: 404, error: "Office not found" };
   return {
     ok: true,
@@ -228,14 +230,8 @@ function resolvePool(db: Db, characterId: ObjectId, target: OfficePoolTarget, no
   }
 }
 
-/**
- * Spend `OFFICE_POOL_TOP_UP_AP_COST` main AP to add one action to an office
- * pool the character holds. Standalone Mongo has no transactions, so the AP
- * debit is a conditional single-document update made first, and the pool
- * credit is a conditional update gated on `pool < cap` and "not already
- * topped up this turn". If the credit loses a race, the AP is refunded.
- */
-export async function topUpOfficePool(
+/** Spend AP and deliver the office resource in one fenced operation. */
+async function topUpOfficePoolInTransaction(
   db: Db,
   characterId: ObjectId,
   target: OfficePoolTarget,
@@ -246,9 +242,10 @@ export async function topUpOfficePool(
   if (!resolved.ok) return resolved;
   const { pool } = resolved;
 
-  const character = await db
-    .collection<Character>("characters")
-    .findOne({ _id: characterId }, { projection: { actions: 1 } });
+  const character = await charactersCollection(db).findOne(
+    { _id: characterId },
+    { projection: { actions: 1 } }
+  );
   const blocked = officePoolTopUpBlock({
     remaining: pool.remaining,
     cap: pool.cap,
@@ -258,7 +255,7 @@ export async function topUpOfficePool(
   });
   if (blocked) return { ok: false, status: blocked.status, error: blocked.error };
 
-  const charactersCol = db.collection<Character>("characters");
+  const charactersCol = charactersCollection(db);
   const debited = await charactersCol.findOneAndUpdate(
     { _id: characterId, actions: { $gte: OFFICE_POOL_TOP_UP_AP_COST } },
     { $inc: { actions: -OFFICE_POOL_TOP_UP_AP_COST }, $set: { updatedAt: now } },
@@ -272,21 +269,17 @@ export async function topUpOfficePool(
     {
       _id: pool.docId,
       [pool.field]: { $lt: pool.cap },
-      [pool.topUpField]: { $ne: currentTurn },
+      $or: [{ [pool.topUpField]: null }, { [pool.topUpField]: { $lt: currentTurn } }],
     } as never,
     { $inc: { [pool.field]: 1 }, $set: { [pool.topUpField]: currentTurn, updatedAt: now } },
     { returnDocument: "after", projection: { [pool.field]: 1 } }
   );
   const remaining = (credited as Record<string, unknown> | null)?.[pool.field];
   if (typeof remaining !== "number") {
-    await charactersCol.updateOne(
-      { _id: characterId },
-      { $inc: { actions: OFFICE_POOL_TOP_UP_AP_COST }, $set: { updatedAt: now } }
-    );
     return {
       ok: false,
       status: 409,
-      error: "This action pool filled or was already topped up this turn. Your AP was refunded.",
+      error: "This action pool filled or was already topped up this turn. No AP was spent.",
     };
   }
 
@@ -298,4 +291,28 @@ export async function topUpOfficePool(
     cap: pool.cap,
     actionsLeft: debited.actions ?? 0,
   };
+}
+
+export async function topUpOfficePool(
+  db: Db,
+  characterId: ObjectId,
+  target: OfficePoolTarget,
+  currentTurn: number,
+  now: Date = new Date()
+): Promise<OfficePoolTopUpResult> {
+  return withAtomicResult<OfficePoolTopUpResult>(db, async (db) => {
+    const refusal = await fenceEconomicTurn(db);
+    if (refusal) return refusal;
+    const state = await gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { currentTurn: 1 } }
+    );
+    if (!Number.isSafeInteger(currentTurn) || state?.currentTurn !== currentTurn)
+      return {
+        ok: false,
+        status: 409,
+        error: "The turn changed. Reload before buying office actions.",
+      };
+    return topUpOfficePoolInTransaction(db, characterId, target, currentTurn, now);
+  });
 }

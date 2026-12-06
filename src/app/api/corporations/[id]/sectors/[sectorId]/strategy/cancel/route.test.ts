@@ -1,3 +1,25 @@
+// Collection-spy route fixtures isolate admission and session transport.
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  fenceEconomicTurn: async () => null,
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", async (original) => ({
+  ...(await original<typeof import("@/lib/turn/withTurnValueSettlement")>()),
+  withTurnValueSettlement: (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => work(db),
+}));
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  boundSession: () => undefined,
+  withSessionDb: async (
+    db: import("mongodb").Db,
+    work: (tx: import("mongodb").Db) => Promise<unknown>
+  ) => work(db),
+}));
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -203,6 +225,7 @@ describe("POST /strategy/cancel", () => {
       modifiedCount: 1,
     } as never);
     db.collectionMocks["corporateSectors"]!.updateOne.mockResolvedValue({
+      matchedCount: 1,
       modifiedCount: 1,
     } as never);
 
@@ -257,6 +280,7 @@ describe("POST /strategy/cancel", () => {
       modifiedCount: 1,
     } as never);
     db.collectionMocks["corporateSectors"]!.updateOne.mockResolvedValue({
+      matchedCount: 1,
       modifiedCount: 1,
     } as never);
 
@@ -303,5 +327,37 @@ describe("POST /strategy/cancel", () => {
     });
     expect(res.status).toBe(409);
     expect(db.collectionMocks["corporateSectors"]!.updateOne).not.toHaveBeenCalled();
+  });
+
+  it("returns 409 while a turn is processing and writes nothing", async () => {
+    await wireDb();
+    await wireAuth();
+    const { POST } = await import("./route");
+
+    db.collectionMocks["corporateSectors"]!.findOne.mockResolvedValue({
+      _id: new ObjectId(sectorId),
+      corporationId: new ObjectId(corpId),
+      strategyId: "oil_gas",
+      transitionFromStrategyId: "standard",
+      transitionStartTurn: 94,
+      revenue: 100_000,
+    });
+    db.collectionMocks["gameState"]!.findOne.mockResolvedValue({
+      _id: "current",
+      currentTurn: 100,
+      isProcessing: true,
+      processingStartedAt: new Date(),
+      processingHeartbeatAt: new Date(),
+    });
+
+    const res = await POST(new Request("http://localhost/api/test", { method: "POST" }), {
+      params: Promise.resolve({ id: corpId, sectorId }),
+    });
+    const body = await res.json();
+    expect(res.status).toBe(409);
+    expect(body.error).toMatch(/processing/i);
+    expect(db.collectionMocks["corporateSectors"]!.findOne).not.toHaveBeenCalled();
+    expect(db.collectionMocks["corporateSectors"]!.updateOne).not.toHaveBeenCalled();
+    expect(db.collectionMocks["corporations"]!.updateOne).not.toHaveBeenCalled();
   });
 });

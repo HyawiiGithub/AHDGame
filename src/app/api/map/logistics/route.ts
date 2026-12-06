@@ -2,8 +2,8 @@
 // Per-state freight capacity + projected interstate haul load for the Logistics
 // map choropleth. Haul TEUs come from `sourcingNetworkLoad` (record-only
 // landed-price sourcing pass). Capacity comes from CommodityPrice.stateSupply
-// for freight — the TEU logistics sectors actually clear against. Haul alone
-// is not the market size (ticket #1039).
+// for freight - the TEU logistics sectors actually clear against. Haul alone
+// is not the market size.
 
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -13,6 +13,9 @@ import { ZOD_COUNTRY_ENUM, type CountryId } from "@/lib/constants/countries";
 import type { SourcingNetworkDoc } from "@/lib/logistics/sourcingLedger";
 import type { FreightDemandEntry, FreightDemandResponse } from "@/lib/logistics/types";
 import type { CommodityPrice } from "@/lib/db/types/commodityPrice";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { commodityPricesCollection } from "@/lib/db/repositories/commodityPrices";
+import { sourcingNetworkLoadCollection } from "@/lib/db/repositories/sourcingNetworkLoad";
 
 const countryIdSchema = z.enum(ZOD_COUNTRY_ENUM);
 
@@ -29,38 +32,25 @@ export async function GET(request: Request) {
     const db = await getDb();
 
     // Latest ledger turn, country's state ids, and freight capacity by state.
-    const [latest, countryStates, freightPrice, openLogistics] = await Promise.all([
-      db
-        .collection<SourcingNetworkDoc>("sourcingNetworkLoad")
+    const [latest, countryStates, freightPrice] = await Promise.all([
+      sourcingNetworkLoadCollection<SourcingNetworkDoc>(db)
         .find({})
         .sort({ turn: -1 })
         .limit(1)
         .toArray(),
-      db
-        .collection<{ _id: string }>("states")
+      statesCollection<{ _id: string }>(db)
         .find({ countryId }, { projection: { _id: 1 } })
         .toArray(),
-      db.collection<CommodityPrice>("commodityPrices").findOne({ commodity: "freight" }),
-      db
-        .collection<{ stateId: string; revenue: number }>("unownedSectors")
-        .aggregate<{ _id: string; revenue: number }>([
-          { $match: { countryId, sectorType: "logistics" } },
-          { $group: { _id: "$stateId", revenue: { $sum: "$revenue" } } },
-        ])
-        .toArray(),
+      commodityPricesCollection(db).findOne({ commodity: "freight" }),
     ]);
 
     const networkDoc = latest[0];
     const stateIds = new Set(countryStates.map((s) => s._id));
     const stateSupply = freightPrice?.stateSupply ?? {};
-    const openMarketByState = new Map(
-      openLogistics.map((row) => [row._id, Number(row.revenue) || 0])
-    );
 
     const states: Record<string, FreightDemandEntry> = {};
 
-    // Show every state.  A dark/amber state has open logistics market but no
-    // operating capacity; unowned market is opportunity, never fake supply.
+    // Show every state, even those with no freight activity yet.
     for (const stateId of stateIds) {
       const capacity = Number(stateSupply[stateId] ?? 0);
       states[stateId] = {
@@ -68,7 +58,6 @@ export async function GET(request: Request) {
         special: 0,
         total: 0,
         capacity,
-        openMarket: openMarketByState.get(stateId) ?? 0,
       };
     }
 
@@ -84,7 +73,6 @@ export async function GET(request: Request) {
           special,
           total: bulk + special,
           capacity: prev?.capacity ?? capacity,
-          openMarket: prev?.openMarket ?? openMarketByState.get(stateId) ?? 0,
         };
       }
     }

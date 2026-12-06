@@ -4,19 +4,20 @@ import { isInNewCharacterCooldown } from "@/lib/auth/newCharacterCooldown";
 import { getLeadershipEligibility } from "@/lib/parties/leadershipTenure";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import { getEligibleVoterSet } from "@/lib/parties/proposals";
+import { committeeElectorate } from "@/lib/elections/party/leadershipVoterFilter";
 import {
   COMMITTEE_ELECTION_DURATION_TURNS,
   COMMITTEE_SIZE,
-} from "@/lib/nationalCommitteeElections";
-import { NATIONAL_ALL_POSITIONS } from "@/lib/nationalPartyElections";
+} from "@/lib/elections/party/nationalCommitteeElections";
+import { NATIONAL_ALL_POSITIONS } from "@/lib/elections/party/nationalPartyElections";
 import { getPartyRoleLabel } from "@/lib/parties/partyRoleLabels";
 import {
   CANONICAL_VOTING_ELECTION_SORT,
   pickCanonicalVotingElectionPerKey,
 } from "@/lib/elections/canonicalVotingElection";
 import { getBannedCharacterIds } from "@/lib/utils/bannedCharacters";
+import { vacateBannedOfficerSeats } from "@/lib/parties/bannedOfficers";
 import type {
-  Character,
   NationalCommitteeCandidate,
   NationalCommitteeElection,
   NationalCommitteeVote,
@@ -31,6 +32,15 @@ import type {
   CommitteeElection,
   NationalElectionsState,
 } from "@/lib/parties/dto/partyView";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { usersCollection } from "@/lib/db/repositories/users";
+import type { Document } from "mongodb";
+import { nationalPartyElectionsCollection } from "@/lib/db/repositories/nationalPartyElections";
+import { nationalPartyCandidatesCollection } from "@/lib/db/repositories/nationalPartyCandidates";
+import { nationalCommitteeCandidatesCollection } from "@/lib/db/repositories/nationalCommitteeCandidates";
+import { nationalPartyVotesCollection } from "@/lib/db/repositories/nationalPartyVotes";
+import { nationalCommitteeVotesCollection } from "@/lib/db/repositories/nationalCommitteeVotes";
+import { nationalCommitteeElectionsCollection } from "@/lib/db/repositories/nationalCommitteeElections";
 
 async function getOptionalViewer(): Promise<AuthUserWithCharacter | null> {
   try {
@@ -44,38 +54,40 @@ export async function getNationalPartyElectionState(
   db: Db,
   party: PoliticalParty
 ): Promise<NationalElectionsState> {
-  const authUser = await getOptionalViewer();
   const partyId = String(party.sequentialId);
   const partyCountryId = party.countryId ?? "US";
+  // The viewer, the voting races, the banned-seat check and the banned-voter set
+  // do not depend on each other, so they are read together.
+  const [authUser, activeElections, , bannedCharacterIds] = await Promise.all([
+    getOptionalViewer(),
+    nationalPartyElectionsCollection(db)
+      .find({
+        partyId,
+        countryId: partyCountryId,
+        position: { $in: NATIONAL_ALL_POSITIONS },
+        status: "voting",
+      })
+      .toArray(),
+    // A banned account no longer holds its seat.
+    vacateBannedOfficerSeats(db, party),
+    getBannedCharacterIds(db),
+  ]);
   const isMember =
     authUser?.character?.party === partyId && authUser?.character?.countryId === partyCountryId;
-  const activeElections = await db
-    .collection<NationalPartyElection>("nationalPartyElections")
-    .find({
-      partyId,
-      countryId: partyCountryId,
-      position: { $in: NATIONAL_ALL_POSITIONS },
-      status: "voting",
-    })
-    .toArray();
   // Founding elections (the accelerated 12-turn chair race at iteration start)
   // waive the 24h new-character cooldown and the party-tenure gate — the
   // enter/vote routes enforce the same waiver server-side.
   const hasFoundingElection = activeElections.some((election) => election.founding === true);
 
-  // `canRun` retains the membership gate but intentionally NOT the 24h
-  // new-character cooldown — that's surfaced via `runCooldownUntil` instead, so
-  // the panel can render a disabled Run button with a countdown rather than
-  // hide it silently. `canVote` keeps the cooldown gate to preserve the
-  // existing "no votes during cooldown" UX (the vote routes enforce the
-  // cooldown server-side too).
+  // `canRun` keeps the membership gate but not the 24h new-character
+  // cooldown, which is surfaced via `runCooldownUntil` so the panel can show
+  // a disabled Run button with a countdown. `canVote` keeps the cooldown gate
+  // to preserve "no votes during cooldown" UX (routes enforce it server-side).
   //
-  // The election method decides who VOTES, never who runs (ticket #1291). Each
-  // method is described to players purely as an electorate rule — "Only
-  // committee members and national leadership vote, one vote each" — and the
-  // enter route enforces no method restriction at all, so gating `canRun` on it
-  // here disagreed with both the copy and the server. Under the committee
-  // method any member may stand; only the committee casts ballots.
+  // The election method decides who VOTES, never who runs. Each method is
+  // described to players purely as an electorate rule, and the enter route
+  // enforces no method restriction, so gating `canRun` on it disagreed with
+  // both the copy and the server.
   let canRun = !!isMember;
   let canVote = !!isMember;
   let runCooldownUntil: string | null = null;
@@ -87,9 +99,10 @@ export async function getNationalPartyElectionState(
       }
     }
     if (canRun) {
-      const userDoc = await db
-        .collection("users")
-        .findOne({ _id: new ObjectId(authUser.userId) }, { projection: { createdAt: 1 } });
+      const userDoc = await usersCollection<Document>(db).findOne(
+        { _id: new ObjectId(authUser.userId) },
+        { projection: { createdAt: 1 } }
+      );
       const cooldown = isInNewCharacterCooldown({
         userCreatedAt: (userDoc?.createdAt as Date | undefined) ?? new Date(0),
         characterCreatedAt: authUser.character.createdAt,
@@ -137,8 +150,7 @@ export async function getNationalPartyElectionState(
   const completedElections =
     missingPositions.length === 0
       ? []
-      : await db
-          .collection<NationalPartyElection>("nationalPartyElections")
+      : await nationalPartyElectionsCollection(db)
           .aggregate<NationalPartyElection>([
             {
               $match: {
@@ -179,24 +191,30 @@ export async function getNationalPartyElectionState(
   }
 
   const activeElectionIds = canonicalActiveElections.map((election) => election._id);
-  const bannedCharacterIds = await getBannedCharacterIds(db);
   const voteMatch: Record<string, unknown> = { electionId: { $in: electionIds } };
   const bannedVoterObjectIds = [...bannedCharacterIds].map((id) => new ObjectId(id));
   if (bannedVoterObjectIds.length > 0) {
     voteMatch.voterId = { $nin: bannedVoterObjectIds };
   }
+  // Open committee-method races show only the ballots the tally will count.
+  // Finished races keep the result they were decided on.
+  const electorate = committeeElectorate(party);
+  if (electorate && activeElectionIds.length > 0) {
+    voteMatch.$or = [
+      { electionId: { $nin: activeElectionIds } },
+      { electionId: { $in: activeElectionIds }, voterId: { $in: electorate } },
+    ];
+  }
 
   const [allCandidatesRaw, allVoteCounts, allUserVotes] = await Promise.all([
-    db
-      .collection<NationalPartyCandidate>("nationalPartyCandidates")
+    nationalPartyCandidatesCollection(db)
       // electionIds spans active (voting) AND most-recent completed elections for
       // missing positions. Resolved elections terminalize candidacies to
       // "completed", so include those (and "active") while excluding player
       // withdrawals — otherwise concluded-race results render with no candidates.
       .find({ electionId: { $in: electionIds }, status: { $ne: "withdrawn" } })
       .toArray(),
-    db
-      .collection<NationalPartyVote>("nationalPartyVotes")
+    nationalPartyVotesCollection(db)
       .aggregate<{
         electionId: ObjectId;
         candidateId: ObjectId;
@@ -223,8 +241,7 @@ export async function getNationalPartyElectionState(
       ])
       .toArray(),
     authUser?.character && activeElectionIds.length > 0
-      ? db
-          .collection<NationalPartyVote>("nationalPartyVotes")
+      ? nationalPartyVotesCollection(db)
           .find({ electionId: { $in: activeElectionIds }, voterId: authUser.character._id })
           .toArray()
       : Promise.resolve([] as NationalPartyVote[]),
@@ -239,8 +256,7 @@ export async function getNationalPartyElectionState(
   const candidateCharacters =
     candidateCharacterIds.length === 0
       ? []
-      : await db
-          .collection<Character>("characters")
+      : await charactersCollection(db)
           .find(
             { _id: { $in: candidateCharacterIds } },
             { projection: { _id: 1, sequentialId: 1 } }
@@ -384,9 +400,10 @@ export async function getNationalCommitteeState(
   // the cooldown gate in the committee/enter route.
   let runCooldownUntil: string | null = null;
   if (isMember && authUser?.character) {
-    const userDoc = await db
-      .collection("users")
-      .findOne({ _id: new ObjectId(authUser.userId) }, { projection: { createdAt: 1 } });
+    const userDoc = await usersCollection<Document>(db).findOne(
+      { _id: new ObjectId(authUser.userId) },
+      { projection: { createdAt: 1 } }
+    );
     const cooldown = isInNewCharacterCooldown({
       userCreatedAt: (userDoc?.createdAt as Date | undefined) ?? new Date(0),
       characterCreatedAt: authUser.character.createdAt,
@@ -402,8 +419,7 @@ export async function getNationalCommitteeState(
     committeeIds.length === 0
       ? []
       : (
-          await db
-            .collection<Character>("characters")
+          await charactersCollection(db)
             .find({ _id: { $in: committeeIds } })
             .toArray()
         )
@@ -417,29 +433,25 @@ export async function getNationalCommitteeState(
             id: member.sequentialId?.toString() ?? member._id.toString(),
             sequentialId: member.sequentialId,
             name: member.name,
+            avatarUrl: member.avatarUrl,
           }));
 
   const election =
-    (await db
-      .collection<NationalCommitteeElection>("nationalCommitteeElections")
-      .findOne(
-        { partyId, countryId: partyCountryId, status: "voting" },
-        { sort: CANONICAL_VOTING_ELECTION_SORT }
-      )) ??
-    (await db
-      .collection<NationalCommitteeElection>("nationalCommitteeElections")
-      .findOne(
-        { partyId, countryId: partyCountryId, status: { $in: ["completed", "cancelled"] } },
-        { sort: { endTime: -1 } }
-      ));
+    (await nationalCommitteeElectionsCollection(db).findOne(
+      { partyId, countryId: partyCountryId, status: "voting" },
+      { sort: CANONICAL_VOTING_ELECTION_SORT }
+    )) ??
+    (await nationalCommitteeElectionsCollection(db).findOne(
+      { partyId, countryId: partyCountryId, status: { $in: ["completed", "cancelled"] } },
+      { sort: { endTime: -1 } }
+    ));
 
   let electionDisplay: CommitteeElection | null = null;
   let userVotes: string[] = [];
   let isCandidate = false;
 
   if (election) {
-    const candidatesRaw = await db
-      .collection<NationalCommitteeCandidate>("nationalCommitteeCandidates")
+    const candidatesRaw = await nationalCommitteeCandidatesCollection(db)
       // `election` may be the most-recent completed/cancelled one (display
       // fallback). Resolved elections terminalize candidacies to "completed",
       // so include those (and "active") while excluding player withdrawals.
@@ -452,8 +464,7 @@ export async function getNationalCommitteeState(
     const candidateCharacters =
       candidates.length === 0
         ? []
-        : await db
-            .collection<Character>("characters")
+        : await charactersCollection(db)
             .find(
               { _id: { $in: [...new Set(candidates.map((candidate) => candidate.characterId))] } },
               { projection: { _id: 1, sequentialId: 1 } }
@@ -463,8 +474,7 @@ export async function getNationalCommitteeState(
       candidateCharacters.map((character) => [character._id.toString(), character.sequentialId])
     );
 
-    const votesRaw = await db
-      .collection<NationalCommitteeVote>("nationalCommitteeVotes")
+    const votesRaw = await nationalCommitteeVotesCollection(db)
       .find({ electionId: election._id })
       .toArray();
     const votes = votesRaw.filter((vote) => !bannedCharacterIds.has(vote.voterId.toString()));
@@ -505,9 +515,10 @@ export async function getNationalCommitteeState(
     };
 
     if (authUser?.character && election.status === "voting") {
-      const userVote = await db
-        .collection<NationalCommitteeVote>("nationalCommitteeVotes")
-        .findOne({ electionId: election._id, voterId: authUser.character._id });
+      const userVote = await nationalCommitteeVotesCollection(db).findOne({
+        electionId: election._id,
+        voterId: authUser.character._id,
+      });
       if (userVote) {
         userVotes = userVote.candidateIds
           .map((candidateId) => candidateId.toString())
@@ -523,7 +534,8 @@ export async function getNationalCommitteeState(
     committeeMembers,
     committeeSize: COMMITTEE_SIZE,
     election: electionDisplay,
-    canVote: !!isMember,
+    // The vote route refuses during the new-character cooldown, like the enter route.
+    canVote: !!isMember && runCooldownUntil === null,
     canRun: !!isMember,
     runCooldownUntil,
     userVotes,

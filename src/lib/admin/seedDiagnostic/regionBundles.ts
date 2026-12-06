@@ -1,19 +1,10 @@
 /**
  * Era-authored region bundles, and the count derived from them.
  *
- * Split out of `seedDiagnostic/expectations.ts` to break an import cycle. That
- * module also hosts `seededCountryIdsForPreset`, which needs the enablement
- * accessors in `seedCountryGameStates`, which in turn imports the readiness
- * contract — so a readiness module reaching in here for a region count closed
- * the loop:
- *
- *   countryReadinessContract -> readinessExpectations
- *     -> seedDiagnostic/expectations -> seedCountryGameStates
- *       -> countryReadinessContract
- *
- * Nothing here needs any of that. The map is pure data and the accessor is pure
- * arithmetic over it, so both sides can depend on this module without either
- * depending on the other.
+ * Kept separate from `seedDiagnostic/expectations.ts` to break an import cycle:
+ * that module pulls in `seededCountryIdsForPreset` -> `seedCountryGameStates`
+ * -> the readiness contract, which reaches back for a region count. Nothing
+ * here needs any of that, so both sides can depend on this module.
  */
 import type { CountryId } from "@/lib/constants/countries";
 import { DEFAULT_LEGACY_COUNTRY_ID } from "@/lib/constants/countries";
@@ -35,6 +26,7 @@ import { HU_GEOGRAPHY } from "@/lib/countries/hu/geography";
 import { CS_GEOGRAPHY } from "@/lib/countries/cs/geography";
 import { PL_GEOGRAPHY } from "@/lib/countries/pl/geography";
 import { RU_GEOGRAPHY } from "@/lib/countries/ru/geography";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 import {
   MODERN_2019_NATIONALS,
   modernRegions2019,
@@ -81,7 +73,19 @@ export function regionBundleFor(countryId: CountryId, preset: string): State[] |
   return maps[resolvedPreset as ResetPresetId] ?? maps["2019-default"] ?? null;
 }
 
-export function expectedRegionCount(countryId: CountryId, preset: string): number | null {
+export function expectedRegionCount(
+  countryId: CountryId,
+  preset: string,
+  ruColdWarRepublicRegions = false
+): number | null {
+  if (
+    ruColdWarRepublicRegions &&
+    countryHasFeature("ruAdmin", countryId) &&
+    (preset === "1953-default" || preset === "1979-default")
+  ) {
+    const rows = RU_GEOGRAPHY.regionBundles[preset];
+    return rows ? rows.filter((row) => !NATIONAL_SCOPE_IDS.has(String(row._id))).length + 5 : null;
+  }
   if (preset === "2019-default" && countryId in MODERN_2019_NATIONALS)
     return modernRegions2019(countryId as Modern2019CountryId).length;
   if (countryId === DEFAULT_LEGACY_COUNTRY_ID) {

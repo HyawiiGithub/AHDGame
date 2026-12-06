@@ -1,9 +1,18 @@
+import { publishBankLoanInterestHistory } from "@/lib/banking/publishLoanInterest";
+
+import { bankLoansCollection } from "@/lib/db/repositories/bankLoans";
+import { fundPositionValue } from "@/lib/indexFunds/rules/portfolioValue";
+import { getPublicShareQuote } from "@/lib/corporations/marketQuote";
+import {
+  loadReservedCorporatePositionsByTarget,
+  corporationWithReservedHoldings,
+} from "@/lib/corporations/reservedCorporateHoldings";
 import {
   holdingMarketValues,
   holdingMarketSnapshotValues,
 } from "@/lib/corporations/rules/holdingTerms";
 import { loadUnpaidIncomeTaxByCharacter } from "@/lib/budget/playerIncomeTaxSummary";
-import { personalNetWorth } from "@/lib/portfolio/rules/netWorth";
+import { personalPortfolioNetWorth } from "@/lib/portfolio/rules/netWorth";
 import type { ObjectId } from "mongodb";
 import { getDb } from "@/lib/mongodb";
 import type {
@@ -22,7 +31,6 @@ import {
 } from "@/lib/currency/characterFunds";
 import { computeLocDebtInternal } from "@/lib/lineOfCredit/netWorth";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
-import type { ExchangeRate } from "@/lib/db/types";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import {
@@ -31,6 +39,17 @@ import {
   loadValuationFxRates,
 } from "@/lib/currency/corporationCapital";
 import { computeCorporationLiabilityValueAnchor } from "@/lib/corporations/netWorth";
+import { getCharactersCollection } from "@/lib/db/collections/characters";
+import { getCorporationsCollection } from "@/lib/db/collections/corporations";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
+import { imperialCharactersCollection } from "@/lib/db/repositories/imperialCharacters";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { indexFundPositionsCollection } from "@/lib/db/repositories/indexFundPositions";
+import { portfolioHistoryCollection } from "@/lib/db/repositories/portfolioHistory";
+import type { Document } from "mongodb";
+import { corporationPortfolioHistoryCollection } from "@/lib/db/repositories/corporationPortfolioHistory";
+import { sumLookThroughStockValueByCharacter } from "@/lib/wealth/computeCharacterWealth";
 
 /**
  * Snapshot portfolio values for all characters who hold shares and/or bonds.
@@ -49,16 +68,14 @@ export async function snapshotPortfolioValues(
   // Fetch exchange rates for accurate cross-currency wealth conversion
   const exchangeRates = forexEnabled
     ? (Object.fromEntries(
-        (await db.collection<ExchangeRate>("exchangeRates").find({}).toArray()).map((r) => [
-          r.currencyCode,
-          r.rate,
-        ])
+        (await exchangeRatesCollection(db).find({}).toArray()).map((r) => [r.currencyCode, r.rate])
       ) as Partial<Record<CurrencyCode, number>>)
     : undefined;
 
   // Fetch all characters for personal wealth lookup
-  const characters = await db
-    .collection<Character>("characters")
+  const characters = await (
+    await getCharactersCollection(db)
+  )
     .find({})
     .project({
       _id: 1,
@@ -86,8 +103,7 @@ export async function snapshotPortfolioValues(
   );
 
   // Fetch imperial characters for personal wealth
-  const imperialCharacters = await db
-    .collection<ImperialCharacter>("imperialCharacters")
+  const imperialCharacters = await imperialCharactersCollection(db)
     .find({})
     .project({ _id: 1, cashOnHand: 1, currencyBalances: 1, countryId: 1 })
     .toArray();
@@ -103,18 +119,17 @@ export async function snapshotPortfolioValues(
   }
 
   const [corporations, bonds, charFxByCurrency] = await Promise.all([
-    db
-      .collection<Corporation>("corporations")
+    (await getCorporationsCollection(db))
       .find({ "shareholders.0": { $exists: true } })
       .project<Corporation>({
         shareholders: 1,
         sharePrice: 1,
         liquidCurrencyCode: 1,
         countryId: 1,
+        totalShares: 1,
       })
       .toArray(),
-    db
-      .collection<Bond>("bonds")
+    bondsCollection(db)
       .find({ matured: false, "holders.0": { $exists: true } })
       .project<Bond>({ holders: 1, marketPrice: 1, currencyCode: 1, countryId: 1 })
       .toArray(),
@@ -211,6 +226,26 @@ export async function snapshotPortfolioValues(
     }
   }
 
+  // Stakes a character's corporations hold in other corporations, scaled by the
+  // character's share of the holder. The wealth ranking counts these through the
+  // same function, so the history and the ranking show one net worth. `corporations`
+  // is every corporation with a shareholder, which covers every holder and issuer
+  // in a chain. The value joins the stock bucket (long-term: the character owns
+  // no lots of it) so it flows into the total and the net worth.
+  const lookThroughByCharId = sumLookThroughStockValueByCharacter(
+    corporations,
+    new Set(portfolioMap.keys()),
+    charFxByCurrency
+  );
+  for (const [charId, lookThroughValue] of lookThroughByCharId) {
+    if (!(lookThroughValue > 0)) continue;
+    const existing = portfolioMap.get(charId);
+    if (!existing) continue;
+    existing.totalValue += lookThroughValue;
+    existing.netValue += lookThroughValue;
+    existing.stockValue += lookThroughValue;
+  }
+
   // Add bond holdings — normalize to ₳ via bond.currencyCode
   for (const bond of bonds) {
     const unitValueLocal = BOND_UNIT_FACE_VALUE * (bond.marketPrice ?? 1.0);
@@ -220,7 +255,7 @@ export async function snapshotPortfolioValues(
         : undefined)) as CurrencyCode | undefined;
     const bondRate = bondCcy ? (charFxByCurrency.get(bondCcy) ?? 1) : 1;
     const unitValueAnchor = bondCcy && bondRate > 0 ? unitValueLocal / bondRate : unitValueLocal;
-    for (const holder of bond.holders) {
+    for (const holder of bond.holders ?? []) {
       const charId = holder.characterId?.toString() ?? holder.imperialCharacterId?.toString();
       if (charId) {
         const bondValueAnchor = unitValueAnchor * holder.units;
@@ -253,10 +288,12 @@ export async function snapshotPortfolioValues(
   // Index-fund positions. `quotedNav` and every other fund leg are ₳, so
   // units x NAV needs no conversion. Omitting funds meant a player who held
   // nothing else showed a flat portfolio line while their wealth moved.
-  const fundPositions = await db
-    .collection<{ fundId: ObjectId; holderKind: string; characterId?: ObjectId; units?: number }>(
-      "indexFundPositions"
-    )
+  const fundPositions = await indexFundPositionsCollection<{
+    fundId: ObjectId;
+    holderKind: string;
+    characterId?: ObjectId;
+    units?: number;
+  }>(db)
     .find(
       { holderKind: "character", characterId: { $exists: true }, units: { $gt: 0 } },
       { projection: { fundId: 1, characterId: 1, units: 1 } }
@@ -266,14 +303,13 @@ export async function snapshotPortfolioValues(
   if (fundPositions.length > 0) {
     const navByFundId = new Map<string, number>(
       (
-        await db
-          .collection<{ _id: ObjectId; quotedNav?: number }>("indexFunds")
+        await indexFundsCollection<{ _id: ObjectId; quotedNav?: number; status?: string }>(db)
           .find(
             { _id: { $in: [...new Set(fundPositions.map((p) => p.fundId))] } },
-            { projection: { quotedNav: 1 } }
+            { projection: { quotedNav: 1, status: 1 } }
           )
           .toArray()
-      ).map((f) => [f._id.toString(), f.quotedNav ?? 0])
+      ).map((f) => [f._id.toString(), fundPositionValue(1, f.quotedNav, f.status)])
     );
 
     for (const position of fundPositions) {
@@ -304,7 +340,6 @@ export async function snapshotPortfolioValues(
   }
 
   if (portfolioMap.size === 0) return 0;
-
   // Freeze the FX rate map at snapshot time so the portfolio chart can convert
   // each historical anchor value back to local currency at the rate that was
   // actually in effect — re-applying current rates produces phantom volatility
@@ -320,11 +355,14 @@ export async function snapshotPortfolioValues(
       totalValue: Math.round(values.totalValue * 100) / 100,
       netValue:
         Math.round(
-          personalNetWorth(
-            values.totalValue,
-            values.locDebtValue,
-            incomeTaxDebts.get(charId) ?? 0
-          ) * 100
+          personalPortfolioNetWorth({
+            stockValue: values.stockValue,
+            bondValue: values.bondValue,
+            fundValue: values.fundValue,
+            cashValue: values.cashValue,
+            loanDebt: values.locDebtValue,
+            incomeTaxDebt: incomeTaxDebts.get(charId) ?? 0,
+          }) * 100
         ) / 100,
       incomeTaxDebtValue: incomeTaxDebts.get(charId) ?? 0,
       stockValue: Math.round(values.stockValue * 100) / 100,
@@ -345,7 +383,7 @@ export async function snapshotPortfolioValues(
     })
   );
 
-  await db.collection("portfolioHistory").insertMany(docs as PortfolioHistory[]);
+  await portfolioHistoryCollection<Document>(db).insertMany(docs as PortfolioHistory[]);
   return docs.length;
 }
 
@@ -369,42 +407,78 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
   const db = await getDb();
   const now = new Date();
 
-  // Every corp gets a snapshot so that corps holding only liquidCapital (no
-  // stocks/bonds) still have Net Worth history. Previously this query scoped
-  // to corps with shareholder rows, which silently dropped cash-only corps
-  // from the chart entirely.
-  const [allCorps, heldCorps, bonds, fxByCurrency] = await Promise.all([
-    db
-      .collection<Corporation>("corporations")
+  // Every corp gets a snapshot so cash-only corps (no stocks/bonds) still have Net
+  // Worth history.
+  const [allCorps, bonds, fxByCurrency, reserved, fundPositions, loans] = await Promise.all([
+    (await getCorporationsCollection(db))
       .find({})
       .project<Corporation>({
         _id: 1,
         liquidCapital: 1,
+        shareholders: 1,
+        sharePrice: 1,
         liquidCurrencyCode: 1,
         countryId: 1,
+        bankLoanInterestPaidByTurn: 1,
+        bankLoanInterestCurrencyByTurn: 1,
+        operatingCashArrearsByCurrency: 1,
+        federalTaxArrearsAnchorByCountry: 1,
         imfBailoutActive: 1,
         imfBailoutImfCorporationId: 1,
         imfFacilityPrincipalOutstanding: 1,
       })
       .toArray(),
-    db
-      .collection<Corporation>("corporations")
-      .find({ "shareholders.corporationId": { $exists: true } })
-      .project<Corporation>({
-        _id: 1,
-        shareholders: 1,
-        sharePrice: 1,
-        liquidCurrencyCode: 1,
+    bondsCollection(db)
+      .find({ matured: false })
+      .project<Bond>({
+        holders: 1,
+        marketPrice: 1,
+        currencyCode: 1,
         countryId: 1,
+        corporationId: 1,
+        totalIssued: 1,
+        matured: 1,
       })
       .toArray(),
-    db
-      .collection<Bond>("bonds")
-      .find({ matured: false, "holders.corporationId": { $exists: true } })
-      .project<Bond>({ holders: 1, marketPrice: 1, currencyCode: 1, countryId: 1 })
-      .toArray(),
     loadValuationFxRates(db),
+    loadReservedCorporatePositionsByTarget(db),
+    indexFundPositionsCollection(db)
+      .find(
+        { holderKind: "corporation", units: { $gt: 0 } },
+        { projection: { corporationId: 1, fundId: 1, units: 1 } }
+      )
+      .toArray(),
+    bankLoansCollection(db)
+      .find(
+        {
+          borrowerType: "corporation",
+          status: { $in: ["current", "arrears", "defaulted"] },
+          outstanding: { $gt: 0 },
+        },
+        { projection: { borrowerId: 1, outstanding: 1, currency: 1 } }
+      )
+      .toArray(),
   ]);
+  const loansByCorporation = new Map<string, typeof loans>();
+  for (const loan of loans) {
+    const id = loan.borrowerId?.toString();
+    if (!id) continue;
+    const entries = loansByCorporation.get(id) ?? [];
+    entries.push(loan);
+    loansByCorporation.set(id, entries);
+  }
+
+  const funds = fundPositions.length
+    ? await indexFundsCollection(db)
+        .find(
+          { _id: { $in: fundPositions.map((p) => p.fundId) } },
+          { projection: { quotedNav: 1, status: 1 } }
+        )
+        .toArray()
+    : [];
+  const navById = new Map(
+    funds.map((f) => [f._id.toString(), fundPositionValue(1, f.quotedNav, f.status)])
+  );
 
   // All portfolio aggregates land in ₳ (anchor). sharePrice, bond face values,
   // and liquidCapital are each stored in their own local currency (v0.2.6) —
@@ -415,21 +489,26 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
       totalValue: number;
       netValue: number;
       stockValue: number;
+      fundValue: number;
       bondValue: number;
       cashValue: number;
       liabilityValue: number;
     }
   >();
 
+  const issuedBondsByCorp = new Map<string, Bond[]>();
+  for (const bond of bonds) {
+    if (!bond.corporationId) continue;
+    const key = bond.corporationId.toString();
+    const rows = issuedBondsByCorp.get(key) ?? [];
+    rows.push(bond);
+    issuedBondsByCorp.set(key, rows);
+  }
+
   const imfReceivableByLender = new Map<string, number>();
   for (const corp of allCorps) {
     if (!corp.imfBailoutActive || !corp.imfBailoutImfCorporationId) continue;
-    const fxRate = fxRateForCorpFromMap(corp, fxByCurrency);
-    const principalAnchor = corpLiquidCapitalToAnchor(
-      corp.imfFacilityPrincipalOutstanding ?? 0,
-      corp,
-      fxRate
-    );
+    const principalAnchor = corp.imfFacilityPrincipalOutstanding ?? 0;
     const lenderId = corp.imfBailoutImfCorporationId.toString();
     imfReceivableByLender.set(
       lenderId,
@@ -443,11 +522,17 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
     const fxRate = fxRateForCorpFromMap(corp, fxByCurrency);
     const cashAnchor = corpLiquidCapitalToAnchor(corp.liquidCapital ?? 0, corp, fxRate);
     const imfReceivableAnchor = imfReceivableByLender.get(corp._id.toString()) ?? 0;
-    const liabilityAnchor = computeCorporationLiabilityValueAnchor(corp, bonds, fxByCurrency);
+    const liabilityAnchor = computeCorporationLiabilityValueAnchor(
+      corp,
+      issuedBondsByCorp.get(corp._id.toString()) ?? [],
+      fxByCurrency,
+      loansByCorporation.get(corp._id.toString()) ?? []
+    );
     portfolioMap.set(corp._id.toString(), {
       totalValue: cashAnchor + imfReceivableAnchor,
       netValue: cashAnchor + imfReceivableAnchor - liabilityAnchor,
       stockValue: 0,
+      fundValue: 0,
       bondValue: imfReceivableAnchor,
       cashValue: cashAnchor,
       liabilityValue: liabilityAnchor,
@@ -455,11 +540,15 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
   }
 
   // Add stock holdings (where a corp holds shares in another corp)
-  for (const corp of heldCorps) {
-    const price = corp.sharePrice ?? 0;
+  for (const heldCorp of allCorps) {
+    const corp = corporationWithReservedHoldings(
+      heldCorp,
+      reserved.get(heldCorp._id.toString()) ?? []
+    );
+    const price = getPublicShareQuote(corp);
     if (price <= 0) continue;
     const heldFxRate = fxRateForCorpFromMap(corp, fxByCurrency);
-    for (const sh of corp.shareholders) {
+    for (const sh of corp.shareholders ?? []) {
       if (sh.corporationId) {
         const holderCorpId = sh.corporationId.toString();
         const stockValueLocal = sh.shares * price;
@@ -468,6 +557,7 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
           totalValue: 0,
           netValue: 0,
           stockValue: 0,
+          fundValue: 0,
           bondValue: 0,
           cashValue: 0,
           liabilityValue: 0,
@@ -477,6 +567,7 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
           netValue: existing.netValue + stockValueAnchor,
           stockValue: existing.stockValue + stockValueAnchor,
           bondValue: existing.bondValue,
+          fundValue: existing.fundValue,
           cashValue: existing.cashValue,
           liabilityValue: existing.liabilityValue,
         });
@@ -493,7 +584,7 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
         : undefined)) as CurrencyCode | undefined;
     const bondRate = bondCcy ? (fxByCurrency.get(bondCcy) ?? 1) : 1;
     const unitValueAnchor = bondCcy && bondRate > 0 ? unitValueLocal / bondRate : unitValueLocal;
-    for (const holder of bond.holders) {
+    for (const holder of bond.holders ?? []) {
       if (holder.corporationId) {
         const holderCorpId = holder.corporationId.toString();
         const bondValueAnchor = unitValueAnchor * holder.units;
@@ -501,6 +592,7 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
           totalValue: 0,
           netValue: 0,
           stockValue: 0,
+          fundValue: 0,
           bondValue: 0,
           cashValue: 0,
           liabilityValue: 0,
@@ -510,6 +602,7 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
           netValue: existing.netValue + bondValueAnchor,
           stockValue: existing.stockValue,
           bondValue: existing.bondValue + bondValueAnchor,
+          fundValue: existing.fundValue,
           cashValue: existing.cashValue,
           liabilityValue: existing.liabilityValue,
         });
@@ -517,7 +610,43 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
     }
   }
 
+  for (const position of fundPositions) {
+    const existing = position.corporationId
+      ? portfolioMap.get(position.corporationId.toString())
+      : undefined;
+    if (!existing) continue;
+    const value = position.units * (navById.get(position.fundId.toString()) ?? 0);
+    existing.fundValue += value;
+    existing.totalValue += value;
+    existing.netValue += value;
+  }
+
   if (portfolioMap.size === 0) return 0;
+  await publishBankLoanInterestHistory(db, turn);
+  const prune = allCorps.flatMap((corp) => {
+    const old = Object.keys(corp.bankLoanInterestPaidByTurn ?? {}).filter(
+      (key) => Number(key) < turn - 64
+    );
+    return old.length
+      ? [
+          {
+            updateOne: {
+              filter: { _id: corp._id },
+              update: {
+                $unset: Object.fromEntries(
+                  old.flatMap((key) => [
+                    [`bankLoanInterestPaidByTurn.${key}`, "" as const],
+                    [`bankLoanInterestCurrencyByTurn.${key}`, "" as const],
+                  ])
+                ),
+              },
+            },
+          },
+        ]
+      : [];
+  });
+  if (prune.length)
+    await (await getCorporationsCollection(db)).bulkWrite(prune, { ordered: false });
 
   // See PortfolioHistory.exchangeRatesSnapshot — same purpose for the corp chart.
   const exchangeRatesSnapshot = fxMapToRecord(fxByCurrency);
@@ -530,6 +659,7 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
       totalValue: Math.round(values.totalValue * 100) / 100,
       netValue: Math.round(values.netValue * 100) / 100,
       stockValue: Math.round(values.stockValue * 100) / 100,
+      fundValue: Math.round(values.fundValue * 100) / 100,
       bondValue: Math.round(values.bondValue * 100) / 100,
       cashValue: Math.round(values.cashValue * 100) / 100,
       liabilityValue: Math.round(values.liabilityValue * 100) / 100,
@@ -538,8 +668,6 @@ export async function snapshotCorporationPortfolioValues(turn: number): Promise<
     })
   );
 
-  await db
-    .collection<CorporationPortfolioHistory>("corporationPortfolioHistory")
-    .insertMany(docs as CorporationPortfolioHistory[]);
+  await corporationPortfolioHistoryCollection(db).insertMany(docs as CorporationPortfolioHistory[]);
   return docs.length;
 }

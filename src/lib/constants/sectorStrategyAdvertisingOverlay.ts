@@ -1,14 +1,14 @@
 /**
- * Advertising as a paid production input (owner decision 2026-10-19, about 7%
- * of output value), applied ONLY on funded producer turns.
+ * Advertising as a paid production input (about 7% of output value),
+ * applied only on funded producer turns.
  *
- * Generated from commit c97c1cf8fa (PR #4548) against its parent: every
- * strategy demand record that change touched, in full, including the other
- * inputs it trimmed to keep base margins in band. It was reverted in live play
- * because the legacy engine booked the input as demand nobody paid for; on the
- * funded market companies pay for it from their own cash.
+ * Generated from a fixed source commit: every strategy demand record that
+ * change touched, in full, including the other inputs it trimmed to keep
+ * base margins in band. The legacy engine booked the input as demand nobody
+ * paid for; on the funded market companies pay for it from their own cash.
  *
- * Do not edit by hand; regenerate from that commit if the recipe changes.
+ * Raw-input shifts and the consumer goods method are kept in step here by hand;
+ * change a base recipe and its row here together, with the same total.
  */
 import type { CommodityType } from "./commodities";
 
@@ -21,9 +21,9 @@ export const ADVERTISING_INPUT_VARIANT_DEMAND: Readonly<
   agriculture: {
     industrial: {
       advertising: 0.07,
-      energy: 0.116,
-      fertilizers: 0.193,
-      oil: 0.077,
+      energy: 0.081,
+      fertilizers: 0.217,
+      oil: 0.088,
       plastics: 0.08,
       vehicles: 0.077,
     },
@@ -84,65 +84,60 @@ export const ADVERTISING_INPUT_VARIANT_DEMAND: Readonly<
       iron: 0.1,
       software: 0.1,
     },
+    building_materials: {
+      advertising: 0.07,
+      energy: 0.075,
+      timber: 0.093,
+      iron: 0.058,
+      chemicals: 0.041,
+      freight: 0.05,
+      natural_gas: 0.013,
+    },
+    consumer_goods: {
+      advertising: 0.07,
+      chemicals: 0.082,
+      electronics: 0.082,
+      energy: 0.055,
+      plastics: 0.136,
+      steel: 0.054,
+      timber: 0.136,
+    },
     electronics_manufacturing: {
       advertising: 0.07,
       chemicals: 0.082,
-      energy: 0.163,
-      iron: 0.089,
+      energy: 0.114,
+      iron: 0.111,
       plastics: 0.089,
       rare_earth: 0.122,
+      natural_gas: 0.027,
     },
     heavy_metals: {
       advertising: 0.07,
-      coal: 0.109,
-      energy: 0.168,
+      coal: 0.132,
+      energy: 0.118,
       freight: 0.073,
-      iron: 0.168,
+      iron: 0.195,
       plastics: 0.027,
     },
     vehicle_assembly: {
       advertising: 0.07,
       electronics: 0.098,
-      energy: 0.074,
+      energy: 0.052,
       freight: 0.059,
-      iron: 0.071,
+      iron: 0.084,
       plastics: 0.071,
       real_estate_services: 0.015,
       steel: 0.157,
+      coal: 0.009,
     },
     vehicle_heavy_machinery: {
       advertising: 0.07,
-      energy: 0.096,
+      energy: 0.067,
       freight: 0.073,
-      iron: 0.116,
+      iron: 0.133,
       plastics: 0.048,
       steel: 0.212,
-    },
-  },
-  manufacturing_vehicles: {
-    autonomous_driving: {
-      advertising: 0.07,
-      electronics: 0.2,
-      energy: 0.15,
-      software: 0.1,
-      steel: 0.1,
-    },
-    ev: {
-      advertising: 0.07,
-      electronics: 0.134,
-      energy: 0.097,
-      plastics: 0.071,
-      rare_earth: 0.09,
-      software: 0.097,
-      steel: 0.075,
-    },
-    heavy_machinery: {
-      advertising: 0.07,
-      energy: 0.101,
-      freight: 0.077,
-      iron: 0.116,
-      plastics: 0.048,
-      steel: 0.223,
+      coal: 0.012,
     },
   },
   real_estate: {
@@ -170,7 +165,6 @@ export const ADVERTISING_INPUT_VARIANT_DEMAND: Readonly<
   retail: {
     ecommerce_fulfillment: {
       advertising: 0.07,
-      electronics: 0.05,
       freight: 0.2,
       real_estate_services: 0.03,
       software: 0.1,
@@ -212,12 +206,12 @@ export const ADVERTISING_INPUT_VARIANT_DEMAND: Readonly<
     },
     infrastructure: {
       advertising: 0.07,
-      building_materials: 0.044,
-      construction_services: 0.132,
-      electronics: 0.105,
-      energy: 0.105,
-      rare_earth: 0.053,
-      steel: 0.07,
+      building_materials: 0.033,
+      construction_services: 0.097,
+      electronics: 0.078,
+      energy: 0.078,
+      rare_earth: 0.039,
+      steel: 0.052,
     },
     mobile_5g: {
       advertising: 0.07,
@@ -243,8 +237,8 @@ export const ADVERTISING_INPUT_VARIANT_DEMAND: Readonly<
 export const ADVERTISING_INPUT_STANDARD_1991_DEMAND: Readonly<Record<string, Demand>> = {
   agriculture: {
     advertising: 0.07,
-    energy: 0.1,
-    fertilizers: 0.15,
+    energy: 0.07,
+    fertilizers: 0.18,
     freight: 0.08,
     plastics: 0.05,
     vehicles: 0.1,
@@ -258,23 +252,14 @@ export const ADVERTISING_INPUT_STANDARD_1991_DEMAND: Readonly<Record<string, Dem
   },
   manufacturing: {
     advertising: 0.07,
-    coal: 0.088,
+    coal: 0.101,
     electronics: 0.071,
-    energy: 0.142,
+    energy: 0.099,
     freight: 0.071,
-    iron: 0.097,
+    iron: 0.114,
     plastics: 0.049,
     real_estate_services: 0.027,
-  },
-  manufacturing_vehicles: {
-    advertising: 0.07,
-    electronics: 0.098,
-    energy: 0.089,
-    freight: 0.071,
-    iron: 0.071,
-    plastics: 0.049,
-    real_estate_services: 0.018,
-    steel: 0.169,
+    timber: 0.013,
   },
   real_estate: {
     advertising: 0.07,
@@ -286,22 +271,13 @@ export const ADVERTISING_INPUT_STANDARD_1991_DEMAND: Readonly<Record<string, Dem
   },
   retail: {
     advertising: 0.07,
-    building_materials: 0.02,
-    chemicals: 0.02,
     consulting_services: 0.02,
-    electronics: 0.049,
     energy: 0.039,
     financial_services: 0.029,
-    food: 0.088,
     freight: 0.049,
-    healthcare_services: 0.02,
-    oil: 0.02,
-    pharmaceuticals: 0.02,
     plastics: 0.024,
     real_estate_services: 0.024,
     software: 0.039,
-    steel: 0.02,
-    vehicles: 0.029,
   },
   technology: {
     advertising: 0.07,

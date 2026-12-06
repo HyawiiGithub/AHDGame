@@ -6,19 +6,10 @@ import {
 } from "@/lib/politicalStrength/strengthConstants";
 
 /**
- * Political Strength reserve card. Replaces the legacy `+5 actions/hour ·
- * Cap: 100` display with the Phase 3 reserve model: current/cap, gain
- * breakdown, a fill indicator, and a help affordance explaining the
- * reserve / pressure mechanic.
- *
- * Used on both the National Party Hub and the State Party Hub. Both pages
- * are client components that already pass party / state-party data fetched
- * server-side.
- *
- * Acceptance: addresses Phase 3 §"Acceptance Criteria" — PS UI explains
- * the reserve/pressure model clearly enough that players can tell how full
- * their reserve is relative to the hard cap and why repeated same-state
- * actions get more expensive.
+ * Political Strength reserve card: current/cap, gain breakdown, fill
+ * indicator, and help affordance explaining the reserve/pressure mechanic.
+ * Used on both National and State Party Hubs; both are client components fed
+ * server-side party data.
  */
 export function PsStrengthCard({
   current,
@@ -45,11 +36,11 @@ export function PsStrengthCard({
   return (
     <div>
       <div className="flex items-center justify-between mb-2">
-        <span className="text-sm text-muted flex items-center gap-1.5">
+        <span className="text-body text-muted flex items-center gap-1.5">
           Political strength
           <PsHelpTooltip />
         </span>
-        <span className="text-lg font-bold tabular-nums">
+        <span className="text-heading font-bold tabular-nums">
           {Math.round(current)} / {cap}
         </span>
       </div>
@@ -62,14 +53,14 @@ export function PsStrengthCard({
           style={{ width: `${pct * 100}%` }}
         />
       </div>
-      <div className="mt-1.5 text-xs text-muted flex items-center justify-between gap-2">
+      <div className="mt-1.5 text-body-sm text-muted flex items-center justify-between gap-2">
         <span>
           +{passive} free per turn
           {treasuryGainPerTurn != null && treasuryGainPerTurn > 0
             ? ` + ${treasuryGainPerTurn.toFixed(2)} bought`
             : null}
         </span>
-        <span className="text-[10px] uppercase tracking-wider opacity-70">
+        <span className="text-body-sm uppercase tracking-wider opacity-70">
           {bandLabel} · {scope}
         </span>
       </div>

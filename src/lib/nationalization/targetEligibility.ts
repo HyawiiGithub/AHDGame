@@ -1,10 +1,15 @@
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { hasProducerDistress } from "./rules/fundedOwnership";
+import { PRODUCER_CREDIT_STUCK_TURNS } from "@/lib/market/producerMarket/producerCreditRules";
 import type { Db } from "mongodb";
-import type { Bond, Corporation, CorporateSector } from "@/lib/db/types";
+import type { Corporation, CorporateSector } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import { evaluateEligibility, type EligibilityResult } from "./eligibility";
 import { getDesignatedSectorTypes, corpHasStrategicSector } from "./strategicSectors";
 import { fetchMarketSharePercentForSectors } from "@/lib/corporations/marketShare";
 import { loadGroupTopMarketShares } from "./monopolyTrigger";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 export interface ResolvedCorpEligibility {
   ownerKind: "player" | "npc";
@@ -39,15 +44,19 @@ export async function resolveCorpEligibilityBatch(
   const resolved = new Map<string, ResolvedCorpEligibility>();
   if (corps.length === 0) return resolved;
 
+  const creditConfig = await gameConfigCollection(db).findOne(
+    {},
+    { projection: { producerCreditStuckTurns: 1 } }
+  );
+  const stuckTurns = creditConfig?.producerCreditStuckTurns ?? PRODUCER_CREDIT_STUCK_TURNS;
   const corpIds = corps.map((c) => c._id);
   const [defaultedBondCorpIds, allSectors, designatedTypes] = await Promise.all([
-    db.collection<Bond>("bonds").distinct("corporationId", {
+    bondsCollection(db).distinct("corporationId", {
       corporationId: { $in: corpIds },
       defaulted: true,
       matured: false,
     }),
-    db
-      .collection<CorporateSector>("corporateSectors")
+    corporateSectorsCollection(db)
       .find({ corporationId: { $in: corpIds } })
       .toArray(),
     getDesignatedSectorTypes(db, countryId),
@@ -95,6 +104,7 @@ export async function resolveCorpEligibilityBatch(
       ownerKind,
       liquidCapital: corp.liquidCapital,
       hasDefaultedBond,
+      hasProducerArrears: hasProducerDistress(corp.producerPayables, currentTurn, stuckTurns),
       ceoVacantTurns,
       currentTurn,
       strategicSectorMatch,

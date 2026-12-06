@@ -1,3 +1,21 @@
+// Collection-spy route fixtures isolate admission and session transport.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  fenceEconomicTurn: async () => null,
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", async (original) => ({
+  ...(await original<typeof import("@/lib/turn/withTurnValueSettlement")>()),
+  withTurnValueSettlement: (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => work(db),
+}));
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -30,6 +48,9 @@ vi.mock("@/lib/currency/featureFlag", () => ({
 vi.mock("@/lib/corporations/releaseHeldSharesToFloat", () => ({
   releaseCorporationHeldSharesToFloat: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock("@/lib/bonds/dissolutionCash", () => ({
+  retireDissolvedCorporationCash: vi.fn().mockResolvedValue(undefined),
+}));
 
 let db: MockDb;
 
@@ -41,10 +62,13 @@ beforeEach(() => {
   db.collection("corporateSectors");
   db.collection("centralBanks");
   db.collection("characters");
-  db.collection("corporations");
+  db.collection("corporations").findOne.mockImplementation(async () => {
+    const { resolveCorporation } = await import("@/lib/api/corporations/resolveQuery");
+    const resolved = await vi.mocked(resolveCorporation).mock.results.at(-1)?.value;
+    return resolved?.corporation ?? null;
+  });
   db.collection("bondHistory");
   db.collection("shareOrders");
-  db.collection("unownedSectors");
 });
 
 async function setup() {
@@ -312,14 +336,17 @@ describe("POST /api/corporations/[id]/bond-default/dissolve", () => {
       });
 
     // Mock bulkWrite and other operations
-    db.collectionMocks.characters.bulkWrite = vi.fn().mockResolvedValue({});
-    db.collectionMocks.corporations.bulkWrite = vi.fn().mockResolvedValue({});
+    db.collectionMocks.characters.bulkWrite = vi.fn(async (ops: unknown[]) => ({
+      matchedCount: ops.length,
+    }));
+    db.collectionMocks.corporations.bulkWrite = vi.fn(async (ops: unknown[]) => ({
+      matchedCount: ops.length,
+    }));
     db.collectionMocks.bondHistory.deleteMany = vi.fn().mockResolvedValue({});
     db.collectionMocks.bonds.deleteMany = vi.fn().mockResolvedValue({});
     db.collectionMocks.shareOrders.deleteMany = vi.fn().mockResolvedValue({});
     db.collectionMocks.shareOrders.find = vi.fn().mockReturnValue({ toArray: async () => [] });
     db.collectionMocks.shareOrders.updateMany = vi.fn().mockResolvedValue({});
-    db.collectionMocks.unownedSectors.findOneAndUpdate = vi.fn().mockResolvedValue(null);
     db.collectionMocks.corporateSectors.deleteMany = vi.fn().mockResolvedValue({ deletedCount: 1 });
     db.collectionMocks.corporations.deleteOne = vi.fn().mockResolvedValue({ deletedCount: 1 });
 
@@ -343,7 +370,15 @@ describe("POST /api/corporations/[id]/bond-default/dissolve", () => {
     // Verify cleanup operations were called
     expect(db.collectionMocks.bonds.deleteMany).toHaveBeenCalled();
     expect(db.collectionMocks.corporations.deleteOne).toHaveBeenCalledWith({ _id: corpId });
-    expect(db.collectionMocks.unownedSectors.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    const { retireDissolvedCorporationCash } = await import("@/lib/bonds/dissolutionCash");
+    expect(retireDissolvedCorporationCash).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ corporation: corpId.toHexString() })
+    );
+    expect(vi.mocked(retireDissolvedCorporationCash).mock.invocationCallOrder[0]).toBeLessThan(
+      db.collectionMocks.corporations.deleteOne.mock.invocationCallOrder[0]
+    );
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
     const sectorDeleteFilter = db.collectionMocks.corporateSectors.deleteMany.mock.calls[0][0];
     expect(sectorDeleteFilter._id.$in).toHaveLength(1);
     expect(sectorDeleteFilter["constructionPropertyTransition.kind"]).toBe("restore");

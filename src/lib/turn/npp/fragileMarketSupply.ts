@@ -1,17 +1,18 @@
 import type { Db } from "mongodb";
-import type { CorporateSector, GameConfig, GameState } from "@/lib/db/types";
-import type { UnownedSector } from "@/lib/db/types/unownedSector";
-import type { StateResourceCapacity } from "@/lib/db/types/stateResourceCapacity";
+import type { CorporateSector } from "@/lib/db/types";
+import type { MarketCandidate } from "@/lib/turn/npp/marketCandidates";
 import type { CommodityType } from "@/lib/constants/commodities";
 import type { OperatingSectorType } from "@/lib/constants/corporations";
 import { STARTING_YEAR, TURNS_PER_YEAR } from "@/lib/constants/turnTime";
 import { isPlannedEconomy } from "@/lib/constants/commandEconomy";
-import {
-  getEffectiveStrategyRatesForOperatingModel,
-  getOperatingSectorType,
-} from "@/lib/constants/sectorStrategies";
+import { getEffectiveStrategyRates } from "@/lib/constants/sectorStrategies";
 import { loadWorldEraUnitScale } from "@/lib/currency/gdpAnchorRate";
-import { loadExtractionRevenueAnchorOf } from "@/lib/extraction/revenueAnchor";
+import {
+  extractionRevenueAnchorOf,
+  loadExtractionRevenueAnchorOf,
+} from "@/lib/extraction/revenueAnchor";
+import type { Corporation } from "@/lib/db/types";
+import type { CurrencyCode } from "@/lib/constants/currencies";
 import { getExtractionOutputScaleEnabled } from "@/lib/market/featureFlag";
 import {
   computeExtractionHeadroomByState,
@@ -26,53 +27,97 @@ import {
   type CommodityPriceRatioFn,
   type PlacementSignals,
 } from "@/lib/turn/npp/marketSignals";
+import {
+  resolveLiveExtractionRebalanceShare,
+  scaleCapacityDocForRebalance,
+} from "@/lib/extraction/rules/extractionRebalance";
+import {
+  buildSlidingDepositContextForState,
+  loadSlidingDepositRuntimeInputs,
+} from "@/lib/extraction/slidingDepositContext";
+import { loadWorldPreset } from "@/lib/currency/gdpAnchorRate";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { stateResourceCapacityCollection } from "@/lib/db/repositories/stateResourceCapacity";
 
 export async function loadNppPlacementSignals(
   db: Db,
   turn: number,
   sectors: CorporateSector[],
-  statePriceRatioOf: NonNullable<PlacementSignals["statePriceRatioOf"]>
+  statePriceRatioOf: NonNullable<PlacementSignals["statePriceRatioOf"]>,
+  globalSectors?: readonly CorporateSector[],
+  corporations?: readonly Corporation[],
+  fxByCurrency?: ReadonlyMap<CurrencyCode, number>
 ): Promise<PlacementSignals> {
-  const [capacity, eraUnitScale, config, gameState] = await Promise.all([
-    db
-      .collection<StateResourceCapacity>("stateResourceCapacity")
-      .find({}, { projection: { stateId: 1, resources: 1 } })
+  const extractionSectors = sectors.filter((sector) => sector.sectorType === "extraction");
+  const [capacity, eraUnitScale, config, gameState, revenueAnchorOf] = await Promise.all([
+    stateResourceCapacityCollection(db)
+      .find({}, { projection: { stateId: 1, countryId: 1, resources: 1 } })
       .toArray(),
     loadWorldEraUnitScale(db),
-    db.collection<GameConfig>("gameConfig").findOne(
+    gameConfigCollection(db).findOne(
       { _id: "default" },
       {
         projection: {
           extractionOutputScaleEnabled: 1,
+          producerExtractionRebalanceStage: 1,
+          producerExtractionRebalanceStartTurn: 1,
           nppMarketCoverageEnabled: 1,
           nppFragileMarketSupplyEnabled: 1,
           commandEconomyEnabled: 1,
         },
       }
     ),
-    db
-      .collection<GameState>("gameState")
-      .findOne(
-        { _id: "current" },
-        { projection: { currentYear: 1, startingYear: 1, currentTurn: 1 } }
-      ),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { currentYear: 1, startingYear: 1, currentTurn: 1 } }
+    ),
+    corporations && fxByCurrency
+      ? Promise.resolve(
+          extractionRevenueAnchorOf(
+            new Map(corporations.map((corp) => [corp._id.toString(), corp])),
+            fxByCurrency
+          )
+        )
+      : loadExtractionRevenueAnchorOf(db, extractionSectors),
   ]);
   const extractionOutputScaleEnabled = await getExtractionOutputScaleEnabled(config);
-  const extractionSectors = sectors.filter((sector) => sector.sectorType === "extraction");
-  const revenueAnchorOf = await loadExtractionRevenueAnchorOf(db, extractionSectors);
+  const rebalanceShare = resolveLiveExtractionRebalanceShare(config, turn);
+  let effectiveCapacity = capacity;
+  if (rebalanceShare > 0) {
+    const preset = await loadWorldPreset(db).catch(() => "");
+    const slidingRuntime = await loadSlidingDepositRuntimeInputs(db, preset, globalSectors).catch(
+      () => null
+    );
+    effectiveCapacity = capacity.map((doc) =>
+      scaleCapacityDocForRebalance(
+        doc,
+        rebalanceShare,
+        buildSlidingDepositContextForState({
+          countryId: doc.countryId,
+          stateId: doc.stateId,
+          preset,
+          econScaleByCountry: slidingRuntime?.econScaleByCountry,
+          marketHeatByResource: slidingRuntime?.marketHeatByResource,
+        })
+      )
+    );
+  }
   const extractionHeadroomByState = computeExtractionHeadroomByState(
-    capacity,
+    effectiveCapacity,
     extractionSectors,
     eraUnitScale,
     extractionOutputScaleEnabled,
-    revenueAnchorOf
+    revenueAnchorOf,
+    rebalanceShare
   );
   const extractionHeadroomByStateResource = computeExtractionHeadroomByStateResource(
-    capacity,
+    effectiveCapacity,
     extractionSectors,
     eraUnitScale,
     extractionOutputScaleEnabled,
-    revenueAnchorOf
+    revenueAnchorOf,
+    rebalanceShare
   );
   const currentYear =
     gameState?.currentYear ??
@@ -96,7 +141,7 @@ export async function loadNppPlacementSignals(
 }
 
 export function resolveFragileEntryTreatment(
-  entryCandidate: UnownedSector | null,
+  entryCandidate: MarketCandidate | null,
   placementSignals: PlacementSignals | undefined,
   priceRatioOf: CommodityPriceRatioFn
 ): {
@@ -166,11 +211,7 @@ export function fragileReinvestmentPriority(
   const localPriceRatioOf: CommodityPriceRatioFn = (commodity, fallbackCountryId) =>
     placementSignals.statePriceRatioOf?.(commodity, sector.stateId) ??
     priceRatioOf(commodity, fallbackCountryId);
-  const operatingSectorType = getOperatingSectorType(
-    sector.sectorType,
-    sector.industryModel,
-    sector.mediaDiscriminator
-  );
+  const operatingSectorType = sector.sectorType;
   const commodity = fragileMarketCommodityForSector(
     operatingSectorType as OperatingSectorType,
     countryId,
@@ -180,14 +221,12 @@ export function fragileReinvestmentPriority(
     fragileSupplyGate(sector.sectorType, sector.stateId, placementSignals)
   );
   if (!commodity) return 0;
-  const effectiveSupply = getEffectiveStrategyRatesForOperatingModel(
+  const effectiveSupply = getEffectiveStrategyRates(
     sector.sectorType,
     sector.strategyId ?? "standard",
     sector.transitionFromStrategyId,
     sector.transitionStartTurn,
-    turn,
-    sector.industryModel,
-    sector.mediaDiscriminator
+    turn
   ).supply;
   if ((effectiveSupply[commodity] ?? 0) <= 0) return 0;
   return localPriceRatioOf(commodity, countryId) ?? 0;
@@ -208,14 +247,12 @@ export function extractionGrowthHeadroom(
   if (!resourceHeadroomOf) {
     return Math.max(0, Math.min(1, placementSignals?.extractionHeadroomOf?.(sector.stateId) ?? 1));
   }
-  const supply = getEffectiveStrategyRatesForOperatingModel(
+  const supply = getEffectiveStrategyRates(
     sector.sectorType,
     sector.strategyId ?? "standard",
     sector.transitionFromStrategyId,
     sector.transitionStartTurn,
-    turn,
-    sector.industryModel,
-    sector.mediaDiscriminator
+    turn
   ).supply;
   return extractionHeadroomForSupply(supply, (resource) =>
     resourceHeadroomOf(sector.stateId, resource)

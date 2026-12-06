@@ -1,24 +1,18 @@
 /**
- * Output follows price (market recovery plan, phase 5), for the unified
- * producer market. Replaces the demand throttle and the loss run with one rule
- * read from the plant's own last settled receipt:
- *
- * - each unit sold did not pay for its inputs, wages and site costs -> run
- *   less, a step a turn;
- * - it sold out and each unit paid -> run more, a step a turn;
- * - otherwise move toward what actually sold, with a small probe above it so
- *   the plant keeps testing for more demand.
- *
- * - it sold almost nothing (a glut) -> drop straight to the probe run, so a plant
- *   stops buying inputs to make goods nobody buys, and grow back a step a turn
+ * Output follows price, from the plant's last settled receipt:
+ * - unit did not pay for inputs, wages, site -> run less, a step a turn;
+ * - sold out and unit paid -> run more, a step a turn;
+ * - otherwise move toward what sold, with a small probe above it;
+ * - glut (sold almost nothing) -> drop to the probe run, grow back a step
  *   once sales return.
  *
- * Wages and site running costs follow the run (producerPhysicalPreparation), so
- * they are in the per-unit test: running less saves them. A floor keeps a
- * probe run on the book so a plant can see prices recover.
+ * Wages and site costs follow the run, so they are in the per-unit test.
+ * A floor keeps a probe run on the book.
  *
- * Pure: last receipt in, run share for this turn out.
+ * Pure: last receipt in, run share out.
  */
+
+import { isTemporaryMarginSqueeze } from "./profitabilityRules";
 
 export const OUTPUT_RUN_FLOOR = 0.1;
 /**
@@ -65,6 +59,11 @@ export interface PriorReceipt {
    * settled before it was recorded.
    */
   runCutBy?: readonly string[];
+  /**
+   * Consecutive glut turns before this receipt's turn, recorded on the plan
+   * when gameConfig.producerRunPlanStage >= 1. Absent on older receipts.
+   */
+  priorGlutTurns?: number;
 }
 
 /** One product row of a settled receipt, as the run signals read it. */
@@ -103,16 +102,10 @@ export function liveLineReceipt<T extends PriorReceipt & { products?: readonly R
   return { ...receipt, products: live, offeredUnits, soldUnits, revenue };
 }
 
-/**
- * Whether a plant's last run lost money in a way that running less would fix.
- * A plant that sold out at a price above the materials each unit consumed is
- * not losing on the margin: its loss is the minimum crew and site bill spread
- * over a small run, and running more spreads it thinner. Braking it would
- * shrink it further and raise the per-unit bill again, a spiral into
- * mothballing (fresh-economy proof, 2026-10-25: 332 of 343 sold-out losing
- * plants covered their materials, median run 0.4%). Plants that never become
- * profitable are still caught by the chronic-loss mothball.
- */
+// Whether a plant lost money on the margin, not just from spreading
+// fixed costs over a small run. Braking sold-out plants that covered
+// materials would shrink them further and spiral into mothballing.
+// Chronic-loss mothball catches plants that never turn profitable.
 function marginalLoss(input: {
   sold: number;
   produced: number;
@@ -125,6 +118,78 @@ function marginalLoss(input: {
   if (input.sellThrough < SOLD_OUT) return true;
   const materialsPerUnit = input.inputsConsumed / Math.max(input.produced, input.sold);
   return !(input.revenue / input.sold > materialsPerUnit);
+}
+
+/**
+ * The signals the run rules read from a receipt, for a page that has to say
+ * why a plant runs where it does. Same arithmetic as the rules: sell-through,
+ * the per-unit contribution, and the marginal-loss test (`marginalLoss`). Pass
+ * the receipt the planner reads (after `withCaptiveDeliveries` when that stage
+ * is on), or own-site deliveries read as unsold.
+ */
+export interface RunSignals {
+  /** Made / active capacity, floored. */
+  run: number;
+  sellThrough: number;
+  soldOut: boolean;
+  /** Under the glut line: almost nothing sold. */
+  glut: boolean;
+  /** The loss brake fires: each unit sold paid less than it cost to make. */
+  losing: boolean;
+  /** Revenue per unit sold. Null when nothing sold. */
+  unitPrice: number | null;
+  /**
+   * Inputs consumed per unit sold. The whole bill for what was made is
+   * spread over what sold, so units made but left unsold are paid for by the
+   * ones that sold and the figure reconciles with the sector's profit and loss.
+   * Null when nothing sold.
+   */
+  unitMaterials: number | null;
+  /** Wages per unit sold. Null when nothing sold. */
+  unitWages: number | null;
+  /** Running site bill per unit sold. Null when nothing sold. */
+  unitSite: number | null;
+  /** Share of what was made that did not sell, 0-1. */
+  unsoldShare: number;
+}
+
+export function runSignals(
+  prior: PriorReceipt | null | undefined,
+  floor: number = OUTPUT_RUN_FLOOR
+): RunSignals | null {
+  if (!prior) return null;
+  const finite = (x: number | undefined) => (typeof x === "number" && Number.isFinite(x) ? x : 0);
+  const active = finite(prior.activeUnits);
+  if (!(active > 0)) return null;
+  const produced = finite(prior.producedUnits);
+  const offered = finite(prior.offeredUnits);
+  const sold = finite(prior.soldUnits);
+  const sellThrough = offered > 0 ? Math.min(1, sold / offered) : 0;
+  const labour = finite(prior.labourPaid) + finite(prior.labourArrears);
+  const site = finite(prior.otherOperatingPaid) + finite(prior.otherOperatingArrears);
+  const runningCost = finite(prior.inputsConsumed) + labour + site;
+  const contributionPerUnit =
+    sold > 0 ? (finite(prior.revenue) - (runningCost * sold) / Math.max(produced, sold)) / sold : 0;
+  const made = Math.max(produced, sold);
+  return {
+    run: Math.max(floor, Math.min(1, produced / active)),
+    sellThrough,
+    soldOut: sellThrough >= SOLD_OUT,
+    glut: offered > 0 && sellThrough < GLUT_SELL_THROUGH,
+    losing: marginalLoss({
+      sold,
+      produced,
+      sellThrough,
+      revenue: finite(prior.revenue),
+      inputsConsumed: finite(prior.inputsConsumed),
+      contributionPerUnit,
+    }),
+    unitPrice: sold > 0 ? finite(prior.revenue) / sold : null,
+    unitMaterials: sold > 0 ? finite(prior.inputsConsumed) / sold : null,
+    unitWages: sold > 0 ? labour / sold : null,
+    unitSite: sold > 0 ? site / sold : null,
+    unsoldShare: made > 0 ? Math.max(0, made - sold) / made : 0,
+  };
 }
 
 export function nextRunShare(
@@ -175,8 +240,65 @@ export function nextRunShare(
   return Math.max(floor, Math.min(1, next));
 }
 
-/** Probe above last turn's sales, so a demand-planned plant keeps testing for more. */
-const DEMAND_PLAN_PROBE = 0.1;
+/** Sell-through at or above which a plant at the floor may step up (the market is only a few percent oversupplied). */
+export const FLOOR_RECOVERY_SELL_THROUGH = 0.9;
+/** A plant whose run is below this share of capacity counts as at or near the floor. */
+export const FLOOR_RECOVERY_BAND = 0.05;
+/** Share of capacity a floor plant adds per turn: small, so many plants rising at once cannot swamp a market. */
+export const FLOOR_RECOVERY_STEP = 0.01;
+/** Turns of sales a floor plant may already carry in stock and still step up. */
+export const FLOOR_RECOVERY_STOCK_COVER = 1;
+
+/**
+ * Floor recovery. In a market a few percent oversupplied every seller is
+ * rationed pro rata and nobody reads sold out, so a floor plant plans only its
+ * expected sales and never grows. One that still sells most of what it offers
+ * steps up by a small fixed share of capacity a turn, capped at the band.
+ *
+ * Holds back on a marginal loss, a sell-out (sold-out growth owns that),
+ * sell-through under FLOOR_RECOVERY_SELL_THROUGH, or stock above
+ * FLOOR_RECOVERY_STOCK_COVER turns of sales. Otherwise returns `next`. Pure.
+ */
+export function floorRecoveryRunShare(
+  prior: PriorReceipt | null | undefined,
+  floor: number,
+  next: number
+): number {
+  if (!prior) return next;
+  const finite = (x: number) => (Number.isFinite(x) ? x : 0);
+  const active = finite(prior.activeUnits);
+  if (!(active > 0)) return next;
+  const base = planBaseRunShare(prior, floor);
+  if (base == null || !(base < FLOOR_RECOVERY_BAND)) return next;
+  const produced = finite(prior.producedUnits);
+  const offered = finite(prior.offeredUnits);
+  const sold = finite(prior.soldUnits);
+  if (!(sold > 0) || !(offered > 0)) return next;
+  const sellThrough = Math.min(1, sold / offered);
+  if (sellThrough < FLOOR_RECOVERY_SELL_THROUGH || sellThrough >= SOLD_OUT) return next;
+  const runningCost =
+    finite(prior.inputsConsumed) +
+    finite(prior.labourPaid ?? 0) +
+    finite(prior.labourArrears ?? 0) +
+    finite(prior.otherOperatingPaid ?? 0) +
+    finite(prior.otherOperatingArrears ?? 0);
+  const contributionPerUnit =
+    (finite(prior.revenue) - (runningCost * sold) / Math.max(produced, sold)) / sold;
+  if (
+    marginalLoss({
+      sold,
+      produced,
+      sellThrough,
+      revenue: finite(prior.revenue),
+      inputsConsumed: finite(prior.inputsConsumed),
+      contributionPerUnit,
+    })
+  )
+    return next;
+  const carriedStock = Math.max(0, offered - produced);
+  if (carriedStock > FLOOR_RECOVERY_STOCK_COVER * sold) return next;
+  return Math.max(next, Math.min(1, Math.min(FLOOR_RECOVERY_BAND, base + FLOOR_RECOVERY_STEP)));
+}
 
 /**
  * Production follows demand (gameConfig.producerDemandPlanStage >= 1).
@@ -259,7 +381,8 @@ export function demandPlanRunShare(
           : run;
     return Math.min(1, base * soldOutGrowth);
   }
-  const expectedSales = sold * (1 + DEMAND_PLAN_PROBE);
+  // Partial sell-through already proved demand did not take the full offer; do not probe higher.
+  const expectedSales = sold;
   const heldStock = Math.max(0, offered - sold);
   // A run the game cut (no cash, short inputs) is a stoppage, not lost demand:
   // read demand from the sell-through of what the plant did make, at the run it
@@ -267,10 +390,10 @@ export function demandPlanRunShare(
   const plannedShare = Math.min(1, Math.max(0, finite(prior.plannedRunShare ?? 0)));
   const cutSales =
     (prior.runCutBy?.length ?? 0) > 0 && plannedShare * active > produced
-      ? plannedShare * active * sellThrough * (1 + DEMAND_PLAN_PROBE)
+      ? plannedShare * active * sellThrough
       : 0;
   const planned = Math.max(0, Math.max(expectedSales, cutSales) - heldStock);
-  return Math.max(floor, Math.min(1, planned / active));
+  return floorRecoveryRunShare(prior, floor, Math.max(floor, Math.min(1, planned / active)));
 }
 
 /**
@@ -283,12 +406,225 @@ export function pacedRunShare(
   next: number,
   prior: PriorReceipt | null | undefined,
   drop: number,
-  floor: number = OUTPUT_RUN_FLOOR
+  floor: number = OUTPUT_RUN_FLOOR,
+  /** Pace from the planned run (producerRunPlanStage), so a cut run does not speed the fall. */
+  fromPlan = false
 ): number {
   if (!(drop > 0) || !prior) return next;
   const active = Number.isFinite(prior.activeUnits) ? prior.activeUnits : 0;
   if (!(active > 0)) return next;
   const produced = Number.isFinite(prior.producedUnits) ? prior.producedUnits : 0;
-  const prevRun = Math.max(floor, Math.min(1, produced / active));
+  const prevRun = fromPlan
+    ? planBaseRunShare(prior, floor)!
+    : Math.max(floor, Math.min(1, produced / active));
   return Math.min(1, Math.max(next, prevRun * (1 - Math.min(1, drop))));
+}
+
+/** Additive recovery step under the plan-recovery rule: a share of capacity a turn. */
+export const PLAN_RECOVERY_STEP = 0.15;
+/** Consecutive glut turns before the plan-recovery rule drops a plant to its floor. */
+export const GLUT_TURNS_TO_FLOOR = 2;
+
+function sellThroughOf(prior: PriorReceipt): { offered: number; sellThrough: number } {
+  const offered = Number.isFinite(prior.offeredUnits) ? prior.offeredUnits : 0;
+  const sold = Number.isFinite(prior.soldUnits) ? prior.soldUnits : 0;
+  return { offered, sellThrough: offered > 0 ? Math.min(1, sold / offered) : 0 };
+}
+
+/**
+ * Consecutive glut turns ending with this receipt's turn: the plan of the next
+ * turn records it, so the run rule can tell a one-turn glut from a lasting one.
+ */
+export function glutTurnsThrough(prior: PriorReceipt | null | undefined): number {
+  if (!prior) return 0;
+  const { offered, sellThrough } = sellThroughOf(prior);
+  if (!(offered > 0) || !(sellThrough < GLUT_SELL_THROUGH)) return 0;
+  const before = Number.isFinite(prior.priorGlutTurns) ? Math.max(0, prior.priorGlutTurns!) : 0;
+  return before + 1;
+}
+
+/**
+ * The run a plant steps from under the plan-recovery rule: the share it
+ * planned last turn, not only what it made. Short inputs or cash cut what a
+ * plant makes below its plan; starting from the cut output would lower the
+ * plan every turn a plant is a little short, while it sells everything. A
+ * receipt without a recorded plan falls back to what was made.
+ */
+export function planBaseRunShare(
+  prior: PriorReceipt | null | undefined,
+  floor: number = OUTPUT_RUN_FLOOR
+): number | null {
+  if (!prior) return null;
+  const finite = (x: number) => (Number.isFinite(x) ? x : 0);
+  const active = finite(prior.activeUnits);
+  if (!(active > 0)) return null;
+  const run = Math.max(floor, Math.min(1, finite(prior.producedUnits) / active));
+  const planned = Math.min(1, finite(prior.plannedRunShare ?? 0));
+  return planned > 0 ? Math.max(floor, run, planned) : run;
+}
+
+/**
+ * Output follows price, recovering from the plan (gameConfig.producerRunPlanStage >= 1).
+ *
+ * The same signals as nextRunShare and demandPlanRunShare, read differently:
+ * - grow and cut from the planned run share (planBaseRunShare), so a run cut
+ *   by inputs or cash does not lower the next plan;
+ * - a plant that sold out at a profit grows by a fixed step of capacity a
+ *   turn (or faster with shortage growth), so a plant at the floor is back to
+ *   a full run in about seven turns instead of seventeen or more;
+ * - one glut turn steps the plan down; only a second glut turn in a row
+ *   drops it to the floor.
+ *
+ * Pure: last receipt in, run share for this turn out.
+ */
+function planRecoveryRunShareCore(
+  prior: PriorReceipt | null | undefined,
+  options: {
+    floor?: number;
+    /** Growth factor for a line that sold out at a profit (see shortageGrowthRules). */
+    soldOutGrowth?: number;
+    /** Partial sell-through plans from expected sales (producerDemandPlanStage >= 1). */
+    demandPlan?: boolean;
+    /**
+     * producerRunPlanStage >= 2: turns of sales a plant may hold in stock before
+     * the never-below-sales floor counts the excess (see planRecoveryRunShare).
+     */
+    stockCoverTurns?: number;
+    /**
+     * producerRunPlanStage >= 3: a line whose sold units lost money after inputs,
+     * wages and site costs steps down instead of holding or growing, and may plan
+     * below last turn's sales (see planRecoveryRunShare).
+     */
+    lossCutBelowSales?: boolean;
+    /**
+     * Consumer-economy resilience: absorb brief margin squeezes (high sell-through
+     * with positive gross value added) without forcing a shrinking-run spiral.
+     */
+    resilientProfitability?: boolean;
+  } = {}
+): number {
+  const floor = options.floor ?? OUTPUT_RUN_FLOOR;
+  if (!prior) return 1;
+  const finite = (x: number) => (Number.isFinite(x) ? x : 0);
+  const active = finite(prior.activeUnits);
+  if (!(active > 0)) return 1;
+  // No output and no offer yet: no demand signal, run in full (see nextRunShare).
+  if (!(finite(prior.producedUnits) > 0) && !(finite(prior.offeredUnits) > 0)) return 1;
+  const base = planBaseRunShare(prior, floor)!;
+  const produced = finite(prior.producedUnits);
+  const sold = finite(prior.soldUnits);
+  const { offered, sellThrough } = sellThroughOf(prior);
+  const clamp = (x: number) => Math.max(floor, Math.min(1, x));
+  if (offered > 0 && sellThrough < GLUT_SELL_THROUGH)
+    return glutTurnsThrough(prior) >= GLUT_TURNS_TO_FLOOR
+      ? floor
+      : clamp(base * (1 - OUTPUT_CUT_STEP));
+  const runningCost =
+    finite(prior.inputsConsumed) +
+    finite(prior.labourPaid ?? 0) +
+    finite(prior.labourArrears ?? 0) +
+    finite(prior.otherOperatingPaid ?? 0) +
+    finite(prior.otherOperatingArrears ?? 0);
+  const contributionPerUnit =
+    sold > 0 ? (finite(prior.revenue) - (runningCost * sold) / Math.max(produced, sold)) / sold : 0;
+  if (
+    marginalLoss({
+      sold,
+      produced,
+      sellThrough,
+      revenue: finite(prior.revenue),
+      inputsConsumed: finite(prior.inputsConsumed),
+      contributionPerUnit,
+    })
+  )
+    return clamp(base * (1 - OUTPUT_CUT_STEP));
+  if (sellThrough >= SOLD_OUT)
+    return clamp(
+      Math.max(base + PLAN_RECOVERY_STEP, base * (options.soldOutGrowth ?? 1 + OUTPUT_GROW_STEP))
+    );
+  if (options.demandPlan) {
+    // Partial sell-through: plan last sales less held stock without probing higher.
+    const expectedSales = sold;
+    const heldStock = Math.max(0, offered - sold);
+    const cutSales =
+      (prior.runCutBy?.length ?? 0) > 0 && base * active > produced
+        ? base * active * sellThrough
+        : 0;
+    return clamp((Math.max(expectedSales, cutSales) - heldStock) / active);
+  }
+  const target = base * sellThrough * (1 + OUTPUT_PROBE);
+  return clamp(
+    target < base
+      ? Math.max(target, base * (1 - OUTPUT_CUT_STEP))
+      : Math.min(target, base + PLAN_RECOVERY_STEP)
+  );
+}
+
+/**
+ * Invariant: a plant never plans to make less than it sold last turn. Glut,
+ * loss and ratchet rules can only lower the plan down to that line. The one
+ * exception is a plant that has gone a second consecutive turn without
+ * selling (sell-through under GLUT_SELL_THROUGH): it may drop to the floor,
+ * and on the first such turn it already only steps down gradually.
+ */
+export function planRecoveryRunShare(
+  prior: PriorReceipt | null | undefined,
+  options: Parameters<typeof planRecoveryRunShareCore>[1] = {}
+): number {
+  // A line selling every unit below its running cost steps down a cut a turn and
+  // may plan below its sales; held at its sales by the floor it would run until
+  // its company's cash hit zero and every plant stopped at once.
+  if (options.lossCutBelowSales && prior) {
+    const signals = runSignals(prior, options.floor ?? OUTPUT_RUN_FLOOR);
+    const base = planBaseRunShare(prior, options.floor ?? OUTPUT_RUN_FLOOR);
+    const unitCost =
+      (signals?.unitMaterials ?? 0) + (signals?.unitWages ?? 0) + (signals?.unitSite ?? 0);
+    const squeeze =
+      options.resilientProfitability === true &&
+      signals != null &&
+      isTemporaryMarginSqueeze({
+        sellThrough: signals.sellThrough,
+        revenue: Number.isFinite(prior.revenue) ? prior.revenue : 0,
+        inputsConsumed: Number.isFinite(prior.inputsConsumed) ? prior.inputsConsumed : 0,
+      });
+    if (
+      !squeeze &&
+      signals &&
+      base != null &&
+      finiteSold(prior) > 0 &&
+      signals.unitPrice != null &&
+      signals.unitPrice < unitCost
+    )
+      return Math.max(options.floor ?? OUTPUT_RUN_FLOOR, base * (1 - OUTPUT_CUT_STEP));
+  }
+  const next = floorRecoveryRunShare(
+    prior,
+    options.floor ?? OUTPUT_RUN_FLOOR,
+    planRecoveryRunShareCore(prior, options)
+  );
+  if (!prior) return next;
+  const finite = (x: number) => (Number.isFinite(x) ? x : 0);
+  const active = finite(prior.activeUnits);
+  if (!(active > 0)) return next;
+  const { offered, sellThrough } = sellThroughOf(prior);
+  if (
+    offered > 0 &&
+    sellThrough < GLUT_SELL_THROUGH &&
+    glutTurnsThrough(prior) >= GLUT_TURNS_TO_FLOOR
+  )
+    return next;
+  const sold = finite(prior.soldUnits);
+  // Stock held beyond the cover is sold from the pile, not made again; otherwise a
+  // plant selling what it makes while keeping an equal pile grows world stock.
+  const cover = options.stockCoverTurns;
+  const excessStock =
+    typeof cover === "number" && Number.isFinite(cover) && cover >= 0
+      ? Math.max(0, Math.max(0, offered - sold) - cover * sold)
+      : 0;
+  const soldShare = Math.min(1, Math.max(0, sold - excessStock) / active);
+  return Math.max(next, soldShare);
+}
+
+function finiteSold(prior: PriorReceipt): number {
+  return Number.isFinite(prior.soldUnits) ? prior.soldUnits : 0;
 }

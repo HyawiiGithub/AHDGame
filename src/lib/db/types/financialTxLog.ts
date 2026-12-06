@@ -29,6 +29,7 @@ export type FinancialTxType =
   | "peace_indemnity" // indemnity paid between treasuries under a peace term
   // Character / imperial cash
   | "fund_credit" // legacy mixed-source entry — keep for back-compat
+  | "sponsored_post_payment"
   | "fund_debit"
   | "office_income"
   | "fundraise_credit"
@@ -120,12 +121,9 @@ export type FinancialTxType =
   | "index_fund_redeem"
   | "index_fund_dividend"
   | "npp_investment_income"
-  // #992: the fund's own retained slice of a constituent dividend (75%
-  // reinvest + undistributed pass-through remainder). Subject is the fund;
-  // the corp payer evidences net-of-dividend revenue, so this completes the
-  // earnings to gross as an attributed mint rather than backlog.
+  // The fund's own retained slice of a constituent dividend (reinvest plus undistributed remainder). Subject is the fund; this completes the corp payer's net revenue to gross as an attributed mint rather than backlog.
   | "dividend_reinvest"
-  // #992: one index fund buying a constituent position from another
+  // One index fund buying a constituent position from another
   // (cross-fund rebalancing). Subject is the buyer fund; the seller fund is
   // carried in meta and mirrored, so the pair nets as a transfer.
   | "fund_transfer"
@@ -151,7 +149,9 @@ export type FinancialTxType =
 
   // Admin / system
   | "admin_transfer"
+  | "referral_reward"
   | "onboarding_reward" // one-time new-player checklist completion payout
+  | "starting_capital" // endowment written onto a newly created character
   | "contest_prize" // weekly contest winner's cash prize
   | "casino_wager" // stake paid into the Discord casino house or a shared pot
   | "casino_payout" // winnings or a refunded stake paid out by the Discord casino
@@ -177,6 +177,8 @@ export type FinancialTxType =
   | "gov_grant_paid"
   | "gov_budget_transfer"
   | "gov_defense_overdraft"
+  | "sovereign_bailout_disbursement"
+  | "sovereign_monetization"
   | "monetary_treasury_advance"
   | "monetary_qe" // central bank buys bonds from the market pool with new money
   | "monetary_qt" // central bank sells bonds to the market pool, withdrawing money
@@ -191,6 +193,7 @@ export type FinancialTxType =
   // Resource prospecting + extraction contracts
   | "corp_prospecting_cost" // corp pays to launch a geological survey
   | "corp_tech_unlock" // corp cash spent unlocking a sector-tech-tree node
+  | "corp_sector_retool" // corp cash spent retooling a sector strategy, or cancelling a retool
   | "govt_prospecting_cost" // national/state government funds a survey
   | "contract_signing_fee" // corp pays a one-time fee on accepting a contract
   | "contract_royalty_payment" // corp pays a per-turn extraction royalty
@@ -207,7 +210,7 @@ export type FinancialSubjectType =
   | "corporation"
   | "party"
   | "government"
-  // #992: an index fund's cash leg. Fund cash (cashAnchor) is a
+  // An index fund's cash leg. Fund cash (cashAnchor) is a
   // stock-checked money balance, so fund-credited/debited movements carry
   // fund-subject rows and mirror like any other holder transfer.
   | "fund"
@@ -281,16 +284,12 @@ export interface FinancialTxLogEntry {
 
   /**
    * Set when the subject character / corporation has been deleted, retired,
-   * or dissolved. Tx rows are NEVER cascade-deleted — admin forensic queries
+   * or dissolved. Tx rows are NEVER cascade-deleted, so admin forensic queries
    * must still resolve the subject after the entity is gone. The existing
    * `subjectName` was captured at emit time so it's still readable; this
-   * timestamp marks "the entity behind subjectId is no longer joinable".
-   *
-   * Pre-Phase-4 a deleted character's tx history was orphaned: subjectId
-   * pointed at a row that no longer existed in `characters`, and the wealth-
-   * list audit had to special-case lookups. Phase 4 stamps this field on the
-   * deletion path so the financial ledger UI can render a "(deleted)" badge
-   * without doing a cross-collection join.
+   * timestamp marks "the entity behind subjectId is no longer joinable" so the
+   * financial ledger UI can render a "(deleted)" badge without a cross-collection
+   * join.
    */
   subjectDeletedAt?: Date;
   /**
@@ -335,7 +334,8 @@ export const DEFAULT_TX_THRESHOLDS: TxThresholds = {
 /**
  * Retention window for financial transaction log entries, expressed in turns.
  *
- * 168 turns × 60 min/turn = 7 IRL days at the default cadence. The MongoDB
+ * 720 turns × 60 min/turn = 30 IRL days at the default cadence, so support can
+ * trace money for a month. The MongoDB
  * TTL index still operates on `expiresAt` (a wall-clock Date), but emitters
  * now compute that Date as `createdAt + TX_TTL_TURNS × turnLengthMinutes ×
  * 60_000ms` so admins can change turn cadence without silently shrinking or
@@ -346,7 +346,7 @@ export const DEFAULT_TX_THRESHOLDS: TxThresholds = {
  * Mark/KIMI dropped at the 96h mark and erased the ~$8B inflow event from
  * forensic visibility.
  */
-export const TX_TTL_TURNS = 168;
+export const TX_TTL_TURNS = 720;
 
 /**
  * Default turn length in minutes — used when gameConfig hasn't been seeded

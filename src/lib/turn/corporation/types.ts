@@ -63,9 +63,9 @@ export interface CorporationLookups {
    */
   corporateEmbargoSuppression?: Set<string>;
   /**
-   * Trade-exposure embargo model gate (gameState.embargoTradeExposureEnabled).
-   * When true, a suppressed foreign sector loses only its export-exposed revenue
-   * (domestic host sales continue) instead of a total mothball. Default false.
+   * Trade-exposure embargo model. When true, a suppressed foreign sector loses
+   * only its export-exposed revenue (domestic host sales continue) instead of a
+   * total mothball. Default false.
    */
   embargoTradeExposureEnabled?: boolean;
   /**
@@ -90,14 +90,9 @@ export interface CorporationLookups {
    * Sum of `totalIssued` for each corp's active (non-defaulted) corporate bonds.
    * Subtracted from balance-sheet equity in the share-price formula so issuing
    * a bond is neutral on share price (cash inflow offset by debt liability).
-   *
-   * Natcorps (`countryOwnerId` set) are excluded from this map — their bond
-   * interest is already government-subsidized (`perTurnBondDragOnNetIncome = 0`)
-   * and the principal is treated as sovereign-backed. Subtracting principal
-   * while waiving interest would be internally inconsistent.
-   *
-   * Defaulted bonds are excluded — they no longer represent a payable
-   * obligation in this game's settlement model.
+   * Natcorps excluded: their bond interest is government-subsidized
+   * (`perTurnBondDragOnNetIncome = 0`) and the principal is sovereign-backed,
+   * so subtracting principal while waiving interest would be inconsistent.
    */
   issuedBondDebtByCorpId: Map<string, number>;
   /** Corp-to-corp equity stakes (holder → list of issuers). */
@@ -126,6 +121,25 @@ export interface CorporationLookups {
   sovereignDefaultMarginByCorpId: Map<string, number>;
   // State-level margin modifiers derived from stateMetrics
   stateMetricsByState?: Map<string, import("@/lib/db/types").StateMetrics>;
+  /** Annual state healthcare budget spending (native currency), keyed by stateId. */
+  stateHealthcareSpendingByState?: Map<string, number>;
+  /** Annual state welfare / social / direct-payment spending (native currency), keyed by stateId. */
+  stateWelfareSpendingByState?: Map<string, number>;
+  /** Annual state transportation / infrastructure spending (native currency), keyed by stateId. */
+  stateTransportSpendingByState?: Map<string, number>;
+  /** State low/middle/high population income shares (from StateBudget.incomeTaxShares), keyed by stateId. */
+  stateIncomeSharesByState?: Map<string, import("@/lib/budget/rules/incomeTaxTiers").IncomeShares>;
+  /** State population (people), keyed by stateId. */
+  statePopulationByState?: Map<string, number>;
+  /**
+   * Per-turn scheduled public-float bond coupon split (native currency) derived
+   * from active non-defaulted bonds, separating corporate vs. sovereign float
+   * coupon inflows in `bondMarketPools`.
+   */
+  scheduledFloatBondCouponsByCurrency?: Map<
+    string,
+    { corporateLocal: number; sovereignLocal: number }
+  >;
   /**
    * SP4 §4a: per-region political margin overlays for LAW_COUNTRY_IDS regions
    * (marginAdapter.buildPoliticalBaseModifiers over each politicalMetrics doc).
@@ -155,6 +169,10 @@ export interface CorporationLookups {
   labourTightnessByState: Map<string, number>;
   /** Prior-turn desired-worker-weighted wage bid for each state. */
   labourDemandWageIndexByState?: Map<string, number>;
+  /** Modeled corporate economy share of macro GDP per country when sliding rebalance is active. */
+  econScaleByCountry?: Map<string, number>;
+  /** Sliding worker demand scale per country (`<= 1`) when sliding rebalance is active. */
+  econWorkerScaleByCountry?: Map<string, number>;
   crimeRateByState: Map<string, number>;
   broadbandByState: Map<string, number>;
   roadConditionByState: Map<string, number>;
@@ -194,6 +212,12 @@ export interface CorporationLookups {
    */
   stateDeliveryLimitedRatioByState?: Map<string, Map<CommodityType, number>>;
   /**
+   * Corporation id -> state id -> commodity -> share of that corporation's own
+   * output wanted and not delivered. Drives the sector figure; the state ratio
+   * above keeps driving offers and revenue placement.
+   */
+  ownerDeliveryLimitedRatioByCorp?: Map<string, Map<string, Map<CommodityType, number>>>;
+  /**
    * Lagged global price / base price per commodity (prior turn's computed
    * price). Read by the price-realization multiplier when
    * marketSystemMode >= "realization"; always built (cheap), inert otherwise.
@@ -207,12 +231,6 @@ export interface CorporationLookups {
    */
   reachablePriceRatioByCountry?: Map<string, Map<CommodityType, number>>;
   /**
-   * Per commodity, (capped demand + truncated demand) / capped demand from the
-   * lagged ledger. Absent when nothing was truncated. Scales the balance the
-   * production throttle reads for sold-out headroom.
-   */
-  latentDemandFactorByCommodity?: Map<CommodityType, number>;
-  /**
    * Flat margin charge (pp) applied to every sector's modifier stack. Set from
    * SECTOR_MARGIN_LEVEL_TRIM_PP by buildCorporationLookups; absent (0) in
    * fixtures that build their own lookups.
@@ -223,7 +241,7 @@ export interface CorporationLookups {
    * count and gameConfig.managementOverheadPpPerDoubling. Absent = none.
    */
   managementOverheadPpByCorpId?: Map<string, number>;
-  /** gameConfig.fundedOverheadStage; absent = off. */
+  /** gameConfig.fundedOverheadStage; absent = on (1), 0 = off. */
   fundedOverheadStage?: number;
   /** gameConfig.fundedHeadcountStage; absent = off. */
   fundedHeadcountStage?: number;
@@ -234,7 +252,7 @@ export interface CorporationLookups {
    * outstanding bank construction-loan principal in anchor units. Absent = off.
    */
   honestBalanceSheetsStage?: number;
-  constructionLoanDebtByCorpId?: Map<string, number>;
+  corporateLoanDebtByCorpId?: Map<string, number>;
   /** Control-group root per corporation for the dumping guard; null/absent = per corporation. */
   dumpingGuardRootByCorpId?: Map<string, string> | null;
   /**
@@ -246,6 +264,13 @@ export interface CorporationLookups {
    * Running dominance cost (gameConfig.dominanceRunningCostScale): the scale and
    * each sector's control-group shares. Absent = off.
    */
+  /**
+   * Funded revenue effects (gameConfig.fundedRevenueEffects), monopoly charge
+   * (fundedMonopolyCharge) and dominance cost (fundedDominanceCost). Absent = on.
+   */
+  /** The funded market charges import tariffs itself (producerTariffStage >= 1). */
+  fundedTariffs?: boolean;
+  revenueEffects?: { enabled: boolean; monopolyCharge: boolean; dominanceCost: boolean };
   dominanceRunningCost?: {
     scale: number;
     localShareBySectorId: Map<string, number>;
@@ -256,6 +281,13 @@ export interface CorporationLookups {
    * or 0 = strength upkeep off.
    */
   strengthUpkeepStage?: number;
+  /**
+   * World starting year and `gameConfig.legacyTechMode`, read once per turn.
+   * Together they say how pre-start-decade tech counts (see
+   * `legacyTechContextFromLookups`). Absent mode = "off".
+   */
+  legacyTechStartingYear?: number;
+  legacyTechMode?: "baseline" | "off";
   /**
    * World price ratios overlaid with each country's reachable ratios, then
    * capped at the world ratio per commodity (`min(world, reachable)` via
@@ -329,10 +361,9 @@ export interface CorporationLookups {
   /**
    * Foreign demand nobody serves that each country's producers could win, per
    * commodity, from the latest trade snapshot's reachable books
-   * (`unmetForeignDemand`, ticket #1162). An exporter's clearing book pins
-   * demand to supply, so without this term the demand throttle reads no room
-   * for an exporter whose foreign buyers are still short. Empty before the
-   * first trade turn.
+   * (`unmetForeignDemand`). An exporter's clearing book pins demand to supply,
+   * so without this term the demand throttle reads no room for an exporter
+   * whose foreign buyers are still short. Empty before the first trade turn.
    */
   unmetForeignDemandByCountry?: Map<string, Map<CommodityType, number>>;
   rawStateBalances: Map<string, Map<CommodityType, { supply: number; demand: number }>>;
@@ -384,6 +415,12 @@ export interface CorporationLookups {
   /** gameConfig.wholePlantsStage on: capacity is kept to whole plants (corporations/wholePlants). */
   wholePlantsOn?: boolean;
   /**
+   * gameState.buildDeliverySettledTurn, set by the corporation turn after the
+   * lookup build: the last turn this world's builds were delivered. Absent on
+   * read-only callers of the lookups.
+   */
+  worldBuildsSettledTurn?: number;
+  /**
    * sectorId → revenue-weighted extraction capacity utilization (0..1) and the
    * most-binding resource, derived from computeExtractionCapacityMultipliers.
    * Drives the capacity revenue haircut in processSectors. Computed here (not in
@@ -416,9 +453,29 @@ export interface CorporationLookups {
     string,
     import("@/lib/crises/disasterMarginPenalty").DisasterEffectEntry[]
   >;
+  /**
+   * stateId -> household energy demand multiplier from climate heat (worlds
+   * with broader climate effects only). Absent or missing state reads as 1.
+   */
+  climateEnergyDemandByState?: Map<string, number>;
+  /**
+   * Energy transition inputs (same opt-in as broader climate effects): the
+   * world's starting year for opening plant vintages, each country's climate
+   * law levels and the clean share of its power fleet. Absent elsewhere.
+   */
+  energyTransition?: {
+    startingYear: number;
+    policyByCountry: Map<string, import("@/lib/energyTransition/rules").TransitionPolicy>;
+    cleanShareByCountry: Map<string, number>;
+  };
+  /**
+   * 2027 world: each country's enacted automation laws (levies, subsidies,
+   * compacts) that price automation and labour. Absent elsewhere.
+   */
+  automationPolicyByCountry?: Map<string, import("@/lib/automationPolicy/rules").AutomationPolicy>;
   /** Named regional conditions (approval modifiers) stacked into sector margins. */
   regionalConditionMarginByState?: Map<string, number>;
-  /** Live era year (null while eraSystemEnabled is off) — gates inactive metric margin signals. */
+  /** Live era year — gates inactive metric margin signals. */
   eraYear?: number | null;
   /**
    * The world's era unit-basis scale (`getEraUnitScale(preset)`): 1 for modern
@@ -456,11 +513,29 @@ export interface CorpSnapshot {
   corpId: ObjectId;
   revenue: number;
   totalCosts: number;
+  /**
+   * Stores' goods resold (₳/turn). The history records revenue at the full
+   * value of goods sold, so this is added to revenue and, as cost of goods, to
+   * costs; `revenue` and `totalCosts` here stay economic.
+   */
+  storeGoods?: number;
+  /** Where `totalCosts` went (₳/turn); the parts sum to the total. */
+  costBreakdown?: import("@/lib/corporations/rules/costBreakdown").CostBreakdown;
+  /** Workers across the company's sectors this turn. */
+  headcount?: number;
   /** Pre-tax operating income minus overhead, before bond flows and dividends (₳/turn). */
   incomePreDividends: number;
   income: number;
+  settledImfInterestPaid?: number;
+  settledImfInterestReceived?: number;
+  settledImfPrincipalPaid?: number;
+  settledImfPrincipalReceived?: number;
+  imfSettlementUnavailable?: boolean;
   /** Net operating cash delta in the corporation's liquid currency for this turn. */
   operatingCashIncomeLocal?: number;
+  operatingCashLedgerOwnedBySettlement?: boolean;
+  /** Net advertising adjustment already applied by the corporate cash bulk write. */
+  operatingCashAdjustmentLocal?: number;
   deferredProducerDistributions?: {
     walletId: string;
     worldEpoch: string;
@@ -468,6 +543,8 @@ export interface CorpSnapshot {
     currency: CurrencyCode;
     localPerAnchor: number;
   }[];
+  /** gameConfig.nppDividendAfterTaxStage >= 1: the deferred distribution is paid after tax. */
+  distributionAfterTax?: boolean;
   /**
    * Funded producer turn: producer profit the settlement already moved as cash
    * and witnessed in its own ledger entry (anchor). The legacy cash witness
@@ -486,6 +563,8 @@ export interface CorpSnapshot {
   perTurnBondInterestExpense: number;
   /** Bond interest expense this turn — zero for national enterprises (₳/turn). */
   perTurnBondDragOnNetIncome: number;
+  /** Conversion fee skimmed from foreign operating income this turn (₳). */
+  sectorFxSpreadAnchor?: number;
   /** liquidCapital normalized to ₳ at turn start plus per-turn `income` (also ₳). Used for iterative cross-holding pricing. */
   liquidCapitalAnchorAfterIncome: number;
   /** Total dividend paid to all shareholders this turn. */
@@ -631,7 +710,7 @@ export interface SectorCalculationsResult {
   /**
    * v2: per-state labour wage index (worker-weighted wage multiplier; 1.0 =
    * baseline). Persisted to macroMetrics.economic.labourWageIndex and read by the
-   * macro coupling (migration pull) when labourSystemMode ≥ "macro". Empty when
+   * macro coupling (migration pull) Empty when
    * the labour system is off.
    */
   labourWageIndexByState: Map<string, number>;
@@ -642,7 +721,7 @@ export interface SectorCalculationsResult {
    * automation is excluded from the wage index by design (it cuts headcount,
    * not pay; see the comment at its accumulation site). Persisted to
    * macroMetrics.economic.automationIndex and read by the jobs-channel macro
-   * coupling (unemployment) when labourSystemMode ≥ "macro". Empty when the
+   * coupling (unemployment) Empty when the
    * labour system is off.
    */
   automationIndexByState: Map<string, number>;
@@ -658,6 +737,8 @@ export interface SectorCalculationsResult {
   labourDemandByState: Map<string, number>;
   /** Desired-worker-weighted wage bid used to divide a scarce labour pool. */
   labourDemandWageIndexByState: Map<string, number>;
+  /** 2027 world only: per-state workers automation methods no longer employ. */
+  automationDisplacedByState?: Map<string, number>;
   /**
    * v3 Phase 6: strike trigger/resolution events emitted this turn, for
    * `index.ts` (which owns `db`) to translate into sentiment pulses. Empty

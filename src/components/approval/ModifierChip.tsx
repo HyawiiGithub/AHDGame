@@ -2,68 +2,9 @@
 
 import type { ActiveModifier } from "@/lib/utils/approvalModifiers";
 import { displayEffect } from "@/lib/country/rules/approvalBreakdown";
-import { buildModifierTitle, toneFor } from "./modifierTitle";
-
-function marginForModifier(modifier: ActiveModifier): number | null {
-  if (
-    modifier.source === "address" ||
-    modifier.source === "war" ||
-    modifier.source === "banking" ||
-    modifier.source === "market"
-  )
-    return null;
-  if (modifier.marginEffect === 0) return null;
-  return modifier.marginEffect ?? null;
-}
-
-function EffectIcon({ effect }: { effect: number }) {
-  // A war that nets to zero gets a flat bar rather than the falling arrow: it is
-  // neither costing nor earning the government approval this turn.
-  if (effect === 0) {
-    return (
-      <svg
-        className="h-3.5 w-3.5 text-slate-500 shrink-0"
-        viewBox="0 0 20 20"
-        fill="currentColor"
-        aria-hidden
-      >
-        <path d="M5.75 10.75a.75.75 0 010-1.5h8.5a.75.75 0 010 1.5h-8.5z" />
-      </svg>
-    );
-  }
-  if (effect > 0) {
-    return (
-      <svg
-        className="h-3.5 w-3.5 text-emerald-500 shrink-0"
-        viewBox="0 0 20 20"
-        fill="currentColor"
-        aria-hidden
-      >
-        <path
-          fillRule="evenodd"
-          d="M10 3a.75.75 0 01.75.75v10.5a.75.75 0 01-1.5 0V3.75A.75.75 0 0110 3z"
-          clipRule="evenodd"
-        />
-        <path d="M5.75 8.25a.75.75 0 010-1.5h8.5a.75.75 0 010 1.5h-8.5z" />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      className="h-3.5 w-3.5 text-rose-500 shrink-0"
-      viewBox="0 0 20 20"
-      fill="currentColor"
-      aria-hidden
-    >
-      <path
-        fillRule="evenodd"
-        d="M10 3a.75.75 0 01.75.75v10.5a.75.75 0 01-1.5 0V3.75A.75.75 0 0110 3z"
-        clipRule="evenodd"
-      />
-      <path d="M5.75 11.75a.75.75 0 010-1.5h8.5a.75.75 0 010 1.5h-8.5z" />
-    </svg>
-  );
-}
+import { useState } from "react";
+import { buildModifierExplanation, chipMargin, toneFor } from "./modifierTitle";
+import { ApprovalEffectIcon } from "@/components/approval/ApprovalEffectIcon";
 
 const TONE_CLASSES: Record<ReturnType<typeof toneFor>, string> = {
   positive: "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
@@ -72,38 +13,56 @@ const TONE_CLASSES: Record<ReturnType<typeof toneFor>, string> = {
 };
 
 function ModifierChip({ modifier }: { modifier: ActiveModifier }) {
+  const [open, setOpen] = useState(false);
   const tone = toneFor(modifier.effect);
   const positive = tone === "positive";
   const isAddress = modifier.source === "address";
-  const margin = marginForModifier(modifier);
+  const margin = chipMargin(modifier);
   const marginPositive = margin != null && margin > 0;
+  const lines = buildModifierExplanation(modifier);
 
   return (
-    <span
-      className={
-        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium " +
-        TONE_CLASSES[tone] +
-        (isAddress ? " border-dashed" : "")
-      }
-      title={buildModifierTitle(modifier)}
-    >
-      <EffectIcon effect={modifier.effect} />
-      <span>{modifier.label}</span>
-      <span className="tabular-nums font-semibold">
-        {positive ? "+" : ""}
-        {displayEffect(modifier.effect) ?? 0} approval
-      </span>
-      {margin != null && margin !== 0 && (
-        <span
-          className={
-            "tabular-nums text-[10px] font-medium opacity-90 " +
-            (marginPositive
-              ? "text-emerald-600 dark:text-emerald-300"
-              : "text-rose-600 dark:text-rose-300")
-          }
-        >
-          · {marginPositive ? "+" : ""}
-          {margin}pp
+    <span className="inline-flex max-w-full flex-col items-start gap-1">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className={
+          "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-body-sm font-medium " +
+          TONE_CLASSES[tone] +
+          (isAddress ? " border-dashed" : "")
+        }
+        title={lines.join("\n")}
+      >
+        <ApprovalEffectIcon sizeClass="h-3.5 w-3.5" effect={modifier.effect} />
+        <span>{modifier.label}</span>
+        <span className="tabular-nums font-semibold">
+          {positive ? "+" : ""}
+          {displayEffect(modifier.effect) ?? 0} approval
+        </span>
+        {margin != null && (
+          <span
+            className={
+              "tabular-nums text-body-sm font-medium opacity-90 " +
+              (margin === 0
+                ? "text-slate-500"
+                : marginPositive
+                  ? "text-emerald-600 dark:text-emerald-300"
+                  : "text-rose-600 dark:text-rose-300")
+            }
+          >
+            · {marginPositive ? "+" : ""}
+            {margin}pp
+          </span>
+        )}
+      </button>
+      {open && (
+        <span className="block max-w-md space-y-1 rounded-md border border-card-border bg-card-muted/40 px-3 py-2 text-body-sm text-muted">
+          {lines.map((line, i) => (
+            <span key={i} className="block">
+              {line}
+            </span>
+          ))}
         </span>
       )}
     </span>
@@ -122,7 +81,7 @@ export function ModifierList({
   // An effect that rounds to nothing (a bank backstop of -0.00005) is noise, not a chip.
   const modifiers = allModifiers.filter((m) => displayEffect(m.effect) !== null);
   if (modifiers.length === 0) {
-    return <p className="text-sm italic text-[var(--muted)]">{emptyText}</p>;
+    return <p className="text-body italic text-[var(--muted)]">{emptyText}</p>;
   }
   return (
     <div className="flex flex-wrap gap-2">

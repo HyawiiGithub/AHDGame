@@ -32,18 +32,57 @@ const plants = {
   unionizationPct: 31,
   laborIntensity: 0.93,
   governor: { active: false, startTurn: 1, rampTurns: 48, turnsRemaining: 0, cap: 0.15 },
-  headroomUnits: 250,
   currentTurn: 100,
 } as unknown as PlantsData;
 
 function noop() {}
 
 describe("PlantPanel facility sizing", () => {
+  it("shows output sent to own sites separately from unsold output in today's run", () => {
+    const { container } = render(
+      <PlantPanel
+        plants={{
+          ...plants,
+          capacityUnits: 200,
+          producedUnits: 150,
+          soldUnits: 30,
+          ownSiteUnits: 115,
+          unsoldUnits: 5,
+          idleUnits: 50,
+          idleCauses: [{ cause: "demand", units: 50 }],
+        }}
+        sectorType="chemical_industries"
+        averageWageLevel={1}
+        isCeo={false}
+        busy={false}
+        message=""
+        onOpenBuild={noop}
+        onCancelOrder={noop}
+        onMothball={noop}
+        onReactivate={noop}
+      />
+    );
+    const rows = Array.from(container.querySelectorAll("li"));
+    expect(
+      rows.find((row) => row.textContent?.includes("Sent to your sites"))?.textContent
+    ).toContain("115");
+    expect(rows.find((row) => row.textContent?.includes("Made, not sold"))?.textContent).toContain(
+      "5"
+    );
+    const bar = container.querySelector('[role="img"]');
+    expect(
+      Array.from(bar?.children ?? []).map(
+        (el) => Math.round(parseFloat((el as HTMLElement).style.width) * 10) / 10
+      )
+    ).toEqual([15, 57.5, 2.5, 25]);
+  });
+
   it("sizes a vehicle production sector at one unit per plant, not the generic manufacturing size", () => {
     const vehiclePlants = {
       ...plants,
       capacityUnits: 250,
       plantCount: undefined,
+      strategyId: "vehicle_assembly",
       buildQueue: [
         {
           orderIndex: 0,
@@ -51,6 +90,7 @@ describe("PlantPanel facility sizing", () => {
           onlineTurn: 140,
           turnsRemaining: 40,
           smooth: true,
+          unitsPerTurn: 1,
           unitsOrdered: 40,
           unitsDelivered: 0,
           costPaidAnchor: 1_000_000,
@@ -63,7 +103,6 @@ describe("PlantPanel facility sizing", () => {
       <PlantPanel
         plants={vehiclePlants}
         sectorType="manufacturing"
-        industryModel="vehicles"
         averageWageLevel={1}
         isCeo={false}
         busy={false}
@@ -76,12 +115,51 @@ describe("PlantPanel facility sizing", () => {
     );
 
     // 40 units ordered is 40 assembly plants, not floor(40 / 25) = 1.
-    expect(screen.getByText("0 of 40 plants built")).toBeTruthy();
+    expect(screen.getByText("0 of 40 plants finished")).toBeTruthy();
     expect(screen.queryByText(/0 of 1 plant built/)).toBeNull();
+  });
+
+  it("labels the build bar as capacity arrived, not plants finished or money paid", () => {
+    const partial = {
+      ...plants,
+      capacityUnits: 250,
+      plantCount: undefined,
+      strategyId: "vehicle_assembly",
+      buildQueue: [
+        {
+          orderIndex: 0,
+          startTurn: 100,
+          onlineTurn: 140,
+          turnsRemaining: 6,
+          smooth: true,
+          unitsPerTurn: 1,
+          unitsOrdered: 40,
+          unitsDelivered: 0,
+          costPaidAnchor: 170_000,
+          progress: 0.85,
+        },
+      ],
+    } as unknown as PlantsData;
+    render(
+      <PlantPanel
+        plants={partial}
+        sectorType="manufacturing"
+        averageWageLevel={1}
+        isCeo={false}
+        busy={false}
+        message=""
+        onOpenBuild={noop}
+        onCancelOrder={noop}
+        onMothball={noop}
+        onReactivate={noop}
+      />
+    );
+    expect(screen.getByText(/Bar: 85% of the ordered capacity has arrived/)).toBeTruthy();
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("85");
   });
 });
 
-describe("PlantPanel vehicle recipe without a vehicle model", () => {
+describe("PlantPanel vehicle recipe", () => {
   it("counts vehicle plants for a manufacturing sector on a vehicle strategy", () => {
     const vehicleRecipePlants = {
       ...plants,
@@ -95,6 +173,7 @@ describe("PlantPanel vehicle recipe without a vehicle model", () => {
           onlineTurn: 551,
           turnsRemaining: 14,
           smooth: true,
+          unitsPerTurn: 2,
           unitsOrdered: 40,
           unitsDelivered: 12.4,
           costPaidAnchor: 1_000_000,
@@ -119,11 +198,97 @@ describe("PlantPanel vehicle recipe without a vehicle model", () => {
     );
 
     // Same size as the ledger and the build dialog: one vehicle unit per plant.
-    expect(screen.getByText("12 of 40 plants built")).toBeTruthy();
-    expect(screen.getByText(/about 2 plants arriving each turn · done on turn 551/)).toBeTruthy();
+    expect(screen.getByText("12 of 40 plants finished")).toBeTruthy();
+    expect(
+      screen.getByText(
+        /about 2 plants arriving each turn · done on turn 551 \(\d+ to go\) · only finished plants run/
+      )
+    ).toBeTruthy();
     expect(screen.getByText("41")).toBeTruthy();
-    expect(screen.getByText(/28 more being built/)).toBeTruthy();
+    expect(screen.getByText(/28 more still being built/)).toBeTruthy();
     expect(screen.queryByText(/units per day/)).toBeNull();
+  });
+});
+
+describe("PlantPanel order that lands whole", () => {
+  it("gives a ready turn, not a per-turn rate, for an order under one plant (ticket 1753)", () => {
+    const steppedPlants = {
+      ...plants,
+      capacityUnits: 0,
+      plantCount: undefined,
+      buildQueue: [
+        {
+          orderIndex: 0,
+          startTurn: 606,
+          onlineTurn: 614,
+          turnsRemaining: 6,
+          smooth: true,
+          unitsPerTurn: 0,
+          unitsOrdered: 193,
+          unitsDelivered: 0,
+          costPaidAnchor: 1_000_000,
+          progress: 0,
+        },
+      ],
+    } as unknown as PlantsData;
+
+    render(
+      <PlantPanel
+        plants={steppedPlants}
+        sectorType="extraction"
+        averageWageLevel={1}
+        isCeo={false}
+        busy={false}
+        message=""
+        onOpenBuild={noop}
+        onCancelOrder={noop}
+        onMothball={noop}
+        onReactivate={noop}
+      />
+    );
+
+    expect(screen.getByText(/ready on turn 614 \(6 to go\)/)).toBeTruthy();
+    expect(screen.queryByText(/arriving each turn/)).toBeNull();
+  });
+
+  it("shows the per-turn arrival for a multi-plant order", () => {
+    const steppedPlants = {
+      ...plants,
+      capacityUnits: 0,
+      plantCount: undefined,
+      buildQueue: [
+        {
+          orderIndex: 0,
+          startTurn: 0,
+          onlineTurn: 6,
+          turnsRemaining: 5,
+          smooth: true,
+          unitsPerTurn: 50,
+          nextArrivalTurn: 1,
+          unitsOrdered: 2,
+          unitsDelivered: 0,
+          costPaidAnchor: 1_000_000,
+          progress: 0,
+        },
+      ],
+    } as unknown as PlantsData;
+
+    render(
+      <PlantPanel
+        plants={steppedPlants}
+        sectorType="manufacturing"
+        averageWageLevel={1}
+        isCeo={false}
+        busy={false}
+        message=""
+        onOpenBuild={noop}
+        onCancelOrder={noop}
+        onMothball={noop}
+        onReactivate={noop}
+      />
+    );
+
+    expect(screen.getByText(/arriving each turn · done on turn 6 \(5 to go\)/)).toBeTruthy();
   });
 });
 
@@ -357,48 +522,6 @@ describe("PlantPanel workforce", () => {
 
     expect(
       screen.getByText("Advertising campaigns counted: 0/day (25% media output factor)")
-    ).toBeTruthy();
-  });
-
-  it("does not describe entertainment media as advertising campaigns", () => {
-    render(
-      <PlantPanel
-        plants={plants}
-        marketSupplies={[
-          {
-            commodity: "software",
-            label: "Software",
-            icon: "SW",
-            colors: "",
-            unit: "licenses",
-            units: 50,
-            rate: 1,
-            basePrice: 1,
-            globalPrice: 1,
-            nationalPrice: 1,
-            regionalPrice: 1,
-            marketPrice: 1,
-            weight: 100,
-            priceImpact: 0,
-          },
-        ]}
-        sectorType="media"
-        mediaDiscriminator="entertainment"
-        mediaAdvertisingCampaignFactor={0.1}
-        averageWageLevel={1}
-        isCeo={false}
-        busy={false}
-        message=""
-        onOpenBuild={noop}
-        onCancelOrder={noop}
-        onMothball={noop}
-        onReactivate={noop}
-      />
-    );
-
-    expect(screen.queryByText(/Advertising campaigns counted/)).toBeNull();
-    expect(
-      screen.getByText(/Entertainment output is shown in its own commodity ledger/)
     ).toBeTruthy();
   });
 });

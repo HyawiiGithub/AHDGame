@@ -8,6 +8,7 @@ import type { NationalElectionEntry, NationalPosition } from "./types";
 import { getPositionLabels, POSITION_DESC } from "./helpers";
 import { apiErrorText } from "@/lib/errors/catalog";
 import type { PartyLeadershipTitles } from "@/lib/db/types/party";
+import { ElectionClockBadge } from "./ElectionClockBadge";
 
 // Renders "Available in 5h 23m" / "Available in 47m" from a positive
 // remaining-ms value. Used in the Run button's disabled state when the
@@ -83,8 +84,8 @@ export function NationalElectionPanel({
   if (!election)
     return (
       <div className="rounded-xl border border-card-border bg-card p-5">
-        <p className="text-sm font-semibold mb-1">{label}</p>
-        <p className="text-xs text-muted">No election data yet.</p>
+        <p className="text-body font-semibold mb-1">{label}</p>
+        <p className="text-body-sm text-muted">No election data yet.</p>
       </div>
     );
 
@@ -100,43 +101,24 @@ export function NationalElectionPanel({
         <div className="flex items-start justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 mb-1">
-              <h3 className="font-bold text-base text-foreground">{label} election</h3>
+              <h3 className="font-bold text-body-lg text-foreground">{label} election</h3>
               {isVoting && (
                 <span className="h-2 w-2 rounded-full bg-red-500" title="Voting in progress" />
               )}
             </div>
-            <p className="text-xs text-muted max-w-[85%] leading-relaxed">
+            <p className="text-body-sm text-muted max-w-[85%] leading-relaxed">
               {POSITION_DESC[position]}
             </p>
           </div>
 
           <div className="shrink-0 text-right">
-            {isVoting ? (
-              <div className="flex flex-col items-end">
-                <span className="text-body-sm font-medium text-muted">Time remaining</span>
-                <span
-                  className={`text-lg font-bold tabular-nums leading-none mt-1 ${
-                    remaining <= 12
-                      ? "text-red-400"
-                      : remaining <= 24
-                        ? "text-yellow-400"
-                        : "text-foreground"
-                  }`}
-                >
-                  {remaining}t
-                </span>
-              </div>
-            ) : (
-              <span
-                className={`inline-flex items-center rounded-md px-2.5 py-1 text-xs font-medium border ${
-                  election.status === "completed"
-                    ? "bg-green-500/10 text-green-500 border-green-500/20"
-                    : "bg-muted/10 text-muted border-muted/20"
-                }`}
-              >
-                {election.status === "completed" ? "Completed" : election.status}
-              </span>
-            )}
+            <ElectionClockBadge
+              isVoting={isVoting}
+              remaining={remaining}
+              status={election.status}
+              urgentAt={12}
+              warnAt={24}
+            />
           </div>
         </div>
       </div>
@@ -160,20 +142,24 @@ export function NationalElectionPanel({
                   </svg>
                 </div>
                 <div>
-                  <p className="text-sm font-semibold text-foreground">
+                  <p className="text-body font-semibold text-foreground">
                     <span className="text-green-500">{election.winnerName}</span> elected
                   </p>
-                  <p className="text-xs text-muted">New {label} confirmed</p>
+                  <p className="text-body-sm text-muted">New {label} confirmed</p>
                 </div>
               </>
             ) : (
-              <p className="text-sm text-muted italic pl-1">No candidates — position unchanged.</p>
+              <p className="text-body text-muted italic pl-1">
+                No candidates — position unchanged.
+              </p>
             )}
           </div>
         )}
 
         {msg && (
-          <div className={`rounded-lg p-3 text-sm font-medium ${getMessageStyle(msg)}`}>{msg}</div>
+          <div className={`rounded-lg p-3 text-body font-medium ${getMessageStyle(msg)}`}>
+            {msg}
+          </div>
         )}
 
         {isVoting && canRun && (
@@ -189,7 +175,7 @@ export function NationalElectionPanel({
                       ? "Withdraw from your other candidacy first"
                       : undefined
                 }
-                className="inline-flex items-center justify-center rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-primary-dark disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center justify-center rounded-lg bg-primary px-4 py-2 text-body-sm font-bold text-primary-foreground transition-colors hover:bg-primary-dark disabled:cursor-not-allowed disabled:bg-card-border disabled:text-muted disabled:hover:bg-card-border"
               >
                 {loading ? "Processing..." : cooldownActive ? cooldownLabel : `Run for ${label}`}
               </button>
@@ -201,7 +187,7 @@ export function NationalElectionPanel({
                     act("enter", { position, withdraw: true });
                 }}
                 disabled={loading}
-                className="inline-flex items-center justify-center rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-xs font-bold text-red-400 transition-colors hover:bg-red-500/20 disabled:opacity-50"
+                className="inline-flex items-center justify-center rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-body-sm font-bold text-red-400 transition-colors hover:bg-red-500/20 disabled:opacity-50"
               >
                 {loading ? "Processing..." : "Withdraw campaign"}
               </button>
@@ -212,14 +198,14 @@ export function NationalElectionPanel({
         {/* Under the committee method a member may stand but not vote. Say so,
             rather than silently rendering no Vote buttons (ticket #1291). */}
         {isVoting && canRun && !canVote && electionMethod === "committee" && (
-          <div className="rounded-lg border border-card-border bg-card-elevated p-3 text-xs text-muted">
+          <div className="rounded-lg border border-card-border bg-card-elevated p-3 text-body-sm text-muted">
             This party elects its leadership by committee vote. You can stand for a seat, but only
             committee members and national leadership cast ballots in this race.
           </div>
         )}
 
         <div>
-          <h4 className="mb-3 text-xs font-semibold text-muted flex items-center gap-2">
+          <h4 className="mb-3 text-body-sm font-semibold text-muted flex items-center gap-2">
             Candidates
             <span className="rounded-full bg-card-elevated px-1.5 py-0.5 text-body-sm text-muted-foreground">
               {election.candidates.length}
@@ -236,7 +222,7 @@ export function NationalElectionPanel({
 
           {election.candidates.length === 0 ? (
             <div className="rounded-lg border border-dashed border-card-border p-6 text-center">
-              <p className="text-sm text-muted">No candidates have entered this race yet.</p>
+              <p className="text-body text-muted">No candidates have entered this race yet.</p>
             </div>
           ) : (
             <div className="space-y-3">
@@ -284,7 +270,7 @@ export function NationalElectionPanel({
                         </div>
 
                         {isMyVote && (
-                          <div className="mt-1 flex items-center gap-1.5 text-xs font-medium text-green-400">
+                          <div className="mt-1 flex items-center gap-1.5 text-body-sm font-medium text-green-400">
                             <svg
                               className="h-3 w-3"
                               fill="none"
@@ -305,7 +291,7 @@ export function NationalElectionPanel({
 
                       <div className="flex items-center gap-4 shrink-0">
                         <div className="text-right">
-                          <div className="text-lg font-bold tabular-nums leading-none">
+                          <div className="text-heading font-bold tabular-nums leading-none">
                             {displayVoteCount}
                           </div>
                           <div className="text-body-sm font-medium text-muted mt-0.5">
@@ -317,7 +303,7 @@ export function NationalElectionPanel({
                           <button
                             onClick={() => act("vote", { position, candidateId: c.characterId })}
                             disabled={loading}
-                            className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-xs font-semibold shadow-sm transition-all hover:border-primary hover:text-primary disabled:opacity-50"
+                            className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-body-sm font-semibold shadow-sm transition-all hover:border-primary hover:text-primary disabled:opacity-50"
                           >
                             Vote
                           </button>
@@ -325,7 +311,7 @@ export function NationalElectionPanel({
                         {isVoting && canVote && isMyVote && (
                           <button
                             disabled
-                            className="cursor-default rounded-lg border border-transparent bg-green-500/10 px-3 py-1.5 text-xs font-semibold text-green-500 opacity-50"
+                            className="cursor-default rounded-lg border border-transparent bg-green-500/10 px-3 py-1.5 text-body-sm font-semibold text-green-500 opacity-50"
                           >
                             Voted
                           </button>

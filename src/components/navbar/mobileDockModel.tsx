@@ -1,12 +1,12 @@
 "use client";
 
 import React, { type ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/navbar/NavigationLink";
 import { useTranslations } from "next-intl";
 import { CountryFlag } from "@/components/CountryFlag";
 import { type CountryId } from "@/lib/constants/countriesCore";
 import type { DesktopNavMenu } from "./desktopNavModel";
-import { buildMobileDock, type DockIconSpec } from "./mobileDockBuilder";
+import { buildMobileDock, DOCK_SHEET_KEYS, type DockIconSpec } from "./mobileDockBuilder";
 import type { NavTranslator } from "./dockMenus";
 import {
   MobileDockGridIcon,
@@ -65,7 +65,7 @@ export function useMobileDockModel({ enabled, onClose, search, ...input }: Mobil
   }));
 
   const sheets: Partial<Record<DockSheetKey, DockSheet>> = {};
-  for (const key of ["state", "nation", "more"] as const) {
+  for (const key of DOCK_SHEET_KEYS) {
     const sheet = spec.sheets[key];
     if (!sheet) continue;
     sheets[key] = {
@@ -82,7 +82,7 @@ export function useMobileDockModel({ enabled, onClose, search, ...input }: Mobil
               href={option.href}
               onClick={onClose}
               aria-current={option.current ? "true" : undefined}
-              className={`flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium ${option.current ? "border-primary/50 bg-primary/10 text-foreground" : "border-card-border text-muted"}`}
+              className={`flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-body-sm font-medium ${option.current ? "border-primary/50 bg-primary/10 text-foreground" : "border-card-border text-muted"}`}
             >
               <CountryFlag country={option.country} size="sm" />
               {option.label}

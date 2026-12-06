@@ -2,6 +2,7 @@
 
 import React from "react";
 import type { ElectionDetail } from "./ElectionDetailTypes";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 interface PrimaryPhaseNoteProps {
   election: ElectionDetail;
@@ -10,9 +11,8 @@ interface PrimaryPhaseNoteProps {
 }
 
 /**
- * The one place that explains primary scoring. The headline stays short; the
- * full formula sits behind a disclosure. The page used to print a second,
- * near-identical paragraph at the very bottom — that has been folded in here.
+ * The one place that explains primary scoring: short headline, full formula
+ * behind a disclosure.
  */
 export function PrimaryPhaseNote({
   election,
@@ -23,7 +23,8 @@ export function PrimaryPhaseNote({
   // US presidential is the only race using the staggered state-by-state
   // primary map; everyone else (parliamentary lower chambers, state-level
   // single-winner races) shares the standard primary-share formula.
-  const isUSPresidential = election.countryId === "US" && election.electionType === "president";
+  const isUSPresidential =
+    countryHasFeature("usUi", election.countryId) && election.electionType === "president";
   const plural = advancingCount === 1 ? "" : "s";
 
   return (
@@ -42,7 +43,7 @@ export function PrimaryPhaseNote({
             d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
           />
         </svg>
-        <p className="text-xs text-muted/90">
+        <p className="text-body-sm text-muted/90">
           <span className="font-medium text-warning">Primary Phase.</span>{" "}
           {isUSPresidential
             ? "Shares show projected delegate share from the live state-by-state primary map. Top candidate per party advances."
@@ -52,14 +53,14 @@ export function PrimaryPhaseNote({
       </div>
 
       <details className="group mt-1.5 pl-5">
-        <summary className="cursor-pointer list-none text-[11px] font-medium text-warning/80 hover:text-warning">
+        <summary className="cursor-pointer list-none text-body-sm font-medium text-warning/80 hover:text-warning">
           <span className="group-open:hidden">How primary scoring works</span>
           <span className="hidden group-open:inline">Hide scoring detail</span>
         </summary>
-        <p className="mt-1.5 text-[11px] leading-relaxed text-muted/80">
+        <p className="mt-1.5 text-body-sm leading-relaxed text-muted/80">
           {isUSPresidential
-            ? "Primary share = candidate score ÷ total in that party. Pre-stagger projections use policy alignment (40) + favorability (25) + party influence (20) + national influence (15). Once the final 6 turns begin, awarded delegates stay locked while uncalled states keep projecting forward. Your own Campaign Presence (built on this page) multiplies vote weight in that state (about +19% at level 10, approaching +25% with further investment), separate from party-wide org."
-            : `Primary share = candidate score ÷ total in that party. Score = party alignment (40, split into state-lean 25 + party 15 where available) + favorability (35) + in-region influence (25). NPP opponents take a 25% score penalty against players.`}
+            ? "Pre-stagger projections use policy alignment (40) + favorability (25) + party influence (20) + national influence (15). Once the final 6 turns begin, awarded delegates stay locked while uncalled states keep projecting forward. Your own Campaign Presence (built on this page) multiplies vote weight in that state (about +19% at level 10, approaching +25% with further investment), separate from party-wide org."
+            : "A lead in points can produce a much wider lead in the estimate. Once votes are counted, the share shows those votes. The score reflects how closely each candidate matches the region and party, along with favorability, influence, and any campaign or non-player adjustments."}
         </p>
       </details>
     </div>

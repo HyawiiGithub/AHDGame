@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, type ReactNode } from "react";
+import { useBodyScrollLock } from "./useBodyScrollLock";
 
 interface ModalProps {
   open: boolean;
@@ -58,6 +59,7 @@ export function Modal({
   variant = "default",
 }: ModalProps) {
   const titleId = useId();
+  useBodyScrollLock(open);
 
   useEffect(() => {
     if (!open || !closeOnEscape) return;
@@ -81,7 +83,7 @@ export function Modal({
 
   return (
     <div
-      className={`fixed inset-0 z-[100] flex ${layoutClass} justify-center px-4`}
+      className={`fixed inset-0 z-[100] flex overscroll-contain ${layoutClass} justify-center px-4`}
       role="dialog"
       aria-modal
       // Without a name a screen reader announces only "dialog". String titles
@@ -103,7 +105,7 @@ export function Modal({
           className={`flex shrink-0 items-start justify-between gap-3 px-5 pt-5 pb-4 ${variant === "panel" ? "border-b border-card-border" : ""}`}
         >
           {typeof title === "string" ? (
-            <h2 id={titleId} className="flex-1 min-w-0 text-lg font-semibold text-foreground">
+            <h2 id={titleId} className="flex-1 min-w-0 text-heading font-semibold text-foreground">
               {title}
             </h2>
           ) : (

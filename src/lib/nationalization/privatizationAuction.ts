@@ -1,11 +1,17 @@
+import { auctionEscrowRefundLocal } from "./rules/auctionEscrow";
+import { withSessionDb, afterCommit, unboundDb } from "@/lib/db/sessionDb";
+import { fenceEconomicTurn } from "@/lib/api/withAtomicEconomicCommand";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import {
+  resolveCorpLiquidCurrencyCode,
+  loadFxRatesRecord,
+} from "@/lib/currency/corporationCapital";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import type {
   AuctionBid,
   AuctionBidHistoryEntry,
-  Character,
   Corporation,
-  CorporateSector,
   NationalizationAuction,
   Shareholder,
 } from "@/lib/db/types";
@@ -22,7 +28,7 @@ import { stampSubjectDeleted } from "@/lib/financialTxLog/stampDeleted";
 import { createNotification } from "@/lib/notifications";
 import { logWireEvent, wireHeadlineCorpPrivatized } from "@/lib/wireEvent";
 import { resolveNationalCorporationForSector } from "./nationalCorporation";
-import { creditTreasuryProceeds } from "./treasury";
+import { creditTreasuryProceedsPaired } from "./treasury";
 import {
   loadTreasuryCashContext,
   witnessTreasuryCash,
@@ -35,9 +41,19 @@ import { applyPrivatizationConsequences } from "./consequences/apply";
 import { recordNationalizationLedger } from "./ledger";
 import { notifyCountryResidents } from "./privatizationNotifications";
 import {
+  combineConstructionBorrowerTransferPlans,
+  prepareConstructionBorrowerTransfers,
+  settleConstructionBorrowerTransfers,
+  type ConstructionBorrowerTransferPlan,
+} from "@/lib/banking/constructionBorrowerTransfer";
+import {
   releaseConstructionPropertyTransition,
   reserveSectorsForTransition,
 } from "@/lib/corporations/securedConstructionProperty";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { nationalizationAuctionsCollection } from "@/lib/db/repositories/nationalizationAuctions";
 
 /**
  * Witness escrow cash that landed on a bidder: a bid moves it into escrow, and a
@@ -75,6 +91,45 @@ async function witnessBidEscrow(
   });
 }
 
+async function refundAuctionEscrow(
+  db: Db,
+  bid: AuctionBid,
+  forexEnabled: boolean,
+  ledger: TreasuryCashOptions,
+  now: Date,
+  site: string
+): Promise<void> {
+  let amount = bid.amount;
+  let currency = bid.escrowCurrency;
+  if (bid.corporationId) {
+    const corporation = await corporationsCollection(db).findOne({ _id: bid.corporationId });
+    if (!corporation) throw new Error("Escrow refund requires its receiving corporation");
+    currency = resolveCorpLiquidCurrencyCode(corporation) ?? bid.escrowCurrency;
+    if (forexEnabled && currency !== bid.escrowCurrency) {
+      const rates = await loadFxRatesRecord(db);
+      const sourceRate = rates[bid.escrowCurrency],
+        targetRate = rates[currency];
+      amount = auctionEscrowRefundLocal(bid.amount, sourceRate ?? NaN, targetRate ?? NaN);
+    }
+  }
+  if (!(amount > 0) || !Number.isFinite(amount)) throw new Error("Invalid auction escrow refund");
+  const landed = bid.corporationId
+    ? await refundCorpLiquidCapital(db, bid.corporationId, amount)
+    : bid.characterId
+      ? await refundCharacterCash(db, bid.characterId, currency, amount, forexEnabled)
+      : false;
+  if (!landed) throw new Error("Auction escrow refund was not delivered");
+  await witnessBidEscrow(
+    db,
+    ledger,
+    { ...bid, escrowCurrency: currency },
+    "privatization_bid_refund",
+    amount,
+    now,
+    site
+  );
+}
+
 export interface PlaceBidParams {
   auctionId: ObjectId;
   /** The acting character (bidder, or the CEO placing a corp bid). */
@@ -93,7 +148,19 @@ export interface PlaceBidParams {
  * escrow per bidder. Throws on any rejection (the route maps it to a 400).
  */
 export async function placeAuctionBid(db: Db, params: PlaceBidParams): Promise<void> {
-  const auctions = db.collection<NationalizationAuction>("nationalizationAuctions");
+  return withSessionDb(db, async (db) => {
+    const refusal = await fenceEconomicTurn(db);
+    if (refusal) throw new Error(refusal.error);
+    const state = await gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { currentTurn: 1 } }
+    );
+    await placeAuctionBidInSession(db, { ...params, turn: state?.currentTurn ?? params.turn });
+  });
+}
+
+async function placeAuctionBidInSession(db: Db, params: PlaceBidParams): Promise<void> {
+  const auctions = nationalizationAuctionsCollection(db);
   const auction = await auctions.findOne({ _id: params.auctionId });
   if (!auction || auction.status !== "open") throw new Error("Auction is not open");
   if (params.turn > auction.closesAtTurn) throw new Error("Auction has closed");
@@ -101,7 +168,7 @@ export async function placeAuctionBid(db: Db, params: PlaceBidParams): Promise<v
   // Residency gate (spec §13.3): only residents of the auction's country may bid.
   // The acting character must be a resident — this covers personal bids and
   // CEO-on-behalf corp bids alike (the corp currency match is checked below).
-  const actor = await db.collection<Character>("characters").findOne({ _id: params.characterId });
+  const actor = await charactersCollection(db).findOne({ _id: params.characterId });
   if (!actor || actor.countryId !== auction.countryId) {
     throw new Error(`Only residents of ${auction.countryId} may bid on this auction.`);
   }
@@ -116,9 +183,7 @@ export async function placeAuctionBid(db: Db, params: PlaceBidParams): Promise<v
   const isCorp = params.asCorporationId != null;
 
   if (isCorp) {
-    const corp = await db
-      .collection<Corporation>("corporations")
-      .findOne({ _id: params.asCorporationId });
+    const corp = await corporationsCollection(db).findOne({ _id: params.asCorporationId });
     if (!corp) throw new Error("Bidding corporation not found");
     if (corp.ceoVacant || corp.ceoId?.toString() !== params.characterId.toString()) {
       throw new Error("Only the CEO may bid on behalf of a corporation");
@@ -236,16 +301,7 @@ export async function placeAuctionBid(db: Db, params: PlaceBidParams): Promise<v
   // We won the leadership transition → release every displaced escrow, exactly
   // once (only the writer that flipped `bids` reaches here). Uses each bid's
   // stored escrowCurrency so a refund can't drift from how it was taken.
-  for (const o of outbid) {
-    const landed = o.corporationId
-      ? await refundCorpLiquidCapital(db, o.corporationId, o.amount)
-      : o.characterId
-        ? await refundCharacterCash(db, o.characterId, o.escrowCurrency, o.amount, forexEnabled)
-        : false;
-    if (landed) {
-      await witnessBidEscrow(db, ledger, o, "privatization_bid_refund", o.amount, now, "outbid");
-    }
-  }
+  for (const o of outbid) await refundAuctionEscrow(db, o, forexEnabled, ledger, now, "outbid");
 }
 
 /**
@@ -264,66 +320,93 @@ export async function reabsorbSpunOutCorp(
   ledger?: TreasuryCashOptions
 ): Promise<void> {
   const now = new Date();
-  const sectors = db.collection<CorporateSector>("corporateSectors");
+  const sectors = corporateSectorsCollection(db);
   const shellSectors = await sectors.find({ corporationId: shell._id }).toArray();
+
+  // Route each sector back to the NatCorp that owns its type.
+  const destByType = new Map<string, ObjectId>();
+  const destDocs = new Map<string, Corporation>();
+  for (const s of shellSectors) {
+    if (!destByType.has(s.sectorType)) {
+      const dest = await resolveNationalCorporationForSector(db, shell.countryId, s.sectorType);
+      destByType.set(s.sectorType, dest._id);
+      destDocs.set(dest._id.toHexString(), dest);
+    }
+  }
+
+  // A financed site goes back with its construction loan; its National
+  // Corporation becomes the borrower.
+  const transferPlans: ConstructionBorrowerTransferPlan[] = [];
+  const operationKey = `reabsorb:${shell._id.toHexString()}:${turn}`;
+  for (const [destHex, dest] of destDocs) {
+    const prepared = await prepareConstructionBorrowerTransfers(db, {
+      sectors: shellSectors.filter((s) => destByType.get(s.sectorType)!.toHexString() === destHex),
+      toId: dest._id,
+      toCurrency: dest.liquidCurrencyCode,
+      operationKey,
+      turn,
+    });
+    if (!prepared.ok) {
+      await settleConstructionBorrowerTransfers(
+        db,
+        combineConstructionBorrowerTransferPlans(transferPlans)
+      );
+      throw new Error(prepared.error);
+    }
+    transferPlans.push(prepared.plan);
+  }
+  const constructionTransfers = combineConstructionBorrowerTransferPlans(transferPlans);
   const transitionKeys = await reserveSectorsForTransition(
     db,
     shellSectors,
     "privatization_reabsorption",
-    `reabsorb:${shell._id.toHexString()}:${turn}`
+    operationKey,
+    false,
+    constructionTransfers
   );
-  if (!transitionKeys)
-    throw new Error("Resolve secured construction before reabsorbing this corporation");
+  if (!transitionKeys) {
+    await settleConstructionBorrowerTransfers(db, constructionTransfers);
+    throw new Error("A sector of this corporation is in another ownership change");
+  }
   const transitionKeyBySectorId = new Map(
     shellSectors.map((sector, index) => [sector._id.toHexString(), transitionKeys[index]])
   );
-
-  // Route each sector back to the NatCorp that owns its type.
-  const destByType = new Map<string, ObjectId>();
-  for (const s of shellSectors) {
-    if (!destByType.has(s.sectorType)) {
-      const dest = s.industryModel
-        ? await resolveNationalCorporationForSector(
-            db,
-            shell.countryId,
-            s.sectorType,
-            s.industryModel
-          )
-        : await resolveNationalCorporationForSector(db, shell.countryId, s.sectorType);
-      destByType.set(s.sectorType, dest._id);
-    }
-  }
-  const idsByDest = new Map<string, ObjectId[]>();
-  for (const s of shellSectors) {
-    const key = destByType.get(s.sectorType)!.toString();
-    idsByDest.set(key, [...(idsByDest.get(key) ?? []), s._id]);
-  }
-  for (const [destKey, ids] of idsByDest) {
-    for (const sectorId of ids) {
-      const transitionKey = transitionKeyBySectorId.get(sectorId.toHexString());
-      if (!transitionKey) throw new Error("A secured sector reservation was lost");
-      const moved = await sectors.updateOne(
-        {
-          _id: sectorId,
+  const moves = shellSectors.map((sector) => {
+    const transitionKey = transitionKeyBySectorId.get(sector._id.toHexString());
+    if (!transitionKey) throw new Error("A secured sector reservation was lost");
+    return {
+      updateOne: {
+        filter: {
+          _id: sector._id,
           corporationId: shell._id,
           "constructionPropertyTransition.key": transitionKey,
+          ...constructionTransfers.claimFilterFor(sector),
         },
-        { $set: { corporationId: new ObjectId(destKey), absorbedAtTurn: turn, updatedAt: now } }
-      );
-      if (moved.matchedCount !== 1)
-        throw new Error("A sector changed during the National Corporation reabsorption");
-    }
+        update: {
+          $set: {
+            corporationId: destByType.get(sector.sectorType)!,
+            ...constructionTransfers.setFor(sector._id),
+            absorbedAtTurn: turn,
+            updatedAt: now,
+          },
+        },
+      },
+    };
+  });
+  const moved = moves.length > 0 ? await sectors.bulkWrite(moves) : { matchedCount: 0 };
+  if (moved.matchedCount !== moves.length) {
+    await settleConstructionBorrowerTransfers(db, constructionTransfers);
+    throw new Error("A sector changed during the National Corporation reabsorption");
   }
+  await settleConstructionBorrowerTransfers(db, constructionTransfers);
 
   // Residual cash → the primary NatCorp (money conservation).
   if ((shell.liquidCapital ?? 0) > 0) {
-    const primary = await db
-      .collection<Corporation>("corporations")
-      .findOneAndUpdate(
-        { _id: primaryNationalCorporationId },
-        { $inc: { liquidCapital: shell.liquidCapital }, $set: { updatedAt: now } },
-        { projection: { liquidCurrencyCode: 1 } }
-      );
+    const primary = await corporationsCollection(db).findOneAndUpdate(
+      { _id: primaryNationalCorporationId },
+      { $inc: { liquidCapital: shell.liquidCapital }, $set: { updatedAt: now } },
+      { projection: { liquidCurrencyCode: 1 } }
+    );
     if (primary) {
       await witnessTreasuryCash(db, ledger, {
         flow: "corporation_liquidation",
@@ -378,15 +461,30 @@ export async function resolveNationalizationAuction(
   auction: NationalizationAuction,
   turn: number
 ): Promise<"sold" | "passedIn"> {
-  const auctions = db.collection<NationalizationAuction>("nationalizationAuctions");
-  const corps = db.collection<Corporation>("corporations");
+  return withSessionDb(db, async (db) => {
+    const current = await nationalizationAuctionsCollection(db).findOne({ _id: auction._id });
+    if (!current) throw new Error("Auction no longer exists");
+    if (current.status === "sold" || current.status === "passedIn") return current.status;
+    return resolveAuctionInSession(db, current, turn);
+  });
+}
+
+async function resolveAuctionInSession(
+  db: Db,
+  auction: NationalizationAuction,
+  turn: number
+): Promise<"sold" | "passedIn"> {
+  const auctions = nationalizationAuctionsCollection(db);
+  const corps = corporationsCollection(db);
   const now = new Date();
   const forexEnabled = await isForexEnabled();
 
-  const winner =
-    [...auction.bids]
-      .sort((a, b) => b.amount - a.amount)
-      .find((b) => b.amount >= auction.reservePrice) ?? null;
+  const shell = await corps.findOne({ _id: auction.corporationId });
+  const winner = shell
+    ? ([...auction.bids]
+        .sort((a, b) => b.amount - a.amount)
+        .find((b) => b.amount >= auction.reservePrice) ?? null)
+    : null;
   const finalStatus: "sold" | "passedIn" = winner ? "sold" : "passedIn";
 
   // Atomic claim — only the resolver that flips open→terminal runs the effects.
@@ -410,30 +508,22 @@ export async function resolveNationalizationAuction(
   if (claim.matchedCount === 0) return finalStatus; // a concurrent sweep already settled it
 
   const ledger: TreasuryCashOptions = { context: await loadTreasuryCashContext(db, turn) };
-  const refund = async (b: AuctionBid): Promise<void> => {
-    const landed = b.corporationId
-      ? await refundCorpLiquidCapital(db, b.corporationId, b.amount)
-      : b.characterId
-        ? await refundCharacterCash(db, b.characterId, b.escrowCurrency, b.amount, forexEnabled)
-        : false;
-    if (landed) {
-      await witnessBidEscrow(db, ledger, b, "privatization_bid_refund", b.amount, now, "resolve");
-    }
-  };
-
-  const shell = await corps.findOne({ _id: auction.corporationId });
+  const refund = (b: AuctionBid) =>
+    refundAuctionEscrow(db, b, forexEnabled, ledger, now, "resolve");
 
   if (!winner || !shell) {
     // Pass-in (or the shell vanished): refund everyone; re-absorb if it still exists.
     for (const b of auction.bids) await refund(b);
     if (shell) {
       await reabsorbSpunOutCorp(db, shell, auction.primaryNationalCorporationId, turn, ledger);
-      await notifyCountryResidents(db, auction.countryId, {
-        type: "corp_privatization_resolved",
-        title: "Auction passed in",
-        message: `${shell.name} did not sell at auction — it returned to state ownership.`,
-        metadata: { href: `/country/${auction.countryId.toLowerCase()}/nationalization` },
-      });
+      await afterCommit(db, () =>
+        notifyCountryResidents(unboundDb(db), auction.countryId, {
+          type: "corp_privatization_resolved",
+          title: "Auction passed in",
+          message: `${shell.name} did not sell at auction — it returned to state ownership.`,
+          metadata: { href: `/country/${auction.countryId.toLowerCase()}/nationalization` },
+        })
+      );
     }
     return "passedIn";
   }
@@ -448,8 +538,13 @@ export async function resolveNationalizationAuction(
   }
 
   // The winner's escrow already left the bidder → credit the treasury that amount.
-  await creditTreasuryProceeds(db, auction.countryId, winner.amount, now, {
+  await creditTreasuryProceedsPaired(db, {
+    countryId: auction.countryId,
+    now,
     flow: "privatization_auction_proceeds",
+    key: `privatization-auction:${auction._id.toHexString()}`,
+    site: "privatizationAuction:resolve",
+    amountLocal: winner.amount,
     ledger,
   });
 
@@ -474,9 +569,7 @@ export async function resolveNationalizationAuction(
   // existing HQ when the buyer's region is somehow absent (data-safe).
   let hqState: string | undefined;
   if (winner.characterId) {
-    const winnerChar = await db
-      .collection<Character>("characters")
-      .findOne({ _id: winner.characterId });
+    const winnerChar = await charactersCollection(db).findOne({ _id: winner.characterId });
     winnerUserId = winnerChar?.userId;
     hqState = winnerChar?.homeState;
     // `ceoType` is stamped, not inherited: a state shell may carry ceoType:"npp"
@@ -516,10 +609,9 @@ export async function resolveNationalizationAuction(
     turn,
   });
 
-  // Public State Ownership Register row (best-effort — never abort the sale).
-  try {
-    const soldSectors = await db
-      .collection<CorporateSector>("corporateSectors")
+  // The public register commits with the ownership transfer.
+  {
+    const soldSectors = await corporateSectorsCollection(db)
       .find({ corporationId: shell._id }, { projection: { sectorType: 1 } })
       .toArray();
     await recordNationalizationLedger(db, {
@@ -537,28 +629,32 @@ export async function resolveNationalizationAuction(
       legitimacyDelta: consequence?.legitimacyDelta,
       turn,
     });
-  } catch (err) {
-    console.error("[nationalizationLedger] auction privatization ledger write failed:", err);
   }
 
-  logWireEvent("corporation_privatized", wireHeadlineCorpPrivatized(shell.name), {
-    href: `/corporation/${shell.sequentialId ?? shell._id}`,
-  });
+  await afterCommit(db, () =>
+    logWireEvent("corporation_privatized", wireHeadlineCorpPrivatized(shell.name), {
+      href: `/corporation/${shell.sequentialId ?? shell._id}`,
+    })
+  );
   // Tell the country's residents the auction settled.
-  await notifyCountryResidents(db, auction.countryId, {
-    type: "corp_privatization_resolved",
-    title: "Auction sold",
-    message: `${shell.name} was sold at auction and is now privately held.`,
-    metadata: { href: `/corporation/${shell.sequentialId ?? shell._id}` },
-  });
+  await afterCommit(db, () =>
+    notifyCountryResidents(unboundDb(db), auction.countryId, {
+      type: "corp_privatization_resolved",
+      title: "Auction sold",
+      message: `${shell.name} was sold at auction and is now privately held.`,
+      metadata: { href: `/corporation/${shell.sequentialId ?? shell._id}` },
+    })
+  );
   if (winnerUserId) {
-    await createNotification({
-      userId: winnerUserId,
-      type: "ceo_vote_offer",
-      title: "Auction won",
-      message: `You won the privatization auction for ${shell.name}.`,
-      metadata: { corporationId: shell._id.toString(), corporationName: shell.name },
-    });
+    await afterCommit(db, () =>
+      createNotification({
+        userId: winnerUserId,
+        type: "ceo_vote_offer",
+        title: "Auction won",
+        message: `You won the privatization auction for ${shell.name}.`,
+        metadata: { corporationId: shell._id.toString(), corporationName: shell.name },
+      })
+    );
   }
   return "sold";
 }
@@ -568,8 +664,7 @@ export async function processNationalizationAuctions(
   db: Db,
   currentTurn: number
 ): Promise<{ sold: number; passedIn: number }> {
-  const due = await db
-    .collection<NationalizationAuction>("nationalizationAuctions")
+  const due = await nationalizationAuctionsCollection(db)
     .find({ status: "open", closesAtTurn: { $lte: currentTurn } })
     .toArray();
   let sold = 0;

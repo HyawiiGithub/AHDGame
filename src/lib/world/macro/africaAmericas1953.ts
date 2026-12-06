@@ -1,17 +1,19 @@
 /**
- * African and American 1953 sphere-macro roster (#3721).
+ * African and American 1953 sphere-macro roster.
  *
  * GDP magnitudes use the same game units as Austria's oracle (AT = 7_500).
  * Populations: UN Demographic Yearbook / national censuses early-1950s.
- * GDP: Maddison-scale *relative* sizing vs Austria, lifted to a kernel floor
+ * GDP: Maddison-scale relative sizing vs Austria, lifted to a kernel floor
  * (~2_000+ annual game units) so commodity legs survive 0.01-unit rounding
- * after tradeExposure — strong defaults, not rails.
+ * after tradeExposure. Strong defaults, not rails.
+ *
  * All ten were sovereign market economies in 1953 (no COMECON members here).
- * Colonial dependencies (Gold Coast, Congo, Algeria, etc.) remain Tier 3 until
- * authored sovereignty transitions — do not seed here. Nigeria is Tier-1
- * full-autonomous (product decision 2026-07-25), not a macro entry.
- * Resource keys are EXTRACTABLE_RESOURCES only; copper/gold/nickel/bauxite use
- * iron or rare_earth proxies where noted.
+ * Colonial dependencies (Gold Coast, Congo, Algeria, etc.) remain Tier 3
+ * until sovereignty transitions are authored; do not seed here. Nigeria is
+ * Tier-1 full-autonomous, not a macro entry.
+ *
+ * Resource keys are EXTRACTABLE_RESOURCES only; copper/gold/nickel/bauxite
+ * use iron or rare_earth proxies where noted.
  */
 import type { OperatingSectorType } from "@/lib/constants/corporations";
 import type { WorldEntityId } from "@/lib/world/worldEntityManifest";
@@ -42,11 +44,9 @@ const ET_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   healthcare: 2,
   financial: 1,
   real_estate: 1,
-  media: 1,
-  media_entertainment: 1,
+  media: 2,
   telecommunications: 1,
   chemical_industries: 0,
-  manufacturing_vehicles: 0,
   technology: 0,
 };
 
@@ -65,9 +65,7 @@ const ZA_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   healthcare: 2,
   real_estate: 2,
   telecommunications: 1,
-  media: 1,
-  media_entertainment: 1,
-  manufacturing_vehicles: 0,
+  media: 2,
   technology: 0,
 };
 
@@ -79,16 +77,14 @@ const CU_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   manufacturing: 10,
   construction: 8,
   extraction: 6, // nickel
-  media_entertainment: 6, // tourism / Havana services proxy
   financial: 4,
   energy: 3,
   defense: 3,
   healthcare: 2,
   real_estate: 2,
   telecommunications: 1,
-  media: 1,
+  media: 7,
   chemical_industries: 0,
-  manufacturing_vehicles: 0,
   technology: 0,
 };
 
@@ -105,11 +101,9 @@ const GT_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   financial: 3,
   healthcare: 2,
   real_estate: 2,
-  media: 1,
-  media_entertainment: 1,
+  media: 2,
   telecommunications: 1,
   chemical_industries: 1,
-  manufacturing_vehicles: 0,
   technology: 0,
 };
 
@@ -127,10 +121,8 @@ const PA_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   healthcare: 2,
   extraction: 2,
   telecommunications: 2,
-  media: 1,
-  media_entertainment: 1,
+  media: 2,
   chemical_industries: 1,
-  manufacturing_vehicles: 0,
   technology: 0,
 };
 
@@ -147,11 +139,9 @@ const NI_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   financial: 3,
   healthcare: 2,
   real_estate: 2,
-  media: 1,
-  media_entertainment: 1,
+  media: 2,
   telecommunications: 1,
   chemical_industries: 1,
-  manufacturing_vehicles: 0,
   technology: 0,
 };
 
@@ -170,16 +160,14 @@ const CL_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   healthcare: 2,
   real_estate: 2,
   telecommunications: 1,
-  media: 1,
-  media_entertainment: 1,
-  manufacturing_vehicles: 0,
+  media: 2,
   technology: 0,
 };
 
 const AR_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   // Perón Argentina: Pampas agri-exports, ISI manufacturing, state-led industry.
   agriculture: 24,
-  manufacturing: 20,
+  manufacturing: 22,
   construction: 8,
   logistics: 8,
   retail: 7,
@@ -188,19 +176,17 @@ const AR_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   financial: 5,
   defense: 4,
   chemical_industries: 3,
-  manufacturing_vehicles: 2,
   healthcare: 2,
   real_estate: 2,
   telecommunications: 1,
-  media: 1,
-  media_entertainment: 1,
+  media: 2,
   technology: 0,
 };
 
 const MX_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   // PRI Mexico: oil (PEMEX), ISI manufacturing, agrarian base, political stability.
   agriculture: 22,
-  manufacturing: 18,
+  manufacturing: 20,
   extraction: 12, // oil + silver/minerals
   construction: 8,
   logistics: 7,
@@ -211,10 +197,8 @@ const MX_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   chemical_industries: 3,
   healthcare: 2,
   real_estate: 2,
-  manufacturing_vehicles: 2,
   telecommunications: 1,
-  media: 1,
-  media_entertainment: 1,
+  media: 2,
   technology: 0,
 };
 
@@ -233,9 +217,7 @@ const VE_WEIGHTS: Partial<Record<OperatingSectorType, number>> = {
   healthcare: 2,
   chemical_industries: 1,
   telecommunications: 1,
-  media: 1,
-  media_entertainment: 1,
-  manufacturing_vehicles: 0,
+  media: 2,
   technology: 0,
 };
 

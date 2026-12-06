@@ -4,7 +4,6 @@ import { SECTOR_SUPPLY } from "@/lib/constants/commodities";
 import { NEUTRAL_STAT } from "@/lib/stats/statsConstants";
 import {
   COMMODITY_DOMINANCE_MULT_AT_DOUBLE,
-  COMMODITY_DOMINANCE_MULT_AT_PARITY,
   DUMPING_GUARD_SOLD_SHARE,
   commodityDominanceMarket,
   commodityDominanceMultiplier,
@@ -23,10 +22,10 @@ describe("commodity dominance ramp", () => {
   });
 
   it("hits the named anchors", () => {
-    expect(commodityDominanceMultiplier(1)).toBe(COMMODITY_DOMINANCE_MULT_AT_PARITY);
+    expect(commodityDominanceMultiplier(0.75)).toBe(1);
+    expect(commodityDominanceMultiplier(1)).toBe(1);
+    expect(commodityDominanceMultiplier(1.5)).toBeCloseTo(5.5, 10);
     expect(commodityDominanceMultiplier(2)).toBe(COMMODITY_DOMINANCE_MULT_AT_DOUBLE);
-    expect(commodityDominanceMultiplier(0.75)).toBeCloseTo(2, 10);
-    expect(commodityDominanceMultiplier(1.5)).toBeCloseTo(6.5, 10);
   });
 
   it("keeps growing, convexly, beyond double demand", () => {
@@ -45,7 +44,7 @@ describe("commodity dominance ramp", () => {
       expect(m).toBeGreaterThanOrEqual(prev - 1e-9);
       prev = m;
     }
-    expect(commodityDominanceMultiplier(1.0000001)).toBeCloseTo(3, 4);
+    expect(commodityDominanceMultiplier(1.0000001)).toBeCloseTo(1, 4);
     expect(commodityDominanceMultiplier(2.0000001)).toBeCloseTo(10, 4);
   });
 
@@ -98,32 +97,36 @@ describe("computeBuildCost with the commodity toll", () => {
       marketSharePercent: 100,
       competitorCount: 0,
       techDominanceShield: 0.9,
-      commodityDominanceRatio: 1,
+      commodityDominanceRatio: 1.5,
     });
-    expect(both.dominanceMultiplier).toBe(3);
+    expect(both.dominanceMultiplier).toBeCloseTo(5.5, 10);
   });
 
   it("prices an order by the ratio after it lands", () => {
     const models = [
       {
-        commodity: "retail",
-        label: "Retail",
+        commodity: "food",
+        label: "Food",
         demandUnits: 1000,
         potentialUnits: 400,
         yieldPerUnit: 1,
       },
     ];
     expect(dominanceMultiplierForOrder({ localMultiplier: 1, models, units: 50 })).toBe(1);
-    expect(dominanceMultiplierForOrder({ localMultiplier: 1, models, units: 600 })).toBe(3);
-    expect(dominanceMultiplierForOrder({ localMultiplier: 4, models, units: 600 })).toBe(4);
+    expect(dominanceMultiplierForOrder({ localMultiplier: 1, models, units: 600 })).toBe(1);
+    expect(dominanceMultiplierForOrder({ localMultiplier: 1, models, units: 1100 })).toBeCloseTo(
+      5.5,
+      10
+    );
+    expect(dominanceMultiplierForOrder({ localMultiplier: 6, models, units: 1100 })).toBe(6);
   });
 });
 
 describe("commodityDominanceRatio", () => {
-  const commodity = SECTOR_SUPPLY.retail?.[0]?.commodity ?? "retail";
+  const commodity = SECTOR_SUPPLY.agriculture![0].commodity;
   const sector = (id: string, capitalStock: number, queuedUnits = 0): CommodityDominanceSector => ({
     _id: id,
-    sectorType: "retail",
+    sectorType: "agriculture",
     capitalStock,
     queuedUnits,
     strategyId: null,
@@ -255,5 +258,93 @@ describe("commodityDominanceRatio for goods sold only where they are made", () =
         stateDemand: 0,
       })
     ).toBeNull();
+  });
+});
+
+describe("commodityDominanceRatio for country-booked services (ticket 1787)", () => {
+  const logistics = (id: string, stateId: string, countryId: string, capitalStock: number) =>
+    ({
+      _id: id,
+      sectorType: "logistics",
+      capitalStock,
+      queuedUnits: 0,
+      strategyId: null,
+      stateId,
+      countryId,
+    }) as CommodityDominanceSector;
+  const base = {
+    commodities: ["freight" as const],
+    targetSectorId: "az",
+    targetStateId: "AZ",
+    targetCountryId: "US",
+    extraUnits: 0,
+    isNatcorp: false,
+    turn: 10,
+    demandOf: () => 100_000,
+    stateDemandOf: () => 168,
+  };
+
+  it("measures freight against its country's demand, counting the firm's fleet in that country", () => {
+    const sectors = [
+      logistics("az", "AZ", "US", 100),
+      logistics("tx", "TX", "US", 100),
+      logistics("on", "ON", "CA", 100_000),
+    ];
+    const state = commodityDominanceRatio({ ...base, sectors });
+    const country = commodityDominanceRatio({
+      ...base,
+      sectors,
+      countryDemandOf: (_c, countryId) => (countryId === "US" ? 16_800 : null),
+    });
+    const usOnly = commodityDominanceRatio({
+      ...base,
+      sectors: sectors.slice(0, 2),
+      countryDemandOf: () => 16_800,
+    });
+    // Both US sites count; the Canadian fleet does not.
+    expect(country.ratio).toBeCloseTo(usOnly.ratio, 9);
+    // 100x the demand: a toll that read 45x in one state reads 1x across the country.
+    expect(country.ratio).toBeLessThan(state.ratio / 40);
+  });
+
+  it("books all domestic services on the country book when country demand exists, falling back to state when missing", () => {
+    expect(
+      commodityDominanceMarket({
+        commodity: "healthcare_services",
+        targetStateId: "AZ",
+        worldDemand: 500,
+        stateDemand: 5,
+        targetCountryId: "US",
+        countryDemand: 400,
+      })
+    ).toEqual({ demand: 400, stateId: null, countryId: "US" });
+    expect(
+      commodityDominanceMarket({
+        commodity: "construction_services",
+        targetStateId: "AZ",
+        worldDemand: 500,
+        stateDemand: 5,
+        targetCountryId: "US",
+        countryDemand: 400,
+      })
+    ).toEqual({ demand: 400, stateId: null, countryId: "US" });
+    expect(
+      commodityDominanceMarket({
+        commodity: "freight",
+        targetStateId: "AZ",
+        worldDemand: 500,
+        stateDemand: 5,
+        targetCountryId: "US",
+        countryDemand: null,
+      })
+    ).toEqual({ demand: 5, stateId: "AZ" });
+  });
+});
+
+describe("commodity dominance ramp: sole provider in a short market", () => {
+  it("charges nothing while potential output stays at or below market demand", () => {
+    for (const ratio of [0.51, 0.75, 0.9, 1]) {
+      expect(commodityDominanceMultiplier(ratio)).toBe(1);
+    }
   });
 });

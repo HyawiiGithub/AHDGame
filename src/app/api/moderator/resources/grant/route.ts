@@ -1,26 +1,32 @@
+import { getGameState } from "@/lib/gameState";
+import { loadCampaignCurrencyRates } from "@/lib/campaigns/campaignCurrency";
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
-import { requireModerator } from "@/lib/api/requireModerator";
+import { requireAdmin } from "@/lib/api/requireAdmin";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { parseJsonBody } from "@/lib/api/validate";
 import { moderatorResourcesGrantSchema } from "@/lib/api/schemas/admin";
+import { withAuditedGrant } from "@/lib/audit/grants/recordGrant";
+import { resourceGrantInputs } from "@/lib/audit/grants/rules";
 import { createModAuditLog } from "@/lib/modAuditLog";
-import type { Character, ExchangeRate } from "@/lib/db/types";
+
 import { ObjectId } from "mongodb";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
 import {
   buildHomeCurrencyCashGrantSetStage,
   buildCampaignFundsGrantExpression,
-} from "@/lib/currency/grantCashBuilder";
+} from "@/lib/currency/rules/grantCashBuilder";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
 
 // POST /api/moderator/resources/grant — Grant resources to players.
-// Auth: requireModerator
+// Auth: requireAdmin. Granting money or actions is an admin power; moderators get 403.
 // Errors: 400, 403
 export async function POST(request: Request) {
   try {
-    const auth = await requireModerator();
+    const auth = await requireAdmin();
     if (!auth.ok) return auth.response;
-    const { user: moderator } = auth;
+    const { admin: moderator } = auth;
 
     const parsed = await parseJsonBody(request, moderatorResourcesGrantSchema);
     if (!parsed.success) {
@@ -30,6 +36,8 @@ export async function POST(request: Request) {
 
     const db = await getDb();
     const forexEnabled = await isForexEnabled();
+    const preset = (await getGameState(db))?.preset;
+    const campaignRates = forexEnabled && funds ? await loadCampaignCurrencyRates(db) : {};
 
     const setStage: Record<string, unknown> = {
       updatedAt: new Date(),
@@ -41,13 +49,10 @@ export async function POST(request: Request) {
     if (funds !== undefined && funds !== 0) {
       if (forexEnabled) {
         setStage.funds = { $add: [{ $ifNull: ["$funds", 0] }, funds] };
-        const rateDocs = await db.collection<ExchangeRate>("exchangeRates").find({}).toArray();
-        const rateByCountry = new Map<string, number>(
-          rateDocs.map((r) => [r._id as string, r.rate])
-        );
         setStage["currencyBalances.campaign"] = buildCampaignFundsGrantExpression(
           funds,
-          rateByCountry
+          campaignRates,
+          preset
         );
       } else {
         setStage.funds = { $add: [{ $ifNull: ["$funds", 0] }, funds] };
@@ -62,37 +67,22 @@ export async function POST(request: Request) {
             $add: [{ $ifNull: [`$currencyBalances.personal.${currency}`, 0] }, cashOnHand],
           };
         } else {
-          // Route to each character's home currency, converting ₳ → home currency at the
-          // live FX rate so every country receives equal real value. `cashOnHand` is
-          // interpreted as internal units (USD-equivalent, rate = 1.0). Built per-currency
-          // so currencies shared by two countries (EUR: DE + IE) accumulate into one bucket
-          // at one rate instead of clobbering each other (which previously zeroed out DE).
-          const rateDocs = await db.collection<ExchangeRate>("exchangeRates").find({}).toArray();
+          // Converts cashOnHand (internal USD-equivalent units, rate 1.0) to each
+          // character's home currency at live FX so every country gets equal real value.
+          // Accumulate per currency, not per country, so shared currencies (EUR: DE + IE)
+          // sum into one bucket instead of clobbering each other.
+          const rateDocs = await exchangeRatesCollection(db).find({}).toArray();
           const rateByCountry = new Map<string, number>(
             rateDocs.map((r) => [r._id as string, r.rate])
           );
-          Object.assign(setStage, buildHomeCurrencyCashGrantSetStage(cashOnHand, rateByCountry));
+          Object.assign(
+            setStage,
+            buildHomeCurrencyCashGrantSetStage(cashOnHand, rateByCountry, preset)
+          );
         }
       } else {
         setStage.cashOnHand = { $add: [{ $ifNull: ["$cashOnHand", 0] }, cashOnHand] };
       }
-    }
-
-    let affectedCount = 0;
-
-    if (allPlayers) {
-      const result = await db
-        .collection<Character>("characters")
-        .updateMany({}, [{ $set: setStage }]);
-      affectedCount = result.modifiedCount;
-    } else {
-      const ids = characterIds ?? [];
-      const objectIds = ids.map((id: string) => new ObjectId(id));
-
-      const result = await db
-        .collection<Character>("characters")
-        .updateMany({ _id: { $in: objectIds } }, [{ $set: setStage }]);
-      affectedCount = result.modifiedCount;
     }
 
     const resourceParts: string[] = [];
@@ -113,6 +103,26 @@ export async function POST(request: Request) {
       );
     }
     const resourceDesc = resourceParts.join(", ");
+
+    let affectedCount = 0;
+    await withAuditedGrant(
+      db,
+      resourceGrantInputs(parsed.data, moderator.userId, `Control panel grant: ${resourceDesc}`),
+      async () => {
+        if (allPlayers) {
+          const result = await charactersCollection(db).updateMany({}, [{ $set: setStage }]);
+          affectedCount = result.modifiedCount;
+        } else {
+          const ids = characterIds ?? [];
+          const objectIds = ids.map((id: string) => new ObjectId(id));
+
+          const result = await charactersCollection(db).updateMany({ _id: { $in: objectIds } }, [
+            { $set: setStage },
+          ]);
+          affectedCount = result.modifiedCount;
+        }
+      }
+    );
 
     await createModAuditLog({
       moderatorId: moderator.userId,

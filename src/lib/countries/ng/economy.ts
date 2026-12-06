@@ -6,19 +6,13 @@ import type { LegalStructureId } from "@/lib/constants/legalStructures";
 /**
  * NG's money.
  *
- * ⚠ GENERATED FROM `__snapshots__/ng.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
- *
+ * GENERATED, not transcribed. Regenerate with:
  *     npx tsx scripts/countries/gen-country-economy.ts NG --force
  *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
+ * The exchange rate is deliberately absent: a rate is a fact about a currency
+ * PAIR in a YEAR and belongs beside the rate table it must stay consistent with.
  *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
+ * All figures are in local currency and not comparable across countries.
  */
 
 const currencyCode = "NGN" as CurrencyCode;
@@ -41,15 +35,13 @@ const sectorWeightsBase = {
   retail: 7,
   construction: 7,
   financial: 6,
-  manufacturing: 5,
+  manufacturing: 6,
   healthcare: 4,
   logistics: 3,
   chemical_industries: 2,
   technology: 2,
-  media: 1,
-  media_entertainment: 1,
+  media: 2,
   defense: 1,
-  manufacturing_vehicles: 1,
 };
 const repEcon = {
   gdp: 144000000000000,
@@ -124,12 +116,10 @@ export const NG_ECONOMY: CountryEconomy = {
         financial: 3,
         real_estate: 2,
         healthcare: 2,
-        media: 2,
+        media: 3,
         defense: 2,
         telecommunications: 1,
-        manufacturing_vehicles: 0,
         chemical_industries: 0,
-        media_entertainment: 1,
         technology: 0,
       },
       "1979": {
@@ -138,7 +128,7 @@ export const NG_ECONOMY: CountryEconomy = {
         construction: 12,
         agriculture: 10,
         retail: 7,
-        manufacturing: 5,
+        manufacturing: 6,
         real_estate: 4,
         healthcare: 2,
         financial: 2,
@@ -146,15 +136,13 @@ export const NG_ECONOMY: CountryEconomy = {
         logistics: 4,
         telecommunications: 1,
         technology: 0,
-        manufacturing_vehicles: 1,
         chemical_industries: 1,
-        media: 1,
-        media_entertainment: 2,
+        media: 3,
       },
       "1991": {
         extraction: 30,
         agriculture: 27,
-        manufacturing: 8,
+        manufacturing: 9,
         energy: 6,
         construction: 6,
         real_estate: 5,
@@ -164,10 +152,8 @@ export const NG_ECONOMY: CountryEconomy = {
         healthcare: 2,
         logistics: 2,
         chemical_industries: 2,
-        manufacturing_vehicles: 1,
         technology: 1,
-        media: 1,
-        media_entertainment: 1,
+        media: 2,
         defense: 1,
       },
     },

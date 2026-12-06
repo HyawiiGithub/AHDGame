@@ -9,7 +9,6 @@ import { parseJsonBody, schemas } from "@/lib/api/validate";
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { resolveCorporation } from "@/lib/api/corporations/resolveQuery";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
-import { isSubsidiaryCorporationsEnabled } from "@/lib/corporations/subsidiaries/featureFlag";
 import { appointSubsidiaryCeo } from "@/lib/corporations/subsidiaries/commands/appointSubsidiaryCeo";
 
 const bodySchema = z.object({
@@ -38,9 +37,6 @@ export async function POST(request: Request, { params }: RouteParams) {
     const db = await getDb();
     const corpGuard = await requireCorporationActionsEnabled(db);
     if (corpGuard) return corpGuard;
-    if (!(await isSubsidiaryCorporationsEnabled())) {
-      return errorResponse(403, "Subsidiary corporations are not enabled.");
-    }
 
     const parsed = await parseJsonBody(request, bodySchema);
     if (!parsed.success) return errorResponse(parsed.status, parsed.error);
@@ -53,6 +49,7 @@ export async function POST(request: Request, { params }: RouteParams) {
     const result = await appointSubsidiaryCeo(db, {
       sub: subResolved.corporation,
       callerUserId: new ObjectId(auth.user.userId),
+      callerCharacterId: auth.user.activeCharacterId,
       ceoType: parsed.data.ceoType,
       characterId: parsed.data.characterId ? new ObjectId(parsed.data.characterId) : undefined,
       forcedNppId: parsed.data.forcedNppId,

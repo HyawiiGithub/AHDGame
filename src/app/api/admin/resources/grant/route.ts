@@ -1,14 +1,19 @@
+import { getGameState } from "@/lib/gameState";
+import {
+  loadCampaignCurrencyRates,
+  campaignLocalRate,
+  getCampaignCurrency,
+} from "@/lib/campaigns/campaignCurrency";
 import { withAdminRoute } from "@/lib/api/withAdminAuth";
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
 import { errorResponse } from "@/lib/api/errors";
 import { parseJsonBody } from "@/lib/api/validate";
 import { adminResourcesGrantSchema } from "@/lib/api/schemas/admin";
-import type { Character, ExchangeRate } from "@/lib/db/types";
+
 import { ObjectId } from "mongodb";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
 import {
-  COUNTRY_CURRENCY_MAP,
   INITIAL_RATES,
   getCountryIdForCurrency,
   type CurrencyCode,
@@ -16,10 +21,16 @@ import {
 import {
   buildHomeCurrencyCashGrantSetStage,
   buildCampaignFundsGrantExpression,
-} from "@/lib/currency/grantCashBuilder";
+} from "@/lib/currency/rules/grantCashBuilder";
 import { ENERGY_MAX_ACTION_CAP } from "@/lib/stats/statsConstants";
 import { emitTxBulk, loadTxThresholds } from "@/lib/financialTxLog/emit";
 import { POSITION_UPDATE_VOUCHER_GRANT_AMOUNT } from "@/lib/positionUpdateVouchers/rules";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { withAuditedGrant } from "@/lib/audit/grants/recordGrant";
+import { resourceGrantInputs } from "@/lib/audit/grants/rules";
+import { adminLogsCollection } from "@/lib/db/repositories/adminLogs";
+import type { Document } from "mongodb";
 
 export const POST = withAdminRoute(async (auth, request: Request) => {
   const { admin } = auth;
@@ -33,6 +44,8 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
 
   const db = await getDb();
   const forexEnabled = await isForexEnabled();
+  const preset = (await getGameState(db))?.preset;
+  const campaignRates = forexEnabled && funds ? await loadCampaignCurrencyRates(db) : {};
 
   // Build the aggregation pipeline $set stage
   const setStage: Record<string, unknown> = {
@@ -58,11 +71,10 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
   if (funds !== undefined && funds !== 0) {
     if (forexEnabled) {
       setStage.funds = { $add: [{ $ifNull: ["$funds", 0] }, funds] };
-      const rateDocs = await db.collection<ExchangeRate>("exchangeRates").find({}).toArray();
-      const rateByCountry = new Map<string, number>(rateDocs.map((r) => [r._id as string, r.rate]));
       setStage["currencyBalances.campaign"] = buildCampaignFundsGrantExpression(
         funds,
-        rateByCountry
+        campaignRates,
+        preset
       );
     } else {
       setStage.funds = { $add: [{ $ifNull: ["$funds", 0] }, funds] };
@@ -77,16 +89,18 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
           $add: [{ $ifNull: [`$currencyBalances.personal.${currency}`, 0] }, cashOnHand],
         };
       } else {
-        // Route to each character's home currency, converting ₳ → home currency at the
-        // live FX rate so every country receives equal real value. `cashOnHand` is
-        // interpreted as internal units (USD-equivalent, rate = 1.0). Built per-currency
-        // so currencies shared by two countries (EUR: DE + IE) accumulate into one bucket
-        // at one rate instead of clobbering each other (which previously zeroed out DE).
-        const rateDocs = await db.collection<ExchangeRate>("exchangeRates").find({}).toArray();
+        // Route to each character's home currency, converting ₳ → home currency at
+        // the live FX rate so every country receives equal real value. `cashOnHand`
+        // is internal units (USD-equivalent, rate = 1.0). Bucket per currency so
+        // currencies shared by two countries (EUR: DE + IE) accumulate together.
+        const rateDocs = await exchangeRatesCollection(db).find({}).toArray();
         const rateByCountry = new Map<string, number>(
           rateDocs.map((r) => [r._id as string, r.rate])
         );
-        Object.assign(setStage, buildHomeCurrencyCashGrantSetStage(cashOnHand, rateByCountry));
+        Object.assign(
+          setStage,
+          buildHomeCurrencyCashGrantSetStage(cashOnHand, rateByCountry, preset)
+        );
       }
     } else {
       setStage.cashOnHand = { $add: [{ $ifNull: ["$cashOnHand", 0] }, cashOnHand] };
@@ -96,23 +110,6 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
     setStage.positionUpdateVouchers = {
       $add: [{ $ifNull: ["$positionUpdateVouchers", 0] }, POSITION_UPDATE_VOUCHER_GRANT_AMOUNT],
     };
-  }
-
-  let affectedCount = 0;
-
-  if (allPlayers) {
-    const result = await db
-      .collection<Character>("characters")
-      .updateMany({}, [{ $set: setStage }]);
-    affectedCount = result.modifiedCount;
-  } else {
-    const ids = characterIds ?? [];
-    const objectIds = ids.map((id: string) => new ObjectId(id));
-
-    const result = await db
-      .collection<Character>("characters")
-      .updateMany({ _id: { $in: objectIds } }, [{ $set: setStage }]);
-    affectedCount = result.modifiedCount;
   }
 
   // Build description for log
@@ -138,9 +135,29 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
   }
   const resourceDesc = resourceParts.join(", ");
 
+  let affectedCount = 0;
+  await withAuditedGrant(
+    db,
+    resourceGrantInputs(parsed.data, admin.userId, `Control panel grant: ${resourceDesc}`),
+    async () => {
+      if (allPlayers) {
+        const result = await charactersCollection(db).updateMany({}, [{ $set: setStage }]);
+        affectedCount = result.modifiedCount;
+      } else {
+        const ids = characterIds ?? [];
+        const objectIds = ids.map((id: string) => new ObjectId(id));
+
+        const result = await charactersCollection(db).updateMany({ _id: { $in: objectIds } }, [
+          { $set: setStage },
+        ]);
+        affectedCount = result.modifiedCount;
+      }
+    }
+  );
+
   // Log the action
   const logNow = new Date();
-  await db.collection("adminLogs").insertOne({
+  await adminLogsCollection<Document>(db).insertOne({
     category: "system",
     action: "resources_granted",
     username: "SYSTEM",
@@ -158,19 +175,14 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
     ((funds !== undefined && funds !== 0) || (cashOnHand !== undefined && cashOnHand !== 0))
   ) {
     const objectIds = characterIds.map((id: string) => new ObjectId(id));
-    const affectedChars = await db
-      .collection<Character>("characters")
+    const affectedChars = await charactersCollection(db)
       .find({ _id: { $in: objectIds } }, { projection: { _id: 1, name: 1, countryId: 1 } })
       .toArray();
     const transferThresholds = await loadTxThresholds(db);
-    const rateDocs = forexEnabled
-      ? await db.collection<ExchangeRate>("exchangeRates").find({}).toArray()
-      : [];
+    const rateDocs = forexEnabled ? await exchangeRatesCollection(db).find({}).toArray() : [];
     const rateByCountry = new Map<string, number>(rateDocs.map((r) => [r._id as string, r.rate]));
     const transferEntries = affectedChars.flatMap((char) => {
-      const homeCurrency = (COUNTRY_CURRENCY_MAP[
-        char.countryId as keyof typeof COUNTRY_CURRENCY_MAP
-      ] ?? "USD") as CurrencyCode;
+      const homeCurrency = getCampaignCurrency(char.countryId, preset);
       // Resolve the rate per-currency (via the currency's anchor country) so the ledger
       // amount matches the credit for countries that share a currency (e.g. IE uses the
       // DE-anchored EUR rate, not its own missing/initial rate).
@@ -197,7 +209,9 @@ export const POST = withAdminRoute(async (auth, request: Request) => {
           subjectType: "character",
           subjectId: char._id,
           subjectName: char.name,
-          amount: forexEnabled ? funds * homeRate : funds,
+          amount: forexEnabled
+            ? funds * campaignLocalRate(char.countryId, campaignRates, preset)
+            : funds,
           currencyCode: homeCurrency,
           meta: { ...baseMeta, resource: "campaign_funds" },
         });

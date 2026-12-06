@@ -1,3 +1,5 @@
+import { readResetMetricBoard } from "@/lib/resetMetrics/readBoard";
+import { readNationalMetricRollup } from "@/lib/resetMetrics/readNationalRollup";
 /**
  * National Economic Outlook payload (`GET /api/country/[code]/economy`).
  *
@@ -11,14 +13,12 @@
 
 import type { Db } from "mongodb";
 import type {
-  CentralBank,
   GameConfig,
   State,
   StockExchangeSnapshot,
   ExchangeRate,
   TurnSnapshot,
 } from "@/lib/db/types";
-import type { FederalBudget } from "@/lib/db/types/budget";
 import type { StateMetrics } from "@/lib/db/types/stateMetrics";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { getExchangeApiKey } from "@/lib/constants/exchangeRegistry";
@@ -27,6 +27,7 @@ import { getMonetaryPolicyScope } from "@/lib/centralBank/helpers";
 import { getGameState } from "@/lib/gameState";
 import { getInflationTarget, getNeutralPrimeRate } from "@/lib/budget/inflation";
 import { federalSurplus } from "@/lib/budget/federalSurplus";
+import { loadBudgetDisplayAccounts } from "@/lib/publicFinance/queries/budgetDisplayAccounts";
 import { resolveRatioGdp } from "@/lib/budget/gdpDenominator";
 import { populationWeightedAverage } from "@/lib/metrics/populationWeightedAverage";
 import { aggregateExchangeTotals } from "@/lib/stockExchange/aggregate";
@@ -45,6 +46,17 @@ import {
   householdPriceAdjustedValue,
   HOUSEHOLD_PRICE_INDEX_BASELINE,
 } from "@/lib/economy/householdPriceIndex";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { buildDebtOutlook, type DebtOutlook } from "@/lib/economy/debtOutlook";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import { stockExchangeSnapshotsCollection } from "@/lib/db/repositories/stockExchangeSnapshots";
+import type { DebtTrajectory } from "@/lib/budget/rules/sovereignDebtSustainability";
+import { explainSovereignRate } from "@/lib/budget/rules/sovereignRate";
+import { sovereignInputsFromBudget } from "@/lib/budget/rules/sovereignInputs";
 
 interface HistoryPoint {
   turn: number;
@@ -71,7 +83,19 @@ export interface CountryEconomyOutlook {
       neutral: number;
       history: HistoryPoint[];
     };
-    credit: { rating: string | null; debtToGdpRatio: number | null };
+    credit: {
+      rating: string | null;
+      debtToGdpRatio: number | null;
+      /** Which way the ratio is moving, from the same debt-dynamics identity the rollover prices. */
+      debtTrajectory: DebtTrajectory | null;
+      primaryBalancePct: number | null;
+      /** GDP the ratios on this card divide by, in millions; null when unavailable. */
+      ratioGdpMillions?: number | null;
+      /** Primary balance, in percent of GDP, that holds the ratio flat. */
+      stabilisingPrimaryBalancePct: number | null;
+      /** Ladder rate the path is priced at, in percent, before premiums. */
+      debtPathBasisPct: number | null;
+    };
   };
   realEconomy: {
     wageGrowth: number | null;
@@ -80,6 +104,7 @@ export interface CountryEconomyOutlook {
     householdPriceIndex: number;
     /** State/province-weighted national metric (not the central-bank figure). */
     unemployment: { value: number | null; trend: number | null };
+    unemploymentPublication?: "awaiting_turn" | "unavailable";
     medianIncome: { value: number | null; trend: number | null };
     /** Median income in reset-price purchasing power. */
     realMedianIncome: number | null;
@@ -94,6 +119,7 @@ export interface CountryEconomyOutlook {
     forexRate: number | null;
     /** Live budget surplus (negative = deficit), local currency. */
     surplus: number | null;
+    /** Budget balance as percent of GDP. Positive means a surplus. */
     deficitToGdp: number | null;
   };
   sectorMix: CountrySectorMixEntry[];
@@ -102,6 +128,8 @@ export interface CountryEconomyOutlook {
     concentration: number;
     status: ConcentrationStatus;
   };
+  /** Compact debt read for the comparison panel; null without a positive debt ratio. */
+  debt: DebtOutlook | null;
   /**
    * Command / dual-track shortage-economy readouts. Null for market economies
    * and when the feature flag is off with no persisted fields (byte-identical UI).
@@ -153,12 +181,11 @@ export async function buildCountryEconomyOutlook(
 
   const [bank, budget, states, gameState, exchangeRate, snapshot, sectorMix, gameConfig] =
     await Promise.all([
-      db.collection<CentralBank>("centralBanks").findOne({ _id: bankId }),
-      db
-        .collection<FederalBudget>("federalBudget")
-        .findOne({ _id: getNationalBudgetId(countryId) } as { _id: "federal" }),
-      db
-        .collection<State>("states")
+      centralBanksCollection(db).findOne({ _id: bankId }),
+      federalBudgetCollection(db).findOne({ _id: getNationalBudgetId(countryId) } as {
+        _id: "federal";
+      }),
+      statesCollection(db)
         .find({ countryId })
         .project<Pick<State, "_id" | "name" | "gdp" | "population">>({
           name: 1,
@@ -167,31 +194,39 @@ export async function buildCountryEconomyOutlook(
         })
         .toArray(),
       getGameState(db),
-      db.collection<ExchangeRate>("exchangeRates").findOne({ _id: countryId }),
+      exchangeRatesCollection(db).findOne({ _id: countryId }),
       exchangeApiKey
-        ? db
-            .collection<StockExchangeSnapshot>("stockExchangeSnapshots")
-            .findOne({ _id: exchangeApiKey })
+        ? stockExchangeSnapshotsCollection(db).findOne({ _id: exchangeApiKey })
         : Promise.resolve(null),
       aggregateCountrySectorMix(db, countryId),
-      db
-        .collection<GameConfig>("gameConfig")
-        .findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } }),
+      gameConfigCollection(db).findOne(
+        { _id: "default" },
+        { projection: { commandEconomyEnabled: 1, interstateMoneyWiringEnabled: 1 } }
+      ),
     ]);
 
-  const stateMetrics = await db
-    .collection<StateMetrics>("macroMetrics")
-    .find({ _id: { $in: states.map((s) => s._id) } })
-    .project<{
-      _id: string;
-      economic?: {
-        unemploymentRate?: { value?: number; trend?: number };
-        medianIncome?: { value?: number; trend?: number };
-      };
-    }>({ "economic.unemploymentRate": 1, "economic.medianIncome": 1 })
-    .toArray();
-
   const currentTurn = gameState?.currentTurn ?? 0;
+  const [stateMetrics, budgetAccounts] = await Promise.all([
+    macroMetricsCollection(db)
+      .find({ _id: { $in: states.map((s) => s._id) } })
+      .project<{
+        _id: string;
+        economic?: {
+          unemploymentRate?: { value?: number; trend?: number };
+          medianIncome?: { value?: number; trend?: number };
+        };
+      }>({ "economic.unemploymentRate": 1, "economic.medianIncome": 1 })
+      .toArray(),
+    budget
+      ? loadBudgetDisplayAccounts(
+          db,
+          budget,
+          countryId,
+          currentTurn,
+          gameConfig?.interstateMoneyWiringEnabled === true
+        )
+      : null,
+  ]);
   const currentYear = gameState?.currentYear ?? null;
   const commandEconomyEnabled = gameConfig?.commandEconomyEnabled === true;
   const plannedEconomy = presentPlannedEconomy(
@@ -236,11 +271,32 @@ export async function buildCountryEconomyOutlook(
   // See lib/stockExchange/aggregate.
   const stockMarketCap = snapshot ? aggregateExchangeTotals(listings).marketCap : null;
 
-  // Derived, not read: `budget.surplus` is a cache that drifts intra-year, and
-  // `federalBudgetDetail` already recomputes the same expression for the Budget
-  // page. See lib/budget/federalSurplus.
-  const surplus = budget ? federalSurplus(budget) : null;
+  const surplus = budgetAccounts ? federalSurplus(budgetAccounts) : null;
   const ratioGdp = budget ? resolveRatioGdp(budget) : 0;
+  // Display only, but on the rollover's own bases: the same helper the budget
+  // page's rate card and debt chart read, priced off the ladder rate before
+  // premiums.
+  const debtInputs = budget && ratioGdp > 0 ? sovereignInputsFromBudget(budget) : null;
+  const debtRate = debtInputs ? explainSovereignRate(debtInputs) : null;
+  const debtPath = debtRate?.path ?? null;
+  const debtOutlook = debtInputs && debtRate ? buildDebtOutlook(debtInputs, debtRate) : null;
+
+  const publishedBoard = await readResetMetricBoard(db, countryId);
+  const publishedObservations =
+    publishedBoard.status === "ready"
+      ? await readNationalMetricRollup(db, publishedBoard.board)
+      : null;
+  const unemployment =
+    publishedBoard.status === "not_enabled"
+      ? popWeighted(
+          stateMetrics.map((m) => ({
+            _id: m._id,
+            value: m.economic?.unemploymentRate?.value,
+            trend: m.economic?.unemploymentRate?.trend,
+          })),
+          populationByStateId
+        )
+      : { value: publishedObservations?.["01"]?.value ?? null, trend: null };
 
   return {
     countryId,
@@ -270,20 +326,28 @@ export async function buildCountryEconomyOutlook(
       credit: {
         rating: budget?.creditRating ?? null,
         debtToGdpRatio: budget?.debtToGdpRatio ?? null,
+        debtTrajectory: debtPath?.trajectory ?? null,
+        ratioGdpMillions: ratioGdp > 0 ? round2(ratioGdp / 1_000_000) : null,
+        primaryBalancePct:
+          surplus != null && budgetAccounts && ratioGdp > 0
+            ? round2(((surplus + budgetAccounts.spending.debtInterest) / ratioGdp) * 100)
+            : null,
+        stabilisingPrimaryBalancePct:
+          debtPath === null ? null : round2(debtPath.stabilisingPrimaryBalanceToGdp * 100),
+        debtPathBasisPct: debtRate === null ? null : round2(debtRate.afterImfCapRate * 100),
       },
     },
     realEconomy: {
       wageGrowth: budget?.economicFactors?.wageGrowth ?? null,
       tradeGrowth: budget?.economicFactors?.tradeGrowth ?? null,
       householdPriceIndex,
-      unemployment: popWeighted(
-        stateMetrics.map((m) => ({
-          _id: m._id,
-          value: m.economic?.unemploymentRate?.value,
-          trend: m.economic?.unemploymentRate?.trend,
-        })),
-        populationByStateId
-      ),
+      unemployment,
+      ...(unemployment.value == null
+        ? {
+            unemploymentPublication:
+              publishedBoard.status === "stale" ? "awaiting_turn" : "unavailable",
+          }
+        : {}),
       medianIncome,
       realMedianIncome: householdPriceAdjustedValue(medianIncome.value, householdPriceIndex),
       // SP6: the Economy page is the statistics home — total population joins
@@ -307,6 +371,15 @@ export async function buildCountryEconomyOutlook(
       concentration: clampConcentration(budget?.stateOwnershipConcentration ?? 0),
       status: concentrationStatus(budget?.stateOwnershipConcentration ?? 0),
     },
+    debt: debtOutlook
+      ? {
+          ...debtOutlook,
+          effectiveRatePct: round2(debtOutlook.effectiveRatePct),
+          projectedDebtToGdpPct: round2(debtOutlook.projectedDebtToGdpPct),
+          stabilisingPrimaryBalancePct: round2(debtOutlook.stabilisingPrimaryBalancePct),
+          basisRatePct: round2(debtOutlook.basisRatePct),
+        }
+      : null,
     plannedEconomy,
     currentYear,
     commandEconomyEnabled,

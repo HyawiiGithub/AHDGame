@@ -1,3 +1,7 @@
+vi.mock("@/lib/db/sessionDb", () => ({
+  boundSession: () => undefined,
+  withSessionDb: async (db: Db, work: (tx: Db) => Promise<unknown>) => work(db),
+}));
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Corporation, CorporateSector } from "@/lib/db/types";
 import { ObjectId, type Db } from "mongodb";
@@ -22,9 +26,6 @@ vi.mock("@/lib/api/requireCorporationActions", () => ({
 vi.mock("@/lib/api/rateLimit", () => ({
   checkRateLimit: vi.fn().mockReturnValue({ ok: true }),
   rateLimitResponse: vi.fn(),
-}));
-vi.mock("@/lib/corporations/techTree/featureFlag", () => ({
-  isSectorTechTreesEnabled: vi.fn().mockResolvedValue(false),
 }));
 vi.mock("@/lib/corporations/capexTxLog", () => ({
   emitBuildCapexTx: vi.fn().mockResolvedValue(undefined),
@@ -83,18 +84,6 @@ describe("foreign-host founding quote equals charge", () => {
       db.seed("macroMetrics", [
         { _id: stateId, countryId, economic: { costOfLiving: { value: 137.3 } } },
       ]);
-      db.seed("unownedSectors", [
-        {
-          _id: new ObjectId(),
-          stateId,
-          countryId,
-          sectorType: "manufacturing",
-          industryModel: null,
-          mediaDiscriminator: null,
-          revenue: 1_000_000,
-          headroomUnits: 100_000,
-        },
-      ]);
       const { getDb } = await import("@/lib/mongodb");
       vi.mocked(getDb).mockResolvedValue(db as unknown as Db);
       const { requireBasicAuth } = await import("@/lib/api/requireAuth");
@@ -150,10 +139,14 @@ describe("foreign-host founding quote equals charge", () => {
         .findOne({ corporationId: corpId });
       expect(sector!.countryId).toBe(countryId);
       expect(sector!.buildQueue![0].costPaidAnchor).toBeCloseTo(buildCost, 8);
-      expect(sector!.revenue / hostRate).toBeCloseTo(
-        25 * revenuePerCapacityUnitForStrategy("manufacturing", "standard", 1),
-        0
-      );
+      // Revenue is stored in whole host-currency units, so converting back
+      // carries up to half a host unit of rounding.
+      expect(
+        Math.abs(
+          sector!.revenue / hostRate -
+            25 * revenuePerCapacityUnitForStrategy("manufacturing", "standard", 1)
+        )
+      ).toBeLessThan(0.5 / hostRate + 1e-9);
     }
   );
 });

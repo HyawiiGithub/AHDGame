@@ -5,12 +5,16 @@
  */
 import type { Db, AnyBulkWriteOperation } from "mongodb";
 import { getDb } from "@/lib/mongodb";
-import type { Corporation, CorporateSector } from "@/lib/db/types";
-import type { SentimentPulse } from "@/lib/db/types/sentimentPulse";
+import type { Corporation } from "@/lib/db/types";
+
 import { computeSentimentMultiplier, getHqConfidenceSentiment } from "./sentimentEngine";
 import { computeOrderFlowMultiplier } from "./orderFlowEngine";
 import { loadActiveFtaPairs } from "@/lib/tariffs/ftaOverrides";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import type { Document } from "mongodb";
+import { sentimentPulsesCollection } from "@/lib/db/repositories/sentimentPulses";
 
 export interface ApplyPriceMultipliersResult {
   updated: number;
@@ -28,26 +32,84 @@ export interface ApplyPriceMultipliersResult {
 let sentimentTtlEnsured = false;
 async function ensureSentimentPulseTtlIndex(database: Db): Promise<void> {
   if (sentimentTtlEnsured) return;
-  await database
-    .collection("sentimentPulses")
-    .createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400, name: "ttl_createdAt" });
+  await sentimentPulsesCollection<Document>(database).createIndex(
+    { createdAt: 1 },
+    { expireAfterSeconds: 86400, name: "ttl_createdAt" }
+  );
   sentimentTtlEnsured = true;
 }
 
-export async function applyPriceMultipliers(db?: Db): Promise<ApplyPriceMultipliersResult> {
+export async function loadPriceMultiplierContext(database: Db) {
+  await ensureSentimentPulseTtlIndex(database);
+  const [pulses, confidenceDocs, activeFtaPairs] = await Promise.all([
+    sentimentPulsesCollection(database).find({}).toArray(),
+    macroMetricsCollection<Document>(database)
+      .find({}, { projection: { "economic.investorConfidence.value": 1 } })
+      .toArray(),
+    loadActiveFtaPairs(database),
+  ]);
+  return { pulses, confidenceDocs, activeFtaPairs };
+}
+
+export async function applyPriceMultipliers(
+  db?: Db,
+  options?: {
+    preloadedSectors?: ReadonlyArray<{
+      corporationId: { toString(): string };
+      countryId: string;
+      sectorType: string;
+    }>;
+    preloadedCorps?: ReadonlyArray<Corporation>;
+    preloadedContext?: Awaited<ReturnType<typeof loadPriceMultiplierContext>>;
+    operations?: AnyBulkWriteOperation<Corporation>[];
+    fundamentalPrices?: ReadonlyMap<string, number>;
+  }
+): Promise<ApplyPriceMultipliersResult> {
   const database = db ?? (await getDb());
   const now = new Date();
 
-  await ensureSentimentPulseTtlIndex(database);
+  const [multiplierContext, corps, sectors] = await Promise.all([
+    options?.preloadedContext ?? loadPriceMultiplierContext(database),
+    options?.preloadedCorps ??
+      corporationsCollection(database)
+        .find(
+          { fundamentalSharePrice: { $exists: true } },
+          {
+            projection: {
+              _id: 1,
+              countryId: 1,
+              headquartersState: 1,
+              type: 1,
+              secondaryType: 1,
+              fundamentalSharePrice: 1,
+              sharePrice: 1,
+              publicFloat: 1,
+              totalShares: 1,
+              priceMultiplierRevision: 1,
+              orderFlowMultiplier: 1,
+              orderFlowWindowBuyValue: 1,
+              orderFlowWindowSellValue: 1,
+            },
+          }
+        )
+        .toArray(),
+    options?.preloadedSectors
+      ? Promise.resolve(options.preloadedSectors)
+      : corporateSectorsCollection(database)
+          .find(
+            {},
+            {
+              projection: {
+                corporationId: 1,
+                countryId: 1,
+                sectorType: 1,
+              },
+            }
+          )
+          .toArray(),
+  ]);
+  const { pulses, confidenceDocs, activeFtaPairs } = multiplierContext;
 
-  const pulses = await database.collection<SentimentPulse>("sentimentPulses").find({}).toArray();
-
-  // Per-state investor confidence (0–100) → HQ-state share-price sentiment. One
-  // batched projection; corps join on `headquartersState`.
-  const confidenceDocs = await database
-    .collection("macroMetrics")
-    .find({}, { projection: { "economic.investorConfidence.value": 1 } })
-    .toArray();
   const investorConfidenceByState = new Map<string, number>();
   for (const doc of confidenceDocs) {
     const value = (doc as { economic?: { investorConfidence?: { value?: number } } }).economic
@@ -57,60 +119,13 @@ export async function applyPriceMultipliers(db?: Db): Promise<ApplyPriceMultipli
     }
   }
 
-  const [corps, sectors, activeFtaPairs] = await Promise.all([
-    database
-      .collection<Corporation>("corporations")
-      .find(
-        { fundamentalSharePrice: { $exists: true } },
-        {
-          projection: {
-            _id: 1,
-            countryId: 1,
-            headquartersState: 1,
-            type: 1,
-            industryModel: 1,
-            mediaDiscriminator: 1,
-            secondaryType: 1,
-            fundamentalSharePrice: 1,
-            sharePrice: 1,
-            publicFloat: 1,
-            totalShares: 1,
-            orderFlowMultiplier: 1,
-            orderFlowWindowBuyValue: 1,
-            orderFlowWindowSellValue: 1,
-          },
-        }
-      )
-      .toArray(),
-    database
-      .collection<CorporateSector>("corporateSectors")
-      .find(
-        {},
-        {
-          projection: {
-            corporationId: 1,
-            countryId: 1,
-            sectorType: 1,
-            industryModel: 1,
-            mediaDiscriminator: 1,
-          },
-        }
-      )
-      .toArray(),
-    loadActiveFtaPairs(database),
-  ]);
-
   if (corps.length === 0) return { updated: 0, pulseCount: pulses.length };
 
   const operatingSectorKeysByCorpId = new Map<string, Set<string>>();
   const operatingSectorTypesByCorpId = new Map<string, Set<string>>();
   for (const sector of sectors) {
     const corpId = sector.corporationId.toString();
-    const operatingType = getOperatingSectorType(
-      sector.sectorType,
-      sector.industryModel,
-      sector.mediaDiscriminator
-    );
+    const operatingType = sector.sectorType;
     const sectorKeys = operatingSectorKeysByCorpId.get(corpId) ?? new Set<string>();
     sectorKeys.add(`${sector.countryId}:${operatingType}`);
     operatingSectorKeysByCorpId.set(corpId, sectorKeys);
@@ -125,14 +140,13 @@ export async function applyPriceMultipliers(db?: Db): Promise<ApplyPriceMultipli
     const corpId = corp._id.toString();
     const sectorTypes = [
       ...(operatingSectorTypesByCorpId.get(corpId) ?? new Set<string>()),
-      ...(corp.type
-        ? [getOperatingSectorType(corp.type, corp.industryModel, corp.mediaDiscriminator)]
-        : []),
+      ...(corp.type ? [corp.type] : []),
       ...(corp.secondaryType ? [corp.secondaryType] : []),
     ];
     const operatingSectorKeys = operatingSectorKeysByCorpId.get(corpId) ?? new Set<string>();
 
-    const fundamentalPrice = corp.fundamentalSharePrice ?? 0;
+    const plannedPrice = options?.fundamentalPrices?.get(corpId);
+    const fundamentalPrice = plannedPrice ?? corp.fundamentalSharePrice ?? 0;
     if (fundamentalPrice <= 0) continue;
 
     const sentimentMultiplier = computeSentimentMultiplier(
@@ -173,19 +187,28 @@ export async function applyPriceMultipliers(db?: Db): Promise<ApplyPriceMultipli
 
     ops.push({
       updateOne: {
-        // CAS on fundamentalSharePrice: if a writer (e.g. the consolidate
-        // route's reverse/forward split) updated the fundamental between this
-        // pass's read and write, skip the update so we don't clobber the
-        // fresh price with a multiplier derived from the stale fundamental.
-        // See bug #0449 — deterministic clobber was fixed at the consolidate
-        // route; this CAS closes the residual sub-second race window.
-        filter: { _id: corp._id, fundamentalSharePrice: fundamentalPrice },
+        // A pricing pass consumes only its observed flow window and observed valuation.
+        filter: {
+          _id: corp._id,
+          fundamentalSharePrice: fundamentalPrice,
+          priceMultiplierRevision:
+            corp.priceMultiplierRevision === undefined
+              ? { $exists: false }
+              : corp.priceMultiplierRevision,
+          sharePrice:
+            plannedPrice ?? (corp.sharePrice === undefined ? { $exists: false } : corp.sharePrice),
+          publicFloat: corp.publicFloat === undefined ? { $exists: false } : corp.publicFloat,
+          totalShares: corp.totalShares === undefined ? { $exists: false } : corp.totalShares,
+        },
         update: {
+          $inc: {
+            priceMultiplierRevision: 1,
+            orderFlowWindowBuyValue: -(corp.orderFlowWindowBuyValue ?? 0),
+            orderFlowWindowSellValue: -(corp.orderFlowWindowSellValue ?? 0),
+          },
           $set: {
             sharePrice: newPrice,
             orderFlowMultiplier: newOrderFlowMultiplier,
-            orderFlowWindowBuyValue: 0,
-            orderFlowWindowSellValue: 0,
             updatedAt: now,
           },
         },
@@ -193,9 +216,13 @@ export async function applyPriceMultipliers(db?: Db): Promise<ApplyPriceMultipli
     });
   }
 
-  if (ops.length > 0) {
-    await database.collection<Corporation>("corporations").bulkWrite(ops);
+  if (options?.operations) {
+    options.operations.push(...ops);
+    return { updated: ops.length, pulseCount: pulses.length };
   }
-
-  return { updated: ops.length, pulseCount: pulses.length };
+  const result =
+    ops.length > 0
+      ? await corporationsCollection(database).bulkWrite(ops, { ordered: false })
+      : null;
+  return { updated: result?.matchedCount ?? 0, pulseCount: pulses.length };
 }

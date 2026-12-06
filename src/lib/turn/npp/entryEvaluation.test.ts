@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { ObjectId } from "mongodb";
-import type { Corporation, CorporateSector, UnownedSector } from "@/lib/db/types";
+import type { Corporation, CorporateSector } from "@/lib/db/types";
+import { candidate } from "./__fixtures__/marketCandidates";
+import type { MarketCandidate } from "./marketCandidates";
 import type { CorporationType } from "@/lib/constants/corporations";
-import { computeUnownedHeadroomUnits } from "@/lib/market/unownedHeadroom";
 import { evaluateNppEntry } from "./entryEvaluation";
 import type { CommodityPriceRatioFn } from "./marketSignals";
 import type { FoundingRecipeWorld } from "./foundingRecipeChoice";
@@ -22,21 +23,13 @@ function corp(overrides: Partial<Corporation> = {}): Corporation {
   } as unknown as Corporation;
 }
 
-function pool(sectorType: CorporationType = "manufacturing", stateId = "NY"): UnownedSector {
-  const revenue = 80_000_000;
-  return {
-    _id: new ObjectId(),
-    stateId,
-    countryId: "US",
-    sectorType,
-    revenue,
-    headroomUnits: computeUnownedHeadroomUnits(sectorType, revenue, 1),
-  } as unknown as UnownedSector;
+function pool(sectorType: CorporationType = "manufacturing", stateId = "NY"): MarketCandidate {
+  return candidate({ stateId, sectorType });
 }
 
 function evaluate(args: {
   corporation: Corporation;
-  pools?: UnownedSector[];
+  pools?: MarketCandidate[];
   sectors?: CorporateSector[];
   profitable?: boolean;
   marginPct?: number;
@@ -47,8 +40,9 @@ function evaluate(args: {
   fundedRecipeWorld?: FoundingRecipeWorld;
   allowExpansion?: boolean;
   wideEligible?: boolean;
+  placementSignals?: Parameters<typeof evaluateNppEntry>[0]["placementSignals"];
 }) {
-  const byCountry = new Map<string, UnownedSector[]>();
+  const byCountry = new Map<string, MarketCandidate[]>();
   for (const item of args.pools ?? [pool()]) {
     const list = byCountry.get(item.countryId) ?? [];
     list.push(item);
@@ -57,10 +51,10 @@ function evaluate(args: {
   return evaluateNppEntry({
     corp: args.corporation,
     sectors: args.sectors ?? [],
-    unownedByCountry: byCountry,
+    candidatesByCountry: byCountry,
     stateControlled: new Set<string>(),
     priceRatioOf: args.prices ?? (() => 1),
-    placementSignals: undefined,
+    placementSignals: args.placementSignals,
     plantsEnabled: false,
     eraUnitScale: 1,
     profitable: args.profitable ?? true,
@@ -199,8 +193,8 @@ describe("critical freight shortage", () => {
     expect(entry.diagnostic.reason).toBe("strategy_disallowed");
   });
 
-  it("leaves other sector types under the lever and ordinary cohort", () => {
-    const held = evaluate({
+  it("applies the same critical-shortage expansion rule uniformly to every sector type", () => {
+    const allowed = evaluate({
       corporation: corp(),
       pools: [pool("manufacturing")],
       allowExpansion: false,
@@ -208,11 +202,27 @@ describe("critical freight shortage", () => {
       wideEligible: true,
       prices: () => 2,
     });
-    expect(held.criticalShortage).toBe(true);
-    expect(held.allowExpansion).toBe(false);
-    expect(held.expansion).toBeNull();
-    expect(held.marketEntryEligible).toBe(false);
-    expect(held.diagnostic.reason).toBe("strategy_disallowed");
+    expect(allowed.criticalShortage).toBe(true);
+    expect(allowed.allowExpansion).toBe(true);
+    expect(allowed.expansion).not.toBeNull();
+    expect(allowed.marketEntryEligible).toBe(true);
+  });
+
+  it("does not treat a high nominal price ratio as a critical shortage when physical unmet demand is zero", () => {
+    const glutted = evaluate({
+      corporation: corp(),
+      pools: [pool("manufacturing")],
+      allowExpansion: false,
+      entryEligible: false,
+      wideEligible: true,
+      prices: () => 3.5,
+      placementSignals: {
+        unmetDemandUnitsOf: () => 0,
+      },
+    });
+    expect(glutted.criticalShortage).toBe(false);
+    expect(glutted.allowExpansion).toBe(false);
+    expect(glutted.expansion).toBeNull();
   });
 
   it("does not report profit or margin blocks for a critical candidate", () => {
@@ -232,40 +242,6 @@ describe("critical freight shortage", () => {
       prices: () => 1.2,
     });
     expect(ordinary.diagnostic.reason).toBe("unprofitable");
-  });
-});
-
-describe("existing media sector occupancy", () => {
-  it("still permits a different media model in the same state", () => {
-    const corporation = corp({ type: "media" });
-    const market = pool("media", "KAN");
-    const existing = {
-      _id: new ObjectId(),
-      corporationId: corporation._id,
-      countryId: "US",
-      stateId: "KAN",
-      sectorType: "media",
-      mediaDiscriminator: "entertainment",
-    } as CorporateSector;
-    expect(evaluate({ corporation, pools: [market], sectors: [existing] }).entryCandidate).toBe(
-      market
-    );
-  });
-
-  it("does not found a second entertainment sector in an occupied bucket", () => {
-    const corporation = corp({ type: "media", mediaDiscriminator: "entertainment" });
-    const market = { ...pool("media", "KAN"), mediaDiscriminator: "entertainment" as const };
-    const existing = {
-      _id: new ObjectId(),
-      corporationId: corporation._id,
-      countryId: "US",
-      stateId: "KAN",
-      sectorType: "media",
-      mediaDiscriminator: "entertainment",
-    } as CorporateSector;
-    const result = evaluate({ corporation, pools: [market], sectors: [existing] });
-    expect(result.entryCandidate).toBeNull();
-    expect(result.expansion).toBeNull();
   });
 });
 

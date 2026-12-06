@@ -1,48 +1,37 @@
-import { loadFinancialCrisisDemand } from "@/lib/livingConflict/financialDemand";
+import {
+  loadCommodityTradeContext,
+  loadFundedCommodityOutcomes,
+  settleCommodityPrices,
+} from "@/lib/market/settleCommodityPrices";
+import { substepMarker } from "@/lib/observability/phaseSubsteps";
+
 /**
- * How commodity prices move each turn. processCommodityPriceTurn sums supply and
- * demand from owned sectors, prices each commodity as 50% global + 25% national +
- * 25% state, scales retail demand by GDP growth, and books extraction depletion
- * from realized output (realizedOutputFraction). A naval blockade closes a
- * country's seaborne trade lanes for the turn (loadBlockadeClosure, built on
- * blockadeClosureByCountry).
+ * How commodity prices move each turn. processCommodityPriceTurn sums supply
+ * and demand from owned sectors, prices each commodity as 50% global + 25%
+ * national + 25% state, scales retail demand by GDP growth, and books
+ * extraction depletion from realized output (realizedOutputFraction). A naval
+ * blockade closes a country's seaborne trade lanes for the turn.
  *
- * Orchestration only: every DB read/write stays here, in the original order,
- * so the turn's query count and positional fetch sequence are unchanged. The
- * phase logic lives beside it in ./commodity/ — sectorLedger (supply-ledger
- * inputs), demandLegs (advertising, demographics, household, financial, rate,
- * government, calibration), pricing (national/reachable/state blend +
- * persistence payloads), tradeContext, sourcingSettlement (freight),
- * persistence (history, flows, trade snapshot), blockadeClosure, and
- * extractionDepletion.
+ * Orchestration only: DB reads stay here, while pricing logic lives in
+ * ./commodity/.
  */
+
 import { getDb } from "@/lib/mongodb";
-import type {
-  CorporateSector,
-  CommodityPrice,
-  StateMetrics,
-  Corporation,
-  CentralBank,
-  Bond,
-  FederalBudget,
-  ExchangeRate,
-  StateBudget,
-  GameConfig,
-} from "@/lib/db/types";
+import type { Corporation, CentralBank, ExchangeRate } from "@/lib/db/types";
 import {
   COUNTRY_CURRENCY_MAP,
   INITIAL_RATES,
-  eraRateForCurrency,
-  getInitialRates,
+  getRuntimeInitialRates,
 } from "@/lib/constants/currencies";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import {
   fxRateForCorpFromMap,
   resolveCorpLiquidCurrencyCode,
+  withAuthoredEraRates,
 } from "@/lib/currency/corporationCapital";
 import {
-  COMMODITY_TYPES,
   eraScaledBasePrices,
+  EXTRACTABLE_RESOURCES,
   computeRawSupplyDemand,
   type SectorUnitsOut,
   type CommodityType,
@@ -50,7 +39,6 @@ import {
   RETAIL_GDP_DEMAND_SCALE,
   RETAIL_GDP_MULTIPLIER_MAX,
 } from "@/lib/constants/commodities";
-import { retailLegacyDemandFactor } from "@/lib/market/retailDemandTransition";
 import {
   loadActiveSectorDemandModifierPctMap,
   loadActiveSectorOutputDemandModifierPctMap,
@@ -62,63 +50,46 @@ import {
   getDemographicsDemandEnabled,
   getHouseholdConsumptionEnabled,
 } from "@/lib/market/featureFlag";
-import {
-  plantsHouseholdUnitScale,
-  PLANTS_HOUSEHOLD_SUPPLY_CAP,
-} from "@/lib/turn/householdConsumption";
+import { PLANTS_HOUSEHOLD_SUPPLY_CAP } from "@/lib/turn/householdConsumption";
 import {
   demandSupplyCapForStage,
   normalizeCommodityFixStage,
   retailGdpParamsForStage,
-  stockCoverCapTurnsForStage,
 } from "@/lib/market/commodityFixStages";
-import { normalizeMarketRecoveryStage } from "@/lib/market/marketRecoveryStages";
+
 import {
   inputDemandRealPhaseProgress,
   inputDemandRealPhaseStartTurnFrom,
 } from "@/lib/market/inputDemandRealPhase";
 import { GOVERNMENT_DEMAND_SUPPLY_CAP } from "@/lib/turn/commodity/rules/healthcareDemandCap";
-import { STOCK_COVER_CAP_TURNS } from "@/lib/market/inventory";
+
 import { computeExtractionCapacityMultipliers } from "@/lib/turn/extraction/extractionCapacity";
 import { getStateResourceCapacityCollection } from "@/lib/db/collections/stateResourceCapacity";
 import {
   getExtractionContractsCollection,
   activeExtractionContractFilter,
 } from "@/lib/db/collections/extractionContracts";
-import type { State } from "@/lib/db/types/state";
-import { getRegisteredCountryIds } from "@/lib/country/registeredCountries";
+import { loadCountryTiers } from "@/lib/country/countryTier";
 import type { CountryId } from "@/lib/constants/countries";
-import type { GameState } from "@/lib/db/types/gameState";
 import { readProducerPathClaim } from "@/lib/market/producerMarket/liveMode";
-import {
-  fundedLedgers,
-  PRODUCER_MARKET_OUTCOMES,
-  type FundedLedgerRow,
-} from "@/lib/market/producerMarket/fundedLedgerRules";
-import {
-  selectFundedReachableBooks,
-  type FundedCountryBookRow,
-} from "@/lib/market/producerMarket/fundedBookRules";
 
-import { clearAllCommodities } from "@/lib/trade/snapshot";
-import { buildReachableBooks } from "@/lib/trade/reachableBook";
-import {
-  applyTradeConvergence,
-  capClearingToSourcedTrade,
-  tradeConvergenceK,
-} from "@/lib/trade/convergence";
-import { buildTradeAffinity } from "@/lib/trade/tradeAffinity";
-import { loadActiveFtaPairs } from "@/lib/tariffs/ftaOverrides";
-import { reconcileSignedEmbargoBills } from "@/lib/trade/reconcileEmbargoes";
-import type { Tariff } from "@/lib/db/types/tariff";
-import type { TradeEmbargo } from "@/lib/db/types/tradeEmbargo";
-import type { OrganizationMembership } from "@/lib/db/types/internationalOrganization";
 import { applySphereRoutedMacroContributions } from "@/lib/world/spheres";
-import { depletedCapacityDoc } from "@/lib/extraction/depletion";
-import { loadWorldPreset } from "@/lib/currency/gdpAnchorRate";
+
+import { depletedCapacityDoc, extractionOpeningDoc } from "@/lib/extraction/depletion";
+import {
+  buildDepositMarketHeatByResource,
+  resolveLiveExtractionRebalanceShare,
+  scaleCapacityDocForRebalance,
+} from "@/lib/extraction/rules/extractionRebalance";
+import { computeEconScaleByCountry } from "@/lib/extraction/rules/econScale";
+import {
+  buildSlidingDepositContextForState,
+  sumActiveCorporateDailyAnchorByCountry,
+} from "@/lib/extraction/slidingDepositContext";
+import { resolvePresetIdFromGameState } from "@/lib/world/presetId";
 import { getEraUnitScale } from "@/lib/constants/sectorSeedEra";
 import { resolveCommodityNominalIndices } from "@/lib/market/commodityNominalIndex";
-import { persistCommodityNominalIndex } from "@/lib/turn/commodityNominalIndexPersistence";
+
 export { realizedOutputFraction } from "@/lib/extraction/realizedOutputFraction";
 import {
   buildStateLookups,
@@ -130,36 +101,23 @@ import {
   withRealizedOutputCaps,
   accumulatePlantsUnits,
 } from "./commodity/sectorLedger";
-import {
-  applyAdvertisingDemand,
-  applyDemographicsUplift,
-  applyHouseholdDemand,
-  applyLatentFinancialDemand,
-  applyRateSensitiveDemand,
-  aggregateByCountry,
-  applyGovernmentDemand,
-  capHealthcareDemandToLocalSupply,
-  globalDemandCapSupply,
-  applyDemandCalibration,
-  demandCalibrationFor,
-  buildStatesByCountry,
-  collectHouseholdSignals,
-  sumHouseholdDemand,
-} from "./commodity/demandLegs";
-import {
-  buildNudgeMap,
-  buildLaggedRatios,
-  priceCommodity,
-  type CommodityPricingContext,
-} from "./commodity/pricing";
-import { buildBlocsByCountry, buildCurtainedCountries } from "./commodity/tradeContext";
-import { runFreightSettlementPhase } from "./commodity/sourcingSettlement";
-import { buildOwnRoutes } from "@/lib/logistics/ownRoutes";
-import { stateHops } from "@/lib/logistics/stateDistance";
-import { resolveSupplyPolicies } from "@/lib/market/internalSupply/rules";
-import { persistTurnOutputs } from "./commodity/persistence";
-import { loadBlockadeClosure } from "./commodity/blockadeClosure";
+import { demandCalibrationFor } from "./commodity/demandLegs";
+
 import { bookExtractionDepletion } from "./commodity/extractionDepletion";
+import { getCorporateSectorsCollection } from "@/lib/db/collections/corporateSectors";
+import { getCorporationsCollection } from "@/lib/db/collections/corporations";
+import { getStatesCollection } from "@/lib/db/collections/states";
+import { getFederalBudgetCollection } from "@/lib/db/collections/federalBudget";
+import { getGameStateCollection } from "@/lib/db/collections/gameState";
+
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { stateBudgetsCollection } from "@/lib/db/repositories/stateBudgets";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import { commodityPricesCollection } from "@/lib/db/repositories/commodityPrices";
+import { readPreviousCommodityPrices } from "./commodity/previousPrices";
 
 export interface CommodityPriceTurnResult {
   commoditiesUpdated: number;
@@ -208,7 +166,7 @@ export function recentDebtIssuanceFilter(turn: number) {
   };
 }
 
-export async function processCommodityPriceTurn(turn: number): Promise<CommodityPriceTurnResult> {
+async function prepareProcessCommodityPriceTurn(turn: number) {
   const db = await getDb();
   const now = new Date();
   // Window covers one game year (48 turns). Latent financial demand derives from
@@ -216,92 +174,136 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
   // leave countries whose only bonds were seeded at game start with zero demand once
   // those bonds age out — the 1-year window keeps demand stable across countries with
   // infrequent sovereign issuance (JP, CA, DE).
-  const [countries, ledgerConfig] = await Promise.all([
-    getRegisteredCountryIds(db),
-    db.collection<GameConfig>("gameConfig").findOne(
+  // The tier snapshot is the registry read plus the background flag, in the
+  // same round trip: `registeredIds` is exactly what getRegisteredCountryIds
+  // returned, and `backgroundIds` names the countries whose book comes from
+  // their macro economy (#5702). Empty on every world without the flag.
+  const [countryTiers, ledgerConfig] = await Promise.all([
+    loadCountryTiers(db),
+    gameConfigCollection(db).findOne(
       { _id: "default" },
       {
         projection: {
           marketSystemMode: 1,
           productLinesV2Enabled: 1,
           commandEconomyEnabled: 1,
-          retailDemandTransitionStartTurn: 1,
-          retailDemandTransitionTurns: 1,
           commodityNominalPriceIndex: 1,
           commodityNominalPriceIndexTurn: 1,
           stateGdpAnchorPhaseStartTurn: 1,
           tradeConvergenceFullStartTurn: 1,
+          householdConsumptionPerCapita: 1,
+          commodityScarcityDriftEnabled: 1,
+          stockCoverCapEnabled: 1,
+          producerFundedBookStage: 1,
+          canonicalFreightBillingEnabled: 1,
+          shortageResponsiveSourcingEnabled: 1,
+          freightSettlementRampStartTurn: 1,
+          freightSettlementRampTurns: 1,
+          ownFreightFirstStage: 1,
+          extractionOutputScaleEnabled: 1,
+          demographicsDemandEnabled: 1,
+          householdConsumptionEnabled: 1,
+          commodityFixStage: 1,
+          marketRecoveryStage: 1,
+          inputDemandRealPhaseStartTurn: 1,
+          producerPriceMaxMove: 1,
+          producerScarcityMaxMove: 1,
+          producerPriceMaxMultiplier: 1,
+          producerSoftPriceCeilingStage: 1,
+          producerExtractionRebalanceStage: 1,
+          producerExtractionRebalanceStartTurn: 1,
         },
       }
     ),
   ]);
+  const countries = countryTiers.registeredIds;
+  const backgroundCountryIds = new Set<string>(countryTiers.backgroundIds);
   const marketSystemMode = await getMarketSystemMode(ledgerConfig);
   const plantsLedgerEnabled = marketAtLeast(marketSystemMode, "plants");
   const productsEnabled = ledgerConfig?.productLinesV2Enabled === true && plantsLedgerEnabled;
 
   // Fetch all owned sectors, GDP growth data, corporations, central banks, states, and budgets in parallel
-  const [
-    allSectors,
-    allStateMetrics,
-    allCorporations,
-    centralBanks,
-    allStates,
-    recentBonds,
-    federalBudgets,
-    exchangeRateDocs,
-    nudgeDocs,
-    existingPrices,
-    allStateBudgets,
-  ] = await Promise.all([
-    db
-      .collection<CorporateSector>("corporateSectors")
-      .find(
-        {},
-        {
-          projection: {
-            sectorType: 1,
-            // Operating lane discriminators. Without them a canonical
-            // entertainment row reads as news media (derated, remapped) and a
-            // vehicles manufacturing row reads as generic manufacturing, so the
-            // world ledger drifts from the clearing offer.
-            industryModel: 1,
-            mediaDiscriminator: 1,
-            revenue: 1,
-            // Realized price leg (clearing factor / sold fraction) for the
-            // input-demand deflator (src/lib/market/inputDemandRealPhase.ts).
-            clearingFactor: 1,
-            soldFraction: 1,
-            countryId: 1,
-            stateId: 1,
-            corporationId: 1,
-            strategyId: 1,
-            transitionFromStrategyId: 1,
-            transitionStartTurn: 1,
-            productionPolicyLevel: 1,
-            // Plants tier: real production, capacity, cold/embargo state.
-            producedUnits: 1,
-            soldUnits: 1,
-            capitalStock: 1,
-            operatingCapacityUnits: 1,
-            mothballed: 1,
-            embargoSuspended: 1,
-            embargoExportExposure: 1,
-            militaryDivertedFraction: 1,
-            militaryDivertedTurn: 1,
-            ...(productsEnabled
-              ? {
-                  outputUnitsByCommodity: 1,
-                  outputAnchorByCommodity: 1,
-                  productQualityByCommodity: 1,
-                }
-              : {}),
-          },
-        }
-      )
-      .toArray(),
-    db
-      // SP5: economic.* lives on macroMetrics.
-      .collection<StateMetrics>("macroMetrics")
+  const allSectorsRead = (await getCorporateSectorsCollection(db))
+    .find(
+      {},
+      {
+        projection: {
+          sectorType: 1,
+          revenue: 1,
+          // Realized price leg (clearing factor / sold fraction) for the
+          // input-demand deflator (src/lib/market/inputDemandRealPhase.ts).
+          clearingFactor: 1,
+          soldFraction: 1,
+          countryId: 1,
+          stateId: 1,
+          corporationId: 1,
+          strategyId: 1,
+          transitionFromStrategyId: 1,
+          transitionStartTurn: 1,
+          productionPolicyLevel: 1,
+          // Plants tier: real production, capacity, cold/embargo state.
+          producedUnits: 1,
+          soldUnits: 1,
+          capitalStock: 1,
+          operatingCapacityUnits: 1,
+          mothballed: 1,
+          embargoSuspended: 1,
+          embargoExportExposure: 1,
+          militaryDivertedFraction: 1,
+          militaryDivertedTurn: 1,
+          ...(productsEnabled
+            ? {
+                outputUnitsByCommodity: 1,
+                outputAnchorByCommodity: 1,
+                productQualityByCommodity: 1,
+              }
+            : {}),
+        },
+      }
+    )
+    .toArray();
+  const extractionRead = Promise.allSettled([
+    allSectorsRead.then((sectors) => {
+      const stateIds = [
+        ...new Set(
+          sectors
+            .filter((sector) => sector.sectorType === "extraction")
+            .map((sector) => sector.stateId)
+        ),
+      ];
+      if (stateIds.length === 0) return null;
+      return Promise.all([
+        getStateResourceCapacityCollection(db).then((collection) =>
+          collection
+            .find(
+              { stateId: { $in: stateIds } },
+              {
+                projection: {
+                  stateId: 1,
+                  countryId: 1,
+                  resources: 1,
+                  extractedUnits: 1,
+                  extractionDepletionTurn: 1,
+                  extractionOpeningUnits: 1,
+                },
+              }
+            )
+            .toArray()
+        ),
+        getExtractionContractsCollection(db).then((collection) =>
+          collection
+            .find(
+              { stateId: { $in: stateIds }, ...activeExtractionContractFilter() },
+              { projection: { stateId: 1, corporationId: 1, resource: 1, share: 1 } }
+            )
+            .toArray()
+        ),
+      ] as const);
+    }),
+  ]).then(([result]) => result);
+  const initialReads = Promise.all([
+    allSectorsRead,
+    macroMetricsCollection(db)
       .find(
         {},
         {
@@ -316,8 +318,7 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
         }
       )
       .toArray(),
-    db
-      .collection<Corporation>("corporations")
+    (await getCorporationsCollection(db))
       .find(
         {},
         {
@@ -340,17 +341,14 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
         }
       )
       .toArray(),
-    db
-      .collection<CentralBank>("centralBanks")
+    centralBanksCollection(db)
       .find({})
       .project<Pick<CentralBank, "_id" | "countryId" | "primeRate">>({ countryId: 1, primeRate: 1 })
       .toArray(),
-    db
-      .collection<State>("states")
+    (await getStatesCollection(db))
       .find({}, { projection: { _id: 1, countryId: 1, gdp: 1, population: 1 } })
       .toArray(),
-    db
-      .collection<Bond>("bonds")
+    bondsCollection(db)
       .find(recentDebtIssuanceFilter(turn), {
         projection: {
           issuerType: 1,
@@ -361,14 +359,10 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
         },
       })
       .toArray(),
-    db
-      .collection<FederalBudget>("federalBudget")
-      // The WHOLE category map, not named paths. This projection pinned
-      // `healthcare` only, so when #3880 added the defense -> ordnance leg the
-      // amount it needed was stripped before the loop ever saw it and the
-      // feature has been inert ever since. It also hid the `health` spelling
-      // that UK/CN/IE use. Projecting the map means adding a leg to
-      // GOVT_SPEND_DEMAND cannot silently read zero again.
+    (await getFederalBudgetCollection(db))
+      // Project the WHOLE category map, not named paths. A pinned projection
+      // silently strips legs added later (and alternate spellings like
+      // `health`), so a new GOVT_SPEND_DEMAND leg would read zero.
       .find(
         {},
         {
@@ -383,52 +377,50 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
         }
       )
       .toArray(),
-    db
-      .collection<ExchangeRate>("exchangeRates")
+    exchangeRatesCollection(db)
       .find({})
       .project<Pick<ExchangeRate, "_id" | "currencyCode" | "rate">>({ currencyCode: 1, rate: 1 })
       .toArray(),
     // Admin-set one-turn price nudges for this turn
-    db
-      .collection<CommodityPrice>("commodityPrices")
+    commodityPricesCollection(db)
       .find({ nudgeTurn: turn, nudgePrice: { $ne: null } } as Record<string, unknown>, {
         projection: { commodity: 1, nudgePrice: 1 },
       })
       .toArray(),
-    // Existing commodity prices for drift baseline and peg state
-    db
-      .collection<CommodityPrice>("commodityPrices")
-      .find(
-        {},
-        {
-          projection: {
-            commodity: 1,
-            globalPrice: 1,
-            statePrices: 1,
-            // Sourcing quotes these as each foreign seller's ask.
-            nationalPrices: 1,
-            hardPeg: 1,
-            stateHardPegs: 1,
-            stateNudges: 1,
-            scarcityMult: 1,
-            scarcityMultByCountry: 1,
-            // Momentum-mode ratchet (commodityFixStage >= 1) reads its
-            // trailing imbalance window back from the previous turn.
-            scarcityImbalanceHistory: 1,
-            scarcityImbalanceHistoryByCountry: 1,
-            // Plants household re-anchor: prior global supply for the
-            // PLANTS_HOUSEHOLD_SUPPLY_CAP clamp.
-            globalSupply: 1,
-          },
-        }
-      )
-      .toArray(),
-    db
-      .collection<StateBudget>("stateBudgets")
+    readPreviousCommodityPrices(db, turn),
+    stateBudgetsCollection(db)
       .find({}, { projection: { stateId: 1, stateGdp: 1 } })
       .toArray(),
+    (await getGameStateCollection(db)).findOne(
+      { _id: "current" },
+      {
+        projection: {
+          preset: 1,
+          currentYear: 1,
+          stateGdpAnchoredDemand: 1,
+          hardwareInputReliefStartTurn: 1,
+          worldEpochId: 1,
+        },
+      }
+    ),
   ]);
-
+  const tradeContextRead = Promise.allSettled([loadCommodityTradeContext(db, turn)]).then(
+    ([result]) => result
+  );
+  const [
+    allSectors,
+    allStateMetrics,
+    allCorporations,
+    centralBanks,
+    allStates,
+    recentBonds,
+    federalBudgets,
+    exchangeRateDocs,
+    nudgeDocs,
+    existingPrices,
+    allStateBudgets,
+    presetState,
+  ] = await initialReads;
   // Build set of natcorp corporation IDs (country-owned enterprises)
   const natcorpIds = new Set(
     allCorporations
@@ -453,35 +445,22 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
   // contribute. The authored era rate is the correct answer, so resolve it from
   // the preset's table before conceding to 1.0. INITIAL_RATES (2019) stays as
   // the last resort for an unknown preset, matching prior behaviour.
-  const presetState = await db.collection<GameState>("gameState").findOne(
-    { _id: "current" },
-    {
-      // `currentYear` rides along for the planned-economy output remap below —
-      // widening this projection rather than adding a read, so the positional
-      // fetch order the turn tests mock stays exactly as it is.
-      projection: {
-        preset: 1,
-        currentYear: 1,
-        stateGdpAnchoredDemand: 1,
-        hardwareInputReliefStartTurn: 1,
-        worldEpochId: 1,
-      },
-    }
-  );
   // The corporation phase claims this turn's producer path first. On a funded
   // turn prices come from the settled market's supply and demand, never from
   // the formula ledgers built below.
   const producerPath = await readProducerPathClaim(db, presetState?.worldEpochId, turn);
+  const fundedOutcomeRead =
+    producerPath === "funded"
+      ? Promise.allSettled([loadFundedCommodityOutcomes(db, presetState?.worldEpochId, turn)]).then(
+          ([result]) => result
+        )
+      : Promise.resolve(null);
   const activePreset = presetState?.preset ?? "";
   // One calibration lookup for the whole pass: the supply caps bound the
   // calibrated demand and `applyDemandCalibration` applies it (ticket 1370).
   const demandCalibration = demandCalibrationFor(activePreset);
   const ledgerCurrentYear = presetState?.currentYear ?? null;
-  for (const code of Object.values(COUNTRY_CURRENCY_MAP) as CurrencyCode[]) {
-    if (fxByCurrency.has(code)) continue;
-    const authoredRate = eraRateForCurrency(code, activePreset);
-    if (authoredRate !== undefined) fxByCurrency.set(code, authoredRate);
-  }
+  withAuthoredEraRates(fxByCurrency, activePreset);
   // Resolved here, above the supply ledger, because a command economy's media
   // produces state information rather than sold advertising. Safe to add: every
   // positional cursor the turn tests stub is already consumed by the parallel
@@ -496,7 +475,7 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
   });
   const commodityNominalPriceIndex = nominalIndices.current;
   const ledgerCommandEconomyEnabled = ledgerConfig?.commandEconomyEnabled === true;
-  const eraRates = getInitialRates(activePreset);
+  const eraRates = getRuntimeInitialRates(activePreset);
   /** ₳-normalizing FX rate for a country's budget, era-aware. */
   const fxRateForCountry = (countryId: string | undefined): number => {
     const code = (COUNTRY_CURRENCY_MAP[countryId as keyof typeof COUNTRY_CURRENCY_MAP] ??
@@ -536,7 +515,7 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
 
   // Plants tier: the world ledger reads real production instead of the revenue
   // nameplate. Resolved once and reused by the flow-ledger block below.
-  const worldPreset = await loadWorldPreset(db);
+  const worldPreset = resolvePresetIdFromGameState(presetState);
   const ledgerEraUnitScale = getEraUnitScale(worldPreset);
   // The WHOLE ledger runs on the era base-price table: unit conversions scale,
   // mix-weight ratios cancel, and computed price LEVELS land on the same era
@@ -574,21 +553,14 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
   // Structural extraction-shortage stabilizer (audit t873): boosts extraction
   // supply per-resource. Read once and threaded into both the capacity-check
   // input (below) and the raw S/D accumulation so the two stay consistent.
-  const extractionOutputScaleEnabled = await getExtractionOutputScaleEnabled();
-  const demographicsDemandEnabled = await getDemographicsDemandEnabled();
-  const householdConsumptionEnabled = await getHouseholdConsumptionEnabled();
-  // Commodity treadmill fix stage (0..6), advanced one per turn by an operator.
-  const fixStageCfg = await db
-    .collection<GameConfig>("gameConfig")
-    .findOne({ _id: "default" } as Record<string, unknown>, {
-      projection: {
-        commodityFixStage: 1,
-        marketRecoveryStage: 1,
-        inputDemandRealPhaseStartTurn: 1,
-        producerPriceMaxMove: 1,
-        producerPriceMaxMultiplier: 1,
-      },
-    });
+  const [extractionOutputScaleEnabled, demographicsDemandEnabled, householdConsumptionEnabled] =
+    await Promise.all([
+      getExtractionOutputScaleEnabled(ledgerConfig),
+      getDemographicsDemandEnabled(ledgerConfig),
+      getHouseholdConsumptionEnabled(ledgerConfig),
+    ]);
+  const fixStageCfg = ledgerConfig;
+  const extractionRebalanceShare = resolveLiveExtractionRebalanceShare(fixStageCfg, turn);
   const inputDemandRealPhase = inputDemandRealPhaseProgress(
     inputDemandRealPhaseStartTurnFrom(fixStageCfg),
     turn
@@ -606,23 +578,20 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
     commodityFixStage,
     GOVERNMENT_DEMAND_SUPPLY_CAP
   );
-  const retailSelfLoopFactor =
-    plantsLedgerEnabled && householdConsumptionEnabled
-      ? retailLegacyDemandFactor(ledgerConfig, turn)
-      : 1;
 
   // Pre-compute extraction capacity multipliers
   const extractionSectors = sectorData.filter((s) => s.sectorType === "extraction");
   let extractionMultipliers: Map<string, Partial<Record<ExtractableResource, number>>> | undefined;
+  const modifierReads = Promise.allSettled([
+    loadActiveSectorDemandModifierPctMap(db, turn),
+    loadActiveSectorOutputDemandModifierPctMap(db, turn),
+  ]);
 
   if (extractionSectors.length > 0) {
-    const stateIds = [...new Set(extractionSectors.map((s) => s.stateId))];
-    const [capacityDocs, activeContracts] = await Promise.all([
-      (await getStateResourceCapacityCollection(db)).find({ stateId: { $in: stateIds } }).toArray(),
-      (await getExtractionContractsCollection(db))
-        .find({ stateId: { $in: stateIds }, ...activeExtractionContractFilter() })
-        .toArray(),
-    ]);
+    const extractionResult = await extractionRead;
+    if (extractionResult.status === "rejected") throw extractionResult.reason;
+    if (!extractionResult.value) throw new Error("Missing extraction inputs");
+    const [capacityDocs, activeContracts] = extractionResult.value;
 
     const extractionInputs = buildExtractionRevenueInputs(
       extractionSectors,
@@ -630,7 +599,8 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
       LEDGER_BASE_PRICES,
       extractionOutputScaleEnabled,
       realizedFractionBySectorId,
-      plantsLedgerEnabled
+      plantsLedgerEnabled,
+      extractionRebalanceShare
     );
 
     // P3b (plants only): deposits are FINITE. Ration against the
@@ -642,7 +612,46 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
     // instead of re-reading gameConfig — same value, one fewer round trip, and
     // no way for the two reads to disagree mid-turn.
     const plantsEnabled = plantsLedgerEnabled;
-    const rationingDocs = plantsEnabled ? capacityDocs.map(depletedCapacityDoc) : capacityDocs;
+    let scaledCapacityDocs = capacityDocs;
+    if (extractionRebalanceShare > 0) {
+      const econScaleByCountry = computeEconScaleByCountry({
+        states: allStates,
+        corporateDailyAnchorByCountry: sumActiveCorporateDailyAnchorByCountry({
+          sectors: allSectors,
+          stateCountryById: stateToCountry,
+          fxByCurrency,
+        }),
+        preset: activePreset || worldPreset,
+      });
+      const laggedBalances: Partial<
+        Record<ExtractableResource, { supply?: number; demand?: number }>
+      > = {};
+      for (const p of existingPrices) {
+        if ((EXTRACTABLE_RESOURCES as readonly string[]).includes(p.commodity)) {
+          laggedBalances[p.commodity as ExtractableResource] = {
+            supply: p.globalSupply,
+            demand: p.globalDemand,
+          };
+        }
+      }
+      const marketHeatByResource = buildDepositMarketHeatByResource(laggedBalances);
+      scaledCapacityDocs = capacityDocs.map((doc) =>
+        scaleCapacityDocForRebalance(
+          doc,
+          extractionRebalanceShare,
+          buildSlidingDepositContextForState({
+            countryId: doc.countryId ?? stateToCountry.get(doc.stateId),
+            stateId: doc.stateId,
+            preset: activePreset || worldPreset,
+            econScaleByCountry,
+            marketHeatByResource,
+          })
+        )
+      );
+    }
+    const rationingDocs = plantsEnabled
+      ? scaledCapacityDocs.map((doc) => depletedCapacityDoc(extractionOpeningDoc(doc, turn)))
+      : scaledCapacityDocs;
     extractionMultipliers = computeExtractionCapacityMultipliers(
       plantsEnabled
         ? withRealizedOutputCaps(extractionInputs, realizedFractionBySectorId)
@@ -656,6 +665,7 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
         extractionInputs,
         extractionMultipliers,
         now,
+        turn,
         realizedFractionBySectorId
       );
     }
@@ -663,10 +673,11 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
 
   // World Events v1 Phase 1: active sectorDemandModifier world-event
   // effects (e.g. royal-event's tourism bump), batch-loaded once per turn.
-  const [sectorDemandModifierPct, sectorOutputDemandModifierPct] = await Promise.all([
-    loadActiveSectorDemandModifierPctMap(db, turn),
-    loadActiveSectorOutputDemandModifierPctMap(db, turn),
-  ]);
+  const [demandModifierResult, outputModifierResult] = await modifierReads;
+  if (demandModifierResult.status === "rejected") throw demandModifierResult.reason;
+  if (outputModifierResult.status === "rejected") throw outputModifierResult.reason;
+  const sectorDemandModifierPct = demandModifierResult.value;
+  const sectorOutputDemandModifierPct = outputModifierResult.value;
 
   // EXTRACTION SUPPLY = REAL RATIONED OUTPUT (plants); see the ledger note in
   // the original — depletion is booked on nameplate × rationing ×
@@ -697,7 +708,6 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
       // plants, and on modern worlds (eraUnitScale 1), this is a pure no-op.
       plantsLedgerEnabled ? ledgerEraUnitScale : 1,
       sectorOutputDemandModifierPct,
-      retailSelfLoopFactor,
       // Issue #2054: the same era table the clearing offer splits on, so the
       // measured-production mix split is weight-identical on both sides.
       LEDGER_BASE_PRICES,
@@ -707,7 +717,8 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
       sectorUnits,
       retailGdpParams,
       inputDemandRealPhase,
-      presetState?.hardwareInputReliefStartTurn
+      presetState?.hardwareInputReliefStartTurn,
+      extractionRebalanceShare
     );
 
   // Plants-tier produced/sold units for the inventory advance (see module).
@@ -715,499 +726,76 @@ export async function processCommodityPriceTurn(turn: number): Promise<Commodity
     ? accumulatePlantsUnits(sectorData, turn, LEDGER_BASE_PRICES)
     : new Map<CommodityType, { produced: number; sold: number }>();
 
-  // Tier-2 sphere-macro countries: held contribution from the last six-turn
-  // kernel tick participates in every normal-turn global market calculation,
-  // routed through primary-sphere rules so secondary ties cannot duplicate
-  // the full benefit package (#3717).
-  await applySphereRoutedMacroContributions(db, global, turn);
-
-  // ── Demand legs ───────────────────────────────────────────────────────
-  applyAdvertisingDemand(
-    {
+  // Tier-2 sphere-macro countries: last kernel tick's held contribution feeds every normal-turn global market, routed via primary-sphere rules so secondary ties cannot duplicate benefits.
+  const macroApplied = await applySphereRoutedMacroContributions(db, global, turn);
+  return {
+    kind: "context" as const,
+    context: {
       allCorporations,
-      currencyByCorpId,
-      advertisingBasePrice: LEDGER_BASE_PRICES["advertising"],
-    },
-    global,
-    byState
-  );
-
-  if (demographicsDemandEnabled) {
-    applyDemographicsUplift(allStates, global, byState);
-  }
-
-  const healthcareOtherDemandByState = new Map(
-    [...byState].map(([stateId, balances]) => [
-      stateId,
-      balances.get("healthcare_services")?.demand ?? 0,
-    ])
-  );
-  let householdFinalDemandByState = new Map<string, Map<CommodityType, number>>();
-  if (householdConsumptionEnabled) {
-    // Optional per-world sizing override (sandbox tuning without a redeploy).
-    const pcCfg = await db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { householdConsumptionPerCapita: 1 } });
-    const perCapitaOverride =
-      typeof pcCfg?.householdConsumptionPerCapita === "number" &&
-      pcCfg.householdConsumptionPerCapita > 0
-        ? pcCfg.householdConsumptionPerCapita
-        : undefined;
-    const { metricsByState, priorGlobalPrice, priorGlobalSupply } = collectHouseholdSignals({
-      allStateMetrics,
-      existingPrices,
-    });
-    householdFinalDemandByState = applyHouseholdDemand(
-      {
-        eraUnitScale: ledgerEraUnitScale,
-        supplyCapMultiple: householdSupplyCap,
-        // Plants worlds: re-anchor household demand onto the physical unit basis
-        // plants supply uses, clamped per commodity against prior supply. Legacy
-        // worlds pass 1/undefined and are byte-identical (ticket #1027).
-        plantsUnitScale: plantsLedgerEnabled ? plantsHouseholdUnitScale(worldPreset) : 1,
-        priorGlobalSupply: plantsLedgerEnabled
-          ? globalDemandCapSupply(priorGlobalSupply)
-          : undefined,
-        states: allStates.map((s) => ({
-          stateId: s._id,
-          countryId: s.countryId,
-          gdp: s.gdp ?? 0,
-          population: s.population ?? 0,
-        })),
-        metricsByState,
-        priorGlobalPrice,
-        perCapita: perCapitaOverride,
-        financialDemandByCountry: await loadFinancialCrisisDemand(
-          db,
-          turn,
-          allCorporations,
-          federalBudgets
-        ),
-        demandCalibration,
-      },
-      global,
+      allStateBudgets,
+      allStates,
+      backgroundCountryIds,
       byState,
-      demandTruncated
-    );
-  }
-
-  // Built once here: sovereign issuance allocation (latent financial leg) and
-  // government regional distribution read the same country → state-GDP shares.
-  const statesByCountry = buildStatesByCountry(allStates);
-
-  applyLatentFinancialDemand(
-    {
-      statesByCountry,
-      allCorporations,
+      commodityFixStage,
+      commodityNominalPriceIndex,
+      countries,
+      db,
+      demandTruncated,
+      demographicsDemandEnabled,
+      existingPrices,
+      federalBudgets,
+      fixStageCfg,
+      fxByCurrency,
+      fxRateForCountry,
+      global,
+      governmentSupplyCap,
+      householdConsumptionEnabled,
+      householdSupplyCap,
+      LEDGER_BASE_PRICES,
+      ledgerCommandEconomyEnabled,
+      ledgerConfig,
+      ledgerCurrentYear,
+      ledgerEraUnitScale,
+      macroApplied,
+      nominalIndices,
+      now,
+      nudgeDocs,
+      plantsLedgerEnabled,
+      plantsUnitsByCommodity,
+      presetState,
+      producerPath,
+      productionInputDemandByState,
+      sectorData,
+      sectorUnits,
+      stateToCountry,
+      turn,
+      worldPreset,
+      currencyByCorpId,
+      allStateMetrics,
+      demandCalibration,
       recentBonds,
       centralBankByCountry,
-      // Bonds without a currency stamp predate multi-currency issuance and are in ₳.
-      fxRateForBond: (bond) =>
-        bond.currencyCode
-          ? (fxByCurrency.get(bond.currencyCode) ??
-            (bond.issuerType === "sovereign" ? fxRateForCountry(bond.countryId) : 1))
-          : 1,
-    },
-    global,
-    byState
-  );
-
-  applyRateSensitiveDemand(
-    {
-      allStateBudgets,
-      stateToCountry,
-      fxRateForCountry,
-      centralBankByCountry,
-      ledgerBasePrices: LEDGER_BASE_PRICES,
-    },
-    global,
-    byState
-  );
-
-  // ── National (country-aggregate) commodity balances ───────────────────
-  // Sector-allocated S/D (including advertising, latent financial). Healthcare
-  // govt demand is applied after this block so it can be attributed per country.
-  const byCountry = aggregateByCountry(byState, stateToCountry);
-
-  // ── Government spending → commodity demand ────────────────────────────
-  applyGovernmentDemand(
-    {
-      federalBudgets,
-      supplyCapMultiple: governmentSupplyCap,
-      ledgerBasePrices: LEDGER_BASE_PRICES,
-      fxRateForCountry,
-      ledgerCurrentYear,
-      ledgerCommandEconomyEnabled,
-      statesByCountry,
-      stateToCountry,
-      // Healthcare is capped below against the same state supply the clearing pre-pass reads.
-      // Other commodities retain their prior-world-supply ceiling.
-      priorGlobalSupply: plantsLedgerEnabled
-        ? globalDemandCapSupply(
-            new Map(
-              existingPrices
-                .filter((p) => typeof p.globalSupply === "number")
-                .map((p) => [p.commodity as CommodityType, p.globalSupply as number])
-            )
-          )
-        : undefined,
-      householdDemand: sumHouseholdDemand(householdFinalDemandByState),
-      demandCalibration,
-    },
-    global,
-    byCountry,
-    byState,
-    demandTruncated
-  );
-
-  if (plantsLedgerEnabled) {
-    capHealthcareDemandToLocalSupply({
-      global,
-      byCountry,
-      byState,
-      stateToCountry,
-      householdDemandByState: householdFinalDemandByState,
-      otherDemandByState: healthcareOtherDemandByState,
-      truncated: demandTruncated,
-      demandCalibration,
-      supplyCapMultiple: governmentSupplyCap,
-    });
-  }
-
-  // ── Era-aware demand calibration ──────────────────────────────────────
-  // Applied once, after the last demand generator and BEFORE freight sourcing,
-  // trade clearing and the reachable books, so every downstream book (the one
-  // the clearing engine settles on, the one read surfaces quote as buyers'
-  // room, and the commodityFlows record) carries the same corrected figure.
-  // It used to run after the books were built, so the books quoted demand
-  // 1/m too high for every calibrated commodity (ticket 1370).
-  applyDemandCalibration({ activePreset }, global, byCountry, byState);
-
-  // ── Inter-country trade clearing + whole-market dampened convergence ──
-  // (Ordering and influence-lever notes live with the original; the WTO/FTA /
-  // embargo loads stay here, separate from the main parallel block to keep the
-  // positional test fetches stable.)
-  // Replay signed durable-embargo bills into legislation-origin embargo records
-  // before reading them (mirrors tariff-bill reconcile). Minister embargoes are
-  // untouched.
-  await reconcileSignedEmbargoBills(db, turn);
-  const [ftaPairs, orgMembershipDocs, tariffDocs, embargoDocs] = await Promise.all([
-    loadActiveFtaPairs(db),
-    db
-      .collection<OrganizationMembership>("organizationMemberships")
-      .find({}, { projection: { countryId: 1, organizationId: 1 } })
-      .toArray(),
-    db.collection<Tariff>("tariffs").find({}).toArray(),
-    db
-      .collection<TradeEmbargo>("tradeEmbargoes")
-      .find({ $or: [{ expiresTurn: { $exists: false } }, { expiresTurn: { $gte: turn } }] })
-      .toArray(),
-  ]);
-  const blocsByCountry = buildBlocsByCountry(orgMembershipDocs);
-  const curtainedCountries = buildCurtainedCountries(
-    ledgerCurrentYear,
-    ledgerCommandEconomyEnabled
-  );
-  // Naval blockade pressure, read fresh rather than from persisted navair state.
-  //
-  // `commodityPrices` runs EARLIER in the turn than `navairOperations`, so reading the
-  // persisted channels here would silently use last turn's dispositions: a blockade
-  // would take a turn to bite and nothing in the output would say so. The read is one
-  // indexed query (militaryUnits_domain) and returns an empty map whenever nobody is
-  // blockading anybody, which is the common case.
-  const blockadeClosure = await loadBlockadeClosure(db);
-
-  const { affinityFor, capUnitsFor, importCostMultiplierFor } = buildTradeAffinity({
-    ftaPairs,
-    blocsByCountry,
-    tariffs: tariffDocs,
-    embargoes: embargoDocs,
-    curtainedCountries,
-    blockadeClosure,
-  });
-
-  // Build existing price map early: the sourcing pass uses LAST turn's stored
-  // prices as fixed asks, and the drift baseline below reuses the same map.
-  const existingPriceMap = new Map<string, CommodityPrice>(
-    existingPrices.map((p) => [p.commodity, p])
-  );
-
-  // The market ledger merges buyers by state and commodity. Keep modeled
-  // household and sector-input intent alongside it so the sourcing seam can
-  // allocate accepted purchases proportionally; all remaining demand stays
-  // explicitly in the residual "other" cohort.
-  const demandUsesByState = new Map<
-    string,
-    Map<CommodityType, { householdFinal: number; productionInput: number }>
-  >();
-  for (const stateId of byState.keys()) {
-    const byCommodity = new Map<
-      CommodityType,
-      { householdFinal: number; productionInput: number }
-    >();
-    for (const commodity of COMMODITY_TYPES) {
-      byCommodity.set(commodity, {
-        householdFinal: householdFinalDemandByState.get(stateId)?.get(commodity) ?? 0,
-        productionInput: productionInputDemandByState.get(stateId)?.get(commodity) ?? 0,
-      });
-    }
-    demandUsesByState.set(stateId, byCommodity);
-  }
-
-  const ownRoutes = buildOwnRoutes({
-    sectors: sectorData
-      .filter((s) => !!s.corporationId && !!s.sectorId && !!s.stateId)
-      .map((s) => ({
-        sectorId: s.sectorId,
-        corporationId: s.corporationId!.toString(),
-        stateId: s.stateId,
-      })),
-    supplyBySector: sectorUnits.supplyBySector,
-    inputDemandBySector: sectorUnits.inputDemandBySector,
-    policies: resolveSupplyPolicies(
-      allCorporations.map((c) => ({
-        id: c._id.toString(),
-        totalShares: c.totalShares,
-        holders: (c.shareholders ?? []).map((h) => ({
-          corporationId: h.corporationId?.toString(),
-          shares: h.shares,
-        })),
-        policy: c.internalSupplyPolicy,
-      }))
-    ),
-    stateToCountry,
-    hops: stateHops,
-  });
-
-  // ── Landed-price freight settlement (shadow or active) ─────────────────
-  const { freightSettlement, freightRampFraction, freightSettlementActive } =
-    await runFreightSettlementPhase(
-      db,
-      {
-        marketSystemMode,
-        allStates,
-        stateToCountry,
-        roadConditionByState,
-        existingPriceMap,
-        ledgerBasePrices: LEDGER_BASE_PRICES,
-        ledgerEraUnitScale,
-        tariffDocs,
-        ftaPairs,
-        affinityFor,
-        demandUsesByState,
-        ownRoutes,
-      },
-      turn,
-      now,
-      global,
-      byState,
-      byCountry
-    );
-
-  const tradeClearing = clearAllCommodities(
-    countries,
-    byCountry,
-    affinityFor,
-    capUnitsFor,
-    importCostMultiplierFor
-  );
-  // Books and convergence count only trade the sourcing pass actually shipped
-  // (active settlement only; shadow sourcing delivers nothing). The raw
-  // clearing result is still what the flow snapshot persists.
-  const shippedClearing = capClearingToSourcedTrade(
-    tradeClearing,
-    freightSettlementActive ? freightSettlement?.sourcing : undefined
-  );
-  // Reachable books, built from the SAME pre-convergence balances the clearing
-  // ran on. `applyTradeConvergence` mutates `byCountry` in place on the next
-  // line, so this cannot move below it: post-convergence an importer's demand
-  // has already been relieved by k x imports and every deficit reads short by
-  // that factor. Persisted with the flow snapshot so read surfaces quote the
-  // book the engine actually clears on rather than the global aggregate
-  // (ticket #1077).
-  const reachableBooks = buildReachableBooks({
-    countries,
-    balances: byCountry,
-    clearing: shippedClearing,
-    commodities: COMMODITY_TYPES,
-    affinity: affinityFor,
-  });
-  applyTradeConvergence(
-    countries,
-    byCountry,
-    shippedClearing,
-    tradeConvergenceK(ledgerConfig?.tradeConvergenceFullStartTurn, turn)
-  );
-
-  // Build nudge map from the parallel-fetched nudge docs
-  const nudgeMap = buildNudgeMap(nudgeDocs);
-
-  // Scarcity drift (persistent-imbalance integrator): config-gated so it can
-  // be flipped live without a deploy. When off, multipliers reset to 1 so the
-  // economy returns to the memoryless baseline within one turn.
-  const marketFlagsConfig = await db
-    .collection<GameConfig>("gameConfig")
-    .findOne({ _id: "default" } as Record<string, unknown>, {
-      projection: {
-        commodityScarcityDriftEnabled: 1,
-        stockCoverCapEnabled: 1,
-        commandEconomyEnabled: 1,
-        producerFundedBookStage: 1,
-      },
-    });
-  const scarcityDriftEnabled = marketFlagsConfig?.commodityScarcityDriftEnabled === true;
-  // Administered pricing for planned economies (P2). Country-scoped to the
-  // NATIONAL leg only — never the shared global leg.
-  const commandEconomyEnabled = marketFlagsConfig?.commandEconomyEnabled === true;
-  const priceGameState = commandEconomyEnabled
-    ? await db
-        .collection<GameState>("gameState")
-        .findOne({ _id: "current" }, { projection: { currentYear: 1 } })
-    : null;
-  const priceCurrentYear = priceGameState?.currentYear ?? null;
-  // Legacy-stockpile cover cap: accelerated spoilage on shadow stock above
-  // STOCK_COVER_CAP_TURNS × demand. Config-gated so it can be flipped live.
-  const stockCoverCapEnabled = marketFlagsConfig?.stockCoverCapEnabled === true;
-  const scarcityMultByCommodity = new Map<CommodityType, number>();
-
-  // Calculate prices for each commodity
-  const ops: {
-    updateOne: {
-      filter: { commodity: CommodityType };
-      update: { $set: Omit<CommodityPrice, "commodity"> };
-      upsert: boolean;
-    };
-  }[] = [];
-
-  const statesWithActivity = new Set<string>();
-  // Collect actual applied prices for history snapshots
-  const appliedGlobalPrices = new Map<CommodityType, number>();
-  const appliedStatePrices = new Map<CommodityType, Record<string, number>>();
-  const appliedNationalPrices = new Map<CommodityType, Record<string, number>>();
-
-  // Lagged price ratios for producer cost pass-through (see module).
-  const laggedRatios = buildLaggedRatios(
-    LEDGER_BASE_PRICES,
-    existingPriceMap,
-    nominalIndices.lagged
-  );
-
-  let fundedBookRows: readonly FundedCountryBookRow[] | undefined;
-  if (producerPath === "funded") {
-    const outcomes = await db
-      .collection<{ _id: string; rows: FundedLedgerRow[]; books?: FundedCountryBookRow[] }>(
-        PRODUCER_MARKET_OUTCOMES
-      )
-      .findOne({ _id: `${presetState?.worldEpochId}:${turn}` });
-    if (!outcomes) throw new Error(`Funded turn ${turn} has no settled supply and demand`);
-    const funded = fundedLedgers(outcomes.rows);
-    global.clear();
-    for (const [c, b] of funded.global) global.set(c as CommodityType, b);
-    byState.clear();
-    for (const [stateId, m] of funded.byState)
-      byState.set(stateId, new Map([...m].map(([c, b]) => [c as CommodityType, b])));
-    byCountry.clear();
-    for (const [countryId, m] of aggregateByCountry(byState, stateToCountry))
-      byCountry.set(countryId, m);
-    fundedBookRows = outcomes.books;
-  }
-  // The funded market already knows which country's buyers ordered and which
-  // units actually crossed a border. Price from that measured book when the
-  // stage is on; the persisted snapshot keeps the modelled book so the
-  // clearing and room signals that read it are unchanged.
-  const pricingBooks = selectFundedReachableBooks({
-    stage: marketFlagsConfig?.producerFundedBookStage,
-    rows: fundedBookRows,
-    countries,
-    commodities: COMMODITY_TYPES,
-    modelled: reachableBooks,
-  });
-  const pricingCtx: CommodityPricingContext = {
-    ledgerBasePrices: LEDGER_BASE_PRICES,
-    commodityNominalPriceIndex,
-    scarcityDriftEnabled,
-    commodityFixStage,
-    fundedPricing: producerPath === "funded",
-    fundedPricePace: {
-      maxMove: fixStageCfg?.producerPriceMaxMove,
-      maxMultiplier: fixStageCfg?.producerPriceMaxMultiplier,
-    },
-    marketRecoveryStage:
-      producerPath === "funded"
-        ? 0
-        : normalizeMarketRecoveryStage(fixStageCfg?.marketRecoveryStage),
-    commandEconomyEnabled,
-    priceCurrentYear,
-    freightSettlementActive,
-    freightRampFraction,
-    freightSettlement,
-    existingPriceMap,
-    nudgeMap,
-    laggedRatios,
-    reachableBooks: pricingBooks,
-    global,
-    byCountry,
-    byState,
-    allStates,
-    stateToCountry,
-    demandTruncated,
-    scarcityMultByCommodity,
-    appliedGlobalPrices,
-    appliedStatePrices,
-    appliedNationalPrices,
-    turn,
-    now,
-  };
-  for (const commodity of COMMODITY_TYPES) {
-    const { priceOp } = priceCommodity(pricingCtx, commodity, statesWithActivity);
-    ops.push(
-      priceOp as {
-        updateOne: {
-          filter: { commodity: CommodityType };
-          update: { $set: Omit<CommodityPrice, "commodity"> };
-          upsert: boolean;
-        };
-      }
-    );
-  }
-
-  if (ops.length > 0) {
-    await db.collection("commodityPrices").bulkWrite(ops);
-  }
-  await persistCommodityNominalIndex(db, commodityNominalPriceIndex, turn);
-
-  // ── Persistence tail: history, flow ledger, trade snapshot ────────────
-  const { tradeClearedVolume } = await persistTurnOutputs(
-    db,
-    {
+      activePreset,
       marketSystemMode,
-      global,
-      byCountry,
-      corporationIds: allCorporations.map((corporation) => corporation._id),
+      roadConditionByState,
       supplyByCorporation,
-      demandTruncated,
-      appliedGlobalPrices,
-      appliedStatePrices,
-      appliedNationalPrices,
-      scarcityMultByCommodity,
-      ledgerBasePrices: LEDGER_BASE_PRICES,
-      commodityNominalPriceIndex,
-      stockCoverCapEnabled,
-      coverCapTurnsFor: (commodity) =>
-        stockCoverCapTurnsForStage(commodityFixStage, commodity, STOCK_COVER_CAP_TURNS),
-      plantsUnitsByCommodity: plantsLedgerEnabled ? plantsUnitsByCommodity : undefined,
-      tradeClearing,
-      reachableBooks,
-      countries,
-      tradeLanes: { affinityFor, importCostMultiplierFor },
+      tradeContextRead,
+      fundedOutcomeRead,
     },
-    turn,
-    now
-  );
-
-  return {
-    commoditiesUpdated: COMMODITY_TYPES.length,
-    statesWithActivity: statesWithActivity.size,
-    tradeClearedVolume,
   };
+}
+export type ProcessCommodityPriceTurnStageContext = Extract<
+  Awaited<ReturnType<typeof prepareProcessCommodityPriceTurn>>,
+  { kind: "context" }
+>["context"];
+
+export async function processCommodityPriceTurn(
+  ...args: Parameters<typeof prepareProcessCommodityPriceTurn>
+): Promise<CommodityPriceTurnResult> {
+  const steps = substepMarker();
+  const prepared = await prepareProcessCommodityPriceTurn(...args);
+  steps.mark("prepare");
+  const result = await settleCommodityPrices(prepared.context);
+  steps.mark("settle");
+  return result;
 }

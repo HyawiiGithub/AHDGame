@@ -1,20 +1,26 @@
 /**
- * Lock takeover and setup boundaries of a crash-resumed turn (#3429).
+ * Lock takeover and setup boundaries of a crash-resumed turn.
  *
  * The crash evidence (target turn, last phase, phase statuses and stored phase
- * results) is the only record of what a dead holder already applied. Lock
- * acquisition leaves it untouched; it is validated against the freshly locked
- * document, then rewritten in full, with the inherited markers and results
- * already in place, by the turn's first status write. A crash anywhere in
- * between leaves the original evidence for the next holder.
+ * results) records what a dead holder already applied. Lock acquisition leaves
+ * it untouched; it is validated against the freshly locked document, then
+ * rewritten in full by the turn's first status write. A crash in between
+ * leaves the original evidence for the next holder.
  *
  * Plain data only. `processTurn` owns the writes.
  */
 import type { GameState, TurnPhaseTelemetryMap } from "@/lib/db/types";
+import {
+  classifyInterruptedPhases,
+  isRerunSafeWhenInterrupted,
+} from "@/lib/turn/rules/interruptedPhases";
 import { TURN_BOOTSTRAP_PHASE, turnHasCommittedWrites } from "@/lib/turn/processingLock";
 import {
+  INTERRUPTED_PHASE_NOT_RERUN_MESSAGE,
+  TurnHeldForRepairError,
   TurnResumeRefusedError,
   encodeResumeResult,
+  phaseBlocksResumeWhenInterrupted,
   readCrashedTurnPhaseState,
   type CrashedTurnPhaseState,
 } from "./turnPhaseResumeResults";
@@ -29,8 +35,9 @@ type RecoveryFields = Pick<
 >;
 
 /** Lock fields only. Never the crash evidence the next step validates. */
-export function lockAcquisitionSet(at: Date) {
+export function lockAcquisitionSet(at: Date, holderId?: string) {
   return {
+    ...(holderId ? { processingHolderId: holderId } : {}),
     isProcessing: true,
     processingKind: "turn" as const,
     processingStartedAt: at,
@@ -45,6 +52,8 @@ export interface ValidatedTurnResume {
   lastPhase: string;
   /** Completed plus interrupted: neither may run again. */
   appliedPhases: Set<string>;
+  /** Interrupted steps not on the allow list: skipped, so the turn is incomplete. */
+  interruptedMoneyMoving: string[];
   phaseState: CrashedTurnPhaseState;
 }
 
@@ -55,7 +64,13 @@ export interface ValidatedTurnResume {
  */
 export function validateLockedResume(
   locked: RecoveryFields,
-  preLockTargetTurn: number | null
+  preLockTargetTurn: number | null,
+  /** Interrupted phases the caller proved safe to rerun; they are neither refused nor carried. */
+  rerunInterrupted: ReadonlySet<string> = new Set(),
+  /** Stage 1: hold instead of resuming when an interrupted step may have moved money. */
+  holdOnMoneyMoving = false,
+  /** Stage 2: steps on the rerun-safe list are run again instead of held. */
+  rerunSafeSteps = false
 ): ValidatedTurnResume | null {
   const target = locked.processingTargetTurn;
   if (typeof preLockTargetTurn !== "number" || target !== preLockTargetTurn) return null;
@@ -65,10 +80,38 @@ export function validateLockedResume(
     locked.processingPhaseStatuses,
     locked.processingPhaseResults
   );
+  phaseState.interrupted.delete("approvalSnapshot");
+  for (const phase of rerunInterrupted) phaseState.interrupted.delete(phase);
+  if (holdOnMoneyMoving) {
+    // A step proven rerun-safe is run again, not skipped and not held; below the rerun
+    // stage it stays held like any other money step.
+    if (rerunSafeSteps) {
+      for (const phase of [...phaseState.interrupted]) {
+        if (isRerunSafeWhenInterrupted(phase)) phaseState.interrupted.delete(phase);
+      }
+    }
+    const held = classifyInterruptedPhases(phaseState.interrupted).moneyMoving;
+    if (held.length > 0) {
+      const details: Record<string, string> = {};
+      for (const phase of held) {
+        details[phase] = locked.processingPhaseStatuses?.[phase]?.message ?? "process died";
+      }
+      throw new TurnHeldForRepairError(target as number, held, details);
+    }
+  }
+  const blocking = [...phaseState.interrupted].filter(phaseBlocksResumeWhenInterrupted);
+  if (blocking.length > 0) {
+    throw new TurnResumeRefusedError(
+      `Turn ${target} cannot resume: ${blocking.join(", ")} was interrupted mid-phase, so what it ` +
+        `committed is unknown, and completing the turn without it would skip the economy. ` +
+        `Refusing to continue; repair required before this turn can finish.`
+    );
+  }
   return {
     targetTurn: target,
     lastPhase: locked.processingPhase!,
     appliedPhases: new Set([...phaseState.completed, ...phaseState.interrupted]),
+    interruptedMoneyMoving: classifyInterruptedPhases(phaseState.interrupted).moneyMoving,
     phaseState,
   };
 }
@@ -145,15 +188,27 @@ export function bootstrapPhaseRecord(
   const results: Record<string, Record<string, unknown>> = {};
   if (!resume) return { statuses, results };
   const carry = (phase: string, resumeCarried: "completed" | "interrupted") => {
-    statuses[phase] = {
-      status: "skipped",
-      startedAt: null,
-      completedAt: now,
-      updatedAt: now,
-      reason: "upstreamAbort",
-      message: "skipped: already applied before crash",
-      resumeCarried,
-    };
+    // An interrupted phase did not finish: record it failed, never as applied.
+    statuses[phase] =
+      resumeCarried === "interrupted"
+        ? {
+            status: "failed",
+            startedAt: null,
+            completedAt: now,
+            updatedAt: now,
+            reason: "other",
+            message: INTERRUPTED_PHASE_NOT_RERUN_MESSAGE,
+            resumeCarried,
+          }
+        : {
+            status: "skipped",
+            startedAt: null,
+            completedAt: now,
+            updatedAt: now,
+            reason: "upstreamAbort",
+            message: "skipped: already applied before crash",
+            resumeCarried,
+          };
   };
   for (const phase of resume.phaseState.completed) carry(phase, "completed");
   for (const phase of resume.phaseState.interrupted) carry(phase, "interrupted");

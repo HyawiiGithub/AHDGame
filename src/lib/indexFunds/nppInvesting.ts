@@ -1,3 +1,4 @@
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
 /**
  * NPP Investing Behavior
  *
@@ -8,8 +9,7 @@
  * income figure divided across 48 turns. Every archetype then allocates 40%
  * of that income to funds (broad vs sector mix and domestic bias vary).
  *
- * Called from the fund cron (Step 6), throttled by NPP_FUND_INVESTMENT_INTERVAL.
- * Gated behind isIndexFundsEnabled (indexFundsMode).
+ * Called from the fund cron for one staggered cohort each turn.
  */
 
 import {
@@ -20,23 +20,23 @@ import {
   type UpdateOneModel,
 } from "mongodb";
 import type { NPP, IndexFund, IndexFundPosition, IndexFundTransaction } from "@/lib/db/types";
-import { isIndexFundsEnabled } from "@/lib/indexFunds/featureFlag";
 import { emitTxBulk, loadTxThresholds } from "@/lib/financialTxLog/emit";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencies";
-import {
-  FUND_POSITION_COLLECTION,
-  FUND_TRANSACTION_COLLECTION,
-  listActiveFunds,
-} from "@/lib/indexFunds/fundQueries";
+import { listActiveFunds } from "@/lib/indexFunds/fundQueries";
 import { processNppFundRedemptions, type NppRiskArchetype } from "@/lib/indexFunds/nppRedemption";
 import type { CountryId } from "@/lib/constants/countries";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { JP_NPP_INVESTING_MINIMUM } from "@/lib/countries/jp/economy";
-import type { GameConfig } from "@/lib/db/types";
 import { accountId } from "@/lib/ledger/accounts";
 import { emitLedgerEntries } from "@/lib/ledger/emit";
 import { isLedgerShadowEnabledFromConfig } from "@/lib/ledger/featureFlag";
 import type { LedgerEntryInput } from "@/lib/ledger/types";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { isStaggeredTurn } from "@/lib/turn/staggerPhase";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { indexFundTransactionsCollection } from "@/lib/db/repositories/indexFundTransactions";
+import { indexFundPositionsCollection } from "@/lib/db/repositories/indexFundPositions";
 
 // ── GDP per capita by country (USD-equivalent, annual) ────────────────
 // These are approximate 2024 GDP per capita figures used to determine NPP
@@ -55,34 +55,15 @@ const GDP_PER_CAPITA_ANCHOR: Record<string, number> = {
 
 const TURNS_PER_YEAR = 48;
 
-// ── NPP wealth saturation damping (#3245) ─────────────────────────────
+// NPP wealth saturation damping:
 //
-// The per-turn GDP accrual below is the ONLY structural income into NPP
-// personal wealth (nppInvestmentCashAnchor + the fund positions it buys), and
-// nothing ever consumes it - every other flow is an asset swap (bonds/shares/
-// fund units) or an investment return. In autonomous/headless worlds that
-// made median NPP wealth a pure ramp (~₳666/turn for US = ₳2,664 per 4-turn
-// invest cycle; observed 12.5k → 168k over ~5 game-years, flat Gini because
-// every NPP in a country accrues the identical amount).
-//
-// Fix: damp the accrual linearly as wealth approaches a saturation target,
-// instead of adding an expense drain. Rationale: NPP personal wealth sits
-// entirely OUTSIDE the shadow-ledger perimeter (accounts.ts defines no NPP
-// account kind and this accrual emits no financialTxLog row - it is an
-// uninstrumented modeled mint), so booking a drain as a `sink:` leg would
-// show up as unexplained money destruction with no matching instrumented
-// source. Minting less requires no ledger legs at all and can never debit,
-// so live-world NPPs above target simply stop accruing - no crash.
-//
-// Equilibrium math: income i = GDPpc × investFraction(0.4) / 48 per turn;
-// damping d(W) = max(0, 1 − W / cap) with cap = NPP_WEALTH_SATURATION_YEARS ×
-// GDPpc. dW/dt = i·(1 − W/cap) ⇒ W(t) = cap·(1 − e^(−t/τ)), τ = cap/i =
-// (2 × 48) / 0.4 = 240 turns (5 game-years) in EVERY country. Steady state:
-// accrual → 0 at W = cap = 2 years of GDP-per-capita income (US ₳160k,
-// UK ₳92k, CN ₳25k, NG ₳4.4k) ≈ 2-3× median annual income (GDPpc runs above
-// the median), inside the intended 1-3× band. Above cap only genuine
-// investment returns (dividends, coupons, NAV drift) move wealth, and those
-// are bounded by portfolio yield rather than compounding unbounded principal.
+// Per-turn GDP accrual is the only structural income into NPP personal wealth
+// and nothing consumes it, so median wealth ramps unbounded in headless worlds.
+// Damp the accrual linearly as wealth approaches a saturation target
+// (NPP_WEALTH_SATURATION_YEARS x GDP-per-capita) instead of adding a drain: NPP
+// wealth sits outside the shadow-ledger perimeter, so a sink leg would show as
+// unexplained money destruction. Minting less requires no ledger legs and can
+// never debit.
 
 /**
  * Saturation target for autonomously accrued NPP personal wealth, in years of
@@ -195,26 +176,9 @@ interface PlannedSubscription {
   archetype: NPRiskArchetype;
 }
 
-interface AppliedNppDebit {
-  nppId: ObjectId;
-  amount: number;
-  balanceAfter: number;
-}
-
 function assertBulkWriteCount(label: string, actual: number, expected: number): void {
   if (actual !== expected) {
     throw new Error(`${label}: expected ${expected} writes, MongoDB reported ${actual}`);
-  }
-}
-
-function assertCompensationCount(
-  label: string,
-  actual: number,
-  expected: number,
-  requireAll: boolean
-): void {
-  if ((requireAll && actual !== expected) || actual > expected) {
-    throw new Error(`${label}: expected at most ${expected} writes, MongoDB reported ${actual}`);
   }
 }
 
@@ -282,34 +246,19 @@ function buildNppSubscriptions(
 }
 
 /**
- * Process fund investments for all active NPPs.
- * Called from the fund cron cycle.
+ * Process fund investments for all active NPPs. Called from the fund cron cycle.
  *
- * Batched rewrite (2026-07): the original version did this per-NPP with an
- * awaited DB round-trip inside the loop (accrual, then per-subscription
- * debit+credit+fund-update+tx-insert) - ~5-10 sequential round-trips per NPP.
- * At 10k+ NPPs that's 50k-100k+ sequential awaits in one turn phase, found via
- * the headless sim harness to be THE dominant cost of a turn (turnLogs showed
- * ~97s of a ~108s turn with zero telemetry, traced to this exact function via
- * the indexFunds phase). Rewritten as: (1) compute every NPP's accrual +
- * subscriptions in memory (pure, no IO - extracted to buildNppSubscriptions),
- * (2) one bulkWrite for all accruals, (3) one bulkWrite for all debits (same
- * $gte guard as before, preserved per-op), (4) fund-level unitSupply/
- * cashAnchor updates AGGREGATED per fund across every NPP first, so a fund
- * held by thousands of NPPs gets ONE $inc, not thousands, (5) position
- * credits split into a bulkWrite for existing positions (using the exact same
- * weighted-avgNavAnchor aggregation-pipeline update creditFundPosition uses)
- * and an insertMany for brand-new positions, (6) one insertMany for the
- * transaction log.
+ * Batched: per-NPP sequential round-trips made this the dominant turn cost, so
+ * accrual and subscriptions are computed in memory (buildNppSubscriptions), then
+ * applied as bulk writes: accruals, debits ($gte guard kept per-op), fund-level
+ * unitSupply/cashAnchor updates aggregated per fund (one $inc per fund, not per
+ * NPP), position credits (weighted-avgNavAnchor aggregation for existing, insert
+ * for new), and one transaction-log insertMany.
  *
- * Correctness: subscription amounts are constructed as fractions of `budget`
- * that sum to at most `budget` by construction (domesticBudget + globalBudget
- * + sectorBudget === budget, and each per-fund split further floors down) -
- * so investedThisNPP can never exceed the budget just accrued in this same
- * synchronous pass, and the debit guard (kept, not just assumed) will always
- * match. A `investedThisNPP > budget` check is kept anyway as a canary: if
- * that math is ever wrong, this NPP's subscriptions are dropped and logged as
- * an error rather than risking an over-debit.
+ * Subscription fractions sum to at most `budget` by construction, so
+ * investedThisNPP cannot exceed the budget accrued this pass. The
+ * investedThisNPP > budget canary is kept: if it ever fires, that NPP's
+ * subscriptions are dropped and logged rather than risking an over-debit.
  */
 export type NPPFundInvestingResult = {
   nppsProcessed: number;
@@ -323,9 +272,9 @@ export type NPPFundInvestingResult = {
 
 export async function processNPPFundInvestments(
   db: Db,
-  options?: { currentTurn?: number; budgetMultiplier?: number }
+  options?: { currentTurn?: number; budgetMultiplier?: number; cohortInterval?: number }
 ): Promise<NPPFundInvestingResult> {
-  if (!(await isIndexFundsEnabled())) {
+  if ((options?.currentTurn ?? 0) <= 0)
     return {
       nppsProcessed: 0,
       totalInvested: 0,
@@ -333,8 +282,31 @@ export async function processNPPFundInvestments(
       redemptionsQueued: 0,
       unitsRedeemed: 0,
     };
+  try {
+    return await withTurnValueSettlement(
+      db,
+      "npp-fund-investments",
+      options!.currentTurn!,
+      async (db) => {
+        const result = await processNPPFundInvestmentsWork(db, options);
+        if (result.errors.length) throw new Error(result.errors.join("; "));
+        return result;
+      }
+    );
+  } catch (error) {
+    return {
+      nppsProcessed: 0,
+      totalInvested: 0,
+      errors: [error instanceof Error ? error.message : String(error)],
+      redemptionsQueued: 0,
+      unitsRedeemed: 0,
+    };
   }
-
+}
+async function processNPPFundInvestmentsWork(
+  db: Db,
+  options?: Parameters<typeof processNPPFundInvestments>[1]
+): Promise<NPPFundInvestingResult> {
   const errors: string[] = [];
   const currentTurn = options?.currentTurn ?? 0;
   // When the caller throttles this pass to run every Nth turn (a performance
@@ -370,8 +342,7 @@ export async function processNPPFundInvestments(
   let redemptionsQueued = 0;
   let unitsRedeemed = 0;
 
-  const npps = await db
-    .collection<NPP>("npps")
+  const allNpps = await nppsCollection(db)
     .find({ retiredAt: null })
     .project<ProjectedNPP>({
       _id: 1,
@@ -383,6 +354,10 @@ export async function processNPPFundInvestments(
       lastIndexFundInvestmentTurn: 1,
     })
     .toArray();
+  const cohortInterval = Math.max(1, Math.floor(options?.cohortInterval ?? 1));
+  const npps = allNpps.filter(
+    (npp) => cohortInterval === 1 || isStaggeredTurn(String(npp._id), currentTurn, cohortInterval)
+  );
 
   // Archetypes for the gated autonomous redemption pass (Step 6b). Computed
   // once here from the roster already in hand - no extra NPP read.
@@ -391,7 +366,16 @@ export async function processNPPFundInvestments(
     archetypesByNppId.set(String(npp._id), determineNPPRiskArchetype(npp as NPP));
   }
 
-  // ── Step 6b: gated autonomous NPP redemptions (#2120) ────────────────────
+  const positionsSnapshot = npps.length
+    ? await indexFundPositionsCollection<IndexFundPosition>(db)
+        .find(
+          { holderKind: "npp", nppId: { $in: npps.map((npp) => npp._id) } },
+          { projection: { nppId: 1, fundId: 1, units: 1, avgNavAnchor: 1 } }
+        )
+        .toArray()
+    : [];
+
+  // ── Step 6b: gated autonomous NPP redemptions ────────────────────
   // Runs after the subscription writes settle so the planner sees this pass's
   // post-subscribe positions and cash. With the flag absent/false the executor
   // returns with zero writes, so the pass is byte-identical to its pre-flag
@@ -403,6 +387,7 @@ export async function processNPPFundInvestments(
         currentTurn,
         activeFunds,
         archetypesByNppId,
+        positionsSnapshot,
       });
       redemptionsQueued += result.redemptionsQueued;
       unitsRedeemed += result.unitsRedeemed;
@@ -413,7 +398,7 @@ export async function processNPPFundInvestments(
     }
   };
 
-  // ── Wealth valuation for saturation damping (#3245) ──────────────────────
+  // ── Wealth valuation for saturation damping ──────────────────────
   // One batched pass over NPP fund positions, valued at the active funds'
   // quotedNav, so the damping below can see where the accrual actually ends up
   // (nearly all of each cycle's budget is immediately converted into fund
@@ -425,39 +410,29 @@ export async function processNPPFundInvestments(
   // collection scans per cycle.
   const navByFundId = new Map(activeFunds.map((f) => [String(f._id), f.quotedNav]));
   const fundValueByNpp = new Map<string, number>();
-  if (npps.length > 0) {
-    const positionCursor = db
-      .collection<IndexFundPosition>(FUND_POSITION_COLLECTION)
-      .find({ holderKind: "npp" }, { projection: { nppId: 1, fundId: 1, units: 1 } });
-    for await (const pos of positionCursor) {
-      if (!pos.nppId) continue;
-      const nav = navByFundId.get(String(pos.fundId));
-      if (nav === undefined) continue;
-      const key = String(pos.nppId);
-      fundValueByNpp.set(key, (fundValueByNpp.get(key) ?? 0) + (pos.units ?? 0) * nav);
-    }
+  for (const pos of positionsSnapshot) {
+    if (!pos.nppId) continue;
+    const nav = navByFundId.get(String(pos.fundId));
+    if (nav === undefined) continue;
+    const key = String(pos.nppId);
+    fundValueByNpp.set(key, (fundValueByNpp.get(key) ?? 0) + (pos.units ?? 0) * nav);
   }
 
   // ── Pass 1: pure in-memory planning - no DB calls in this loop. ──────────
   const now = new Date();
   const accrualOps: AnyBulkWriteOperation<Document>[] = [];
-  const debitOps: AnyBulkWriteOperation<Document>[] = [];
   const planned: PlannedSubscription[] = [];
   const ledgerEntries: LedgerEntryInput[] = [];
-  const plannedDebits: AppliedNppDebit[] = [];
   let nppsProcessed = 0;
   let totalInvested = 0;
 
   for (const npp of npps) {
     try {
       const archetype = determineNPPRiskArchetype(npp as NPP);
-      // Multiply by the throttle interval so a less-frequent pass invests the
-      // same total over time (N turns' worth at once). Multiplier is 1 for the
-      // every-turn default. Then damp by current personal wealth (investment
-      // cash + fund-position value) so accrual tapers to zero at the
-      // saturation target instead of ramping forever - see the #3245 block
-      // comment on NPP_WEALTH_SATURATION_YEARS. Saturated NPPs are skipped
-      // entirely (no accrual, no subscriptions), never debited.
+      // Throttle interval * budget spreads the same total over time (multiplier
+      // is 1 per turn by default). Damp by wealth (investment cash + fund value)
+      // so accrual tapers to zero at NPP_WEALTH_SATURATION_YEARS.
+      // Saturated NPPs are skipped entirely (no accrual, no subscriptions), never debited.
       const wealthAnchor =
         (npp.nppInvestmentCashAnchor ?? 0) + (fundValueByNpp.get(String(npp._id)) ?? 0);
       const damping = nppAccrualDampingMultiplier(
@@ -469,22 +444,6 @@ export async function processNPPFundInvestments(
       );
       if (budget <= 0) continue;
       if (npp.lastIndexFundInvestmentTurn === currentTurn) continue;
-
-      accrualOps.push({
-        updateOne: {
-          filter: {
-            _id: npp._id,
-            $or: [
-              { lastIndexFundInvestmentTurn: { $ne: currentTurn } },
-              { lastIndexFundInvestmentTurn: { $exists: false } },
-            ],
-          },
-          update: {
-            $inc: { nppInvestmentCashAnchor: budget },
-            $set: { lastIndexFundInvestmentTurn: currentTurn, updatedAt: now },
-          },
-        },
-      });
 
       const currency = COUNTRY_CURRENCY_MAP[npp.countryId] ?? "USD";
       const nppAccount = accountId("npp", npp._id.toString(), currency);
@@ -516,7 +475,7 @@ export async function processNPPFundInvestments(
       let investedThisNPP = 0;
       const nppPlanned: PlannedSubscription[] = [];
 
-      // #992 tranche 4: the ledger row for each subscription is denominated
+      // The ledger row for each subscription is denominated
       // in the NPP home currency so the subject account matches the snapshot
       // (npp:<id>:<homeCurrency>); the ₳ value is stated outright, never
       // derived from the live FX table.
@@ -541,27 +500,27 @@ export async function processNPPFundInvestments(
           `NPP ${npp._id}: planned investment ${investedThisNPP} exceeds budget ${budget}, skipping subscriptions this turn`
         );
       } else if (investedThisNPP > 0) {
-        debitOps.push({
-          updateOne: {
-            filter: { _id: npp._id, nppInvestmentCashAnchor: { $gte: investedThisNPP } },
-            update: {
-              $inc: { nppInvestmentCashAnchor: -investedThisNPP },
-              $set: { updatedAt: now },
-            },
-          },
-        });
-        plannedDebits.push({
-          nppId: npp._id,
-          amount: investedThisNPP,
-          balanceAfter: (npp.nppInvestmentCashAnchor ?? 0) + budget - investedThisNPP,
-        });
         planned.push(...nppPlanned);
         totalInvested += investedThisNPP;
         // The financialTxLog subscription below owns the holder debit and
         // fund receipt. Emitting another primary leg here counts the same
-        // cash movement twice in stock-versus-flow reconciliation (#992).
+        // cash movement twice in stock-versus-flow reconciliation.
       }
 
+      accrualOps.push({
+        updateOne: {
+          filter: {
+            _id: npp._id,
+            lastIndexFundInvestmentTurn: { $ne: currentTurn },
+          },
+          update: {
+            $inc: {
+              nppInvestmentCashAnchor: budget - (investedThisNPP <= budget ? investedThisNPP : 0),
+            },
+            $set: { lastIndexFundInvestmentTurn: currentTurn, updatedAt: now },
+          },
+        },
+      });
       nppsProcessed++;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -569,50 +528,20 @@ export async function processNPPFundInvestments(
     }
   }
 
-  // ── Pass 2: accrue cash for every NPP, then debit for the ones investing. ─
-  // Sequential relative to each other (debit's guard depends on accrual
-  // having landed), but each pass is a single batched round-trip.
   if (accrualOps.length > 0) {
-    await db.collection("npps").bulkWrite(accrualOps, { ordered: false });
+    const accrued = await nppsCollection<Document>(db).bulkWrite(accrualOps, { ordered: false });
+    assertBulkWriteCount(
+      "NPP budget and subscription net writes",
+      accrued.matchedCount,
+      accrualOps.length
+    );
   }
-  if (debitOps.length > 0) {
-    try {
-      const result = await db.collection("npps").bulkWrite(debitOps, { ordered: false });
-      assertBulkWriteCount("NPP subscription debits", result.modifiedCount, debitOps.length);
-    } catch (originalError) {
-      try {
-        const undoOps: AnyBulkWriteOperation<Document>[] = plannedDebits.map((debit) => ({
-          updateOne: {
-            filter: { _id: debit.nppId, nppInvestmentCashAnchor: debit.balanceAfter },
-            update: { $inc: { nppInvestmentCashAnchor: debit.amount }, $set: { updatedAt: now } },
-          },
-        }));
-        const result = await db.collection("npps").bulkWrite(undoOps, { ordered: false });
-        // A zero count is valid when the failed debit batch applied nothing.
-        if (result.modifiedCount > undoOps.length) {
-          throw new Error(
-            `NPP debit compensation: MongoDB reported ${result.modifiedCount} writes for ${undoOps.length} operations`
-          );
-        }
-      } catch (compensationError) {
-        const original =
-          originalError instanceof Error ? originalError : new Error(String(originalError));
-        const compensation =
-          compensationError instanceof Error
-            ? compensationError
-            : new Error(String(compensationError));
-        throw new AggregateError(
-          [original, compensation],
-          `${original.message}; compensation failed: ${compensation.message}`
-        );
-      }
-      throw originalError;
-    }
-  }
+
   if (ledgerEntries.length > 0) {
-    const config = await db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { ledgerShadow: 1 } });
+    const config = await gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { ledgerShadow: 1 } }
+    );
     if (isLedgerShadowEnabledFromConfig(config)) {
       await emitLedgerEntries(db, ledgerEntries);
     }
@@ -644,30 +573,12 @@ export async function processNPPFundInvestments(
       },
     })
   );
-  const completed: Record<
-    "funds" | "positionUpdates" | "positionInserts" | "transactions",
-    "none" | "uncertain" | "confirmed"
-  > = {
-    funds: "none",
-    positionUpdates: "none",
-    positionInserts: "none",
-    transactions: "none",
-  };
 
   // ── Pass 4: position credits. Existing positions get the SAME weighted- ──
   // avgNavAnchor aggregation-pipeline update creditFundPosition uses (just
   // batched); brand-new positions are pre-detected and inserted directly -
   // no per-position round-trip either way.
-  const distinctNppIds = [...new Set(planned.map((p) => String(p.nppId)))].map(
-    (id) => new ObjectId(id)
-  );
-  const existingPositions = await db
-    .collection<IndexFundPosition>(FUND_POSITION_COLLECTION)
-    .find(
-      { holderKind: "npp", nppId: { $in: distinctNppIds } },
-      { projection: { fundId: 1, nppId: 1, units: 1, avgNavAnchor: 1 } }
-    )
-    .toArray();
+  const existingPositions = positionsSnapshot;
   const existingByKey = new Map(existingPositions.map((p) => [`${p.fundId}:${p.nppId}`, p]));
 
   const positionUpdateOps: Array<{ updateOne: UpdateOneModel<Document> }> = [];
@@ -722,177 +633,49 @@ export async function processNPPFundInvestments(
     note: `NPP ${p.nppId} subscription (${p.archetype})`,
     createdAt: now,
   }));
-  const compensateAndThrow = async (originalError: unknown): Promise<never> => {
-    const failures: Error[] = [];
-    const attempt = async (label: string, fn: () => Promise<void>): Promise<void> => {
-      try {
-        await fn();
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        failures.push(new Error(`${label}: ${detail}`));
-      }
-    };
-
-    if (completed.transactions !== "none") {
-      await attempt("remove subscription transactions", async () => {
-        const result = await db
-          .collection(FUND_TRANSACTION_COLLECTION)
-          .deleteMany({ _id: { $in: txDocs.map((doc) => doc._id) } });
-        assertCompensationCount(
-          "transaction compensation",
-          result.deletedCount,
-          txDocs.length,
-          completed.transactions === "confirmed"
-        );
-      });
-    }
-    if (completed.positionInserts !== "none") {
-      await attempt("remove inserted NPP positions", async () => {
-        const result = await db
-          .collection(FUND_POSITION_COLLECTION)
-          .deleteMany({ _id: { $in: positionInsertDocs.map((doc) => doc._id) } });
-        assertCompensationCount(
-          "inserted-position compensation",
-          result.deletedCount,
-          positionInsertDocs.length,
-          completed.positionInserts === "confirmed"
-        );
-      });
-    }
-    if (completed.positionUpdates !== "none") {
-      await attempt("restore updated NPP positions", async () => {
-        const undoOps: AnyBulkWriteOperation<Document>[] = positionUpdateOps.map((op) => {
-          const updateOne = op.updateOne;
-          const key = `${String(updateOne.filter.fundId)}:${String(updateOne.filter.nppId)}`;
-          const prior = existingByKey.get(key)!;
-          const creditedUnits = Number((updateOne.update as Document).$inc.units);
-          const creditedAverage = Number((updateOne.update as Document).$set.avgNavAnchor);
-          return {
-            updateOne: {
-              filter: {
-                ...updateOne.filter,
-                units: (prior.units ?? 0) + creditedUnits,
-                avgNavAnchor: creditedAverage,
-              },
-              update: {
-                $set: {
-                  units: prior.units ?? 0,
-                  avgNavAnchor: prior.avgNavAnchor,
-                  updatedAt: prior.updatedAt,
-                },
-              },
-            },
-          };
-        });
-        const result = await db
-          .collection(FUND_POSITION_COLLECTION)
-          .bulkWrite(undoOps, { ordered: false });
-        assertCompensationCount(
-          "position compensation",
-          result.modifiedCount,
-          undoOps.length,
-          completed.positionUpdates === "confirmed"
-        );
-      });
-    }
-    if (completed.funds !== "none") {
-      await attempt("restore fund totals", async () => {
-        const undoOps: AnyBulkWriteOperation<Document>[] = [...perFundTotals.entries()].map(
-          ([fundId, totals]) => {
-            const prior = activeFunds.find((fund) => String(fund._id) === fundId);
-            return {
-              updateOne: {
-                filter: {
-                  _id: new ObjectId(fundId),
-                  unitSupply: (prior?.unitSupply ?? 0) + totals.units,
-                  cashAnchor: (prior?.cashAnchor ?? 0) + totals.cashAnchor,
-                },
-                update: {
-                  $inc: { unitSupply: -totals.units, cashAnchor: -totals.cashAnchor },
-                  $set: { updatedAt: now },
-                },
-              },
-            };
-          }
-        );
-        const result = await db.collection("indexFunds").bulkWrite(undoOps, { ordered: false });
-        assertCompensationCount(
-          "fund compensation",
-          result.modifiedCount,
-          undoOps.length,
-          completed.funds === "confirmed"
-        );
-      });
-    }
-    await attempt("refund NPP subscription debits", async () => {
-      const undoOps: AnyBulkWriteOperation<Document>[] = plannedDebits.map((debit) => ({
-        updateOne: {
-          filter: { _id: debit.nppId, nppInvestmentCashAnchor: debit.balanceAfter },
-          update: { $inc: { nppInvestmentCashAnchor: debit.amount }, $set: { updatedAt: now } },
-        },
-      }));
-      const result = await db.collection("npps").bulkWrite(undoOps, { ordered: false });
-      assertBulkWriteCount("NPP debit compensation", result.modifiedCount, undoOps.length);
-    });
-
-    const original =
-      originalError instanceof Error ? originalError : new Error(String(originalError));
-    if (failures.length > 0) {
-      throw new AggregateError(
-        [original, ...failures],
-        `${original.message}; compensation failed: ${failures.map((error) => error.message).join("; ")}`
-      );
-    }
-    throw original;
-  };
 
   try {
     if (fundOps.length > 0) {
-      completed.funds = "uncertain";
-      const result = await db.collection("indexFunds").bulkWrite(fundOps, { ordered: false });
+      const result = await indexFundsCollection<Document>(db).bulkWrite(fundOps, {
+        ordered: false,
+      });
       assertBulkWriteCount("fund subscription credits", result.modifiedCount, fundOps.length);
-      completed.funds = "confirmed";
     }
     if (positionUpdateOps.length > 0) {
-      completed.positionUpdates = "uncertain";
-      const result = await db
-        .collection(FUND_POSITION_COLLECTION)
-        .bulkWrite(positionUpdateOps, { ordered: false });
+      const result = await indexFundPositionsCollection<Document>(db).bulkWrite(positionUpdateOps, {
+        ordered: false,
+      });
       assertBulkWriteCount("NPP position credits", result.modifiedCount, positionUpdateOps.length);
-      completed.positionUpdates = "confirmed";
     }
     if (positionInsertDocs.length > 0) {
-      completed.positionInserts = "uncertain";
-      const result = await db
-        .collection<IndexFundPosition>(FUND_POSITION_COLLECTION)
-        .insertMany(positionInsertDocs);
+      const result =
+        await indexFundPositionsCollection<IndexFundPosition>(db).insertMany(positionInsertDocs);
       assertBulkWriteCount(
         "NPP position inserts",
         Object.keys(result.insertedIds).length,
         positionInsertDocs.length
       );
-      completed.positionInserts = "confirmed";
     }
+    for (const p of planned) {
+      const existing = existingByKey.get(`${p.fund._id}:${p.nppId}`);
+      if (existing) existing.units = (existing.units ?? 0) + p.units;
+    }
+    positionsSnapshot.push(...positionInsertDocs);
     if (txDocs.length > 0) {
-      completed.transactions = "uncertain";
-      const result = await db
-        .collection<IndexFundTransaction>(FUND_TRANSACTION_COLLECTION)
-        .insertMany(txDocs);
+      const result =
+        await indexFundTransactionsCollection<IndexFundTransaction>(db).insertMany(txDocs);
       assertBulkWriteCount(
         "NPP transaction inserts",
         Object.keys(result.insertedIds).length,
         txDocs.length
       );
-      completed.transactions = "confirmed";
     }
 
-    // ── Pass 6 (#992 tranche 4): financialTxLog legs for the same subscriptions.
-    // One index_fund_subscribe row per subscription, subject NPP in the NPP home
-    // currency with fundId/fundCurrency meta. The shadow ledger mirrors the fund
-    // side off that meta when the currencies match (same convention as the
-    // player subscribe rows in fundTxLog.ts); a cross-currency pair stays
-    // single-sided under the fund_subscription reason, never guessed. Bulk path:
-    // every row carries an explicit anchorAmount so no per-row FX read happens.
+    // One index_fund_subscribe row per subscription, subject NPP in home currency
+    // with fundId/fundCurrency meta. Shadow ledger mirrors the fund side off that
+    // meta when currencies match; a cross-currency pair stays single-sided under
+    // the fund_subscription reason, never guessed. AnchorAmount is explicit so no
+    // per-row FX read happens.
     if (planned.length > 0) {
       const thresholds = await loadTxThresholds(db);
       await emitTxBulk(
@@ -922,7 +705,7 @@ export async function processNPPFundInvestments(
       );
     }
   } catch (error) {
-    await compensateAndThrow(error);
+    throw error;
   }
 
   await runNppRedemptionPass();

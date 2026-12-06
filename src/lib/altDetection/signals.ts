@@ -1,9 +1,13 @@
+import { sharedProviderSubject } from "@/lib/auth/rules/providerLinkHistory";
 import type { ObjectId } from "mongodb";
 import type { AltSignal } from "@/lib/db/types/altDetection";
 import type { StoredFingerprintComponents } from "@/lib/utils/fingerprint";
 import { isCloudflareEdgeIp } from "@/lib/utils/cloudflareIpRanges";
 import { maskIp } from "@/lib/utils/maskIp";
-import { isDegenerateFingerprint } from "@/lib/utils/degenerateFingerprints";
+import {
+  FINGERPRINT_COMMONNESS_CEILING,
+  isDegenerateFingerprint,
+} from "@/lib/utils/degenerateFingerprints";
 import { anchorComponentsMatch } from "@/lib/turn/suspiciousDetection";
 import {
   analyzeSessionInterleave,
@@ -14,24 +18,18 @@ import {
 } from "./behavior";
 
 /**
- * Alt-detection signal registry (forensics/alt-detection rework plan §3.2,
- * Phase 5 T5.1). Each entry is a PURE evaluator: given two candidate facets
- * (order-independent) plus the configured weight for this run, it returns
- * either `null` (signal not applicable to this pair — no evidence at all) or
- * a {@link SignalMatch} describing the effective weight and human-readable,
- * PII-masked evidence.
+ * Alt-detection signal registry. Each entry is a PURE evaluator: given two
+ * candidate facets (order-independent) plus the configured weight for this
+ * run, it returns either `null` (signal not applicable, no evidence) or a
+ * {@link SignalMatch} with the effective weight and PII-masked evidence.
  *
- * Guards (CF-edge IP, degenerate fingerprint) are NOT modeled as "no match" —
- * they return an explicit `weight: 0` match so the evidence is still visible
- * ("we checked and guarded this to zero"), matching plan §4.8's acceptance
- * criterion that false-positive guards must be visible in the UI. A
- * zero-weight signal is a no-op in the noisy-OR aggregate (see `score.ts`),
- * so this costs nothing numerically.
+ * Guards (CF-edge IP, degenerate fingerprint) are NOT modeled as "no match";
+ * they return an explicit `weight: 0` match so the evidence stays visible
+ * ("we checked and guarded this to zero"). A zero-weight signal is a no-op
+ * in the noisy-OR aggregate (see `score.ts`).
  *
- * DB reads/candidate assembly are Phase 6 (`src/lib/altDetection/run.ts`,
- * a later agent) — this module only consumes the {@link AltCandidateFacet}
- * shape below, which Phase 6 populates from `users`/`activityLog`/
- * `financialTxLog`/`actionAuditLog`.
+ * This module only consumes the {@link AltCandidateFacet} shape below; DB
+ * reads and candidate assembly live in `src/lib/altDetection/run.ts`.
  */
 
 // ─── Candidate facet (pure input shape) ────────────────────────────────────
@@ -101,6 +99,9 @@ export interface AltCandidateFacet {
   discordId?: string;
   googleId?: string;
   googleEmail?: string;
+  /** Keyed hashes of login-account subjects held now or earlier, per provider
+   * (`providerLinkHistory` plus the current ids). Raw ids never appear here. */
+  providerSubjects?: Partial<Record<"apple" | "discord" | "google", string[]>>;
   deviceKey?: string;
   trackingId?: string;
   /** All known fingerprint hashes (registration + last + history). */
@@ -163,14 +164,8 @@ export interface SignalContext {
   fingerprintCounts?: Map<string, number>;
 }
 
-/**
- * A fingerprint held by more than this many accounts identifies nobody. Mobile
- * browsers are the usual cause: same handset model, OS and browser build
- * produce an identical ThumbmarkJS hash across unrelated people, and unlike the
- * literal sentinels in DEGENERATE_FINGERPRINTS these are real-looking hashes.
- * Above the ceiling the signal is scored 0 (kept as evidence, not as weight).
- */
-export const FINGERPRINT_COMMONNESS_CEILING = 8;
+/** Above the ceiling a shared fingerprint is scored 0 (kept as evidence, not as weight). */
+export { FINGERPRINT_COMMONNESS_CEILING } from "@/lib/utils/degenerateFingerprints";
 
 export interface SignalDefinition {
   type: AltSignal;
@@ -432,13 +427,23 @@ export const ALT_SIGNAL_REGISTRY: SignalDefinition[] = [
   {
     type: "oauth_shared",
     defaultWeight: 0.97,
-    description: "Same Discord/Google account linked to both users — definitive.",
+    description:
+      "Same Apple, Discord or Google account linked to both users, now or earlier, definitive.",
     evaluate: (a, b, weight, now) => {
       if (a.discordId && a.discordId === b.discordId) {
         return { weight, evidence: "Shared Discord account link", detectedAt: now };
       }
       if (a.googleId && a.googleId === b.googleId) {
         return { weight, evidence: "Shared Google account link", detectedAt: now };
+      }
+      const sharedProvider = sharedProviderSubject(a.providerSubjects, b.providerSubjects);
+      if (sharedProvider) {
+        const label = { apple: "Apple", discord: "Discord", google: "Google" }[sharedProvider];
+        return {
+          weight,
+          evidence: `Shared ${label} sign-in (now or earlier)`,
+          detectedAt: now,
+        };
       }
       if (
         a.googleEmail &&

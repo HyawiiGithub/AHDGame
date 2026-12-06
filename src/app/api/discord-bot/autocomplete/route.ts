@@ -5,9 +5,12 @@ import { requireBotToken } from "@/lib/api/requireBotToken";
 import { checkRateLimit, rateLimitResponse, BOT_READ_LIMITS } from "@/lib/api/rateLimit";
 import { escapeRegex } from "@/lib/utils/escapeRegex";
 import { getEnabledCountryIdsFromDb } from "@/lib/countryAccess";
-import { resolvePresetIdFromGameState } from "@/lib/world/countryReadinessContract";
-import type { Character, State, GameState } from "@/lib/db/types";
+import { resolvePresetIdFromGameState } from "@/lib/world/presetId";
+import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { filterCountryResults } from "./countryResults";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
 
 // GET /api/discord-bot/autocomplete — Returns name/ID matches for Discord slash command option prefills. Supports type=characters, type=states, and type=countries.
 // Auth: requireAdminOrApiKey
@@ -28,6 +31,7 @@ export async function GET(request: Request) {
     const url = new URL(request.url);
     const type = url.searchParams.get("type");
     const query = url.searchParams.get("q") ?? "";
+    const country = url.searchParams.get("country")?.toUpperCase() as CountryId | undefined;
     const limit = Math.min(parseInt(url.searchParams.get("limit") ?? "10", 10), 25);
 
     if (type !== "characters" && type !== "states" && type !== "countries") {
@@ -35,6 +39,9 @@ export async function GET(request: Request) {
         400,
         "Unsupported type. Use type=characters, type=states, or type=countries"
       );
+    }
+    if (country && !COUNTRY_CONFIGS[country]) {
+      return errorResponse(400, "Invalid country code");
     }
 
     const db = await getDb();
@@ -47,7 +54,7 @@ export async function GET(request: Request) {
     if (type === "countries") {
       const [enabled, gameState] = await Promise.all([
         getEnabledCountryIdsFromDb(db),
-        db.collection<GameState>("gameState").findOne({ _id: "current" }),
+        gameStateCollection(db).findOne({ _id: "current" }),
       ]);
       const preset = resolvePresetIdFromGameState(gameState);
       return NextResponse.json({ results: filterCountryResults(enabled, query, preset, limit) });
@@ -58,10 +65,10 @@ export async function GET(request: Request) {
     }
 
     if (type === "states") {
-      const states = await db
-        .collection<State>("states")
+      const states = await statesCollection(db)
         .find(
           {
+            ...(country ? { countryId: country } : {}),
             $or: [
               { name: { $regex: escapeRegex(query), $options: "i" } },
               { _id: { $regex: escapeRegex(query), $options: "i" } },
@@ -80,8 +87,7 @@ export async function GET(request: Request) {
       });
     }
 
-    const characters = await db
-      .collection<Character>("characters")
+    const characters = await charactersCollection(db)
       .find(
         { name: { $regex: escapeRegex(query), $options: "i" } },
         { projection: { _id: 1, name: 1 } }

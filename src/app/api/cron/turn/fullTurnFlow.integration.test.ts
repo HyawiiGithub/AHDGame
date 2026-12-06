@@ -1,3 +1,10 @@
+vi.mock("@/lib/db/sessionDb", () => ({
+  withSessionDb: (_db: unknown, work: (db: unknown) => Promise<unknown>) => work(_db),
+  afterCommit: (_db: unknown, effect: () => Promise<unknown>) => effect(),
+  unboundDb: (db: unknown) => db,
+  boundSession: () => undefined,
+}));
+
 /**
  * Integration test for processTurn() full turn cycle.
  *
@@ -33,7 +40,7 @@ vi.mock("@/lib/turn/lineOfCreditTurn", () => ({
     .mockResolvedValue({ charactersProcessed: 0, paymentsInternal: 0 }),
 }));
 vi.mock("@/lib/turn/campaignTurn", () => ({ processCampaignTurn: vi.fn() }));
-vi.mock("@/lib/turn/perpetualElections", () => ({
+vi.mock("@/lib/elections/scheduling", () => ({
   advanceElectionTimers: vi.fn(),
   ensurePerpetualElections: vi.fn(),
   ensureUKElections: vi.fn(),
@@ -68,13 +75,13 @@ vi.mock("@/lib/turn/billLifecycle/regionalEngine", () => ({ processStateBillTime
 vi.mock("@/lib/cabinetNominationLifecycle", () => ({
   processCabinetNominationLifecycle: vi.fn(),
 }));
-vi.mock("@/lib/statePartyElections", () => ({
+vi.mock("@/lib/elections/party/statePartyElections", () => ({
   processStatePartyElections: vi.fn(),
 }));
-vi.mock("@/lib/nationalPartyElections", () => ({
+vi.mock("@/lib/elections/party/nationalPartyElections", () => ({
   processNationalPartyElections: vi.fn(),
 }));
-vi.mock("@/lib/nationalCommitteeElections", () => ({
+vi.mock("@/lib/elections/party/nationalCommitteeElections", () => ({
   processNationalCommitteeElections: vi.fn(),
 }));
 vi.mock("@/lib/turn/nppBehavior", () => ({
@@ -193,6 +200,21 @@ describe("processTurn() — full turn flow", () => {
     db.collection("gameConfig");
     db.collectionMocks["gameConfig"].findOne.mockResolvedValue(null);
 
+    // The producer-path fence reads its claim back after inserting it. Keep
+    // claims for this test so successful inserts behave like persisted writes.
+    const producerClaims = new Map<string, { _id: string; path: string }>();
+    db.collection("producerPathClaims");
+    db.collectionMocks["producerPathClaims"].insertOne.mockImplementation(async (claim) => {
+      if (producerClaims.has(claim._id)) {
+        throw Object.assign(new Error("Duplicate producer-path claim"), { code: 11000 });
+      }
+      producerClaims.set(claim._id, { ...claim });
+      return { insertedId: claim._id };
+    });
+    db.collectionMocks["producerPathClaims"].findOne.mockImplementation(
+      async ({ _id }) => producerClaims.get(_id) ?? null
+    );
+
     // Set up sub-processor return values
     const actionRefresh = await import("@/lib/turn/actionRefresh");
     vi.mocked(actionRefresh.processActionRefresh).mockResolvedValue(undefined as never);
@@ -209,17 +231,18 @@ describe("processTurn() — full turn flow", () => {
     vi.mocked(demographicTurnout.processPartyGOTV).mockResolvedValue({ budgets: [] } as never);
     vi.mocked(demographicTurnout.processPlayerCanvassing).mockResolvedValue(undefined as never);
 
-    const statePartyElections = await import("@/lib/statePartyElections");
+    const statePartyElections = await import("@/lib/elections/party/statePartyElections");
     vi.mocked(statePartyElections.processStatePartyElections).mockResolvedValue({
       electionsCompleted: 0,
     } as never);
 
-    const nationalPartyElections = await import("@/lib/nationalPartyElections");
+    const nationalPartyElections = await import("@/lib/elections/party/nationalPartyElections");
     vi.mocked(nationalPartyElections.processNationalPartyElections).mockResolvedValue(
       undefined as never
     );
 
-    const nationalCommitteeElections = await import("@/lib/nationalCommitteeElections");
+    const nationalCommitteeElections =
+      await import("@/lib/elections/party/nationalCommitteeElections");
     vi.mocked(nationalCommitteeElections.processNationalCommitteeElections).mockResolvedValue(
       undefined as never
     );
@@ -266,7 +289,7 @@ describe("processTurn() — full turn flow", () => {
       totalActionsGenerated: 0,
     } as never);
 
-    const perpetual = await import("@/lib/turn/perpetualElections");
+    const perpetual = await import("@/lib/elections/scheduling");
     vi.mocked(perpetual.advanceElectionTimers).mockResolvedValue(undefined as never);
     vi.mocked(perpetual.ensurePerpetualElections).mockResolvedValue(undefined as never);
     vi.mocked(perpetual.cleanupStaleElectionCandidates).mockResolvedValue(undefined as never);
@@ -309,7 +332,13 @@ describe("processTurn() — full turn flow", () => {
 
     const updateOne = db.collectionMocks["gameState"].updateOne;
     expect(updateOne).toHaveBeenCalledWith(
-      { _id: "current" },
+      expect.objectContaining({
+        _id: "current",
+        currentTurn: 99,
+        processingHolderId: expect.any(String),
+        resetWorldId: null,
+        worldEpochId: "full-turn-fixture-world",
+      }),
       expect.objectContaining({
         $set: expect.objectContaining({ currentTurn: 100 }),
       })
@@ -352,7 +381,12 @@ describe("processTurn() — full turn flow", () => {
       expect(lockSet).not.toHaveProperty(field);
     }
     expect(db.collectionMocks["gameState"].updateOne).toHaveBeenCalledWith(
-      { _id: "current", isProcessing: true },
+      expect.objectContaining({
+        _id: "current",
+        isProcessing: true,
+        currentTurn: 99,
+        processingHolderId: expect.any(String),
+      }),
       expect.objectContaining({
         $set: expect.objectContaining({
           processingTargetTurn: 100,
@@ -521,7 +555,12 @@ describe("processTurn() — full turn flow", () => {
       await processTurn();
       expect(bondSpy).toHaveBeenCalledTimes(1);
       expect(db.collectionMocks["gameState"].updateOne).toHaveBeenCalledWith(
-        { _id: "current", isProcessing: true },
+        expect.objectContaining({
+          _id: "current",
+          isProcessing: true,
+          currentTurn: 99,
+          processingHolderId: expect.any(String),
+        }),
         { $set: expect.objectContaining({ processingPhaseStatuses: null }) }
       );
     });
@@ -552,7 +591,13 @@ describe("processTurn() — full turn flow", () => {
     await processTurn();
 
     expect(db.collectionMocks["gameState"].updateOne).toHaveBeenCalledWith(
-      { _id: "current" },
+      expect.objectContaining({
+        _id: "current",
+        currentTurn: 99,
+        processingHolderId: expect.any(String),
+        resetWorldId: null,
+        worldEpochId: "full-turn-fixture-world",
+      }),
       expect.objectContaining({
         $set: expect.objectContaining({
           isProcessing: false,
@@ -576,12 +621,47 @@ describe("processTurn() — full turn flow", () => {
     expect(processFundGeneration).toHaveBeenCalledTimes(1);
   });
 
+  it("finishes independent electoral work after a retryable market stop without advancing an unpaid economy", async () => {
+    const corporation = await import("@/lib/turn/corporationTurn");
+    const { TurnMustStopError } = await import("@/lib/turn/turnMustStop");
+    const spy = vi
+      .spyOn(corporation, "processCorporationTurn")
+      .mockRejectedValueOnce(
+        new TurnMustStopError("corporationTurn", new Error("market execution deadline"))
+      );
+    try {
+      const { processTurn } = await import("@/lib/turnSystem");
+      const result = await processTurn();
+      expect(result.success).toBe(false);
+      const { processCampaignTurn } = await import("@/lib/turn/campaignTurn");
+      const { advanceElectionTimers } = await import("@/lib/elections/scheduling");
+      const { processBillLifecycle } = await import("@/lib/billLifecycle");
+      const { processLineOfCreditTurn } = await import("@/lib/turn/lineOfCreditTurn");
+      expect(processCampaignTurn).toHaveBeenCalledOnce();
+      expect(advanceElectionTimers).toHaveBeenCalledOnce();
+      expect(processBillLifecycle).not.toHaveBeenCalled();
+      expect(processLineOfCreditTurn).not.toHaveBeenCalled();
+      const statuses = db.collectionMocks.turnLogs.insertOne.mock.calls.at(-1)?.[0].phaseStatuses;
+      expect(statuses.corporationTurn.status).toBe("failed");
+      expect(statuses.campaignTurn.status).toBe("completed");
+      expect(statuses.electionTimers.status).toBe("completed");
+      expect(statuses.billLifecycle.status).toBe("notReached");
+      expect(
+        db.collectionMocks.gameState.updateOne.mock.calls.some(
+          ([, update]) => update.$set?.currentTurn === mockGameState.currentTurn + 1
+        )
+      ).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("calls advanceElectionTimers and ensurePerpetualElections", async () => {
     const { processTurn } = await import("@/lib/turnSystem");
     await processTurn();
 
     const { advanceElectionTimers, ensurePerpetualElections } =
-      await import("@/lib/turn/perpetualElections");
+      await import("@/lib/elections/scheduling");
 
     expect(advanceElectionTimers).toHaveBeenCalledTimes(1);
     expect(ensurePerpetualElections).toHaveBeenCalledTimes(1);
@@ -691,7 +771,7 @@ describe("processTurn() — full turn flow", () => {
 
   it("calls resolveGeneralElections after advanceElectionTimers", async () => {
     const callOrder: string[] = [];
-    const perpetual = await import("@/lib/turn/perpetualElections");
+    const perpetual = await import("@/lib/elections/scheduling");
     const electionRes = await import("@/lib/turn/electionResolution");
 
     vi.mocked(perpetual.advanceElectionTimers).mockImplementation(async () => {

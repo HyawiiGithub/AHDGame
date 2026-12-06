@@ -10,6 +10,7 @@ import {
   pickClientNamespaces,
   SHELL_CLIENT_NAMESPACES,
   shouldTrimClientCatalog,
+  signedOutTemplateNamespaces,
   templateNamespacesForPath,
 } from "./clientCatalog";
 
@@ -31,6 +32,8 @@ const NAMESPACES = [
   "parties",
   "contests",
   "governmentConfidence",
+  "legislation",
+  "economyHistory",
 ] as const;
 
 function englishCatalog(): AbstractIntlMessages {
@@ -67,11 +70,14 @@ describe("clientNamespacesForPath", () => {
     expect(clientNamespacesForPath("/country/us/map/")).toEqual(["elections", "nav", "tutorial"]);
     expect(clientNamespacesForPath("/country/uk/budget")).toEqual(["nav", "tutorial"]);
     expect(clientNamespacesForPath("/country/jp/legislature")).toContain("parties");
+    expect(clientNamespacesForPath("/country/us/economy")).toContain("economyHistory");
   });
 
   it("keeps the family union for a country page without its own rule", () => {
     const union = clientNamespacesForPath("/country/us");
     expect(union).toContain("corporations");
+    // The overview page renders the compact sparkline from the same catalog.
+    expect(union).toContain("economyHistory");
     expect(clientNamespacesForPath("/country/us/some-new-page")).toEqual(union);
     // A pattern only matches its own shape.
     expect(clientNamespacesForPath("/country/us/map/extra")).toEqual(union);
@@ -185,5 +191,53 @@ describe("nonShellClientMessages", () => {
       expect(rest[shellNamespace]).toBeUndefined();
     }
     expect(Object.keys(rest).length).toBe(NAMESPACES.length - SHELL_CLIENT_NAMESPACES.length);
+  });
+});
+
+describe("signedOutTemplateNamespaces", () => {
+  it("ships only the route's own copy on public content pages", () => {
+    expect(signedOutTemplateNamespaces("/about")).toEqual([]);
+    expect(signedOutTemplateNamespaces("/guides/bonds")).toEqual([]);
+    expect(signedOutTemplateNamespaces("/changelog/")).toEqual([]);
+  });
+
+  it("keeps the auth copy on the entry forms and the landing copy on /", () => {
+    expect(signedOutTemplateNamespaces("/login")).toEqual(["auth"]);
+    expect(signedOutTemplateNamespaces("/register")).toEqual(["auth"]);
+    expect(signedOutTemplateNamespaces("/")).toEqual(["auth", "worldConflicts"]);
+  });
+
+  it("selects the catalog for public game routes", () => {
+    expect(signedOutTemplateNamespaces("/corporation/1")).toEqual(["corporations", "profile"]);
+    expect(signedOutTemplateNamespaces("/corporation/1/sector/example")).toEqual([
+      "corporations",
+      "profile",
+    ]);
+    expect(signedOutTemplateNamespaces("/market")).toEqual(["corporations"]);
+    expect(signedOutTemplateNamespaces("/country/us/map")).toEqual(["elections"]);
+    expect(signedOutTemplateNamespaces("/country/us/parties/1")).toEqual(["elections", "parties"]);
+    expect(signedOutTemplateNamespaces("/country/us/legislature")).toContain("legislation");
+    expect(signedOutTemplateNamespaces("/country/us/region/IL")).toContain("profile");
+  });
+
+  it("keeps the full catalog for routes outside the public rules", () => {
+    for (const path of [
+      "/profile",
+      "/actions",
+      "/marketplace",
+      "/country/us/region/IL/elections",
+    ]) {
+      expect(signedOutTemplateNamespaces(path)).toBeNull();
+    }
+    expect(signedOutTemplateNamespaces(null)).toBeNull();
+  });
+
+  it("never asks for a namespace missing from the catalog", () => {
+    const catalog = englishCatalog();
+    for (const path of ["/", "/login", "/register", "/about", "/world"]) {
+      for (const namespace of signedOutTemplateNamespaces(path) ?? []) {
+        expect(catalog[namespace], `${path} -> ${namespace}`).toBeDefined();
+      }
+    }
   });
 });

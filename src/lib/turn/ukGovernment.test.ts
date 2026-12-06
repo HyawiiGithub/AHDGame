@@ -1,3 +1,10 @@
+vi.mock("@/lib/db/sessionDb", () => ({
+  withSessionDb: (_db: unknown, work: (db: unknown) => Promise<unknown>) => work(_db),
+  afterCommit: (_db: unknown, effect: () => Promise<unknown>) => effect(),
+  unboundDb: (db: unknown) => db,
+  boundSession: () => undefined,
+}));
+
 /**
  * Unit tests for UK government turn processing — confidence and no-confidence votes.
  */
@@ -57,6 +64,7 @@ vi.mock("@/lib/constants/countries", async (importOriginal) => {
   return {
     ...actual,
     COUNTRY_CONFIGS: {
+      ...actual.COUNTRY_CONFIGS,
       UK: {
         id: "UK",
         name: "United Kingdom",
@@ -121,6 +129,7 @@ const mockNewNoConfidenceVotes = {
   findOne: vi.fn(),
   findOneAndUpdate: vi.fn(),
   updateOne: vi.fn().mockResolvedValue({ modifiedCount: 1 }),
+  updateMany: vi.fn().mockResolvedValue({ modifiedCount: 0 }),
 };
 const mockGovernmentFormations = {
   findOne: vi.fn(),
@@ -564,6 +573,7 @@ describe("resolveNoConfidenceVote (new formation system)", () => {
       _id: "UK",
       status: "formed",
       activeVoteId: voteId,
+      pmCharacterId: vote.targetPmCharacterId,
     });
 
     const { resolveNoConfidenceVote } = await import("./ukGovernment");

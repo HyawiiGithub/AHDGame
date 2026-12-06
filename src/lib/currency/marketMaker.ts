@@ -1,3 +1,5 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 /**
  * Market-maker conversion exchanges balances at live quotes with a spread fee.
  * executeMarketMakerTrade uses fixed, fee-free settlement within the euro area.
@@ -8,7 +10,7 @@ import { loadEuroMonetaryUnion } from "./euro/service";
 import type { AnyBulkWriteOperation, Db, ObjectId } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
 import type { CurrencyCode } from "@/lib/constants/currencies";
-import type { ExchangeRate, TradeHistoryEntry, TradeSource } from "@/lib/db/types";
+import type { TradeHistoryEntry, TradeSource } from "@/lib/db/types";
 import {
   MARKET_MAKER_SPREAD,
   CURRENCY_ANCHOR_COUNTRY,
@@ -28,6 +30,9 @@ import {
   settleMarketMakerReceipt,
   recordMarketMakerRefusal,
 } from "./marketMakerReceipt";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { tradeHistoryCollection } from "@/lib/db/repositories/tradeHistory";
 
 interface MarketMakerTradeParams {
   /** Stable accepted income-event identity for garnished residual conversions. */
@@ -58,18 +63,24 @@ interface MarketMakerTradeResult {
   tradeHistoryId?: ObjectId;
 }
 
+/** Modern currencies whose anchor country still maps to its predecessor in the
+ * era-blind identity table (RU→SUR, TR→TRL, PL→PLZ, RO→ROL, BG→BGL). The live
+ * exchangeRates doc is keyed by country, so the shared anchor backs both codes. */
+const MODERN_SHARED_ANCHOR_CURRENCIES = new Set<CurrencyCode>(["RUB", "TRY", "PLN", "RON", "BGN"]);
+
 /**
  * Look up the anchor countryId whose exchangeRates doc backs a currency.
  * Uses the explicit {@link CURRENCY_ANCHOR_COUNTRY} map so EUR always resolves to
  * DE (the country that holds the live EUR rate), never to IE which has no doc.
- * Returns null for a currency no country actually uses (e.g. CAD, which only has
- * a USD-parity fallback in the anchor map) — preserving the "Invalid currency
+ *
+ * Returns null for a currency with no anchor, preserving the "Invalid currency
  * code" trade guard.
  */
 export function getCountryForCurrency(currencyCode: CurrencyCode): CountryId | null {
   const anchor = CURRENCY_ANCHOR_COUNTRY[currencyCode];
-  if (!anchor || COUNTRY_CURRENCY_MAP[anchor] !== currencyCode) return null;
-  return anchor;
+  if (!anchor) return null;
+  if (COUNTRY_CURRENCY_MAP[anchor] === currencyCode) return anchor;
+  return MODERN_SHARED_ANCHOR_CURRENCIES.has(currencyCode) ? anchor : null;
 }
 
 /**
@@ -117,7 +128,8 @@ export async function distributeConversionSpreadsBatch(
     fee: number;
     fromCurrency: CurrencyCode;
     toCurrency: CurrencyCode;
-  }[]
+  }[],
+  settlement?: { key: string; turn: number }
 ): Promise<void> {
   const incrementsByBank = new Map<string, Record<string, number>>();
   const add = (bankId: string, field: string, amount: number) => {
@@ -151,8 +163,59 @@ export async function distributeConversionSpreadsBatch(
       },
     })
   );
-  if (operations.length > 0) {
-    await db.collection<CentralBank>("centralBanks").bulkWrite(operations);
+  if (!settlement) {
+    if (operations.length) await centralBanksCollection(db).bulkWrite(operations);
+    return;
+  }
+  if (!settlement.key || !Number.isInteger(settlement.turn) || settlement.turn < 0)
+    throw new Error("Conversion spread settlement requires a stable turn key");
+  const matchesReceipt = (receipt: { kind?: string; status?: string; turn?: number } | null) =>
+    receipt?.kind === "conversion_spread_distribution" &&
+    receipt.status === "applied" &&
+    receipt.turn === settlement.turn;
+  try {
+    await withSessionDb(db, async (transactionDb) => {
+      const receipts = bankMoneyMovesCollection<{
+        _id: string;
+        kind: string;
+        status: string;
+        turn: number;
+        currency: string;
+        legs: [];
+        projections: [];
+        createdAt: Date;
+        spreadDistribution: typeof operations;
+      }>(transactionDb);
+      const existing = await receipts.findOne({ _id: settlement.key });
+      if (existing) {
+        if (!matchesReceipt(existing))
+          throw new Error("Conversion spread receipt requires reconciliation");
+        return;
+      }
+      await receipts.insertOne({
+        _id: settlement.key,
+        kind: "conversion_spread_distribution",
+        status: "applied",
+        turn: settlement.turn,
+        currency: "MULTI",
+        legs: [],
+        projections: [],
+        createdAt: new Date(),
+        spreadDistribution: operations,
+      });
+      if (operations.length) await centralBanksCollection(transactionDb).bulkWrite(operations);
+    });
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === 11000) {
+      const completed = await bankMoneyMovesCollection<{
+        _id: string;
+        kind: string;
+        status: string;
+        turn: number;
+      }>(db).findOne({ _id: settlement.key });
+      if (matchesReceipt(completed)) return;
+    }
+    throw error;
   }
 }
 
@@ -272,8 +335,8 @@ async function executeMarketMakerTradeInner(
         params.quoteContext.union,
       ] as const)
     : await Promise.all([
-        db.collection<ExchangeRate>("exchangeRates").findOne({ _id: fromCountryId }),
-        db.collection<ExchangeRate>("exchangeRates").findOne({ _id: toCountryId }),
+        exchangeRatesCollection(db).findOne({ _id: fromCountryId }),
+        exchangeRatesCollection(db).findOne({ _id: toCountryId }),
         loadEuroMonetaryUnion(db),
       ]);
 
@@ -446,9 +509,9 @@ async function executeMarketMakerTradeInner(
     source: source ?? "manual",
     ...(sourceRef ? { sourceRef } : {}),
   };
-  const { insertedId: tradeHistoryId } = await db
-    .collection<TradeHistoryEntry>("tradeHistory")
-    .insertOne(tradeEntry as TradeHistoryEntry);
+  const { insertedId: tradeHistoryId } = await tradeHistoryCollection(db).insertOne(
+    tradeEntry as TradeHistoryEntry
+  );
 
   // Distribute spread fee: destroy sink; forexRevenue to the source currency's
   // CB; the reserve slice (in fromCurrency) accrues to the destination currency's

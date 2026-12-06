@@ -1,6 +1,7 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
 import type { Db } from "mongodb";
 import type { Character, Union } from "@/lib/db/types";
-import type { UnionOrganizer } from "@/lib/db/types/union";
+
 import type { CountryId } from "@/lib/constants/countries";
 import { isSameCountry } from "@/lib/api/sameCountry";
 import {
@@ -14,6 +15,9 @@ import {
   isUnionProsecutionBarred,
   UNION_PROSECUTION_MESSAGE,
 } from "@/lib/unions/unionProsecutionBar";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { unionsCollection } from "@/lib/db/repositories/unions";
+import { unionOrganizersCollection } from "@/lib/db/repositories/unionOrganizers";
 
 export type OrganizeUnionResult =
   | {
@@ -40,6 +44,14 @@ export type OrganizeUnionResult =
  * against the same union in the same turn without contending.
  */
 export async function organizeUnion(
+  db: Db,
+  character: Character,
+  union: Union
+): Promise<OrganizeUnionResult> {
+  return withAtomicResult(db, (db) => organizeUnionInTransaction(db, character, union));
+}
+
+async function organizeUnionInTransaction(
   db: Db,
   character: Character,
   union: Union
@@ -72,12 +84,10 @@ export async function organizeUnion(
   }
 
   const now = new Date();
-  const spend = await db
-    .collection<Character>("characters")
-    .updateOne(
-      { _id: character._id, actions: { $gte: ORGANIZE_ACTION_COST } },
-      { $inc: { actions: -ORGANIZE_ACTION_COST }, $set: { updatedAt: now } }
-    );
+  const spend = await charactersCollection(db).updateOne(
+    { _id: character._id, actions: { $gte: ORGANIZE_ACTION_COST } },
+    { $inc: { actions: -ORGANIZE_ACTION_COST }, $set: { updatedAt: now } }
+  );
   if (spend.modifiedCount === 0) {
     return {
       ok: false,
@@ -86,22 +96,21 @@ export async function organizeUnion(
     };
   }
 
-  const updatedUnion = await db
-    .collection<Union>("unions")
-    .findOneAndUpdate(
-      { _id: union._id },
-      { $inc: { strength: ORGANIZE_STRENGTH_GAIN }, $set: { updatedAt: now } },
-      { returnDocument: "after" }
-    );
+  const updatedUnion = await unionsCollection(db).findOneAndUpdate(
+    { _id: union._id },
+    { $inc: { strength: ORGANIZE_STRENGTH_GAIN }, $set: { updatedAt: now } },
+    { returnDocument: "after" }
+  );
   if (!updatedUnion) {
     // Refund: the union vanished between the read and the write.
-    await db
-      .collection<Character>("characters")
-      .updateOne({ _id: character._id }, { $inc: { actions: ORGANIZE_ACTION_COST } });
+    await charactersCollection(db).updateOne(
+      { _id: character._id },
+      { $inc: { actions: ORGANIZE_ACTION_COST } }
+    );
     return { ok: false, status: 404, error: "Union not found." };
   }
 
-  const organizer = await db.collection<UnionOrganizer>("unionOrganizers").findOneAndUpdate(
+  const organizer = await unionOrganizersCollection(db).findOneAndUpdate(
     { unionId: union._id, characterId: character._id },
     {
       $inc: { organizeCount: 1, strength: ORGANIZE_STRENGTH_GAIN },

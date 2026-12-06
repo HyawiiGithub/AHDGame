@@ -1,5 +1,8 @@
 "use client";
+import { historySettlementUnavailable } from "@/lib/corporations/rules/historyFinancials";
+import { realizedNetIncomePerTurn } from "@/lib/corporations/rules/historyFinancials";
 
+import { totalCostsPerTurnFromParts } from "@/lib/corporations/rules/historyFinancials";
 import { useEffect, useState, type ReactNode } from "react";
 import { CorpHistoryPoint } from "./CorporationPageTypes";
 import { Skeleton } from "@/components/ui";
@@ -10,6 +13,7 @@ import { MarketSharePanel } from "./MarketSharePanel";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { DenseSection, MiniSparkline, TableScroll, Td, Th, signTone } from "./dense/DenseKit";
 import { DenseLineChart, type LineSeries } from "./dense/DenseLineChart";
+import { pillClass } from "@/components/ui/selectedState";
 
 type ChartMetric =
   | "marketCap"
@@ -30,7 +34,7 @@ const CHART_METRICS: { key: ChartMetric; label: string; description: string }[] 
     key: "revenueCosts",
     label: "Revenue and costs",
     description:
-      "Per-turn operating revenue vs operating costs. Financial Statement values are daily totals (24 turns), so multiply chart points by 24 when comparing.",
+      "Per-turn operating revenue vs total costs, including bond interest. Financial Statement values are daily totals (24 turns), so multiply chart points by 24 when comparing.",
   },
   { key: "cashOnHand", label: "Cash on hand", description: "Liquid capital reserves." },
   { key: "marketingStrength", label: "Marketing", description: "Marketing strength over time." },
@@ -68,6 +72,16 @@ function sumRecord(rec: Record<string, number> | undefined): number {
   return total;
 }
 
+/** Current balance and turn, sent so a lagging history is never shown as live. */
+interface LiveBalance {
+  turn: number;
+  liquidCapital: number;
+  currencyCode: string | null;
+}
+
+/** History is written once per turn, so one turn behind is normal. */
+const HISTORY_LAG_TOLERANCE_TURNS = 1;
+
 interface MetricSeries {
   values: number[];
   values2?: number[];
@@ -76,6 +90,10 @@ interface MetricSeries {
   format: (v: number) => string;
   /** Change column: percent change, or percentage points for a rate. */
   changeIn: "pct" | "pp";
+}
+
+function metricLinkClass(selected: boolean): string {
+  return `text-left text-foreground hover:underline ${selected ? "font-semibold" : ""}`;
 }
 
 export default function ChartsTab({
@@ -90,6 +108,7 @@ export default function ChartsTab({
 }) {
   const { formatAmount, formatPrice: fmtPrice, toInternalFrom } = useCurrency();
   const [history, setHistory] = useState<CorpHistoryPoint[]>([]);
+  const [live, setLive] = useState<LiveBalance | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeMetric, setActiveMetric] = useState<ChartMetric>("sharePrice");
   const marketShareDiscovery = useFeatureSeen(CORP_PAGE_FEATURE_KEYS.marketShareChart);
@@ -120,6 +139,7 @@ export default function ChartsTab({
         if (res.ok) {
           const data = await res.json();
           setHistory(data.history ?? []);
+          setLive(data.live ?? null);
         }
       } catch {
         // ignore
@@ -139,18 +159,14 @@ export default function ChartsTab({
     );
   }
 
-  // Post-v0.2.6: money fields in each history snapshot are stored in that
-  // snapshot's own `currencyCode` (Task 10). Normalize every plotted value
-  // to ₳ so a shared Y-axis works across legacy (no code) and post-migration
-  // (code stamped) snapshots. Formatting then honors wallet preference via
-  // the representative currency for the selected metric.
+  // Money fields in each history snapshot are stored in that snapshot's own
+  // `currencyCode`. Normalize every plotted value to ₳ so a shared Y-axis works
+  // across legacy (no code) and post-migration (code stamped) snapshots.
   //
   // Use the rate that was ACTUALLY in effect when this row was written
-  // (`fxRateAtWrite`), not the live/current rate. FX floats every turn, so
-  // reconverting an old snapshot with today's rate drifts by however much
-  // that currency has moved since (#2958). Rows written before this field
-  // existed fall back to the live rate (best available, matches prior
-  // behavior for that legacy data).
+  // (`fxRateAtWrite`), not the live rate: FX floats every turn, and reconverting
+  // an old snapshot with today's rate drifts as the currency moves. Rows with no
+  // recorded rate fall back to the live rate.
   const toAnchor = (val: number, code?: string, fxRateAtWrite?: number) => {
     if (!code) return val;
     if (typeof fxRateAtWrite === "number" && fxRateAtWrite > 0) return val / fxRateAtWrite;
@@ -188,9 +204,13 @@ export default function ChartsTab({
       case "revenueCosts":
         return {
           values: history.map((p) => toAnchor(p.revenue, p.currencyCode, p.fxRateAtWrite)),
-          values2: history.map((p) => toAnchor(p.totalCosts, p.currencyCode, p.fxRateAtWrite)),
+          values2: history.map((p) =>
+            toAnchor(totalCostsPerTurnFromParts(p), p.currencyCode, p.fxRateAtWrite)
+          ),
           label: "Revenue / turn",
-          label2: "Costs / turn",
+          label2: history.some(historySettlementUnavailable)
+            ? "Known costs / turn (settlement incomplete)"
+            : "Costs / turn",
           format: fmtMoney,
           changeIn: "pct",
         };
@@ -259,6 +279,13 @@ export default function ChartsTab({
   }
 
   const hasHistory = history.length >= 2;
+  // The recorded history stopped short of the current turn: the last snapshot
+  // is not the current balance, so the cash row shows the live figure and says
+  // where the record ends.
+  const historyLagging =
+    live != null &&
+    latestPoint != null &&
+    live.turn - latestPoint.turn > HISTORY_LAG_TOLERANCE_TURNS;
 
   const changeText = (s: MetricSeries): { text: string; value: number | null } => {
     const first = s.values[0];
@@ -301,19 +328,29 @@ export default function ChartsTab({
                       type="button"
                       aria-pressed={selected}
                       onClick={() => selectMetric(m.key)}
-                      className={`text-left hover:underline ${
-                        selected ? "font-semibold text-foreground" : "text-foreground"
-                      }`}
+                      className={metricLinkClass(selected)}
                     >
                       {m.label}
                     </button>
                     {m.key === "marketShare" && marketShareDiscovery.isNew && (
-                      <span className="ml-1.5 text-[10px] font-medium text-primary">new</span>
+                      <span className="ml-1.5 text-body-sm font-medium text-primary">new</span>
                     )}
                   </Td>
                   <Td align="right">
                     {m.key === "marketShare" ? (
-                      <span className="font-sans text-xs text-muted">by commodity</span>
+                      <span className="font-sans text-body-sm text-muted">by commodity</span>
+                    ) : m.key === "cashOnHand" && s && historyLagging && live ? (
+                      <span
+                        title={`Current balance. The recorded history ends at turn ${latestPoint.turn}.`}
+                      >
+                        {formatAmount(
+                          live.liquidCapital,
+                          (live.currencyCode ?? undefined) as CurrencyCode | undefined
+                        )}
+                        <span className="ml-1 font-sans text-body-sm text-muted">
+                          now (history ends T{latestPoint.turn})
+                        </span>
+                      </span>
                     ) : s ? (
                       s.format(s.values[s.values.length - 1])
                     ) : (
@@ -356,11 +393,7 @@ export default function ChartsTab({
             role="radio"
             aria-checked={active}
             onClick={() => selectMetric(m.key)}
-            className={`h-7 rounded-[calc(var(--corp-rad,6px)-2px)] border px-2.5 text-xs transition-colors ${
-              active
-                ? "border-foreground bg-foreground font-semibold text-background"
-                : "border-card-border text-muted hover:bg-card-elevated hover:text-foreground"
-            }`}
+            className={`h-7 px-2.5 text-body-sm ${pillClass(active)}`}
           >
             {m.label}
           </button>
@@ -377,7 +410,7 @@ export default function ChartsTab({
   } else if (!hasHistory) {
     chartPanel = (
       <DenseSection title={metricConfig.label}>
-        <p className="py-2 text-xs text-muted">
+        <p className="py-2 text-body-sm text-muted">
           Not enough historical data yet. Time-series charts will appear after a few turns of
           activity. Market share is available now.
         </p>
@@ -413,31 +446,48 @@ export default function ChartsTab({
         });
         const tax = toAnchor(point.corporateTaxPaid ?? 0, currencyCode, fx);
         if (tax !== 0) rows.push({ label: "Taxes", value: fmtMoney(tax) });
-        const coupons = toAnchor(point.perTurnBondCouponIncome ?? 0, currencyCode, fx);
+        const coupons = toAnchor(
+          point.settledBondCouponIncome ??
+            (point.perTurnBondCouponIncome ?? 0) - (point.bondCouponFxFees ?? 0),
+          currencyCode,
+          fx
+        );
         if (coupons !== 0) rows.push({ label: "Bond coupons", value: fmtMoney(coupons) });
-        const drag = toAnchor(point.perTurnBondDragOnNetIncome ?? 0, currencyCode, fx);
+        const drag = toAnchor(
+          point.settledBondInterestPaid ?? point.perTurnBondDragOnNetIncome ?? 0,
+          currencyCode,
+          fx
+        );
+        const loanInterest = toAnchor(point.settledBankLoanInterestPaid ?? 0, currencyCode, fx);
+        if (loanInterest !== 0)
+          rows.push({ label: "Bank loan interest", value: fmtMoney(loanInterest) });
         if (drag !== 0) rows.push({ label: "Bond interest", value: fmtMoney(drag) });
         if (point.incomePreDividends != null) {
           rows.push({
-            label: "Net income",
-            value: fmtMoney(
-              toAnchor(
-                point.incomePreDividends -
-                  (point.corporateTaxPaid ?? 0) +
-                  (point.perTurnBondCouponIncome ?? 0) -
-                  (point.perTurnBondDragOnNetIncome ?? 0),
-                currencyCode,
-                fx
-              )
-            ),
+            label: historySettlementUnavailable(point)
+              ? "Net income estimate (settlement incomplete)"
+              : "Net income",
+            value: historySettlementUnavailable(point)
+              ? "Unavailable"
+              : fmtMoney(
+                  toAnchor(
+                    realizedNetIncomePerTurn(point) + Math.max(0, point.dividendPaidPerTurn ?? 0),
+                    currencyCode,
+                    fx
+                  )
+                ),
           });
         }
         const dividends = toAnchor(point.dividendPaidPerTurn ?? 0, currencyCode, fx);
         if (dividends !== 0) {
           rows.push({ label: "Dividends", value: fmtMoney(dividends) });
           rows.push({
-            label: "Retained after dividends",
-            value: fmtMoney(toAnchor(point.income, currencyCode, fx)),
+            label: historySettlementUnavailable(point)
+              ? "Retained estimate (settlement incomplete)"
+              : "Retained after dividends",
+            value: historySettlementUnavailable(point)
+              ? "Unavailable"
+              : fmtMoney(toAnchor(realizedNetIncomePerTurn(point), currencyCode, fx)),
           });
         }
         const md = point.marginDiagnostic;
@@ -478,7 +528,7 @@ export default function ChartsTab({
 
     chartPanel = (
       <DenseSection title={metricConfig.label} meta={`${periodTurns} turns`}>
-        <p className="py-1 text-xs text-muted">{metricConfig.description}</p>
+        <p className="py-1 text-body-sm text-muted">{metricConfig.description}</p>
         <DenseLineChart
           turns={history.map((p) => p.turn)}
           series={lines}
@@ -486,7 +536,7 @@ export default function ChartsTab({
           ariaLabel={`${metricConfig.label} by turn`}
           tooltip={tooltip}
         />
-        <dl className="flex flex-wrap gap-x-6 gap-y-1 border-t border-card-border pt-1.5 text-xs">
+        <dl className="flex flex-wrap gap-x-6 gap-y-1 border-t border-card-border pt-1.5 text-body-sm">
           <div className="flex items-baseline gap-1.5">
             <dt className="text-muted">High</dt>
             <dd className="font-mono tabular-nums text-foreground">{series.format(high)}</dd>

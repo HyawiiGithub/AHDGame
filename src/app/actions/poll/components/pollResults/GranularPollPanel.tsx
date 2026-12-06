@@ -9,6 +9,8 @@ import { segmentUncertaintyBand } from "@/lib/demographics/granularPollUncertain
 import { DEMOGRAPHIC_LABELS } from "@/lib/seeds/demographicLabels";
 import { partyHex } from "../../pollHelpers";
 import type { PollData, StoredPoll } from "../../types";
+import { formatScore } from "@/lib/ui/numbers";
+import { pillClass } from "@/components/ui/selectedState";
 
 type SortKey = string;
 
@@ -81,13 +83,11 @@ function aggregateVoteShares(
     }
   }
 
-  // Every accumulator above is weighted by cell.share, so it is currently
-  // expressed as a fraction of the WHOLE electorate. Dividing by the subset's
-  // share re-expresses each one as a fraction of THIS subset, which is what a
-  // vote share means and what makes you + opponents + undecided sum to 100%.
-  // Without this the topline (share === 1, so a no-op) was being compared
-  // against segment figures scaled down by the segment's size, which is what
-  // made "your share vs. topline" unreadable (ticket-1121).
+  // Accumulators are weighted by cell.share, so they are fractions of the
+  // WHOLE electorate. Dividing by the subset's share re-expresses them as
+  // fractions of THIS subset, so you + opponents + undecided sum to 100%.
+  // Without this, segment figures are scaled down by segment size and
+  // unreadable against the topline (share === 1, a no-op).
   you /= share;
   undecided /= share;
   for (const entry of Object.values(opponentTotals)) {
@@ -220,11 +220,7 @@ function HeaderButton({
       onClick={onClick}
       aria-label={ariaLabel}
       aria-pressed={active}
-      className={`rounded-md px-3 py-1.5 text-body-sm font-medium transition-colors ${
-        active
-          ? "bg-foreground/10 text-foreground"
-          : "text-muted hover:bg-foreground/[0.05] hover:text-foreground"
-      }`}
+      className={`px-3 py-1.5 text-body-sm ${pillClass(active === true)}`}
     >
       {children}
     </button>
@@ -244,7 +240,7 @@ function DimensionTabs({
 }) {
   return (
     <nav
-      className="flex flex-wrap gap-x-1 border-b border-card-border"
+      className="flex flex-wrap gap-1 border-b border-card-border pb-2"
       role="tablist"
       aria-label="Granular dimensions"
     >
@@ -254,11 +250,7 @@ function DimensionTabs({
           role="tab"
           aria-selected={active === dim}
           onClick={() => onChange(dim)}
-          className={`-mb-px border-b-2 px-3 py-2 text-body font-medium transition-colors ${
-            active === dim
-              ? "border-primary text-foreground"
-              : "border-transparent text-muted hover:text-foreground"
-          }`}
+          className={`px-3 py-1.5 text-body ${pillClass(active === dim)}`}
         >
           {dimLabels[dim] ?? prettifyKey(dim)}
         </button>
@@ -344,9 +336,8 @@ export function GranularPollPanel({ poll, pollData }: { poll: StoredPoll; pollDa
         keys.add(cell.buckets[dim]);
       }
       // Restore US pruned buckets (under polling floor) only when this dim is
-      // actually US-shaped. DEMOGRAPHIC_LABELS.education is no_college/college/
-      // graduate — merging it into every country's `education` dim leaked those
-      // US keys onto DD/DE/JP polls (ticket #1121).
+      // actually US-shaped. Merging DEMOGRAPHIC_LABELS.education (US keys) into
+      // every country's `education` dim leaks those keys onto non-US polls.
       const usLabelKeys = Object.keys(DEMOGRAPHIC_LABELS[dim] ?? {});
       const usLabelSet = new Set(usLabelKeys);
       const cellKeys = Array.from(keys);
@@ -618,7 +609,7 @@ export function GranularPollPanel({ poll, pollData }: { poll: StoredPoll; pollDa
                         aria-pressed={active}
                         className={`rounded-md px-2.5 py-1 text-body-sm transition-colors focus:outline-none focus:ring-1 focus:ring-primary/50 ${
                           active
-                            ? "bg-primary text-white"
+                            ? "bg-primary text-primary-foreground"
                             : "bg-foreground/[0.06] text-foreground hover:bg-foreground/10"
                         }`}
                       >
@@ -677,7 +668,7 @@ export function GranularPollPanel({ poll, pollData }: { poll: StoredPoll; pollDa
                     <dd>
                       <Tooltip content={t("uncertaintyExplanation")}>
                         <span className="cursor-help text-body-lg font-semibold tabular-nums">
-                          ±{segmentUncertainty?.toFixed(1) ?? "-"} pts
+                          ±{segmentUncertainty != null ? formatScore(segmentUncertainty) : "-"} pts
                         </span>
                       </Tooltip>
                     </dd>

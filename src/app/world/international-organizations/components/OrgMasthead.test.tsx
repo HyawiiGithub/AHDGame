@@ -93,7 +93,7 @@ describe("OrgMasthead", () => {
     // The UN takes no tribute, so the tile keeps its single-line form rather
     // than carrying a permanent zero.
     render(<OrgMasthead org={org} viewer={viewer} />);
-    expect(screen.getByText(/\$5B\/yr dues · 0\.006%/)).toBeTruthy();
+    expect(screen.getByText(/\$5B\/yr dues · 0\.006% of each member's GDP/)).toBeTruthy();
   });
 
   it("shows tribute beside dues for a bloc that levies it", () => {
@@ -118,15 +118,8 @@ describe("OrgMasthead", () => {
     );
   });
 
-  it("hides the Influence tab when bloc alignment is switched off", () => {
-    // Fail-closed: a world with the gate off must show no trace of the feature,
-    // not a tab that explains it is unavailable.
+  it("offers the Influence tab", () => {
     render(<OrgMasthead org={org} viewer={viewer} />);
-    expect(screen.queryByText("Influence")).toBeNull();
-  });
-
-  it("offers the Influence tab once bloc alignment is switched on", () => {
-    render(<OrgMasthead org={org} viewer={viewer} alignmentEnabled />);
     expect(screen.getByText("Influence")).toBeTruthy();
   });
 

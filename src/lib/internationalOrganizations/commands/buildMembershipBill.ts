@@ -1,7 +1,7 @@
+import { insertOpenBill } from "@/lib/legislature/commands/insertOpenBill";
 import { ObjectId, type Db } from "mongodb";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { getNationalDocId } from "@/lib/constants/nationalScope";
-import type { Bill } from "@/lib/db/types";
 import type { InternationalOrganizationProvision } from "@/lib/db/types/legislation";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
 
@@ -29,7 +29,7 @@ export async function buildMembershipBill(params: {
   const currentTurn = await getCurrentTurn(db);
   const billId = new ObjectId();
 
-  await db.collection<Bill>("bills").insertOne({
+  await insertOpenBill(db, {
     _id: billId,
     countryId,
     stateId: nationalStateId,

@@ -1,4 +1,6 @@
+import { redirect } from "next/navigation";
 import { getDb } from "@/lib/mongodb";
+import { downBallotRedirectTarget } from "@/lib/elections/downBallotRedirect";
 import { getAuthUser } from "@/lib/auth";
 import { resolveElection } from "@/lib/elections/resolveElection";
 import { ElectionDetailClient } from "./components/ElectionDetailClient";
@@ -14,25 +16,30 @@ interface PageProps {
 }
 
 /**
- * Server shell. It loads the election once so the first paint is real content
- * rather than the skeleton — the page used to be client-only, so every visit
- * showed a loading state while the browser made its own round trip. The client
- * takes over for polling, entering, and withdrawing.
+ * Server shell. Loads the election once so the first paint is real content
+ * rather than a skeleton. The client takes over for polling, entering, and
+ * withdrawing.
  *
- * A failure here is not fatal: `initialElection` goes null and the client falls
- * back to its own fetch, which is exactly the old behaviour.
+ * A failure here is not fatal: `initialElection` goes null and the client
+ * falls back to its own fetch.
  */
 export default async function ElectionDetailPage({ params, searchParams }: PageProps) {
   const { id } = await params;
   const { cycle: cycleParam } = await searchParams;
+  const parsedCycle = cycleParam ? parseInt(cycleParam, 10) : undefined;
+  const cycle = parsedCycle !== undefined && !isNaN(parsedCycle) ? parsedCycle : undefined;
+
+  // Down-ballot races live in Campaign Manager; only the presidency renders
+  // here. Outside the try below: `redirect` throws to do its work.
+  const db = await getDb();
+  const [elsewhere, user] = await Promise.all([
+    downBallotRedirectTarget(db, id, cycle),
+    getAuthUser().catch(() => null),
+  ]);
+  if (elsewhere) redirect(elsewhere);
 
   let initialElection: ElectionDetail | null = null;
   try {
-    const db = await getDb();
-    const user = await getAuthUser();
-    const parsedCycle = cycleParam ? parseInt(cycleParam, 10) : undefined;
-    const cycle = parsedCycle !== undefined && !isNaN(parsedCycle) ? parsedCycle : undefined;
-
     const result = await resolveElection(
       db,
       id,

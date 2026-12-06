@@ -1,8 +1,17 @@
+// This suite checks orchestration with all reset and bootstrap bodies stubbed.
+vi.mock("@/lib/admin/resetAdmission", () => ({
+  withWorldResetAdmission: (_db: unknown, work: () => unknown) => work(),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import { RESET_V2_SEED_REVISION } from "@/lib/resetVersions/rules";
 
+// Seed data is checked by the seed contract suite; this suite covers orchestration.
+vi.mock("@/lib/seeds/contract/checkSeedContract", () => ({
+  assertSeedContract: vi.fn(),
+  checkSeedContract: vi.fn(() => []),
+}));
 vi.mock("@/lib/admin/resetGameWorld", () => ({ resetGameWorld: vi.fn() }));
 vi.mock("@/lib/admin/bootstrapGameWorld", () => ({ bootstrapGameWorld: vi.fn() }));
 vi.mock("@/lib/admin/finalizeResetGameWorld", () => ({ finalizeResetGameWorld: vi.fn() }));

@@ -1,3 +1,4 @@
+import { afterCommit, boundSession } from "@/lib/db/sessionDb";
 import { taxablePlayerIncome } from "@/lib/budget/rules/incomeTaxTiers";
 import * as Sentry from "@sentry/nextjs";
 import { ObjectId, type Db } from "mongodb";
@@ -8,7 +9,6 @@ import {
   type FinancialSuspectFlag,
   type TxThresholds,
 } from "@/lib/db/types/financialTxLog";
-import type { ExchangeRate, SystemSettings } from "@/lib/db/types";
 import {
   computeExpiresAt,
   computeExpiresAtSync,
@@ -25,16 +25,19 @@ import type {
   ActionAuditInput,
   ActionAuditSubject,
 } from "@/lib/db/types/actionAuditLog";
+import { financialTxLogCollection } from "@/lib/db/repositories/financialTxLog";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
+import { systemSettingsCollection } from "@/lib/db/repositories/systemSettings";
 
 export type TxInput = Omit<FinancialTxLogEntry, "_id" | "expiresAt" | "flagged">;
 
 function amountToAnchor(
   amount: number,
   currencyCode: string,
-  ratesByCurrency: Map<string, number>
-): number {
+  ratesByCurrency: ReadonlyMap<string, number>
+): number | undefined {
   const rate = ratesByCurrency.get(currencyCode);
-  if (!rate || rate <= 0) return amount;
+  if (!rate || !Number.isFinite(rate) || rate <= 0) return undefined;
   return amount / rate;
 }
 
@@ -46,14 +49,13 @@ export async function loadAnchorRateMap(
     ...new Set(entries.filter((e) => e.anchorAmount === undefined).map((e) => e.currencyCode)),
   ];
   if (currencies.length === 0) return new Map();
-  const rates = await db
-    .collection<ExchangeRate>("exchangeRates")
+  const rates = await exchangeRatesCollection(db)
     .find({ currencyCode: { $in: currencies } })
     .toArray();
   return new Map(rates.map((rate) => [rate.currencyCode as string, rate.rate]));
 }
 
-function withAnchorAmount(entry: TxInput, ratesByCurrency: Map<string, number>): TxInput {
+function withAnchorAmount(entry: TxInput, ratesByCurrency: ReadonlyMap<string, number>): TxInput {
   if (entry.anchorAmount !== undefined) return entry;
   return {
     ...entry,
@@ -63,9 +65,7 @@ function withAnchorAmount(entry: TxInput, ratesByCurrency: Map<string, number>):
 
 // Load thresholds once per call site. Falls back to defaults if not configured in DB.
 export async function loadTxThresholds(db: Db): Promise<TxThresholds> {
-  const settings = await db
-    .collection<SystemSettings>("systemSettings")
-    .findOne({ _id: "current" });
+  const settings = await systemSettingsCollection(db).findOne({ _id: "current" });
   return settings?.financialTxLog?.thresholds ?? DEFAULT_TX_THRESHOLDS;
 }
 
@@ -101,7 +101,6 @@ function evaluateTier1Flags(entry: TxInput, thresholds: TxThresholds): Financial
  * shadow double-entry ledger entry from each inserted tx-log row. Fully
  * fire-and-forget — the shadow ledger must NEVER fail a game write, so any
  * error is swallowed by emitLedgerEntries/isLedgerShadowEnabled internally.
- * See docs/plans/2026-07-05-shadow-ledger-plan.md §3 (Phase 1).
  */
 async function shadowLedgerFromTx(db: Db, docs: FinancialTxLogEntry[]): Promise<void> {
   if (!(await isLedgerShadowEnabled())) return;
@@ -193,7 +192,9 @@ const TX_TYPE_TO_AUDIT_ACTION: Partial<Record<FinancialTxType, string>> = {
 
   // Admin / system
   admin_transfer: "admin.transfer",
+  referral_reward: "money.referral_reward",
   onboarding_reward: "money.onboarding_reward",
+  starting_capital: "money.starting_capital",
   contest_prize: "money.contest_prize",
   casino_wager: "casino.wager",
   casino_payout: "casino.payout",
@@ -225,6 +226,7 @@ const TX_TYPE_TO_AUDIT_ACTION: Partial<Record<FinancialTxType, string>> = {
   // Resource prospecting + extraction contracts
   corp_prospecting_cost: "corp.prospecting_cost",
   corp_tech_unlock: "corp.tech_unlock",
+  corp_sector_retool: "corp.sector_retool",
   govt_prospecting_cost: "gov.prospecting_cost",
   contract_signing_fee: "contract.signing_fee",
   contract_royalty_payment: "contract.royalty_payment",
@@ -274,12 +276,12 @@ export function buildAuditEnvelope(doc: FinancialTxLogEntry): ActionAuditInput {
   };
 }
 
-// Fire-and-forget single emission. Failures are sent to Sentry, never thrown.
-// Accepts a caller-supplied `_id` so keyed flows (issue #1672) can re-insert
-// the same row convergently after a crash: a duplicate `_id` means the row
-// already landed, so the shadow ledger and audit spine (which fired on the
-// first apply) are skipped and `already-applied` is reported.
-/** Convergent-insert outcome for one ledger audit row (issue #1672). */
+// Fire-and-forget single emission. Failures go to Sentry, never thrown.
+// Accepts a caller-supplied `_id` so keyed flows can re-insert the same row
+// convergently after a crash: a duplicate `_id` means the row already landed,
+// so the shadow ledger and audit spine are skipped and `already-applied`
+// is reported.
+/** Convergent-insert outcome for one ledger audit row. */
 export type EmitTxOutcome = "applied" | "already-applied" | "failed";
 
 export async function emitTx(
@@ -304,16 +306,17 @@ export async function emitTx(
       flagged: flags.length > 0,
     };
     try {
-      await db.collection<FinancialTxLogEntry>("financialTxLog").insertOne(doc);
+      await financialTxLogCollection(db).insertOne(doc);
     } catch (insertErr) {
       if (isDuplicateKeyError(insertErr)) return "already-applied";
       throw insertErr;
     }
     await shadowLedgerFromTx(db, [doc]);
-    recordAudit(buildAuditEnvelope(doc));
+    await afterCommit(db, () => recordAudit(buildAuditEnvelope(doc)));
     return "applied";
   } catch (err) {
     Sentry.captureException(err, { extra: { phase: "emitTx", type: entry.type } });
+    if (boundSession(db)) throw err;
     return "failed";
   }
 }
@@ -322,7 +325,7 @@ export function buildTxDocs(
   entries: TxInput[],
   thresholds: TxThresholds,
   turnLengthMinutes: number,
-  ratesByCurrency: Map<string, number>
+  ratesByCurrency: ReadonlyMap<string, number>
 ): FinancialTxLogEntry[] {
   return entries.map((entry) => {
     const entryWithAnchor = withAnchorAmount(entry, ratesByCurrency);
@@ -341,31 +344,30 @@ export function buildTxDocs(
 export async function emitTxBulk(
   db: Db,
   entries: TxInput[],
-  thresholds: TxThresholds
+  thresholds: TxThresholds,
+  options?: { turnLengthMinutes?: number; ratesByCurrency?: ReadonlyMap<string, number> }
 ): Promise<void> {
   if (entries.length === 0) return;
   try {
     // Load turn cadence once per call instead of per-entry — emitTxBulk is on
     // the hot path of bondTurn / corporationTurn (~hundreds of entries/turn).
-    const turnLengthMinutes = await loadTurnLengthMinutes(db);
-    const ratesByCurrency = await loadAnchorRateMap(db, entries);
+    const turnLengthMinutes = options?.turnLengthMinutes ?? (await loadTurnLengthMinutes(db));
+    const ratesByCurrency = options?.ratesByCurrency ?? (await loadAnchorRateMap(db, entries));
     const docs = buildTxDocs(entries, thresholds, turnLengthMinutes, ratesByCurrency);
     if (
       entries.some((entry) => entry.subjectType === "character" && taxablePlayerIncome(entry.type))
     ) {
       await persistTaxableIncomeBatch(db, docs);
-    } else
-      await db
-        .collection<FinancialTxLogEntry>("financialTxLog")
-        .insertMany(docs, { ordered: false });
+    } else await financialTxLogCollection(db).insertMany(docs, { ordered: false });
     await shadowLedgerFromTx(db, docs);
     // BULK path so the hot loop (bondTurn / corporationTurn, hundreds of
     // entries/turn) pays one insertMany at flush time, not one per row. The
     // mirror is narrowed by moneyMirrorPolicy: system settlement legs live in
     // financialTxLog only.
-    recordAuditBulk(docs.map(buildAuditEnvelope));
+    await afterCommit(db, () => recordAuditBulk(docs.map(buildAuditEnvelope)));
   } catch (err) {
     Sentry.captureException(err, { extra: { phase: "emitTxBulk", count: entries.length } });
+    if (boundSession(db)) throw err;
     if (
       entries.some((entry) => entry.subjectType === "character" && taxablePlayerIncome(entry.type))
     )
@@ -374,27 +376,17 @@ export async function emitTxBulk(
 }
 
 /**
- * Strict single-row emission for post-commit ledger writes that must not go
- * missing (sector tech-tree unlocks, ticket #1998).
+ * Strict emission for post-commit ledger writes that must not go missing.
  *
- * Unlike `emitTx`, which is fire-and-forget by design, this THROWS when the
- * row cannot be persisted, so the caller can roll back the cash debit it just
- * committed instead of leaving a successful debit with no visible entry. The
- * insert is retried a bounded number of times for transient failures; only a
- * persistent failure throws. Doc construction (anchor derivation, suspect
- * flags, expiry) is identical to the bulk path above.
+ * Unlike `emitTx`, THROWS when the row cannot be persisted so the caller can
+ * roll back the cash debit instead of leaving a debit with no visible entry.
+ * Retried a bounded number of times; only persistent failure throws.
  *
- * Applied-but-unacknowledged adoption: retries reuse the same deterministic
- * `_id`, so a duplicate-key error most likely means an earlier attempt
- * applied server-side while its acknowledgement was lost. Re-inserting can
- * never succeed, and throwing here would roll back a debit that IS visible,
- * so the stored row is verified by `_id` and adopted when it is provably the
- * intended write (see {@link isSameTxRow}). The lost acknowledgement always
- * happens at the insert, before the shadow-ledger and audit fans run, so the
- * adoption path emits those exactly once rather than duplicating them. A
- * same-`_id` row with different content, or a duplicate with no row found,
- * is a hard failure: the original error (or a mismatch error) is thrown and
- * the caller rolls back as usual.
+ * On duplicate-key: the insert is deterministic, so a duplicate likely means
+ * an earlier attempt applied server-side with a lost acknowledgement. The row
+ * is verified by `_id` and adopted when it matches `isSameTxRow`; the adoption
+ * path then runs the shadow-ledger and audit fans exactly once. A same-`_id`
+ * row with different content, or no row found, is a hard failure.
  */
 export async function emitTxStrict(
   db: Db,
@@ -409,9 +401,9 @@ export async function emitTxStrict(
   let lastError: unknown = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      await db.collection<FinancialTxLogEntry>("financialTxLog").insertOne(doc);
+      await financialTxLogCollection(db).insertOne(doc);
       await shadowLedgerFromTx(db, [doc]);
-      recordAudit(buildAuditEnvelope(doc));
+      await afterCommit(db, () => recordAudit(buildAuditEnvelope(doc)));
       return doc;
     } catch (err) {
       lastError = err;
@@ -425,7 +417,7 @@ export async function emitTxStrict(
         const existing = await findTxById(db, doc._id);
         if (existing && isSameTxRow(existing, doc)) {
           await shadowLedgerFromTx(db, [existing]);
-          recordAudit(buildAuditEnvelope(existing));
+          await afterCommit(db, () => recordAudit(buildAuditEnvelope(existing)));
           return existing;
         }
         if (existing) {
@@ -444,7 +436,7 @@ export async function emitTxStrict(
 
 async function findTxById(db: Db, id: ObjectId): Promise<FinancialTxLogEntry | null> {
   try {
-    return await db.collection<FinancialTxLogEntry>("financialTxLog").findOne({ _id: id });
+    return await financialTxLogCollection(db).findOne({ _id: id });
   } catch {
     return null;
   }
@@ -559,10 +551,9 @@ async function persistTaxableIncomeBatch(
   attemptsLeft = 3
 ): Promise<void> {
   try {
-    await db.collection<FinancialTxLogEntry>("financialTxLog").insertMany(docs, { ordered: false });
+    await financialTxLogCollection(db).insertMany(docs, { ordered: false });
   } catch (error) {
-    const saved = await db
-      .collection<FinancialTxLogEntry>("financialTxLog")
+    const saved = await financialTxLogCollection(db)
       .find({ _id: { $in: docs.map((doc) => doc._id) } })
       .toArray();
     const expected = new Map(docs.map((doc) => [doc._id.toHexString(), doc]));

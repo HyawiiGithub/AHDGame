@@ -1,5 +1,5 @@
 /**
- * Cross-state extraction opportunity finder (#3002 sibling / Track 2 signpost).
+ * Cross-state extraction opportunity finder.
  *
  * A capacity-bound extraction sector is limited by the deposits in ITS OWN
  * state — output above the state's per-resource capacity is clamped. Globally
@@ -19,8 +19,20 @@ import { SECTOR_STRATEGIES } from "@/lib/constants/sectorStrategies";
 import { EXTRACTABLE_RESOURCES } from "@/lib/constants/commodities";
 import type { ExtractableResource } from "@/lib/constants/commodities";
 import { extractionDesiredUnits } from "@/lib/extraction/capacityHaircut";
-import { loadWorldEraUnitScale } from "@/lib/currency/gdpAnchorRate";
+import { loadWorldEraUnitScale, loadWorldPreset } from "@/lib/currency/gdpAnchorRate";
 import { getExtractionOutputScaleEnabled } from "@/lib/market/featureFlag";
+import {
+  extractionRebalanceShare,
+  slidingDepositCapacity,
+} from "@/lib/extraction/rules/extractionRebalance";
+import {
+  getSeededStateResources,
+  loadSlidingDepositRuntimeInputs,
+} from "@/lib/extraction/slidingDepositContext";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { stateResourceCapacityCollection } from "@/lib/db/repositories/stateResourceCapacity";
 
 export interface OpportunityState {
   stateId: string;
@@ -46,33 +58,53 @@ export async function computeResourceOpportunities(
   db: Db,
   resources: ExtractableResource[],
   excludeStateId: string,
-  limit = 3
+  limit = 3,
+  currentTurn?: number
 ): Promise<ResourceOpportunity[]> {
   if (resources.length === 0) return [];
 
   const [capDocs, extractionSectors, states, eraUnitScale, gameConfig] = await Promise.all([
-    db
-      .collection<StateResourceCapacity>("stateResourceCapacity")
+    stateResourceCapacityCollection(db)
       .find({}, { projection: { stateId: 1, resources: 1 } })
       .toArray(),
-    db
-      .collection<CorporateSector>("corporateSectors")
+    corporateSectorsCollection(db)
       .find(
         { sectorType: "extraction" },
         { projection: { stateId: 1, revenue: 1, strategyId: 1, corporationId: 1, countryId: 1 } }
       )
       .toArray(),
-    db
-      .collection<{ _id: string; countryId: string }>("states")
+    statesCollection<{ _id: string; countryId: string }>(db)
       .find({}, { projection: { _id: 1, countryId: 1 } })
       .toArray(),
     loadWorldEraUnitScale(db),
-    db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { extractionOutputScaleEnabled: 1 } }),
+    gameConfigCollection(db).findOne(
+      { _id: "default" },
+      {
+        projection: {
+          extractionOutputScaleEnabled: 1,
+          producerExtractionRebalanceStage: 1,
+          producerExtractionRebalanceStartTurn: 1,
+        },
+      }
+    ),
   ]);
   const extractionOutputScaleEnabled = await getExtractionOutputScaleEnabled(gameConfig);
+  const rebalanceShare =
+    typeof currentTurn === "number" && Number.isFinite(currentTurn)
+      ? extractionRebalanceShare(
+          gameConfig?.producerExtractionRebalanceStage,
+          gameConfig?.producerExtractionRebalanceStartTurn,
+          currentTurn
+        )
+      : extractionRebalanceShare(
+          gameConfig?.producerExtractionRebalanceStage,
+          gameConfig?.producerExtractionRebalanceStartTurn,
+          0
+        );
   const revenueAnchorOf = await loadExtractionRevenueAnchorOf(db, extractionSectors);
+  const preset = rebalanceShare > 0 ? await loadWorldPreset(db).catch(() => "") : "";
+  const slidingRuntime =
+    rebalanceShare > 0 ? await loadSlidingDepositRuntimeInputs(db, preset).catch(() => null) : null;
 
   const countryByState = new Map(states.map((s) => [s._id, s.countryId]));
 
@@ -93,7 +125,8 @@ export async function computeResourceOpportunities(
         rate,
         resource,
         eraUnitScale,
-        extractionOutputScaleEnabled
+        extractionOutputScaleEnabled,
+        rebalanceShare
       );
       forState[resource] = (forState[resource] ?? 0) + output;
     }
@@ -105,10 +138,25 @@ export async function computeResourceOpportunities(
     const opportunities: OpportunityState[] = [];
     for (const capDoc of capDocs) {
       if (capDoc.stateId === excludeStateId) continue;
-      const capacity = capDoc.resources?.[resource] ?? 0;
-      if (capacity <= 0) continue;
+      const rawCapacity = capDoc.resources?.[resource] ?? 0;
       const countryId = countryByState.get(capDoc.stateId);
       if (!countryId) continue;
+      const seededCapacity =
+        rebalanceShare > 0
+          ? getSeededStateResources(countryId, capDoc.stateId, preset)?.[resource]
+          : undefined;
+      const capacity =
+        rawCapacity > 0
+          ? slidingDepositCapacity({
+              storedCapacity: rawCapacity,
+              seededCapacity,
+              resource,
+              rebalanceShare,
+              econScale: slidingRuntime?.econScaleByCountry.get(countryId) ?? 0,
+              marketHeatMultiplier: slidingRuntime?.marketHeatByResource[resource],
+            })
+          : 0;
+      if (capacity <= 0) continue;
       const desired = desiredByState.get(capDoc.stateId)?.[resource] ?? 0;
       const headroom = capacity - desired;
       if (headroom <= 0) continue;

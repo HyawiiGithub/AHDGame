@@ -13,7 +13,6 @@ import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQu
 import { getGameState } from "@/lib/gameState";
 import { closeCeoTenure } from "@/lib/corporations/ceoHistory";
 import type { Corporation, CorporateSector, State } from "@/lib/db/types";
-import type { Character } from "@/lib/db/types/character";
 import type { ImperialCharacter } from "@/lib/db/types/imperialCharacter";
 import type { CountryId } from "@/lib/constants/countries";
 import { commandEconomyRelocationBlock } from "@/lib/corporations/relocationCommandEconomyGate";
@@ -46,12 +45,20 @@ import {
   acquireRelocationBondFundingLease,
   hasProtectedRelocationProperty,
   relocationBondSourceSnapshotFilter,
+  relocationTransitionSectors,
   releaseRelocationBondFundingLease,
 } from "@/lib/corporations/relocationBondFunding";
 import {
   reserveSectorsForTransition,
   releaseConstructionPropertyTransition,
 } from "@/lib/corporations/securedConstructionProperty";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { imperialCharactersCollection } from "@/lib/db/repositories/imperialCharacters";
+import { corporationVotesCollection } from "@/lib/db/repositories/corporationVotes";
+import type { Document } from "mongodb";
 
 const relocateSchema = z.object({
   targetStateId: z.string().min(1, "Target state/region ID required"),
@@ -118,22 +125,9 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
       );
     }
 
-    const propertySectors = await db
-      .collection<CorporateSector>("corporateSectors")
+    const propertySectors = await corporateSectorsCollection(db)
       .find({ corporationId: corporation._id })
       .toArray();
-    if (
-      hasProtectedRelocationProperty(
-        propertySectors,
-        corporation._id,
-        corporation.headquartersRelocationBondFunding
-      )
-    ) {
-      return errorResponse(
-        409,
-        "Resolve secured construction before relocating corporate headquarters"
-      );
-    }
 
     if (corporation.federationPendingHeadquartersId) {
       return errorResponse(
@@ -142,14 +136,15 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
       );
     }
 
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     const resolvedTargetCountryId = (targetCountryId ??
       corporation.countryId) as typeof corporation.countryId;
-    const targetState = await db
-      .collection<State>("states")
-      .findOne({ _id: normalizedTarget, countryId: resolvedTargetCountryId });
+    const targetState = await statesCollection(db).findOne({
+      _id: normalizedTarget,
+      countryId: resolvedTargetCountryId,
+    });
     if (!targetState) {
       return errorResponse(400, "Invalid target state or region");
     }
@@ -158,7 +153,7 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
     }
 
     if (!corporation.isPrivate && targetState.countryId) {
-      const passedVote = await db.collection("corporationVotes").findOne({
+      const passedVote = await corporationVotesCollection<Document>(db).findOne({
         corporationId: corporation._id,
         type: "relocation",
         status: "passed",
@@ -188,9 +183,10 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
 
     let corpCountryId: CountryId | undefined = corporation.countryId;
     if (!corpCountryId && corporation.headquartersState) {
-      const currentHq = await db
-        .collection<State>("states")
-        .findOne({ _id: corporation.headquartersState }, { projection: { countryId: 1 } });
+      const currentHq = await statesCollection(db).findOne(
+        { _id: corporation.headquartersState },
+        { projection: { countryId: 1 } }
+      );
       corpCountryId = currentHq?.countryId;
     }
     if (!corpCountryId) {
@@ -242,12 +238,14 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
 
     const isImperialCeo = corporation.ceoType === "imperial";
     const ceoChar = isImperialCeo
-      ? await db
-          .collection<ImperialCharacter>("imperialCharacters")
-          .findOne({ _id: corporation.ceoId }, { projection: { userId: 1, homeState: 1 } })
-      : await db
-          .collection<Character>("characters")
-          .findOne({ _id: corporation.ceoId }, { projection: { userId: 1, homeState: 1 } });
+      ? await imperialCharactersCollection(db).findOne(
+          { _id: corporation.ceoId },
+          { projection: { userId: 1, homeState: 1 } }
+        )
+      : await charactersCollection(db).findOne(
+          { _id: corporation.ceoId },
+          { projection: { userId: 1, homeState: 1 } }
+        );
     if (!ceoChar) {
       return errorResponse(400, "CEO record not found");
     }
@@ -281,6 +279,24 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
     // relocation cost (the treasury crosses a currency boundary). Routed after
     // the move commits, on the cash path.
     const relocationSpreadAnchor = needsCurrencyConversion ? relocationCost * SECTOR_FX_SPREAD : 0;
+
+    // A construction loan is secured on its site, which stays where it is when
+    // only the headquarters moves. An in-country or same-currency move leaves the
+    // claimed sector rows untouched, so the loan may keep servicing across it.
+    const allowFinancedConstructionClaims = !needsCurrencyConversion;
+    if (
+      hasProtectedRelocationProperty(
+        propertySectors,
+        corporation._id,
+        corporation.headquartersRelocationBondFunding,
+        { allowFinancedConstructionClaims }
+      )
+    ) {
+      return errorResponse(
+        409,
+        "A site carries a construction loan repaid in this corporation's current currency. Moving headquarters to another currency must wait until the loan is repaid or the site is sold."
+      );
+    }
 
     // ── No-mutation validations first so partial failures are minimized ──
     if (paymentMethod === "cash") {
@@ -349,9 +365,7 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
       // Only refetch when conversion actually mutated the corp — skipping the
       // round trip on no-op conversions keeps same-currency moves cheap.
       if (convResult.converted) {
-        const refreshed = await db
-          .collection<Corporation>("corporations")
-          .findOne({ _id: corporation._id });
+        const refreshed = await corporationsCollection(db).findOne({ _id: corporation._id });
         if (!refreshed) {
           return errorResponse(500, "Corporation not found after currency conversion");
         }
@@ -380,11 +394,15 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
     // Currency conversion reserves these same sector rows while it runs. For
     // same-currency relocations, hold a property marker through the final
     // cash or bond write so construction cannot be claimed after the read.
+    const transitionSectors = relocationTransitionSectors(
+      propertySectors,
+      allowFinancedConstructionClaims
+    );
     const hqTransitionKeys = needsCurrencyConversion
       ? null
       : await reserveSectorsForTransition(
           db,
-          propertySectors,
+          transitionSectors,
           "headquarters_relocation",
           `headquarters:${corporation._id.toHexString()}:${normalizedTarget}`,
           true
@@ -398,7 +416,7 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
     const releaseHqTransition = async () => {
       if (!hqTransitionKeys) return;
       await Promise.all(
-        propertySectors.map((sector, index) =>
+        transitionSectors.map((sector, index) =>
           releaseConstructionPropertyTransition(db, sector._id, hqTransitionKeys[index])
         )
       );
@@ -412,7 +430,7 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
           workingFxRate
         );
 
-        const updateResult = await db.collection<Corporation>("corporations").updateOne(
+        const updateResult = await corporationsCollection(db).updateOne(
           {
             _id: workingCorp._id,
             primaryUnderwritingIncomingFunding: { $exists: false },
@@ -541,9 +559,10 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
           primaryUnderwritingIncomingFunding: { $exists: false },
           bankUnderwritingFunding: { $exists: false },
         };
-        const leaseFree = await db
-          .collection<Corporation>("corporations")
-          .findOne(leaseFreeFilter, { projection: { _id: 1 }, session });
+        const leaseFree = await corporationsCollection(db).findOne(leaseFreeFilter, {
+          projection: { _id: 1 },
+          session,
+        });
         if (!leaseFree) return { status: "underwriting_busy" as const };
 
         const frozenFxByCurrency = new Map(fxByCurrency);
@@ -565,7 +584,7 @@ export async function relocateHeadquarters(request: Request, { params }: RoutePa
           workingCorp,
           frozenBondLease!.nativeFxRate
         );
-        const updateResult = await db.collection<Corporation>("corporations").updateOne(
+        const updateResult = await corporationsCollection(db).updateOne(
           leaseFreeFilter,
           {
             $set: baseCorpSet,

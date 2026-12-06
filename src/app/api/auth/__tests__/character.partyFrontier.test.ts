@@ -1,3 +1,21 @@
+// Collection-spy route fixtures isolate admission and session transport.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  fenceEconomicTurn: async () => null,
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", async (original) => ({
+  ...(await original<typeof import("@/lib/turn/withTurnValueSettlement")>()),
+  withTurnValueSettlement: (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => work(db),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId, type Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -11,11 +29,7 @@ vi.mock("@/lib/countryAccess", () => ({
 vi.mock("@/lib/time/gameTime", () => ({
   getGameTime: vi.fn(async () => ({ currentTurn: 1, effectiveNow: new Date() })),
 }));
-vi.mock("@/lib/stats/featureFlag", () => ({ isRpgStatsEnabled: vi.fn(async () => false) }));
 vi.mock("@/lib/currency/featureFlag", () => ({ isForexEnabled: vi.fn(async () => false) }));
-vi.mock("@/lib/onboarding/featureFlag", () => ({
-  isOnboardingChecklistEnabled: vi.fn(async () => false),
-}));
 vi.mock("@/lib/mail/systemMail", () => ({ sendSystemMail: vi.fn() }));
 vi.mock("@/lib/analytics/characterActivation", () => ({ rememberCharacterActivation: vi.fn() }));
 

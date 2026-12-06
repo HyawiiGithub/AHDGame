@@ -46,8 +46,29 @@ describe("AHDClient shell plugin refusals", () => {
 
     vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
     expect(beforeSend(linkRefusal, {})).toBeNull();
+    const queuedMessageRefusal: Sentry.ErrorEvent = {
+      type: undefined,
+      message: "Command plugin:opener|open_url not allowed by ACL",
+    };
+    expect(beforeSend(queuedMessageRefusal, {})).toBeNull();
     const other = refusal("Command plugin:fs|read_file not allowed by ACL");
     expect(beforeSend(other, {})).toBe(other);
     vi.unstubAllGlobals();
+  });
+});
+
+describe("page translator recursion", () => {
+  it("drops stack overflow only on a translated page", async () => {
+    const { isPageTranslated, isTranslatorDomRecursion } =
+      await import("@/lib/observability/sentryFilters");
+    const overflow = "Maximum call stack size exceeded.";
+    expect(
+      isTranslatorDomRecursion(overflow, isPageTranslated({ className: "translated-ltr" }))
+    ).toBe(true);
+    expect(
+      isTranslatorDomRecursion("Na", isPageTranslated({ className: "dark translated-rtl" }))
+    ).toBe(true);
+    expect(isTranslatorDomRecursion(overflow, isPageTranslated({ className: "dark" }))).toBe(false);
+    expect(isTranslatorDomRecursion("Boom", true)).toBe(false);
   });
 });

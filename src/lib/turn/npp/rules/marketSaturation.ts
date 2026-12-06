@@ -4,16 +4,11 @@
  *
  * Plain data in, plain data out: no clock, rng or ambient state.
  *
- * Why not price or fill. The NPP entry and growth gates scored markets on the
- * commodity price ratio and on each plant's `soldFraction`. Neither sees a glut
- * once the throttle has done its job: the throttle cuts a plant's run to what
- * buyers take, so the plant sells most of what it makes (fill 0.6-0.9) while
- * running at a tenth of its capacity, and a world-wide price ratio of 2-3x base
- * read as shortage everywhere. On live turn 250, 399 producing sectors sat
- * below -100% margin, 292 of their 316 corps NPP-run, most founded in the
- * previous three days into cells whose existing plants were held at the 0.1
- * throttle floor. The throttle itself is the direct measure of unmet demand, so
- * placement reads it.
+ * Why not price or fill. Price ratio and `soldFraction` miss a glut once the
+ * throttle has done its job: a throttled plant sells most of what it makes
+ * (fill 0.6-0.9) while running at a tenth of capacity, and a price ratio of
+ * 2-3x base reads as shortage everywhere. The throttle is the direct measure of
+ * unmet demand, so placement reads it.
  *
  * Saturation of a cell is the capacity-weighted demand throttle of its plants.
  * Mothballed capacity counts at 0: it is capacity the market already refused.
@@ -21,8 +16,8 @@
  * returns null, which never blocks.
  */
 
-import type { CommodityType } from "@/lib/constants/commodities";
-import { bucketKey } from "@/lib/nationalization/stateControlledBuckets";
+import type { CommodityType, ExtractableResource } from "@/lib/constants/commodities";
+import { bucketKey } from "@/lib/market/marketBuckets";
 import { sectorDemandGapUnits } from "@/lib/market/sectorDemandGap";
 import { COMMODITY_BASE_PRICES, commodityMixWeight } from "@/lib/constants/commodities";
 import { nppDemandThrottle, type FundedReceiptLike } from "./fundedSellThrough";
@@ -43,8 +38,6 @@ export const NPP_SATURATED_MARKET_THROTTLE = 0.98;
 export interface SaturationSectorLike {
   stateId: string;
   sectorType: string;
-  industryModel?: string | null;
-  mediaDiscriminator?: string | null;
   capitalStock?: number | null;
   demandThrottleFactor?: number | null;
   mothballed?: boolean | null;
@@ -92,7 +85,7 @@ export function buildMarketSaturationIndex(
   for (const s of sectors) {
     const c = contributionOf(s, fundedWorldEpoch);
     if (!c) continue;
-    const key = bucketKey(s.stateId, s.sectorType, s.industryModel, s.mediaDiscriminator);
+    const key = bucketKey(s.stateId, s.sectorType);
     const tally = index.get(key) ?? { capacity: 0, runCapacity: 0 };
     tally.capacity += c.capacity;
     tally.runCapacity += c.run;
@@ -112,15 +105,11 @@ export function marketSaturationOf(
   cell: {
     stateId: string;
     sectorType: string;
-    industryModel?: string | null;
-    mediaDiscriminator?: string | null;
   },
   excluding?: SaturationSectorLike,
   fundedWorldEpoch?: string | null
 ): number | null {
-  const tally = index.get(
-    bucketKey(cell.stateId, cell.sectorType, cell.industryModel, cell.mediaDiscriminator)
-  );
+  const tally = index.get(bucketKey(cell.stateId, cell.sectorType));
   if (!tally) return null;
   const own = excluding ? contributionOf(excluding, fundedWorldEpoch) : null;
   const capacity = tally.capacity - (own?.capacity ?? 0);
@@ -170,15 +159,35 @@ export function isMarketSaturated(level: number | null | undefined): boolean {
 }
 
 /**
- * Share of a cell's measured unmet demand one AI founding may build for. The
- * entrant was sized off the unowned pool's headroom, which overstates what a
- * market still wants: on live turn 257, 47 of 54 AI foundings entered cells
+ * Share of a cell's measured unmet demand one AI founding may build for.
+ * Building for the whole gap overstates what a market still wants: on live turn 257, 47 of 54 AI foundings entered cells
  * whose plants sold out, and the young AI plants then made up 141 of the 263
  * plants running under a fifth of capacity, because a sold-out market that is
  * only slightly short cannot absorb a full-size new plant. Half leaves room for
  * a second entrant and for the incumbents' own probe.
  */
 export const NPP_FOUNDING_UNMET_SHARE = 0.5;
+
+/**
+ * The output legs a cell can actually supply. An extraction cell keeps only the
+ * resources its state still holds an unclaimed deposit of: a mine cannot answer
+ * a shortage of a resource the state does not have. Every other sector, and a
+ * world with no per-resource deposit signal, keeps the whole mix.
+ */
+export function depositBoundSupplyMix(
+  supplyMix: Partial<Record<CommodityType, number>>,
+  cell: { stateId: string; sectorType: string },
+  resourceHeadroomOf: ((stateId: string, resource: ExtractableResource) => number) | undefined
+): Partial<Record<CommodityType, number>> {
+  if (cell.sectorType !== "extraction" || !resourceHeadroomOf) return supplyMix;
+  const bound: Partial<Record<CommodityType, number>> = {};
+  for (const [commodity, rate] of Object.entries(supplyMix) as [CommodityType, number][]) {
+    if (resourceHeadroomOf(cell.stateId, commodity as ExtractableResource) > 0) {
+      bound[commodity] = rate;
+    }
+  }
+  return bound;
+}
 
 /**
  * Unmet demand for one cell in sector output units, for the output mix the new
@@ -266,4 +275,20 @@ export function canFoundAsBuilder(corp: {
   // No recorded strategy yet: the default posture expands.
   const strategy = corp.strategyId ?? "expand";
   return strategy === "expand" || strategy === "pivot";
+}
+
+/**
+ * Units an existing extraction plant may add this step, bounded by the unmet
+ * demand for what it mines. The deposit step is the upper bound and demand is
+ * the reason: a mine with nothing left to sell grows by nothing however much
+ * deposit remains. `unmetUnits` is null when no demand signal is wired
+ * (isolated callers), which leaves the deposit step alone.
+ */
+export function extractionDemandBoundUnits(
+  depositStepUnits: number,
+  unmetUnits: number | null
+): number {
+  if (unmetUnits == null) return depositStepUnits;
+  if (!Number.isFinite(unmetUnits)) return 0;
+  return Math.max(0, Math.min(depositStepUnits, Math.floor(unmetUnits)));
 }

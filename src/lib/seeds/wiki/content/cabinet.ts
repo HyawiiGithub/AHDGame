@@ -1,6 +1,6 @@
 export const cabinetContent = `# Cabinet
 
-A cabinet seat is the difference between voting on policy and running a department. Each seat gives its holder ministerial orders, standing policy settings, buildings to construct and a national influence tier, and an empty cabinet costs the government approval. In the US each seat is nominated by the President and confirmed by the Senate.
+A cabinet seat is the difference between voting on policy and running a department. Each seat gives its holder ministerial orders, standing policy settings and a national influence tier, and some seats can also construct buildings, and an empty cabinet costs the government approval. In the US most seats are nominated by the President and confirmed by the Senate.
 
 ## Getting a seat
 
@@ -73,7 +73,7 @@ Once seated you can issue ministerial orders (1 action each) that change metrics
 | Item | Value |
 | --- | --- |
 | Senate vote window | 24 hours |
-| Cabinet actions (ministerial actions) | Cap 4, regain 1 every 6 turns |
+| Cabinet actions (ministerial actions) | Refills to 4 at midnight Eastern Time |
 | Buy one extra action | 10 action points, once per turn, never above the cap |
 | Ministerial order | Costs 1 action; lasts 24 turns by default |
 | Acting secretary | 24 turns, once per seat per presidency |

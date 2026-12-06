@@ -4,11 +4,6 @@ import { type Db, ObjectId } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import { makeCharacter, makeCorporation } from "@/lib/test-utils/factories";
 import type { BankCharter } from "@/lib/db/types/bank";
-import { isLabourWagesEnabled } from "@/lib/labour/featureFlag";
-import {
-  DOMINANCE_MARGIN_PENALTY_AT_FULL,
-  DOMINANCE_MARKET_SHARE_THRESHOLD,
-} from "@/lib/constants/corporations";
 
 vi.mock("@/lib/corporations/turnReferenceData", () => ({
   getTurnReferenceData: vi.fn().mockResolvedValue({
@@ -24,17 +19,6 @@ vi.mock("@/lib/corporations/turnReferenceData", () => ({
 vi.mock("@/lib/db/patreonBorders", () => ({
   fetchBordersByUserIds: vi.fn().mockResolvedValue(new Map()),
 }));
-// isLabourWagesEnabled opens its own DB handle (getDb) when no preloaded
-// config is passed — stub it so the query stays fully MockDb-driven.
-vi.mock("@/lib/labour/featureFlag", async () => {
-  const actual = await vi.importActual<typeof import("@/lib/labour/featureFlag")>(
-    "@/lib/labour/featureFlag"
-  );
-  return {
-    ...actual,
-    isLabourWagesEnabled: vi.fn().mockResolvedValue(false),
-  };
-});
 vi.mock("@/lib/corporations/imfPortfolioReceivables", () => ({
   findImfFacilityReceivablesForLender: vi
     .fn()
@@ -63,6 +47,54 @@ describe("loadCorporationDetailView", () => {
     db.collection("corporateSectors");
     db.collection("bonds");
     db.collection("corporationHistory");
+  });
+
+  it.each([
+    ["JP", "jp_gk", true],
+    ["US", "us_llc", true],
+    ["UK", "uk_llp", true],
+    ["JP", "jp_kk", false],
+    ["US", "us_c_corp", false],
+    ["UK", "uk_plc", false],
+  ] as const)(
+    "exposes the reform schedule only for affected %s %s structures",
+    async (countryId, legalStructure, affected) => {
+      db.collection("gameState").findOne.mockResolvedValue({
+        _id: "current",
+        passThroughOwnerTaxStartTurn: 626,
+      });
+      const result = await loadCorporationDetailView({
+        db: db as unknown as Db,
+        corporation: makeCorporation({
+          countryId,
+          legalStructure,
+          isPrivate: false,
+          shareholders: [],
+        }),
+        currentTurn: 626,
+        viewerUserId: null,
+      });
+      expect(result.corporation.passThroughTaxStartTurn).toBe(affected ? 626 : undefined);
+    }
+  );
+
+  it("finds the IMF director when an old CEO type points at the wrong collection", async () => {
+    const director = makeCharacter({ name: "IMF Managing Director" });
+    db.collection("characters").findOne.mockResolvedValue(director);
+    db.collection("characters").find.mockReturnValue({ toArray: async () => [director] });
+    const result = await loadCorporationDetailView({
+      db: db as unknown as Db,
+      corporation: makeCorporation({
+        imfInstitution: true,
+        ceoVacant: false,
+        ceoType: "npp",
+        ceoId: director._id,
+        shareholders: [{ characterId: director._id, shares: 50 }],
+      }),
+      currentTurn: 105,
+      viewerUserId: null,
+    });
+    expect(result.ceo).toMatchObject({ name: director.name, isNpp: false });
   });
 
   it("does not award the CEO a synthetic remainder for debited character reservations", async () => {
@@ -260,6 +292,56 @@ describe("loadCorporationDetailView", () => {
     expect((await view({ ownershipState: "stateOwned" })).corporation.isStateOwned).toBe(true);
   });
 
+  it("publishes a complete supplier statement without inflating company revenue", async () => {
+    const corp = makeCorporation({ countryId: "US", liquidCurrencyCode: "USD", shareholders: [] });
+    const sector = {
+      _id: new ObjectId(),
+      corporationId: corp._id,
+      countryId: "US",
+      stateId: "CA",
+      sectorType: "manufacturing",
+      strategyId: "standard",
+      revenue: 1000,
+      realizedRevenue: 0,
+      profitMargin: 35,
+      effectiveProfitMargin: 0,
+      workers: 10,
+      currentGrowthCost: 0,
+      currentGrowthRate: 0,
+      capitalStock: 10,
+      producedUnits: 240,
+      soldUnits: 0,
+      plantsPnl: {
+        source: "funded",
+        turn: 12,
+        revenue: 0,
+        totalCost: 2400,
+        profit: -2400,
+        internalSupplyIncome: 4800,
+      },
+      producerSettlement: { turn: 12, products: [] },
+    };
+    db.collection("gameConfig").findOne.mockResolvedValue({ marketSystemMode: "plants" });
+    db.collectionMocks.corporateSectors.find.mockReturnValue({
+      toArray: async () => [sector],
+    } as never);
+    const result = await loadCorporationDetailView({
+      db: db as unknown as Db,
+      corporation: corp,
+      currentTurn: 12,
+      viewerUserId: null,
+    });
+    expect(result.sectors[0].siteStatement).toMatchObject({
+      turn: 12,
+      revenue: 4800,
+      totalCost: 2400,
+      profit: 2400,
+      netMarginPct: 50,
+    });
+    expect(result.financials.totalRevenue).toBe(0);
+    expect(result.sectors[0].financialRevenue).toBe(0);
+  });
+
   it("includes recorded freight and complete physical costs in the corporate statement", async () => {
     const ceo = makeCharacter({ _id: new ObjectId(), userId: new ObjectId() });
     const corporation = makeCorporation({
@@ -328,7 +410,7 @@ describe("loadCorporationDetailView", () => {
     expect(view.financials.freightIncome).toBe(120);
     expect(view.financials.regulatoryBurden).toBe(60);
     expect(view.financials.operatingIncome).toBe(-1284);
-    expect(view.financials.realizedIncome).toBe(-1284);
+    expect(view.financials.realizedIncome).toBeUndefined();
   });
 
   it("splits revenue and sector costs by country, adding up to the statement", async () => {
@@ -411,7 +493,7 @@ describe("loadCorporationDetailView", () => {
     expect(sum("stateTax")).toBeLessThanOrEqual(f.stateTax);
   });
 
-  it("labels a modelled vehicle corporation while preserving its manufacturing identity", async () => {
+  it("labels a manufacturing corporation", async () => {
     const ceo = makeCharacter({
       _id: new ObjectId(),
       userId: new ObjectId(),
@@ -423,7 +505,6 @@ describe("loadCorporationDetailView", () => {
       ceoId: ceo._id,
       userId: ceo.userId,
       type: "manufacturing",
-      industryModel: "vehicles",
       countryId: "US",
       headquartersState: "CA",
       liquidCurrencyCode: "USD",
@@ -447,8 +528,7 @@ describe("loadCorporationDetailView", () => {
     });
 
     expect(result.corporation.type).toBe("manufacturing");
-    expect(result.corporation.industryModel).toBe("vehicles");
-    expect(result.corporation.typeLabel).toBe("Vehicle manufacturing");
+    expect(result.corporation.typeLabel).toBe("Manufacturing");
   });
 
   it("includes active bank equity in the balance sheet", async () => {
@@ -504,177 +584,6 @@ describe("loadCorporationDetailView", () => {
     expect(result.balanceSheet.assets.bankNPV).toBe(32_000);
     expect(result.financials.bankingIncome).toBe(2_400);
     expect(result.financials.bankingIncomeTurn).toBe(9);
-  });
-
-  it("applies dominance margin penalty for dominant sectors on the corp page", async () => {
-    const ceo = makeCharacter({
-      _id: new ObjectId(),
-      userId: new ObjectId(),
-      name: "CEO",
-      sequentialId: 1,
-    });
-    const corporation = makeCorporation({
-      _id: new ObjectId(),
-      ceoId: ceo._id,
-      userId: ceo.userId,
-      countryId: "US",
-      headquartersState: "CA",
-      // Type differs from sector type so the +5 sector-type match bonus and
-      // -15 mismatch penalty don't accidentally cancel the dominance penalty.
-      // Combined with the +10 home-state bonus, the net non-dominance margin
-      // mods sum to -5, leaving the -15 dominance penalty fully visible.
-      type: "energy",
-      legalStructure: "us_c_corp", // no minimum dividend, isolates the dominance test
-      liquidCurrencyCode: "USD",
-      marketingBudget: 0,
-      logisticsBudget: 0,
-      rdBudget: 0,
-      ceoSalary: 0,
-      dividendRate: 0,
-      shareholders: [],
-      publicFloat: 0,
-    });
-    const sectorId = new ObjectId();
-    const dominantSector = {
-      _id: sectorId,
-      corporationId: corporation._id,
-      countryId: "US",
-      stateId: "CA",
-      sectorType: "healthcare",
-      profitMargin: 40,
-      revenue: 1_000_000,
-      workers: 100,
-      currentGrowthCost: 0,
-      currentGrowthRate: 0,
-      growthRate: 0,
-      targetGrowthRate: 0,
-      productionPolicyLevel: 0,
-      productionPolicy: 0,
-      negativeProductionSustainedTurns: 0,
-      strategyId: "standard",
-    };
-
-    db.collectionMocks["characters"]!.findOne.mockResolvedValue(ceo);
-    // The corp-detail flow issues several corporateSectors.find() calls:
-    //   1. {corporationId}             → this corp's own sectors
-    //   2. {} (projection)              → cross-corp lookup for tariff presence
-    //   3. {$or: bucketFilter}          → siblings in the same (state, sectorType)
-    // The mock returns the same cursor regardless of filter, which is fine
-    // for this scenario — every query should observe the single test sector.
-    db.collectionMocks["corporateSectors"]!.find.mockReturnValue({
-      toArray: () => Promise.resolve([dominantSector]),
-    } as never);
-    // No unowned doc → effective market falls back to GDP baseline, which
-    // is tiny relative to the corp's revenue → ~100% share.
-    db.collection("unownedSectors");
-    db.collectionMocks["unownedSectors"]!.find.mockReturnValue({
-      toArray: () => Promise.resolve([]),
-    } as never);
-    // Sibling corp lookup happens to share the corporations collection;
-    // return empty so the fallback (this corp injected into corpById) is used.
-    db.collectionMocks["corporations"]!.find.mockReturnValue({
-      project: () => ({ toArray: () => Promise.resolve([]) }),
-      toArray: () => Promise.resolve([]),
-    } as never);
-    db.collectionMocks["bonds"]!.find.mockReturnValue({
-      toArray: () => Promise.resolve([]),
-    } as never);
-    db.collectionMocks["corporationHistory"]!.findOne.mockResolvedValue({ income: 0 });
-
-    const view = await loadCorporationDetailView({
-      db: db as unknown as Db,
-      corporation,
-      currentTurn: 1,
-      viewerUserId: null,
-    });
-    const sector = view.sectors[0];
-
-    expect(sector).toBeDefined();
-    expect(sector!.marketSharePercent).toBeGreaterThan(DOMINANCE_MARKET_SHARE_THRESHOLD);
-    // dominance penalty at full = DOMINANCE_MARGIN_PENALTY_AT_FULL (negative).
-    // effective margin should be at least that much below profitMargin.
-    expect(sector!.effectiveProfitMargin).toBeLessThanOrEqual(
-      40 + DOMINANCE_MARGIN_PENALTY_AT_FULL + 0.01
-    );
-  });
-
-  it("scales displayed revenue down to match the corp's realized (not nameplate) revenue (#2958)", async () => {
-    const ceo = makeCharacter({
-      _id: new ObjectId(),
-      userId: new ObjectId(),
-      name: "CEO",
-      sequentialId: 2,
-    });
-    const corporation = makeCorporation({
-      _id: new ObjectId(),
-      ceoId: ceo._id,
-      userId: ceo.userId,
-      countryId: "US",
-      headquartersState: "CA",
-      liquidCurrencyCode: "USD",
-      marketingBudget: 0,
-      logisticsBudget: 0,
-      rdBudget: 0,
-      ceoSalary: 0,
-      dividendRate: 0,
-      shareholders: [],
-      publicFloat: 0,
-    });
-    const sector = {
-      _id: new ObjectId(),
-      corporationId: corporation._id,
-      countryId: "US",
-      stateId: "CA",
-      sectorType: "healthcare",
-      profitMargin: 40,
-      // Daily nameplate revenue. Hourly nameplate = 1,000,000 / TURNS_PER_DAY(24)
-      // ≈ 41,666.67 with productionPolicyLevel 0 (multiplier 1).
-      revenue: 1_000_000,
-      workers: 100,
-      currentGrowthCost: 0,
-      currentGrowthRate: 0,
-      growthRate: 0,
-      targetGrowthRate: 0,
-      productionPolicyLevel: 0,
-      productionPolicy: 0,
-      negativeProductionSustainedTurns: 0,
-      strategyId: "standard",
-    };
-
-    db.collectionMocks["characters"]!.findOne.mockResolvedValue(ceo);
-    db.collectionMocks["corporateSectors"]!.find.mockReturnValue({
-      toArray: () => Promise.resolve([sector]),
-    } as never);
-    db.collection("unownedSectors");
-    db.collectionMocks["unownedSectors"]!.find.mockReturnValue({
-      toArray: () => Promise.resolve([]),
-    } as never);
-    db.collectionMocks["corporations"]!.find.mockReturnValue({
-      project: () => ({ toArray: () => Promise.resolve([]) }),
-      toArray: () => Promise.resolve([]),
-    } as never);
-    db.collectionMocks["bonds"]!.find.mockReturnValue({
-      toArray: () => Promise.resolve([]),
-    } as never);
-    // The corp only actually realized HALF of nameplate hourly revenue last
-    // turn (e.g. market-clearing haircut from an oversupplied sector, same
-    // shape as ticket #925 / TELEMOP). Hourly nameplate is ~41,666.67, so
-    // realized ~20,833.33 ⇒ expected ratio 0.5.
-    db.collectionMocks["corporationHistory"]!.findOne.mockResolvedValue({
-      income: 0,
-      revenue: 20_833.33,
-    });
-
-    const view = await loadCorporationDetailView({
-      db: db as unknown as Db,
-      corporation,
-      currentTurn: 10,
-      viewerUserId: null,
-    });
-
-    // Pre-fix this would have been ~1,000,000 (pure nameplate, no haircut).
-    expect(view.financials.totalRevenue).toBeCloseTo(500_000, -2);
-    expect(view.sectors[0]!.financialRevenue).toBeCloseTo(500_000, -2);
   });
 
   it("uses the sector's exact persisted realizedRevenue, ignoring the blended corp ratio (#3001/#3002)", async () => {
@@ -771,8 +680,6 @@ describe("loadCorporationDetailView", () => {
   });
 
   it("keeps a plants residual credit as signed maintenance so Gross Profit still matches derived opex (ticket #1122)", async () => {
-    vi.mocked(isLabourWagesEnabled).mockResolvedValueOnce(true);
-
     const ceo = makeCharacter({
       _id: new ObjectId(),
       userId: new ObjectId(),
@@ -877,7 +784,15 @@ describe("loadCorporationDetailView — plants-tier physicals", () => {
       soldUnits: 1_200,
       constructionInProgressAnchor: storedCip,
       mothballed: true,
-      buildQueue: [{ unitsOrdered: 800, costPaidAnchor: 250_000, startTurn: 4, onlineTurn: 52 }],
+      buildQueue: [
+        {
+          unitsOrdered: 800,
+          costPaidAnchor: 250_000,
+          startTurn: 4,
+          onlineTurn: 52,
+          deliveryBaseFraction: 0,
+        },
+      ],
       ...partial,
     };
   }
@@ -936,7 +851,8 @@ describe("loadCorporationDetailView — plants-tier physicals", () => {
     expect(row.plantCount).toBe(200);
     expect(row.producedUnits).toBe(4_000);
     expect(row.soldUnits).toBe(1_200);
-    expect(row.constructionInProgressAnchor).toBe(250_000);
+    // Three quarters of the 48-turn window has passed, so a quarter of the cost is still in construction.
+    expect(row.constructionInProgressAnchor).toBe(62_500);
     expect(row.mothballed).toBe(true);
     expect(row.workers).toBe(10);
     expect(row.workersDesired).toBe(40);
@@ -949,18 +865,22 @@ describe("loadCorporationDetailView — plants-tier physicals", () => {
     expect(row.buildQueueSummary).toEqual({
       orders: 1,
       unitsOrdered: 800,
-      unitsRemaining: 800,
-      unitsPerTurn: 0,
+      // Delivery counts up to the last settled turn, one behind the schedule here.
+      unitsRemaining: expect.closeTo(216.67, 1),
+      orderUnits: [{ unitsOrdered: 800, unitsDelivered: expect.closeTo(583.33, 1) }],
+      unitsPerTurn: 800 / 48,
       lastOnlineTurn: 52,
       nextOnlineTurn: 52,
+      // An order with a window adds capacity every turn.
+      nextArrivalTurn: 41,
       turnsRemaining: 12,
     });
   });
 
   it("derives displayed CIP from the loaded queue", async () => {
     const result = await load("plants", 9_000_000);
-    expect(result.sectors[0]?.constructionInProgressAnchor).toBe(250_000);
-    expect(result.corporation.physical?.constructionInProgressAnchor).toBe(250_000);
+    expect(result.sectors[0]?.constructionInProgressAnchor).toBe(62_500);
+    expect(result.corporation.physical?.constructionInProgressAnchor).toBe(62_500);
   });
 
   it("rolls the physicals up to corp level, with fill as a ratio of totals", async () => {
@@ -970,37 +890,13 @@ describe("loadCorporationDetailView — plants-tier physicals", () => {
       producedUnits: 4_000,
       soldUnits: 1_200,
       fillRate: 0.3,
-      constructionInProgressAnchor: 250_000,
+      settledSalesShare: null,
+      ownSiteShare: null,
+      constructionInProgressAnchor: 62_500,
       unitsOnOrder: 800,
       buildingSectorCount: 1,
       mothballedSectorCount: 1,
       sectorCount: 1,
     });
-  });
-
-  it("reports nothing physical outside plants, and never removes a legacy field", async () => {
-    // A capital-tier world must be byte-identical apart from the new null keys:
-    // the fields exist so a client never has to branch on their presence, but
-    // they carry no value that could be mistaken for a real reading.
-    const result = await load("capital");
-    expect(result.corporation.plantsMode).toBe(false);
-    expect(result.corporation.physical).toBeNull();
-
-    const row = result.sectors[0]!;
-    expect(row.capacityUnits).toBeNull();
-    expect(row.producedUnits).toBeNull();
-    expect(row.soldUnits).toBeNull();
-    expect(row.fillRate).toBeNull();
-    expect(row.fillRateBand).toBeNull();
-    expect(row.buildQueueSummary).toBeNull();
-    expect(row.mothballed).toBe(false);
-    // Legacy fields survive untouched.
-    expect(row.revenue).toBe(1_000);
-    expect(row.workers).toBe(10);
-  });
-
-  it("treats an absent market mode as off, not as plants", async () => {
-    const result = await load(undefined);
-    expect(result.corporation.plantsMode).toBe(false);
   });
 });

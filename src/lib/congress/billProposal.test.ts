@@ -17,31 +17,72 @@ beforeEach(() => {
 });
 
 describe("validateBillProvisions: reset version isolation", () => {
+  beforeEach(() => {
+    db.collectionMocks.gameState.findOne.mockResolvedValue({
+      _id: "current",
+      preset: "2027-default",
+      resetWorldId: "world-1",
+      legislationSystemVersion: "v2",
+      metricsSystemVersion: "v2",
+      resetVersionSeeds: {
+        metrics: {
+          worldId: "world-1",
+          revision: 3,
+          countries: ["US", "UK", "JP", "CA"],
+          sourceTurn: 1,
+          completedAt: "2026-10-04T00:00:00.000Z",
+          verificationHash: "metrics",
+        },
+        legislation: {
+          worldId: "world-1",
+          revision: 6,
+          countries: ["US", "UK", "JP", "CA"],
+          sourceTurn: 1,
+          completedAt: "2026-10-04T00:00:00.000Z",
+          verificationHash: "legislation",
+        },
+      },
+    });
+  });
+
+  it("accepts Canadian union laws and keeps the existing national restrictions", async () => {
+    const provisions = [
+      { type: "union_law", bias: 30 },
+      { type: "union_law", bias: 0, banAction: "ban" },
+      { type: "union_law", bias: 0, banAction: "repeal_ban" },
+    ];
+    expect(
+      await validateBillProvisions(db as unknown as Db, provisions, "industry", "CA")
+    ).toMatchObject({ ok: true, unionLawProvisions: provisions });
+    expect(
+      await validateBillProvisions(db as unknown as Db, provisions, "industry", "US")
+    ).toMatchObject({ ok: false, status: 409 });
+    expect(
+      await validateBillProvisions(db as unknown as Db, provisions, "custom", "CA")
+    ).toMatchObject({ ok: false, status: 400 });
+    expect(
+      await validateBillProvisions(
+        db as unknown as Db,
+        [{ type: "tariff", scopeType: "economy_wide", rate: 10 }],
+        "trade",
+        "CA"
+      )
+    ).toMatchObject({ ok: false, status: 409 });
+  });
+
+  it("accepts a US national v2 tariff only on a Trade bill", async () => {
+    const provisions = [{ type: "tariff", scopeType: "economy_wide", rate: 100 }];
+    expect(
+      await validateBillProvisions(db as unknown as Db, provisions, "trade", "US")
+    ).toMatchObject({ ok: true, tariffProvisions: provisions });
+    expect(
+      await validateBillProvisions(db as unknown as Db, provisions, "economy", "US")
+    ).toMatchObject({ ok: false, status: 400 });
+  });
+
   it.each(["US", "UK", "JP"] as const)(
     "accepts national v2 embargoes and repeal in %s",
     async (country) => {
-      db.collectionMocks.gameState.findOne.mockResolvedValue({
-        _id: "current",
-        resetWorldId: "world-1",
-        legislationSystemVersion: "v2",
-        metricsSystemVersion: "v2",
-        resetVersionSeeds: {
-          metrics: {
-            worldId: "world-1",
-            revision: 3,
-            sourceTurn: 1,
-            completedAt: "2026-10-04T00:00:00.000Z",
-            verificationHash: "metrics",
-          },
-          legislation: {
-            worldId: "world-1",
-            revision: 6,
-            sourceTurn: 1,
-            completedAt: "2026-10-04T00:00:00.000Z",
-            verificationHash: "legislation",
-          },
-        },
-      });
       const targetCountry = country === "JP" ? "US" : "JP";
       const provisions = [
         {
@@ -101,8 +142,8 @@ describe("validateBillProvisions: reset version isolation", () => {
 
     const result = await validateBillProvisions(
       db as unknown as Db,
-      [{ type: "tariff", scopeType: "economy_wide", rate: 10 }],
-      "trade",
+      [{ type: "nationalize", targetCorporationId: "5f1c2a000000000000000000" }],
+      "industry",
       "US"
     );
 
@@ -235,7 +276,7 @@ describe("validateBillProvisions: reset version isolation", () => {
     db.collectionMocks.legislationTypes.find.mockReturnValue({
       toArray: async () => [
         {
-          _id: "jp_foreign_corporation_tax",
+          _id: "jp.tax.foreignCorporateTax",
           name: "Foreign Corporation Tax Act",
           countryScope: "jp",
           policyDomain: "tax",
@@ -257,7 +298,7 @@ describe("validateBillProvisions: reset version isolation", () => {
       db as unknown as Db,
       [
         {
-          legislationTypeId: "jp_foreign_corporation_tax",
+          legislationTypeId: "jp.tax.foreignCorporateTax",
           proposedRate: 27.25,
           effectDirection: 0,
         },
@@ -270,7 +311,7 @@ describe("validateBillProvisions: reset version isolation", () => {
     if (result.ok) {
       expect(result.policyProvisions).toEqual([
         expect.objectContaining({
-          legislationTypeId: "jp_foreign_corporation_tax",
+          legislationTypeId: "jp.tax.foreignCorporateTax",
           proposedRate: 27.25,
           policyOptionId: "rate:27.25",
           currentPolicyOptionNameSnapshot: "Rate: 23%",
@@ -306,7 +347,7 @@ describe("validateBillProvisions: reset version isolation", () => {
     db.collectionMocks.legislationTypes.find.mockReturnValue({
       toArray: async () => [
         {
-          _id: "jp_foreign_corporation_tax",
+          _id: "jp.tax.foreignCorporateTax",
           name: "Foreign Corporation Tax Act",
           countryScope: "jp",
           policyDomain: "tax",
@@ -327,12 +368,12 @@ describe("validateBillProvisions: reset version isolation", () => {
       db as unknown as Db,
       [
         {
-          legislationTypeId: "jp_foreign_corporation_tax",
+          legislationTypeId: "jp.tax.foreignCorporateTax",
           proposedRate: 27.25,
           effectDirection: 0,
         },
         {
-          legislationTypeId: "jp_foreign_corporation_tax",
+          legislationTypeId: "jp.tax.foreignCorporateTax",
           proposedRate: 28,
           effectDirection: 0,
         },

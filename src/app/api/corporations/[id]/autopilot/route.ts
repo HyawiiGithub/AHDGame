@@ -1,3 +1,5 @@
+import { ObjectId } from "mongodb";
+import { generateUniqueNPPNameAndGender } from "@/lib/npp/nameGenerator";
 /**
  * POST   /api/corporations/[id]/autopilot  — switch autopilot on
  * DELETE /api/corporations/[id]/autopilot  — switch autopilot off
@@ -15,7 +17,7 @@ import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQu
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import { validateAutopilotToggle, type AutopilotToggleError } from "@/lib/corporations/autopilot";
-import type { Corporation } from "@/lib/db/types";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -45,25 +47,44 @@ async function toggle(request: Request, { params }: RouteParams, enable: boolean
   if (!resolved.ok) return resolved.response;
   const { corporation } = resolved;
 
-  const ceoCheck = requireCeo(corporation, auth.user.userId);
+  const ceoCheck = requireCeo(corporation, auth.user);
   if (ceoCheck) return ceoCheck;
 
   const error = validateAutopilotToggle(corporation, enable);
   if (error) return errorResponse(400, TOGGLE_ERROR[error]);
 
   const now = new Date();
-  const corporations = db.collection<Corporation>("corporations");
+  const corporations = corporationsCollection(db);
   // Re-assert the seat in the write: a CEO change between the read and this
   // update must not let the previous owner flip the switch.
   const seated = {
     _id: corporation._id,
     userId: corporation.userId,
+    ceoId: Object.hasOwn(corporation, "ceoId") ? corporation.ceoId : { $exists: false },
     ceoVacant: { $ne: true },
   };
+  const currentTurn = enable ? await getCurrentTurn(db) : 0;
   const result = enable
     ? await corporations.updateOne(
         { ...seated, autopilot: { $exists: false }, ceoType: { $ne: "npp" } },
-        { $set: { autopilot: { enabledTurn: await getCurrentTurn(db) }, updatedAt: now } }
+        {
+          $set: {
+            autopilot: { enabledTurn: currentTurn, sessionId: new ObjectId().toHexString() },
+            ...(corporation.autopilotAssistant
+              ? {}
+              : {
+                  autopilotAssistant: {
+                    id: new ObjectId().toHexString(),
+                    name:
+                      generateUniqueNPPNameAndGender([], 100, corporation.countryId)?.name ??
+                      "Assistant",
+                    hiredTurn: currentTurn,
+                    trackRecord: {},
+                  },
+                }),
+            updatedAt: now,
+          },
+        }
       )
     : await corporations.updateOne(
         { ...seated, autopilot: { $exists: true } },

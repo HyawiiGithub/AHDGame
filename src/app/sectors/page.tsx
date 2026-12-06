@@ -10,8 +10,9 @@ import { CorporationLogo } from "@/components/corporation/CorporationLogo";
 import { useAuthMe } from "@/contexts/AuthDataContext";
 import { OPERATING_SECTOR_TYPES } from "@/lib/constants/corporationsClient";
 import { regionUrl } from "@/lib/urls";
+import { AnchorAmount, AnchorUnitNote } from "@/components/currency/AnchorUnit";
 
-type SectorView = "unowned" | "owned" | "forSale";
+type SectorView = "owned" | "forSale";
 type SectorSort = "revenue" | "type" | "state" | "country" | "margin" | "growth";
 
 type SectorRow = {
@@ -39,15 +40,13 @@ type SectorRow = {
 
 type SectorsResponse = {
   view: SectorView;
-  /** Plants worlds enter markets by building; unowned revenue is a legacy figure. */
-  plantsMode?: boolean;
   sort: SectorSort;
   dir: "asc" | "desc";
   page: number;
   totalPages: number;
   totalItems: number;
   sectors: SectorRow[];
-  counts: { unowned: number; owned: number; forSale: number };
+  counts: { owned: number; forSale: number };
   filters: {
     sectorTypes: { value: OperatingSectorType; label: string }[];
     countries: { value: CountryId; label: string; flag: string }[];
@@ -55,7 +54,6 @@ type SectorsResponse = {
 };
 
 const VIEW_TABS: { key: SectorView; label: string }[] = [
-  { key: "unowned", label: "Unowned" },
   { key: "owned", label: "Owned" },
   { key: "forSale", label: "For sale" },
 ];
@@ -81,7 +79,7 @@ export default function SectorsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  const [view, setView] = useState<SectorView>("unowned");
+  const [view, setView] = useState<SectorView>("owned");
   const [sort, setSort] = useState<SectorSort>("revenue");
   const [dir, setDir] = useState<"asc" | "desc">("desc");
   const [typeFilter, setTypeFilter] = useState<string>("");
@@ -108,9 +106,9 @@ export default function SectorsPage() {
 
   // A country that has been absorbed no longer appears in the filter list, but a
   // player whose character or corporation still points at it would have had it
-  // preselected above: the select renders with no matching option and the list
-  // comes back empty with nothing to explain why. Clear it so they land on the
-  // unfiltered view instead (ticket #1271).
+  // preselected: the select renders with no matching option and the list comes
+  // back empty with nothing to explain why. Clear it so they land on the
+  // unfiltered view instead.
   const availableCountries = data?.filters.countries;
   useEffect(() => {
     if (!availableCountries || !countryFilter) return;
@@ -164,8 +162,11 @@ export default function SectorsPage() {
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
       {/* Header */}
       <div className="mb-6">
-        <h1 className="text-2xl font-bold text-foreground">Sectors</h1>
-        <p className="mt-1 text-sm text-muted">Browse all economic sectors across every nation.</p>
+        <h1 className="text-heading font-bold text-foreground">Sectors</h1>
+        <p className="mt-1 text-body text-muted">
+          Browse all economic sectors across every nation.
+        </p>
+        <AnchorUnitNote className="mt-1" />
       </div>
 
       {/* View tabs + counts */}
@@ -178,15 +179,15 @@ export default function SectorsPage() {
               key={tab.key}
               type="button"
               onClick={() => handleViewChange(tab.key)}
-              className={`flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium transition-colors ${
+              className={`flex items-center gap-2 rounded-lg border px-4 py-2 text-body font-medium transition-colors ${
                 isActive
-                  ? "border-primary/40 bg-primary/10 text-primary"
+                  ? "bg-primary text-primary-foreground border-transparent"
                   : "border-card-border bg-card text-muted hover:bg-card/80 hover:text-foreground"
               }`}
             >
               {tab.label}
               {count !== undefined && (
-                <span className="rounded-full bg-card-border/50 px-2 py-0.5 text-[10px] font-semibold tabular-nums">
+                <span className="rounded-full bg-card-border/50 px-2 py-0.5 text-body-sm font-semibold tabular-nums">
                   {count.toLocaleString("en-US")}
                 </span>
               )}
@@ -200,7 +201,7 @@ export default function SectorsPage() {
         <select
           value={typeFilter}
           onChange={(e) => setTypeFilter(e.target.value)}
-          className="rounded-lg border border-card-border bg-card px-3 py-2 text-sm text-foreground"
+          className="rounded-lg border border-card-border bg-card px-3 py-2 text-body text-foreground"
         >
           <option value="">All sector types</option>
           {data?.filters.sectorTypes.map((t) => (
@@ -213,7 +214,7 @@ export default function SectorsPage() {
         <select
           value={countryFilter}
           onChange={(e) => setCountryFilter(e.target.value)}
-          className="rounded-lg border border-card-border bg-card px-3 py-2 text-sm text-foreground"
+          className="rounded-lg border border-card-border bg-card px-3 py-2 text-body text-foreground"
         >
           <option value="">All countries</option>
           {data?.filters.countries.map((c) => (
@@ -227,7 +228,7 @@ export default function SectorsPage() {
           <select
             value={sort}
             onChange={(e) => setSort(e.target.value as SectorSort)}
-            className="rounded-lg border border-card-border bg-card px-3 py-2 text-sm text-foreground"
+            className="rounded-lg border border-card-border bg-card px-3 py-2 text-body text-foreground"
           >
             {SORT_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>
@@ -238,7 +239,7 @@ export default function SectorsPage() {
           <button
             type="button"
             onClick={() => setDir(dir === "asc" ? "desc" : "asc")}
-            className="rounded-lg border border-card-border bg-card px-3 py-2 text-sm text-muted transition-colors hover:text-foreground"
+            className="rounded-lg border border-card-border bg-card px-3 py-2 text-body text-muted transition-colors hover:text-foreground"
             title={dir === "asc" ? "Ascending" : "Descending"}
           >
             {dir === "asc" ? "↑" : "↓"}
@@ -248,7 +249,7 @@ export default function SectorsPage() {
 
       {/* Content */}
       {error && (
-        <div className="rounded-lg border border-error/30 bg-error/10 p-4 text-sm text-error">
+        <div className="rounded-lg border border-error/30 bg-error/10 p-4 text-body text-error">
           {error}
         </div>
       )}
@@ -262,7 +263,7 @@ export default function SectorsPage() {
       )}
 
       {data && data.sectors.length === 0 && (
-        <div className="rounded-xl border border-card-border bg-card p-8 text-center text-sm text-muted">
+        <div className="rounded-xl border border-card-border bg-card p-8 text-center text-body text-muted">
           No sectors found with the current filters.
         </div>
       )}
@@ -272,14 +273,14 @@ export default function SectorsPage() {
           {/* Sector cards grid */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {data.sectors.map((s) => (
-              <SectorCard key={s.id} sector={s} view={view} plantsMode={data.plantsMode === true} />
+              <SectorCard key={s.id} sector={s} view={view} />
             ))}
           </div>
 
           {/* Pagination */}
           {data.totalPages > 1 && (
             <div className="mt-6 flex items-center justify-between">
-              <p className="text-xs text-muted">
+              <p className="text-body-sm text-muted">
                 Showing {(data.page - 1) * 50 + 1}–{Math.min(data.page * 50, data.totalItems)} of{" "}
                 {data.totalItems.toLocaleString("en-US")} sectors
               </p>
@@ -288,18 +289,18 @@ export default function SectorsPage() {
                   type="button"
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
                   disabled={data.page <= 1}
-                  className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-sm disabled:opacity-40"
+                  className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-body disabled:opacity-40"
                 >
                   ← Prev
                 </button>
-                <span className="flex items-center px-2 text-xs text-muted">
+                <span className="flex items-center px-2 text-body-sm text-muted">
                   {data.page} / {data.totalPages}
                 </span>
                 <button
                   type="button"
                   onClick={() => setPage((p) => Math.min(data.totalPages, p + 1))}
                   disabled={data.page >= data.totalPages}
-                  className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-sm disabled:opacity-40"
+                  className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-body disabled:opacity-40"
                 >
                   Next →
                 </button>
@@ -312,23 +313,10 @@ export default function SectorsPage() {
   );
 }
 
-function SectorCard({
-  sector,
-  view,
-  plantsMode,
-}: {
-  sector: SectorRow;
-  view: SectorView;
-  plantsMode: boolean;
-}) {
-  // Under plants nobody buys into the unowned pool any more: a market is
-  // entered by building a plant, sized by room to build. Say so, so this
-  // figure is not read as the amount available to a new entrant.
-  const legacyPool = view === "unowned" && plantsMode;
-  const sectorHref =
-    view !== "unowned" && sector.corporationId
-      ? `/corporation/${sector.corporationSequentialId ?? sector.corporationId}/sector/${sector.id}`
-      : regionUrl(sector.countryId, sector.stateId);
+function SectorCard({ sector, view }: { sector: SectorRow; view: SectorView }) {
+  const sectorHref = sector.corporationId
+    ? `/corporation/${sector.corporationSequentialId ?? sector.corporationId}/sector/${sector.id}`
+    : regionUrl(sector.countryId, sector.stateId);
 
   return (
     <div className="rounded-xl border border-card-border bg-card overflow-hidden transition-colors hover:bg-card/80">
@@ -336,10 +324,10 @@ function SectorCard({
       <Link href={sectorHref} className="block px-4 pt-4 pb-3">
         <div className="flex items-start justify-between">
           <div className="min-w-0">
-            <span className="font-semibold text-foreground text-sm leading-tight">
+            <span className="font-semibold text-foreground text-body leading-tight">
               {sector.sectorTypeLabel}
             </span>
-            <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted">
+            <div className="mt-1 flex items-center gap-1.5 text-body-sm text-muted">
               <span>{sector.stateName}</span>
               <span>·</span>
               <span className="flex items-center gap-1">
@@ -348,19 +336,17 @@ function SectorCard({
             </div>
           </div>
           <div className="text-right shrink-0 ml-3">
-            <div className="text-lg font-bold tabular-nums leading-none text-foreground">
-              ₳{formatNumber(sector.revenueAnchor)}
+            <div className="text-heading font-bold tabular-nums leading-none text-foreground">
+              <AnchorAmount>₳{formatNumber(sector.revenueAnchor)}</AnchorAmount>
             </div>
-            <div className="text-body-sm font-medium text-muted mt-0.5">
-              {legacyPool ? "unclaimed legacy revenue /day" : "/day"}
-            </div>
+            <div className="text-body-sm font-medium text-muted mt-0.5">/day</div>
           </div>
         </div>
       </Link>
 
       {/* Stats row */}
       <div className="flex border-t border-card-border/40 divide-x divide-card-border/40">
-        {view !== "unowned" && sector.corporationId && (
+        {sector.corporationId && (
           <div className="flex flex-col px-4 py-2.5 min-w-0">
             <span className="text-body-sm font-medium text-muted mb-1">Corporation</span>
             <div className="flex items-center gap-2.5">
@@ -372,25 +358,17 @@ function SectorCard({
               />
               <Link
                 href={`/corporation/${sector.corporationSequentialId ?? sector.corporationId}`}
-                className="text-xs text-primary hover:underline leading-tight truncate"
+                className="text-body-sm text-primary hover:underline leading-tight truncate"
               >
                 {sector.corporationName}
               </Link>
             </div>
           </div>
         )}
-        {view === "unowned" && (
-          <div className="flex flex-col px-4 py-2.5">
-            <span className="text-body-sm font-medium text-muted mb-1">Status</span>
-            <span className="text-xs text-muted leading-tight">
-              {legacyPool ? "Enter by building a plant" : "Available"}
-            </span>
-          </div>
-        )}
         {sector.margin != null && (
           <div className="flex flex-col px-4 py-2.5">
             <span className="text-body-sm font-medium text-muted mb-1">Margin</span>
-            <span className="text-xs font-semibold text-success tabular-nums leading-tight">
+            <span className="text-body-sm font-semibold text-success tabular-nums leading-tight">
               {sector.margin.toFixed(1)}%
             </span>
           </div>
@@ -398,7 +376,7 @@ function SectorCard({
         {sector.growthRate != null && (
           <div className="flex flex-col px-4 py-2.5">
             <span className="text-body-sm font-medium text-muted mb-1">Growth</span>
-            <span className="text-xs font-medium leading-tight">
+            <span className="text-body-sm font-medium leading-tight">
               <span className={sector.growthRate >= 0 ? "text-success" : "text-error"}>
                 {sector.growthRate >= 0 ? "+" : ""}
                 {sector.growthRate.toFixed(1)}%
@@ -410,19 +388,19 @@ function SectorCard({
         {view === "forSale" && sector.forSalePrice != null && (
           <div className="flex flex-col px-4 py-2.5">
             <span className="text-body-sm font-medium text-muted mb-1">Price</span>
-            <span className="text-xs font-semibold text-success tabular-nums leading-tight">
-              ₳{formatNumber(sector.forSalePrice)}
+            <span className="text-body-sm font-semibold text-success tabular-nums leading-tight">
+              <AnchorAmount>₳{formatNumber(sector.forSalePrice)}</AnchorAmount>
             </span>
           </div>
         )}
       </div>
 
       {/* Footer link */}
-      {view !== "unowned" && sector.corporationId && (
+      {sector.corporationId && (
         <div className="border-t border-card-border/50 px-4 py-2">
           <Link
             href={`/corporation/${sector.corporationSequentialId ?? sector.corporationId}/sector/${sector.id}`}
-            className="text-[11px] text-muted hover:text-primary transition-colors"
+            className="text-body-sm text-muted hover:text-primary transition-colors"
           >
             View sector →
           </Link>

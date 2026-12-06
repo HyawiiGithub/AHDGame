@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { UK_NATIONS, UK_REGIONS } from "@/lib/constants/uk";
 import { regionUrl, regionPartyUrl, regionLegislatureUrl, regionElectionsUrl } from "@/lib/urls";
+import { campaignManagerHref } from "@/lib/campaignManager/links";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 export interface StateDropdownPanelProps {
   stateId: string;
@@ -43,7 +45,7 @@ export function StateDropdownPanel({
   const t = useTranslations("nav");
 
   const legislatureLabel = (() => {
-    if (countryId !== "UK") return t("state.legislature");
+    if (!countryHasFeature("ukUi", countryId)) return t("state.legislature");
     const nation = UK_NATIONS.find((n) => n.id === stateId);
     if (nation?.devolvedBody) return nation.devolvedBody;
     const region = UK_REGIONS.find((r) => r.id === stateId);
@@ -57,7 +59,7 @@ export function StateDropdownPanel({
         <Link
           href={regionPartyUrl(countryId, stateId, currentParty.id)}
           onClick={() => onClose()}
-          className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+          className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
         >
           <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path
@@ -77,7 +79,7 @@ export function StateDropdownPanel({
       <Link
         href={regionUrl(countryId, stateId)}
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -94,7 +96,7 @@ export function StateDropdownPanel({
       <Link
         href={`${regionUrl(countryId, stateId)}?tab=economy`}
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -113,7 +115,7 @@ export function StateDropdownPanel({
       <Link
         href={regionElectionsUrl(countryId, stateId)}
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -130,7 +132,7 @@ export function StateDropdownPanel({
       <Link
         href={regionLegislatureUrl(countryId, stateId)}
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -146,9 +148,9 @@ export function StateDropdownPanel({
       {/* Governor's / Minister-President's Office - only when viewer is the office-holder */}
       {governorOffice && governorOffice.stateId === stateId && (
         <Link
-          href={`/country/${countryId.toLowerCase()}/region/${stateId.toLowerCase()}/office`}
+          href={`${regionUrl(countryId.toLowerCase(), stateId.toLowerCase())}/office`}
           onClick={() => onClose()}
-          className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+          className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
         >
           <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path
@@ -165,9 +167,9 @@ export function StateDropdownPanel({
       {/* My Election */}
       {activeElection ? (
         <Link
-          href={`/elections/${activeElection.seatId ?? activeElection.id}`}
+          href={campaignManagerHref({ race: activeElection.id })}
           onClick={() => onClose()}
-          className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+          className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
         >
           <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path
@@ -180,7 +182,7 @@ export function StateDropdownPanel({
           {t("state.myElection")}
         </Link>
       ) : (
-        <div className="flex items-center gap-2 px-4 py-2.5 text-sm text-muted opacity-50 cursor-not-allowed">
+        <div className="flex items-center gap-2 px-4 py-2.5 text-body text-muted opacity-50 cursor-not-allowed">
           <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path
               strokeLinecap="round"
@@ -198,7 +200,7 @@ export function StateDropdownPanel({
         <Link
           href={`/country/${cabinetOffice.countryCode}/executive/cabinet/${cabinetOffice.positionId}`}
           onClick={() => onClose()}
-          className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+          className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
         >
           <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path

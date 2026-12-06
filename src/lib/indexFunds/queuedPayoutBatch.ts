@@ -23,12 +23,13 @@ import { redemptionEntryStatusAfterPayout } from "./fundRedemptionQueue";
 import {
   payoutReceiptDocs,
   payoutReceiptIds,
+  queuedRedemptionHolderKey,
   type ClaimedRedemption,
   type HolderCreditTarget,
   type QueuedPayoutAuditContext,
 } from "./queuedPayoutSettlement";
-
-const QUEUE = "indexFundRedemptionQueue";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
+import { indexFundRedemptionQueueCollection } from "@/lib/db/repositories/indexFundRedemptionQueue";
 
 /** Members per batch receipt. Bounds the journal record and its receipt writes. */
 export const QUEUED_PAYOUT_BATCH_MAX = 250;
@@ -74,13 +75,6 @@ type MarkedEntry = Pick<
 > & {
   payoutBatch: PayoutBatchMarker;
 };
-
-/** The balance a member's payout credits, as a collection-qualified key. */
-function memberHolderKey(entry: MarkedEntry): string {
-  if (entry.characterId) return `characters:${String(entry.characterId)}`;
-  if (entry.imperialCharacterId) return `imperialCharacters:${String(entry.imperialCharacterId)}`;
-  return `npps:${String(entry.nppId)}`;
-}
 
 type BatchJournalRecord = {
   _id: string;
@@ -249,7 +243,7 @@ function batchPlan(
 async function closeMembers(db: Db, key: string, members: MarkedEntry[]) {
   if (!members.length) return;
   const now = new Date();
-  await db.collection(QUEUE).bulkWrite(
+  await indexFundRedemptionQueueCollection<Document>(db).bulkWrite(
     members.map(({ _id, payoutBatch: m }) => ({
       updateOne: {
         filter: { _id, status: "processing", "payoutBatch.key": key },
@@ -272,7 +266,7 @@ async function closeMembers(db: Db, key: string, members: MarkedEntry[]) {
 /** Return members whose cash never moved to the queue, unchanged. */
 async function releaseMembers(db: Db, key: string, members: MarkedEntry[]) {
   if (!members.length) return;
-  await db.collection(QUEUE).bulkWrite(
+  await indexFundRedemptionQueueCollection<Document>(db).bulkWrite(
     members.map(({ _id, payoutBatch: m }) => ({
       updateOne: {
         filter: { _id, "payoutBatch.key": key },
@@ -292,9 +286,10 @@ async function releaseMembers(db: Db, key: string, members: MarkedEntry[]) {
 }
 
 async function rejectedWithoutCash(db: Db, key: string) {
-  const record = await db
-    .collection<BatchJournalRecord>(MONEY_MOVE_COLLECTION)
-    .findOne({ _id: key }, { projection: { status: 1, legs: 1 } });
+  const record = await bankMoneyMovesCollection<BatchJournalRecord>(db).findOne(
+    { _id: key },
+    { projection: { status: 1, legs: 1 } }
+  );
   return record?.status === "rejected" && record.legs.every((leg) => !leg.applied);
 }
 
@@ -328,11 +323,13 @@ async function undeliverableCredits(db: Db, record: BatchJournalRecord) {
     open.some((leg) => !BATCH_CREDIT_COLLECTIONS.has(leg.collection as BatchCreditCollection))
   )
     return undefined;
-  for (const collection of BATCH_CREDIT_COLLECTIONS) {
-    const ids = open.filter((leg) => leg.collection === collection).map((leg) => leg.filter?._id);
-    if (!ids.length) continue;
-    if (await inFlightCreditReceipts(db, collection, ids, record._id)) return undefined;
-  }
+  const inFlight = await Promise.all(
+    [...BATCH_CREDIT_COLLECTIONS].map((collection) => {
+      const ids = open.filter((leg) => leg.collection === collection).map((leg) => leg.filter?._id);
+      return ids.length > 0 && inFlightCreditReceipts(db, collection, ids, record._id);
+    })
+  );
+  if (inFlight.some(Boolean)) return undefined;
   return open;
 }
 
@@ -357,8 +354,8 @@ async function compensateRefusals(
     refused.set(key, (refused.get(key) ?? 0) + leg.amount);
   }
   const debit = record.legs.find((leg) => leg.kind === "debit")!;
-  const paid = members.filter((m) => !refused.has(memberHolderKey(m)));
-  const unpaid = members.filter((m) => refused.has(memberHolderKey(m)));
+  const paid = members.filter((m) => !refused.has(queuedRedemptionHolderKey(m)));
+  const unpaid = members.filter((m) => refused.has(queuedRedemptionHolderKey(m)));
   const keep = new Set(paid.flatMap((m) => payoutReceiptIds(`${record._id}:${m._id}`)));
   const receipts = (record.projections ?? []).flatMap(({ projection }) => {
     const rows = (projection.inserts ?? []).filter((row) => keep.has(String(row._id)));
@@ -370,7 +367,7 @@ async function compensateRefusals(
   // whose queue row is gone falls back to its own amount.
   const refundByHolder = new Map<string, number>();
   for (const member of unpaid) {
-    const holderKey = memberHolderKey(member);
+    const holderKey = queuedRedemptionHolderKey(member);
     refundByHolder.set(
       holderKey,
       (refundByHolder.get(holderKey) ?? 0) + member.payoutBatch.paidAmount
@@ -438,9 +435,7 @@ async function conclude(
     await releaseMembers(db, key, members);
     return 0;
   }
-  const record = await db
-    .collection<BatchJournalRecord>(MONEY_MOVE_COLLECTION)
-    .findOne({ _id: key });
+  const record = await bankMoneyMovesCollection<BatchJournalRecord>(db).findOne({ _id: key });
   // Already compensated: replay the refund and the member updates.
   if (record?.compensationKey) return compensateRefusals(db, record, members, turn);
   if (record && (await undeliverableCredits(db, record)))
@@ -487,7 +482,9 @@ export async function settleQueuedPayoutBatch(
       priorStatus: m.entry.status,
     } satisfies PayoutBatchMarker,
   }));
-  const queue = db.collection<ClaimedRedemption & { payoutBatch?: PayoutBatchMarker }>(QUEUE);
+  const queue = indexFundRedemptionQueueCollection<
+    ClaimedRedemption & { payoutBatch?: PayoutBatchMarker }
+  >(db);
   const frozen = await queue.bulkWrite(
     markers.map(({ member, marker }) => ({
       updateOne: {
@@ -565,8 +562,7 @@ export async function recoverPayoutBatches(
   if (!byKey.size) return { changed, recovered };
   const written = new Set(
     (
-      await db
-        .collection<BatchJournalRecord>(MONEY_MOVE_COLLECTION)
+      await bankMoneyMovesCollection<BatchJournalRecord>(db)
         .find({ _id: { $in: [...byKey.keys()] } }, { projection: { _id: 1 } })
         .toArray()
     ).map((row) => row._id)

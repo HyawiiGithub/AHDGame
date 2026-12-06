@@ -1,3 +1,5 @@
+import { fundSovereignResolution } from "./funding";
+import { afterCommit, withSessionDb } from "@/lib/db/sessionDb";
 /**
  * IMF Bailout resolution path — Phase 5.
  *
@@ -17,6 +19,8 @@ import { IMF_BOARD_OVERRIDE_WINDOW_HOURS, IMF_BOARD_OVERRIDE_WINDOW_TURNS } from
 import { emitBailoutGrantedNews } from "../crisisNews";
 import { applyExecutivePoliticalImpact } from "../political/executivePoliticalImpact";
 import { emitCivilUnrestEvents } from "../political/civilUnrestEvents";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { sovereignCrisisDecisionsCollection } from "@/lib/db/repositories/sovereignCrisisDecisions";
 
 const MS_PER_HOUR = 60 * 60 * 1000;
 
@@ -39,7 +43,7 @@ export interface BailoutResolutionInput {
 
 export interface BailoutResolutionResult {
   ok: boolean;
-  reason?: "not-in-crisisPending" | "no-budget" | "no-imf-corp";
+  reason?: "not-in-crisisPending" | "no-budget" | "no-imf-corp" | "insufficient-imf-funds";
   termsApplied?: SovereignBailoutTerms;
 }
 
@@ -47,10 +51,17 @@ export async function applyBailoutResolution(
   db: Db,
   input: BailoutResolutionInput
 ): Promise<BailoutResolutionResult> {
+  return withSessionDb(db, (db) => applyBailoutResolutionInTransaction(db, input));
+}
+
+async function applyBailoutResolutionInTransaction(
+  db: Db,
+  input: BailoutResolutionInput
+): Promise<BailoutResolutionResult> {
   const { countryCode, currentTurn, realtimeMs, decisionId } = input;
 
   const budgetId = getNationalBudgetId(countryCode);
-  const budget = await db.collection<FederalBudget>("federalBudget").findOne({ _id: budgetId });
+  const budget = await federalBudgetCollection(db).findOne({ _id: budgetId });
   if (!budget) return { ok: false, reason: "no-budget" };
 
   const state: SovereignCrisisState = budget.sovereignCrisisState ?? "normal";
@@ -67,6 +78,18 @@ export async function applyBailoutResolution(
     rolloverFaceValue: rollover,
     annualDeficit,
   });
+
+  const funded = await fundSovereignResolution(db, {
+    kind: "bailout",
+    budget,
+    countryId: countryCode,
+    decisionKey: decisionId.toHexString(),
+    turn: currentTurn,
+    now: new Date(realtimeMs),
+    amountLocal: terms.principal,
+    lender: imfCorp,
+  });
+  if (!funded) return { ok: false, reason: "insufficient-imf-funds" };
 
   const update: Partial<FederalBudget> = {
     imfSovereignBailoutActive: true,
@@ -89,9 +112,7 @@ export async function applyBailoutResolution(
     crisisLegislativeDeadlineAt: null,
   };
 
-  await db
-    .collection<FederalBudget>("federalBudget")
-    .updateOne({ _id: budgetId }, { $set: update });
+  await federalBudgetCollection(db).updateOne({ _id: budgetId }, { $set: update });
 
   if (!input.skipDecisionUpdate) {
     const decisionUpdate: Partial<SovereignCrisisDecision> = {
@@ -101,27 +122,22 @@ export async function applyBailoutResolution(
       resolvedAt: new Date(realtimeMs),
       resolvedReason: "IMF bailout granted (phase 5 auto-ratify)",
     };
-    await db
-      .collection<SovereignCrisisDecision>("sovereignCrisisDecisions")
-      .updateOne({ _id: decisionId }, { $set: decisionUpdate });
+    await sovereignCrisisDecisionsCollection(db).updateOne(
+      { _id: decisionId },
+      { $set: decisionUpdate }
+    );
   }
 
-  await emitBailoutGrantedNews(countryCode, currentTurn, terms.principal);
+  await afterCommit(db, () => emitBailoutGrantedNews(countryCode, currentTurn, terms.principal));
 
   // Phase 11b: hit the proposing character with calibrated favorability/infamy
   // delta. Re-read the decision so we get the proposer who actually made the
   // call (may differ from the current executive at ratification time).
-  const decision = await db
-    .collection<SovereignCrisisDecision>("sovereignCrisisDecisions")
-    .findOne({ _id: decisionId });
+  const decision = await sovereignCrisisDecisionsCollection(db).findOne({ _id: decisionId });
   await applyExecutivePoliticalImpact(db, decision?.proposingCharacterId ?? null, "bailout");
 
   // Phase 11b: civil-unrest event chain (1 event for the bailout path).
-  try {
-    await emitCivilUnrestEvents(db, countryCode, "bailout");
-  } catch (err) {
-    console.error("emitCivilUnrestEvents (bailout) failed", err);
-  }
+  await emitCivilUnrestEvents(db, countryCode, "bailout");
 
   return { ok: true, termsApplied: terms };
 }

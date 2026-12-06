@@ -2,6 +2,7 @@
 // Status card data for a private corp page: pending taking countdown + ownership
 // flags (spun-out / golden share / open auction). Public read.
 // Errors: 404 (corp not found)
+import { isCeoActor } from "@/lib/corporations/ceoActor";
 import { NextResponse } from "next/server";
 import { getAuthUserWithCharacter } from "@/lib/auth";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
@@ -12,6 +13,8 @@ import { resolveCorporation } from "@/lib/api/corporations/resolveQuery";
 import { handleRouteError } from "@/lib/api/errors";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import { buildCorpNationalizationStatus } from "@/lib/nationalization/corpNationalizationStatus";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { nationalizationAuctionsCollection } from "@/lib/db/repositories/nationalizationAuctions";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -28,7 +31,7 @@ export const GET = withNoStore(async function GET(_request: Request, { params }:
     const auth = status.hasStatus ? await getAuthUserWithCharacter() : null;
     const actor = auth?.hasCharacter ? auth.character : undefined;
     const corporation = resolved.corporation;
-    let hasExposure = !!auth && corporation.userId?.toString() === auth.userId;
+    let hasExposure = !!auth && isCeoActor(corporation, auth);
     if (actor && !hasExposure) {
       hasExposure =
         corporation.shareholders?.some(
@@ -39,7 +42,7 @@ export const GET = withNoStore(async function GET(_request: Request, { params }:
           ?.filter((holder) => holder.corporationId && holder.shares > 0)
           .map((holder) => holder.corporationId!) ?? [];
       if (!hasExposure && heldByCorps.length > 0) {
-        hasExposure = !!(await db.collection<Corporation>("corporations").findOne(
+        hasExposure = !!(await corporationsCollection(db).findOne(
           {
             _id: { $in: heldByCorps },
             ceoId: actor._id,
@@ -52,9 +55,10 @@ export const GET = withNoStore(async function GET(_request: Request, { params }:
     let canBid = false;
     if (status.auction) {
       const auction = actor
-        ? await db
-            .collection<NationalizationAuction>("nationalizationAuctions")
-            .findOne({ corporationId: resolved.corporation._id, status: "open" })
+        ? await nationalizationAuctionsCollection(db).findOne({
+            corporationId: resolved.corporation._id,
+            status: "open",
+          })
         : null;
       if (
         actor &&
@@ -72,8 +76,7 @@ export const GET = withNoStore(async function GET(_request: Request, { params }:
           : (actor.cashOnHand ?? 0);
         canBid = personalBalance >= Math.max(1, minimumBid - priorPersonal);
         if (!canBid) {
-          const corporations = await db
-            .collection<Corporation>("corporations")
+          const corporations = await corporationsCollection(db)
             .find({ ceoId: actor._id, ceoVacant: { $ne: true } })
             .project<Pick<Corporation, "_id" | "liquidCapital" | "liquidCurrencyCode">>({
               _id: 1,

@@ -347,18 +347,35 @@ describe("corporateBondDefault", () => {
       expect(sum).toBe(1_000_000);
     });
 
-    it("returns empty allocation when totalShares is 0 or pool is 0", () => {
+    it("emits an NPP row so an NPP shareholder's slice is paid, not dropped", () => {
+      const nppA = new ObjectId();
+      const corp = {
+        totalShares: 1_000,
+        publicFloat: 0,
+        shareholders: [
+          { characterId: charA, shares: 750 },
+          { nppId: nppA, shares: 250 },
+        ],
+      } as unknown as Corporation;
+      const result = allocateShareholderPool(corp, 1_000_000, names([charA, "Alice"]));
+      expect(result.nppRows).toEqual([
+        { nppId: nppA.toString(), name: "NPP shareholder", shares: 250, payout: 250_000 },
+      ]);
+      const sum =
+        result.characterRows.reduce((s, r) => s + r.payout, 0) +
+        result.nppRows.reduce((s, r) => s + r.payout, 0);
+      expect(sum).toBe(1_000_000);
+    });
+
+    it("uses actual owners when the stored share count is zero and returns no zero-pool rows", () => {
       const corp = {
         totalShares: 0,
         publicFloat: 0,
         shareholders: [{ characterId: charA, shares: 100 }],
       } as unknown as Corporation;
-      expect(allocateShareholderPool(corp, 100, names([charA, "Alice"]))).toEqual({
-        characterRows: [],
-        corporationRows: [],
-        fundRows: [],
-        publicFloatRow: null,
-      });
+      expect(allocateShareholderPool(corp, 100, names([charA, "Alice"])).characterRows).toEqual([
+        expect.objectContaining({ characterId: charA.toString(), payout: 100 }),
+      ]);
       const corp2 = {
         totalShares: 100,
         publicFloat: 0,
@@ -368,6 +385,7 @@ describe("corporateBondDefault", () => {
         characterRows: [],
         corporationRows: [],
         fundRows: [],
+        nppRows: [],
         publicFloatRow: null,
       });
     });
@@ -419,4 +437,26 @@ describe("computeSectorNpvSum — steady-state nationalization valuation (Bug #0
     expect(steadyState).toBeGreaterThanOrEqual(goingConcern);
     expect(steadyState).toBeGreaterThan(0);
   });
+});
+
+it("offsets negative cash against salvage before paying shareholders", () => {
+  const result = previewDissolveSettlement({} as Corporation, 0, [], -100, new Map(), {
+    plantsEnabled: true,
+    sectorBookAnchor: 500,
+  });
+  expect(result.totalAssets).toBe(0);
+  expect(result.shareholderPool).toBe(0);
+});
+it("assigns the entire fractional shareholder pool", () => {
+  const corp = {
+    totalShares: 2,
+    publicFloat: 0,
+    shareholders: [
+      { characterId: new ObjectId(), shares: 1 },
+      { fundId: new ObjectId(), shares: 1 },
+    ],
+  } as Corporation;
+  const result = allocateShareholderPool(corp, 100.5, new Map());
+  expect(result.characterRows[0].payout).toBe(50.25);
+  expect(result.fundRows[0].payout).toBe(50.25);
 });

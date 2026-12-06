@@ -9,6 +9,11 @@ import {
   useMemo,
   useRef,
 } from "react";
+import {
+  playerContextFromAuthUser,
+  setClientPlayerContext,
+} from "@/lib/observability/clientPlayerContext";
+import { noteRenderedCharacter, noteServerCharacter } from "@/lib/activeCharacterGuard";
 import type { ReactNode } from "react";
 
 // Shape matches the `user` object from GET /api/auth/me — kept loose so consumers
@@ -45,9 +50,6 @@ export interface ClientNavBootstrap {
   imperialCharacter: Record<string, unknown> | null;
   isImperialMode: boolean;
   wikiDisabled: boolean;
-  /** When true, the Conflicts subsystem is live — drives the conditional
-   *  "Conflicts" link in the World dropdown. */
-  conflictsEnabled: boolean;
   /** When true a settlement crisis is actually running — drives the
    *  conditional "The German Question" link nested under Crises. Not merely
    *  the subsystem flag: the question can be opened and closed at will. */
@@ -70,6 +72,8 @@ export interface ClientNavBootstrap {
    * pending or the feature is off.
    */
   pendingSeasonRecapId?: string | null;
+  /** Crises where the viewer has an action available now. Drives the Crises nav badge. */
+  crisisActionCount?: number;
 }
 
 type AuthMeResult =
@@ -98,6 +102,9 @@ interface AuthDataContextValue {
    */
   hasSession: boolean;
 }
+
+const TRANSIENT_RETRY_LIMIT = 3;
+const TRANSIENT_RETRY_MS = 4_000;
 
 const AuthDataContext = createContext<AuthDataContextValue | null>(null);
 
@@ -156,25 +163,43 @@ export function AuthDataProvider({
   const [loading, setLoading] = useState(true);
   const [authFetchError, setAuthFetchError] = useState<AuthFetchError>("none");
   const mountedRef = useRef(true);
+  const retriesRef = useRef(0);
+  const retryTimerRef = useRef<number | undefined>(undefined);
 
   const load = useCallback((isManualRetry = false) => {
     if (isManualRetry) {
+      retriesRef.current = 0;
       setAuthFetchError("none");
       setLoading(true);
     }
 
-    fetchAuthMeOnce().then((result) => {
+    function attempt() {
+      fetchAuthMeOnce().then(settle);
+    }
+    function settle(result: AuthMeResult) {
       if (!mountedRef.current) return;
 
       if (result.kind === "transient") {
         setAuthFetchError(transientToErrorFlag(result.reason));
+        // Keep whatever was last known and try again shortly; a blip must not
+        // leave the chrome without a session.
+        if (retriesRef.current < TRANSIENT_RETRY_LIMIT) {
+          retriesRef.current += 1;
+          retryTimerRef.current = window.setTimeout(attempt, TRANSIENT_RETRY_MS);
+        }
       } else {
+        retriesRef.current = 0;
+        const navCharacter = result.payload.user?.character as
+          { id?: string; name?: string } | null | undefined;
+        noteRenderedCharacter(navCharacter?.id);
+        noteServerCharacter(navCharacter?.id, navCharacter?.name);
         setNavData(result.payload);
         setUser(result.payload.user ?? null);
         setAuthFetchError("none");
       }
       setLoading(false);
-    });
+    }
+    attempt();
   }, []);
 
   useEffect(() => {
@@ -185,10 +210,16 @@ export function AuthDataProvider({
     return () => {
       mountedRef.current = false;
       window.clearTimeout(t);
+      window.clearTimeout(retryTimerRef.current);
     };
   }, [load]);
 
   const refetch = useCallback((isManualRetry?: boolean) => load(!!isManualRetry), [load]);
+
+  // Error reports carry the signed-in player's opaque ids (no names or emails).
+  useEffect(() => {
+    setClientPlayerContext(playerContextFromAuthUser(user));
+  }, [user]);
 
   // Memoized so consumers only re-render when auth state actually changes,
   // not whenever the provider re-renders.
@@ -257,13 +288,4 @@ export function useSignedIn(): boolean {
 export function useHasSession(): boolean {
   const ctx = useContext(AuthDataContext);
   return ctx ? ctx.hasSession : true;
-}
-
-/**
- * Non-throwing accessor for the Conflicts-subsystem flag. Returns false when
- * rendered outside an AuthDataProvider (e.g. isolated component tests), so
- * conflicts-gated UI stays hidden rather than crashing.
- */
-export function useConflictsEnabled(): boolean {
-  return useContext(AuthDataContext)?.navData?.conflictsEnabled ?? false;
 }

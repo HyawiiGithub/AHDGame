@@ -160,6 +160,15 @@ describe("PrimaryBlendView", () => {
     ).toBeGreaterThan(0);
   });
 
+  it("never tells a primary map reader a state carries 0 electoral votes", async () => {
+    stubFetch(() => detailFor("1", "First Filer"));
+    render(<PrimaryBlendView election={election()} wire={[]} />);
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: /Iowa/ }).length).toBeGreaterThan(0)
+    );
+    expect(screen.queryAllByRole("button", { name: /electoral votes/i })).toHaveLength(0);
+  });
+
   it("leaves the rest of the screen standing when the detail cannot be loaded", async () => {
     stubFetch(() => null);
     render(<PrimaryBlendView election={election()} wire={[]} />);
@@ -331,7 +340,7 @@ describe("campaign operations live in the field table", () => {
       expect(screen.getAllByRole("link", { name: "View campaign" }).length).toBeGreaterThan(0)
     );
     expect(screen.getAllByRole("link", { name: "View campaign" })[0].getAttribute("href")).toBe(
-      "/campaign/camp-1"
+      "/elections/e1?view=campaign&campaign=camp-1"
     );
     expect(screen.getAllByText(/Manager: Pat Manager/).length).toBeGreaterThan(0);
     expect(screen.getAllByText("6").length).toBeGreaterThan(0);

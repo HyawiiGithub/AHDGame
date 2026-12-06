@@ -10,7 +10,7 @@ import { getCountryConfig } from "@/lib/constants/countries";
 import { CREDIT_RATINGS, type CreditRating } from "@/lib/db/types/centralBank";
 import { getGameState } from "@/lib/gameState";
 import { getTurnReferenceData } from "@/lib/corporations/turnReferenceData";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -40,29 +40,22 @@ export async function GET(_request: Request, { params }: RouteParams) {
     const currentTurn = gameState?.currentTurn ?? 0;
 
     const countryId = corporation.countryId;
-    const sectorType = getOperatingSectorType(corporation.type, corporation.industryModel);
+    const sectorType = corporation.type;
 
-    // Scope the corps scan by country in the DB — previously we pulled every
-    // corp in the world and filtered in memory. Also share the centralBanks
-    // load with other corp-detail routes via the per-turn cache.
+    // Scope the corps scan by country in the DB rather than filtering in
+    // memory. Share the centralBanks load with other corp-detail routes via
+    // the per-turn cache.
     const [sameCountryCorps, refData] = await Promise.all([
-      db
-        .collection<Corporation>("corporations")
+      corporationsCollection(db)
         .find({ countryId })
         .project<
           Pick<
             Corporation,
-            | "_id"
-            | "type"
-            | "industryModel"
-            | "isPrivate"
-            | "creditCompositeSnapshot"
-            | "creditRatingSnapshot"
+            "_id" | "type" | "isPrivate" | "creditCompositeSnapshot" | "creditRatingSnapshot"
           >
         >({
           _id: 1,
           type: 1,
-          industryModel: 1,
           isPrivate: 1,
           creditCompositeSnapshot: 1,
           creditRatingSnapshot: 1,
@@ -76,16 +69,16 @@ export async function GET(_request: Request, { params }: RouteParams) {
       centralBanks.find((b) => b.countryId === countryId)?.primeRate ??
       getCountryConfig(countryId).centralBank.defaultPrimeRate;
 
-    // Fog of war: creditCompositeSnapshot is on redactPrivateCorporation's
-    // field list — private for private corps — but this route previously
-    // returned it verbatim to anonymous callers and folded private corps into
-    // the peer averages. `you` only answers for an insider; aggregates count
-    // public corps only.
+    // Fog of war: creditCompositeSnapshot is private on redacted corps, so
+    // do not return it verbatim to anonymous callers, and count only public
+    // corps in peer aggregates. `you` answers only for insiders.
     const redact = await shouldRedactCorporationForViewer(
       db,
       corporation,
       authUser?.userId ?? undefined,
-      authUser?.isAdmin === true
+      authUser?.isAdmin === true,
+      false,
+      authUser?.activeCharacterId
     );
 
     const selfId = corporation._id.toString();
@@ -95,9 +88,7 @@ export async function GET(_request: Request, { params }: RouteParams) {
         c.isPrivate !== true &&
         typeof c.creditCompositeSnapshot === "number"
     );
-    const sameSector = sameCountry.filter(
-      (c) => getOperatingSectorType(c.type, c.industryModel) === sectorType
-    );
+    const sameSector = sameCountry.filter((c) => c.type === sectorType);
 
     function avgStats(peers: typeof sameCountry) {
       if (peers.length === 0) return null;

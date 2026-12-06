@@ -74,7 +74,7 @@ describe("computeSectorTaxSection revenue-weighting basis", () => {
       sector: thisSector,
       profit: 500,
       sectorCountryId: "US",
-      fxByCurrency: new Map(),
+      fxByCurrency: new Map([["USD", 1]] as const),
     });
 
     // Nameplate would have been 1000 / (1000 + 9000) = 10% share.
@@ -98,7 +98,7 @@ describe("computeSectorTaxSection revenue-weighting basis", () => {
       sector: thisSector,
       profit: 500,
       sectorCountryId: "US",
-      fxByCurrency: new Map(),
+      fxByCurrency: new Map([["USD", 1]] as const),
     });
 
     expect(result.thisRevenueShare).toBeCloseTo(0.5, 10);
@@ -132,8 +132,51 @@ describe("persisted operating model strategy reads", () => {
   });
 });
 
+describe("strategy section retool cost", () => {
+  const energySection = (currentYear: number, techTreesEnabled = true) =>
+    buildSectorStrategySection({
+      sector: makeSector({ sectorType: "energy", strategyId: "standard", revenue: 1000 }),
+      sectorType: "energy",
+      effectiveRates: { isTransitioning: false },
+      transitionProgress: 0,
+      strategyTransitionMod: 0,
+      currentTurn: 100,
+      sectorHostLiquidCode: "USD",
+      sectorHostFxRate: 1,
+      commodityPrices: [],
+      techCorpView: { type: "energy", unlockedTechNodeIds: [] },
+      techCurrentYear: currentYear,
+      techTreesEnabled,
+      shouldRedact: false,
+      stateResources: undefined,
+      strategyCapacityMultipliers: null,
+      marginProjection: null,
+    });
+  const row = (section: ReturnType<typeof energySection>, id: string) =>
+    section.availableStrategies.find((strategy) => strategy.id === id);
+
+  it("discounts a successor of a retired method", () => {
+    const section = energySection(2040);
+    const full = section.retoolCost;
+    expect(full).toBeGreaterThan(0);
+    expect(row(section, "wind")).toMatchObject({
+      retoolCostMultiplier: 0.4,
+      retoolCost: Math.round(full * 0.4),
+    });
+  });
+
+  it("charges the full fee before the sunset and with tech trees off", () => {
+    for (const section of [energySection(2038), energySection(2040, false)]) {
+      expect(row(section, "wind")).toMatchObject({
+        retoolCostMultiplier: 1,
+        retoolCost: section.retoolCost,
+      });
+    }
+  });
+});
+
 describe("pledged property sale affordability", () => {
-  it("includes actual native FX fees in the buyer quote and refuses a same-market merge", async () => {
+  it("includes actual native FX fees in the buyer quote and allows a same-market merge", async () => {
     const memory = createInMemoryDb();
     const viewer = makeCorp({ liquidCurrencyCode: "EUR", liquidCapital: 300_500 });
     const sector = makeSector({
@@ -153,24 +196,85 @@ describe("pledged property sale affordability", () => {
       eligible: false,
     });
     viewer.liquidCapital = 400_000;
-    memory.seed("corporateSectors", [
-      { ...makeSector({ corporationId: viewer._id, industryModel: "vehicles" }) },
-    ]);
-    expect(await buildSectorForSaleInfo(memory as unknown as Db, args)).toMatchObject({
-      hasFunds: true,
-      conflict: false,
-      eligible: true,
-    });
     memory.seed("corporateSectors", [{ ...makeSector({ corporationId: viewer._id }) }]);
     expect(await buildSectorForSaleInfo(memory as unknown as Db, args)).toMatchObject({
       hasFunds: true,
       conflict: true,
+      eligible: true,
+    });
+  });
+
+  it("states what the price pays off on the secured loan and still blocks a mid-change site", async () => {
+    const memory = createInMemoryDb();
+    const viewer = makeCorp({ liquidCapital: 1_000_000 });
+    const loanId = new ObjectId();
+    const sector = makeSector({
+      forSale: { priceAnchor: 150_000, listedAt: new Date(0), npvAnchor: 150_000, pledged: true },
+      constructionFinancing: {
+        currency: "USD",
+        loanFunded: true,
+        status: "building",
+        loanId: String(loanId),
+      } as CorporateSector["constructionFinancing"],
+    });
+    memory.seed("bankLoans", [{ _id: loanId, outstanding: 200_000, status: "defaulted" }]);
+    memory.seed("corporateSectors", [{ ...makeSector({ corporationId: viewer._id }) }]);
+    const args = { sector, viewerCorporation: viewer, isCeo: false, viewerCorpFxRate: 1 };
+    expect(await buildSectorForSaleInfo(memory as unknown as Db, args)).toMatchObject({
+      eligible: true,
+      securedLoan: {
+        outstandingAnchor: 200_000,
+        repaidFromPriceAnchor: 150_000,
+        remainingAfterSaleAnchor: 50_000,
+      },
+    });
+    const busy = createInMemoryDb();
+    busy.seed("bankLoans", [{ _id: loanId, outstanding: 200_000, status: "defaulted" }]);
+    busy.seed("corporateSectors", [
+      {
+        ...makeSector({
+          corporationId: viewer._id,
+          constructionPropertyTransition: { key: "k", kind: "abandon" },
+        }),
+      },
+    ]);
+    expect(await buildSectorForSaleInfo(busy as unknown as Db, args)).toMatchObject({
       eligible: false,
+      blockReason: "merge_blocked",
     });
   });
 });
 
 describe("unavailable sector purchases", () => {
+  it("blocks a buyer whose site in that market runs a different strategy and names both", async () => {
+    const memory = createInMemoryDb();
+    const viewer = makeCorp({ liquidCapital: 1000 });
+    const sector = makeSector({
+      strategyId: "standard",
+      forSale: { priceAnchor: 100, listedAt: new Date(0), npvAnchor: 125 },
+    });
+    memory.seed("corporateSectors", [
+      { ...makeSector({ corporationId: viewer._id, strategyId: "standard" }) },
+    ]);
+    const args = {
+      sector,
+      viewerCorporation: viewer,
+      isCeo: false,
+      viewerCorpFxRate: 1,
+    };
+    expect(await buildSectorForSaleInfo(memory as unknown as Db, args)).toMatchObject({
+      eligible: true,
+      blockReason: null,
+    });
+    const mismatched = createInMemoryDb();
+    mismatched.seed("corporateSectors", [
+      { ...makeSector({ corporationId: viewer._id, strategyId: "other_strategy" }) },
+    ]);
+    const info = await buildSectorForSaleInfo(mismatched as unknown as Db, args);
+    expect(info).toMatchObject({ eligible: false, blockReason: "strategy_mismatch" });
+    expect(info?.blockDetail).toMatch(/Switch your existing site to/);
+  });
+
   it("rejects a merge into a buyer's protected construction property", async () => {
     const memory = createInMemoryDb();
     const viewer = makeCorp({ liquidCapital: 1000 });
@@ -241,8 +345,7 @@ describe("computeSectorMarketPosition share bounds", () => {
       corporation: corp,
       siblingCorps: [],
       siblingsSectors: sectors,
-      siblingFxByCurrency: new Map(),
-      unownedDoc: null,
+      siblingFxByCurrency: new Map([["USD", 1]] as const),
     });
   };
 

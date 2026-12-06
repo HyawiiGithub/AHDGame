@@ -1,7 +1,7 @@
 /** Queued redemptions freeze cash, units and receipts before either balance changes. */
 import { createHash } from "node:crypto";
 import { ObjectId, type Db, type Document, type Filter } from "mongodb";
-import type { GameConfig, IndexFund, IndexFundRedemptionQueueEntry } from "@/lib/db/types";
+import type { IndexFund, IndexFundRedemptionQueueEntry } from "@/lib/db/types";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { buildPersonalBalanceInc } from "@/lib/currency/characterFunds";
 import { buildTxDocs, loadTxThresholds, type TxInput } from "@/lib/financialTxLog/emit";
@@ -15,6 +15,9 @@ import type { BankingTransition } from "@/lib/banking/rules/boundary";
 import { prepareAuditRecord } from "@/lib/audit/recordAudit";
 import { redemptionEntryStatusAfterPayout } from "./fundRedemptionQueue";
 import { recoverPayoutBatches, type PayoutBatchMarker } from "./queuedPayoutBatch";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { indexFundRedemptionQueueCollection } from "@/lib/db/repositories/indexFundRedemptionQueue";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 const QUEUE = "indexFundRedemptionQueue";
 type PayoutJournalRecord = {
@@ -32,6 +35,15 @@ type PayoutJournalRecord = {
 export interface HolderCreditTarget {
   collection: string;
   path: string;
+}
+
+/** The balance document a queued payout credits. */
+export function queuedRedemptionHolderKey(
+  entry: Pick<IndexFundRedemptionQueueEntry, "characterId" | "imperialCharacterId" | "nppId">
+): string {
+  if (entry.characterId) return `characters:${entry.characterId}`;
+  if (entry.imperialCharacterId) return `imperialCharacters:${entry.imperialCharacterId}`;
+  return `npps:${entry.nppId}`;
 }
 
 export function holderCreditTarget(
@@ -61,11 +73,17 @@ export type ClaimedRedemption = IndexFundRedemptionQueueEntry & {
   /** Set while this claim is a member of a batched payout; see queuedPayoutBatch.ts. */
   payoutBatch?: PayoutBatchMarker;
 };
-export async function loadQueuedPayoutAuditContext(db: Db) {
+export async function loadQueuedPayoutAuditContext(
+  db: Db,
+  preloaded?: { thresholds: Awaited<ReturnType<typeof loadTxThresholds>>; turnLength: number }
+) {
   const [thresholds, turnLength, config, ledgerTurn] = await Promise.all([
-    loadTxThresholds(db),
-    loadTurnLengthMinutes(db),
-    db.collection<GameConfig>("gameConfig").findOne({ _id: "default" }),
+    preloaded?.thresholds ?? loadTxThresholds(db),
+    preloaded?.turnLength ?? loadTurnLengthMinutes(db),
+    gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { ledgerShadow: 1, auditLog: 1 } }
+    ),
     resolveLedgerTurn(db),
   ]);
   return {
@@ -96,9 +114,7 @@ async function finish(db: Db, plan: BankingTransition) {
 /** Only a recorded credit refusal permits compensation; an unknown acknowledgement never does. */
 async function refundRefusedPayout(db: Db, entry: ClaimedRedemption): Promise<boolean> {
   const plan = entry.payoutPlan!;
-  const record = await db
-    .collection<PayoutJournalRecord>(MONEY_MOVE_COLLECTION)
-    .findOne({ _id: plan.key });
+  const record = await bankMoneyMovesCollection<PayoutJournalRecord>(db).findOne({ _id: plan.key });
   if (!record?.legs?.[0]?.applied || !record?.legs?.[1]?.refusal) return false;
   const amount = plan.legs[0].amount;
   const units = entry.payoutPlan?.legacyUnitsBurned ?? 0;
@@ -165,9 +181,10 @@ async function refundRefusedPayout(db: Db, entry: ClaimedRedemption): Promise<bo
 }
 
 async function rejectedWithoutCash(db: Db, key: string) {
-  const record = await db
-    .collection<PayoutJournalRecord>(MONEY_MOVE_COLLECTION)
-    .findOne({ _id: key }, { projection: { status: 1, legs: 1 } });
+  const record = await bankMoneyMovesCollection<PayoutJournalRecord>(db).findOne(
+    { _id: key },
+    { projection: { status: 1, legs: 1 } }
+  );
   return (
     record?.status === "rejected" && record.legs.every((leg: { applied: boolean }) => !leg.applied)
   );
@@ -179,15 +196,16 @@ const recoveryFilter: Filter<ClaimedRedemption> = {
   $or: [{ status: "processing" }, { pendingSettlementProjection: { $exists: true } }],
 };
 export async function recoverQueuedPayouts(db: Db, fundId: ObjectId, turn: number) {
-  const entries = await db
-    .collection<ClaimedRedemption>(QUEUE)
+  const entries = await indexFundRedemptionQueueCollection<ClaimedRedemption>(db)
     .find({ fundId, ...recoveryFilter })
     .toArray();
   return recoverPayoutEntries(db, entries, turn);
 }
 /** The ordinary cron recovers every frozen payout before pricing any fund. */
 export async function recoverAllQueuedPayouts(db: Db, turn: number) {
-  const entries = await db.collection<ClaimedRedemption>(QUEUE).find(recoveryFilter).toArray();
+  const entries = await indexFundRedemptionQueueCollection<ClaimedRedemption>(db)
+    .find(recoveryFilter)
+    .toArray();
   return recoverPayoutEntries(db, entries, turn);
 }
 async function recoverPayoutEntries(db: Db, entries: ClaimedRedemption[], turn: number) {
@@ -213,7 +231,7 @@ async function recoverPayoutEntries(db: Db, entries: ClaimedRedemption[], turn: 
         result.status === "rejected" &&
         (await rejectedWithoutCash(db, entry.payoutPlan.key))
       ) {
-        await db.collection(QUEUE).updateOne(
+        await indexFundRedemptionQueueCollection<Document>(db).updateOne(
           { _id: entry._id, settlementClaimId: entry.settlementClaimId },
           {
             $set: { status: entry.paidAmountAnchor > 0 ? "partial" : "queued" },
@@ -232,7 +250,7 @@ async function recoverPayoutEntries(db: Db, entries: ClaimedRedemption[], turn: 
     // No financial write can start until this exact claim freezes its plan.
     // Clearing the token fences a suspended worker from publishing a late plan.
     if (entry.processingTurn !== undefined && entry.processingTurn < turn) {
-      const released = await db.collection(QUEUE).updateOne(
+      const released = await indexFundRedemptionQueueCollection<Document>(db).updateOne(
         {
           _id: entry._id,
           status: "processing",
@@ -490,7 +508,7 @@ export async function settleQueuedPayout(
     (burnUnits && (!Number.isFinite(fund.unitSupply) || fund.unitSupply < units))
   )
     return false;
-  const frozen = await db.collection<ClaimedRedemption>(QUEUE).findOneAndUpdate(
+  const frozen = await indexFundRedemptionQueueCollection<ClaimedRedemption>(db).findOneAndUpdate(
     {
       _id: entry._id,
       status: "processing",
@@ -504,7 +522,7 @@ export async function settleQueuedPayout(
   const result = await finish(db, frozen.payoutPlan);
   if (result.error || !["applied", "replayed"].includes(result.status)) {
     if (result.status === "rejected" && (await rejectedWithoutCash(db, frozen.payoutPlan.key))) {
-      await db.collection(QUEUE).updateOne(
+      await indexFundRedemptionQueueCollection<Document>(db).updateOne(
         { _id: entry._id, settlementClaimId: claimId },
         {
           $set: { status: entry.status },

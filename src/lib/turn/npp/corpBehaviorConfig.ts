@@ -10,7 +10,10 @@ import {
 } from "@/lib/constants/techTree";
 import { resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
 import type { TechUnlockLedgerInput } from "@/lib/corporations/techTree/techUnlockLedger";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
+import { frontierResearchInc } from "@/lib/corporations/techTree/frontierResearch";
+import type { LegacyTechContext } from "@/lib/techTree/rules/legacyTech";
+import { getSectorTechEffectBreakdown } from "@/lib/techTree/rules/selectors";
+import { inputEfficiencyHeadroom } from "@/lib/techTree/rules/inputEfficiencyHeadroom";
 
 /**
  * Pick one deterministic, affordable node per turn. Sector-lane nodes win ties
@@ -24,6 +27,8 @@ export function pickBestNppTechNode(
     cashReserve?: number;
     cashFloorLocal?: number;
     plantBasis?: TechPlantBasis | null;
+    /** Lets the pick value input reduction against the corporation's researched cap. */
+    legacy?: LegacyTechContext;
   } = {}
 ): { node: TechTreeNode; cashCost: number } | null {
   const rdScore = corp.rdScore ?? 0;
@@ -31,20 +36,29 @@ export function pickBestNppTechNode(
     0,
     (corp.liquidCapital ?? 0) - Math.max(0, options.cashReserve ?? 0)
   );
-  const candidates = getTreeForType(
-    getOperatingSectorType(
-      corp.type,
-      corp.industryModel,
-      corp.mediaDiscriminator
-    ) as Corporation["type"]
-  )
+  const researchedInputBonus = options.legacy
+    ? getSectorTechEffectBreakdown(
+        corp,
+        corp.type as Parameters<typeof getSectorTechEffectBreakdown>[1],
+        currentYear,
+        options.legacy
+      ).researched.inputEfficiencyBonus
+    : undefined;
+  const candidates = getTreeForType(corp.type as Corporation["type"])
+    // Input reduction beyond the cap adds nothing, and unlockTechNode refuses such nodes.
+    .filter(
+      (node) =>
+        researchedInputBonus === undefined ||
+        !inputEfficiencyHeadroom(node.effects, node.lane, researchedInputBonus).noRemainingBenefit
+    )
     .map((node) => ({
       node,
       cashCost: techNodeCashCost(
         node,
         dailyGrossRevenue,
         options.cashFloorLocal ?? 0,
-        options.plantBasis
+        options.plantBasis,
+        researchedInputBonus
       ),
     }))
     .filter(
@@ -74,11 +88,10 @@ export interface NppTechCorpUpdate {
 }
 
 /**
- * Sector tech tree: auto-unlock one node per turn when affordable. A separate
- * op from the budget decision (same _id); bulkWrite applies both. The
- * $addToSet plus not-already-owned filter mirror the player unlock's atomic
- * guard: a concurrent write can no longer resurrect a stale
- * unlockedTechNodeIds array or double-add the node.
+ * Sector tech tree: auto-unlock one node per turn when affordable. Runs as a
+ * separate op from the budget decision (same _id); bulkWrite applies both.
+ * The $addToSet plus not-already-owned filter mirror the player unlock's atomic
+ * guard against concurrent double-adds or stale arrays.
  */
 export function maybePushNppTechUnlock(args: {
   corp: Corporation;
@@ -88,6 +101,8 @@ export function maybePushNppTechUnlock(args: {
   techCashFloorLocal?: number;
   /** Per-turn plant P&L the node price is valued against. */
   techPlantBasis?: TechPlantBasis | null;
+  /** Era context for reading the corporation's researched input-reduction cap. */
+  techLegacy?: LegacyTechContext;
   techCurrentYear: number;
   turn: number;
   now: Date;
@@ -95,10 +110,10 @@ export function maybePushNppTechUnlock(args: {
   liquidCapitalDelta?: number;
   cashReserve?: number;
   /**
-   * Ledger intents for `flushNppTechUnlockLedger` (ticket #1998). The cash
-   * op above still owns the debit; this records what to verify and log
-   * after the corporation bulkWrite applies, so autonomous unlocks get the
-   * same finance-history debit as manual ones.
+   * Ledger intents for `flushNppTechUnlockLedger`. The cash op above still
+   * owns the debit; this records what to verify and log after the corporation
+   * bulkWrite applies, so autonomous unlocks get the same finance-history
+   * debit as manual ones.
    */
   techLedger?: TechUnlockLedgerInput[];
 }): void {
@@ -112,6 +127,7 @@ export function maybePushNppTechUnlock(args: {
       cashReserve: args.cashReserve,
       cashFloorLocal: args.techCashFloorLocal,
       plantBasis: args.techPlantBasis,
+      legacy: args.techLegacy,
     }
   );
   if (!pick) return;
@@ -120,6 +136,7 @@ export function maybePushNppTechUnlock(args: {
   const techInc: Record<string, number> = {
     rdScore: -techNode.cost,
     liquidCapital: -cashCost,
+    ...frontierResearchInc(techNode.decadeId, techNode.cost),
   };
   if (grants.marketingStrength > 0) techInc.marketingStrength = grants.marketingStrength;
   if (grants.logisticsStrength > 0) techInc.logisticsStrength = grants.logisticsStrength;

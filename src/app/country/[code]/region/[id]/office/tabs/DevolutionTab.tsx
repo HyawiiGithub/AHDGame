@@ -14,6 +14,7 @@ import {
   getDevolutionPolicyLabel,
   getIndependenceMetricLabel,
 } from "@/lib/constants/devolution";
+import { getSovereigntyGovernmentNames } from "@/lib/referendum/rules/sovereigntyRegions";
 import type { DevolutionPolicy } from "@/lib/db/types/governorOfficeState";
 import { ChangePolicyModal } from "./devolution/ChangePolicyModal";
 import { ReferendumPanel, type ReferendumPanelData } from "./devolution/ReferendumPanel";
@@ -51,7 +52,7 @@ interface Props {
   viewerCanManage: boolean;
   viewerIsAdmin: boolean;
   driverPreview: DevolutionDriverSnapshot;
-  /** Current First Minister party eligible for the high-desire bonus. */
+  /** Current regional head of government party eligible for the high-desire bonus. */
   firstMinisterPartyName: string | null;
   /** Current additive vote-share bonus after desire, policy, and office-holder
    *  eligibility are considered. */
@@ -80,6 +81,28 @@ const POLICY_BLURBS: Record<DevolutionPolicy, string> = {
     "Our nation deserves to chart its own course. Building the case for separation is the work of this Government.",
 };
 
+const QUEBEC_POLICY_BLURBS: Record<DevolutionPolicy, string> = {
+  anti: "Quebec's place is in Canada. Separation would cost our people far more than it could ever give them.",
+  pro: "Quebec governs what is ours to govern and defends its powers, inside the federation.",
+  independence:
+    "Quebec is a nation and should become a country. Preparing that choice is the work of this Government.",
+};
+
+const ALBERTA_POLICY_BLURBS: Record<DevolutionPolicy, string> = {
+  anti: "Alberta's place is in Canada. Separation would cost our people far more than it could ever give them.",
+  pro: "Alberta governs what is ours to govern and defends its powers, inside the federation.",
+  independence:
+    "Alberta should become a country. Preparing that choice is the work of this Government.",
+};
+
+function policyBlurb(stateId: string, policy: DevolutionPolicy): string {
+  const id = stateId.toUpperCase();
+  if (id === "CA_QC") return QUEBEC_POLICY_BLURBS[policy];
+  if (id === "CA_AB") return ALBERTA_POLICY_BLURBS[policy];
+  if (id === "NIR" && policy === "independence") return POLICY_NIR_REUNIFICATION_BLURB;
+  return POLICY_BLURBS[policy];
+}
+
 const POLICY_NIR_REUNIFICATION_BLURB =
   "The future of this island is its reunification. Working with partners north and south to make it inevitable.";
 
@@ -97,6 +120,7 @@ export function DevolutionTab(props: Props) {
   const onCooldown = cooldownRemaining > 0;
   const apShort = props.gubernatorialActions < DEVOLUTION_POLICY_CHANGE_AP_COST;
   const canChange = props.viewerCanManage && !onCooldown && !apShort;
+  const governments = getSovereigntyGovernmentNames(props.stateId);
 
   return (
     <div className="space-y-6">
@@ -111,47 +135,47 @@ export function DevolutionTab(props: Props) {
         }}
       />
 
-      {/* First Minister party election bonus */}
+      {/* Regional head of government party election bonus */}
       <div className="rounded-xl border border-card-border bg-card p-6">
         <div className="flex items-baseline justify-between">
-          <h2 className="text-sm text-muted">Election bonus</h2>
-          <div className="text-xs text-muted">
+          <h2 className="text-body text-muted">Election bonus</h2>
+          <div className="text-body-sm text-muted">
             Active at {HIGH_DESIRE_BONUS_THRESHOLD}+ · steps every {HIGH_DESIRE_BONUS_BAND_SIZE}pp ·
             capped at +{HIGH_DESIRE_BONUS_MAX_PCT}%
           </div>
         </div>
         {props.highDesireElectionBonus > 0 ? (
           <div className="mt-3 flex items-end gap-3">
-            <div className="text-3xl font-bold tabular-nums text-emerald-500">
+            <div className="text-display font-bold tabular-nums text-emerald-500">
               +{(props.highDesireElectionBonus * 100).toFixed(1)}%
             </div>
-            <div className="pb-1 text-sm text-muted">
+            <div className="pb-1 text-body text-muted">
               vote bonus to{" "}
               <span className="font-medium text-foreground/90">
-                {props.firstMinisterPartyName ?? "the First Minister's party"}
+                {props.firstMinisterPartyName ?? `the ${governments.regional}'s party`}
               </span>{" "}
               in every {props.stateName} election. This does not penalise rivals.
             </div>
           </div>
         ) : props.currentPolicy !== "independence" ? (
-          <div className="mt-3 text-sm text-muted">
+          <div className="mt-3 text-body text-muted">
             No bonus active. Devolution Policy must be set to{" "}
             {getDevolutionPolicyLabel(props.stateId, "independence")} and{" "}
             {getIndependenceMetricLabel(props.stateId).toLowerCase()} must reach{" "}
             {HIGH_DESIRE_BONUS_THRESHOLD}.
           </div>
         ) : props.currentValue < HIGH_DESIRE_BONUS_THRESHOLD ? (
-          <div className="mt-3 text-sm text-muted">
+          <div className="mt-3 text-body text-muted">
             No bonus active. {getIndependenceMetricLabel(props.stateId).toLowerCase()} must reach{" "}
             {HIGH_DESIRE_BONUS_THRESHOLD} to unlock +{HIGH_DESIRE_BONUS_FIRST_PCT}%.
           </div>
         ) : (
-          <div className="mt-3 text-sm text-muted">
-            No bonus active. The current First Minister must belong to a party.
+          <div className="mt-3 text-body text-muted">
+            No bonus active. The current {governments.regional} must belong to a party.
           </div>
         )}
         <ul
-          className="mt-4 grid gap-2 text-center text-xs"
+          className="mt-4 grid gap-2 text-center text-body-sm"
           style={{
             gridTemplateColumns: `repeat(${HIGH_DESIRE_BONUS_TIER_COUNT}, minmax(0, 1fr))`,
           }}
@@ -179,8 +203,8 @@ export function DevolutionTab(props: Props) {
       {/* Policy selector */}
       <div className="rounded-xl border border-card-border bg-card p-6">
         <div className="flex items-baseline justify-between">
-          <h2 className="text-sm text-muted">Devolution policy</h2>
-          <div className="text-xs text-muted">
+          <h2 className="text-body text-muted">Devolution policy</h2>
+          <div className="text-body-sm text-muted">
             {DEVOLUTION_POLICY_CHANGE_AP_COST} AP · {DEVOLUTION_POLICY_CHANGE_COOLDOWN_TURNS}-turn
             cooldown
           </div>
@@ -196,19 +220,17 @@ export function DevolutionTab(props: Props) {
                 }`}
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold">
+                  <span className="text-body font-semibold">
                     {getDevolutionPolicyLabel(props.stateId, policy)}
                   </span>
                   {isCurrent && (
-                    <span className="rounded-full bg-primary px-2 py-0.5 text-[10px] font-semibold uppercase text-white">
+                    <span className="rounded-full bg-primary px-2 py-0.5 text-body-sm font-semibold uppercase text-primary-foreground">
                       Current
                     </span>
                   )}
                 </div>
-                <p className="mt-2 text-xs leading-snug text-muted">
-                  {policy === "independence" && props.stateId.toUpperCase() === "NIR"
-                    ? POLICY_NIR_REUNIFICATION_BLURB
-                    : POLICY_BLURBS[policy]}
+                <p className="mt-2 text-body-sm leading-snug text-muted">
+                  {policyBlurb(props.stateId, policy)}
                 </p>
               </div>
             );
@@ -216,7 +238,7 @@ export function DevolutionTab(props: Props) {
         </div>
         {props.viewerCanManage && (
           <div className="mt-4 flex items-center justify-between">
-            <div className="text-xs text-muted">
+            <div className="text-body-sm text-muted">
               {onCooldown
                 ? `Locked for ${cooldownRemaining} more turns`
                 : apShort
@@ -227,7 +249,7 @@ export function DevolutionTab(props: Props) {
               type="button"
               onClick={() => setModalMode("normal")}
               disabled={!canChange}
-              className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-md bg-primary px-4 py-2 text-body font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-card-border disabled:text-muted disabled:hover:bg-card-border"
             >
               Change policy
             </button>
@@ -238,15 +260,15 @@ export function DevolutionTab(props: Props) {
       {props.viewerIsAdmin && (
         <div className="flex flex-col gap-2 rounded-xl border border-error/40 bg-error/5 p-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0">
-            <div className="text-sm font-semibold">Admin — change Devolution Policy</div>
-            <div className="text-xs text-muted">
+            <div className="text-body font-semibold">Admin — change Devolution Policy</div>
+            <div className="text-body-sm text-muted">
               Bypasses the office-holder check, AP cost, and cooldown.
             </div>
           </div>
           <button
             type="button"
             onClick={() => setModalMode("admin")}
-            className="self-end rounded-lg bg-error px-3 py-1.5 text-sm font-medium text-white hover:bg-error/80 sm:self-auto"
+            className="self-end rounded-lg bg-error px-3 py-1.5 text-body font-medium text-white hover:bg-error/80 sm:self-auto"
           >
             + Admin override
           </button>

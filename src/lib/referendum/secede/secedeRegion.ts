@@ -1,9 +1,9 @@
 import { refundConversionConstruction } from "../refundConversionConstruction";
 import { updateParliamentaryGovernmentSeats } from "@/lib/turn/parliamentaryGovernment";
-import { withSessionDb, afterCommit, unboundDb } from "@/lib/db/sessionDb";
+import { withSessionDb, unboundDb, afterCommit } from "@/lib/db/sessionDb";
 /**
- * Atomic driver that stands a seceding UK region up as a sovereign country
- * (Scotland / Wales). Composes the SP2b + SP2c steps in dependency order,
+ * Atomic driver that stands a seceding region up as its registered successor
+ * country (Scotland and Wales from the UK). Composes the SP2b + SP2c steps in dependency order,
  * recomputes both countries' national figures, and records a country-history
  * event for each side. Idempotent — re-firing on an already-seceded region is a
  * no-op.
@@ -17,24 +17,29 @@ import { withSessionDb, afterCommit, unboundDb } from "@/lib/db/sessionDb";
  *   4. Parties    — reconcile region parties to the configured majors (SP2c).
  *   5. Officials  — retire departing mandates + retain FM as head of government (SP2c).
  *   6. Elections  — seed the standup chamber cycle (SP2c).
- *   7. Recompute  — national metrics for rump-UK + the new country.
+ *   7. Recompute  — national metrics for the parent + the new country.
  *   8. History    — record a secession event for both sides.
  */
 import { convertLawPrograms } from "../conversionPrograms";
-import { ObjectId } from "mongodb";
 import { standupElections } from "./standupElections";
-import type { Db } from "mongodb";
-import type { CountryId } from "@/lib/constants/countries";
-import type { State } from "@/lib/db/types";
+import { ObjectId, type Db } from "mongodb";
 import { computeNationalMetrics } from "@/lib/nationalMetrics";
 import { recordCountryEvent } from "@/lib/turn/history/recordCountryEvent";
+import { organizationMembershipsCollection } from "@/lib/db/repositories/organizationMemberships";
+import type { CountryId } from "@/lib/constants/countries";
 import { activateCountry } from "@/lib/country/registeredCountries";
-import { CAPITAL_SUBREGION, type SecedingCountryId } from "./subRegions";
+import { CAPITAL_SUBREGION, isResetV2Successor, isSecedingCountryId } from "./subRegions";
+import { isSovereigntyBloc, sovereigntyRegionIn } from "../rules/sovereigntyRegions";
+import { secedeBloc } from "./secedeBloc";
 import { expandToSubRegions } from "./expandToSubRegions";
 import { promoteEconomyToNational } from "./promoteEconomyToNational";
 import { splitParties } from "./splitParties";
 import { carryOverOfficials } from "./carryOverOfficials";
 import { promoteResetV2ForIndependence } from "./promoteResetV2";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { electionsCollection } from "@/lib/db/repositories/elections";
+import type { Document } from "mongodb";
+import { electionCandidatesCollection } from "@/lib/db/repositories/electionCandidates";
 
 export interface SecedeRegionArgs {
   regionId: string;
@@ -52,10 +57,6 @@ export interface SecedeRegionResult {
   };
 }
 
-function isSecedingCountryId(id: string): id is SecedingCountryId {
-  return id === "SCO" || id === "WAL";
-}
-
 export async function secedeRegion(db: Db, args: SecedeRegionArgs): Promise<SecedeRegionResult> {
   return withSessionDb(db, (transactionDb) =>
     secedeRegionInTransaction(transactionDb, args, unboundDb(db))
@@ -68,14 +69,18 @@ async function secedeRegionInTransaction(
   originalDb: Db
 ): Promise<SecedeRegionResult> {
   const { regionId, fromCountryId, currentTurn } = args;
-  if (!isSecedingCountryId(regionId)) return { ok: false, skipped: "unsupported-region" };
-  const toCountryId = regionId;
+  const entry = sovereigntyRegionIn(fromCountryId, regionId);
+  const toCountryId = entry?.kind === "independence" ? entry.successorCountryId : null;
+  if (!entry?.actuates || !isSecedingCountryId(toCountryId)) {
+    return { ok: false, skipped: "unsupported-region" };
+  }
+
+  if (isSovereigntyBloc(entry))
+    return secedeBloc(db, originalDb, entry, toCountryId, fromCountryId, currentTurn);
 
   // Guard: the region's aggregate states doc must exist; bail if already expanded.
-  const aggregate = await db.collection<State>("states").findOne({ _id: regionId });
-  const capital = await db
-    .collection<State>("states")
-    .findOne({ _id: CAPITAL_SUBREGION[toCountryId] });
+  const aggregate = await statesCollection(db).findOne({ _id: regionId });
+  const capital = await statesCollection(db).findOne({ _id: CAPITAL_SUBREGION[toCountryId] });
   if (capital) {
     await promoteResetV2ForIndependence(db, toCountryId, currentTurn);
     return { ok: true, skipped: "already-seceded" };
@@ -87,8 +92,7 @@ async function secedeRegionInTransaction(
   // 1. Register the country at runtime.
   await activateCountry(db, toCountryId);
 
-  const oldRaces = await db
-    .collection("elections")
+  const oldRaces = await electionsCollection<Document>(db)
     .find(
       {
         countryId: fromCountryId,
@@ -99,15 +103,17 @@ async function secedeRegionInTransaction(
     )
     .toArray();
   const electionIds = oldRaces.map((row) => row._id);
-  await db.collection("electionCandidates").deleteMany({ electionId: { $in: electionIds } });
-  await db.collection("elections").deleteMany({ _id: { $in: electionIds } });
+  await electionCandidatesCollection<Document>(db).deleteMany({ electionId: { $in: electionIds } });
+  await electionsCollection<Document>(db).deleteMany({ _id: { $in: electionIds } });
 
   // 2-3. Stand up the data + economy.
   const expanded = await expandToSubRegions(db, toCountryId);
   await promoteEconomyToNational(db, fromCountryId, toCountryId, currentTurn);
   await promoteResetV2ForIndependence(db, toCountryId, currentTurn);
 
-  await convertLawPrograms(db, { regionId, countryId: toCountryId, independent: true });
+  if (isResetV2Successor(toCountryId)) {
+    await convertLawPrograms(db, { regionId, countryId: toCountryId, independent: true });
+  }
 
   // 4-5. Government: parties then officials (officials consume the split idMap).
   const split = await splitParties(db, regionId, fromCountryId, toCountryId);
@@ -115,7 +121,46 @@ async function secedeRegionInTransaction(
 
   await updateParliamentaryGovernmentSeats(db, fromCountryId);
   await standupElections(db, toCountryId, currentTurn, new Date());
-  await db.collection("organizationMemberships").updateOne(
+  await finishSecession(db, originalDb, {
+    label: regionId,
+    title: regionId,
+    details: { regionId, fromCountryId, toCountryId },
+    fromCountryId,
+    toCountryId,
+    currentTurn,
+  });
+
+  return {
+    ok: true,
+    report: {
+      split: {
+        wholesale: split.wholesale,
+        independentized: split.independentized,
+      },
+      carried,
+      inserted: expanded.inserted,
+    },
+  };
+}
+
+/**
+ * The steps every secession ends with: UN membership for the new country, a
+ * national metrics recompute after commit, and history events on both sides.
+ */
+export async function finishSecession(
+  db: Db,
+  originalDb: Db,
+  args: {
+    label: string;
+    title: string;
+    details: Record<string, unknown>;
+    fromCountryId: CountryId;
+    toCountryId: CountryId;
+    currentTurn: number;
+  }
+): Promise<void> {
+  const { label, title, details, fromCountryId, toCountryId, currentTurn } = args;
+  await organizationMembershipsCollection<Document>(db).updateOne(
     { organizationId: "UN", countryId: toCountryId },
     {
       $setOnInsert: {
@@ -129,40 +174,23 @@ async function secedeRegionInTransaction(
     },
     { upsert: true }
   );
-
   await afterCommit(db, async () => {
-    // 7. Recompute rump-UK + the new country's national figures.
     await computeNationalMetrics(originalDb).catch((err) =>
-      console.error(`${regionId} secession national-metrics recompute failed:`, err)
+      console.error(`${label} secession national-metrics recompute failed:`, err)
     );
   });
-
-  // 8. Country-history events for both sides.
-  const details = { regionId, fromCountryId, toCountryId };
   await recordCountryEvent(db, {
     countryId: fromCountryId,
     turn: currentTurn,
     eventType: "region_seceded",
-    title: `${regionId} secedes from ${fromCountryId}`,
+    title: `${title} secedes from ${fromCountryId}`,
     details,
-  }).catch((err) => console.error(`${regionId} secession history (from) failed:`, err));
+  }).catch((err) => console.error(`${label} secession history (from) failed:`, err));
   await recordCountryEvent(db, {
     countryId: toCountryId,
     turn: currentTurn,
     eventType: "region_seceded",
-    title: `${regionId} becomes an independent country`,
+    title: `${title} becomes an independent country`,
     details,
-  }).catch((err) => console.error(`${regionId} secession history (to) failed:`, err));
-
-  return {
-    ok: true,
-    report: {
-      split: {
-        wholesale: split.wholesale,
-        independentized: split.independentized,
-      },
-      carried,
-      inserted: expanded.inserted,
-    },
-  };
+  }).catch((err) => console.error(`${label} secession history (to) failed:`, err));
 }

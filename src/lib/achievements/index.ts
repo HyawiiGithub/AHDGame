@@ -6,6 +6,7 @@
  * records which character earned the achievement for historical context.
  */
 import { ObjectId } from "mongodb";
+import type { Db } from "mongodb";
 import { getDb } from "@/lib/mongodb";
 import type { Achievement, CharacterAchievement } from "@/lib/db/types";
 import {
@@ -15,6 +16,59 @@ import {
   setCachedRarity,
   invalidateRarityCache,
 } from "./cache";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { achievementsCollection } from "@/lib/db/repositories/achievements";
+import { characterAchievementsCollection } from "@/lib/db/repositories/characterAchievements";
+import { isAdditionalCharacter } from "@/lib/character/additionalCharacter";
+import { loadCharacterNames } from "./characterNames";
+import { normalizeEarnedAsName } from "./earnedAs";
+
+/** Extra details stored on a new award row. */
+export interface AwardOptions {
+  /**
+   * The name to store as the earning character. Defaults to the character's
+   * current name; staff set it for hand grants that stand in for an award
+   * earned by an earlier character.
+   */
+  characterName?: string;
+}
+
+/** The stored character name for a new award: the override, else the live name. */
+async function resolveAwardCharacterName(
+  db: Db,
+  characterId: ObjectId | undefined,
+  options: AwardOptions
+): Promise<string | undefined> {
+  const override = normalizeEarnedAsName(options.characterName);
+  if (override) return override;
+  if (!characterId) return undefined;
+  return (await loadCharacterNames(db, [characterId])).get(characterId.toString());
+}
+
+/**
+ * Whether a character already shows an achievement, judged by the same rule the
+ * achievements page uses: its own rows, plus untagged legacy rows for the
+ * account's first character. A row earned by a sibling character does not count.
+ * Without a character the account-level row decides.
+ */
+async function rowsCoverCharacter(
+  db: Db,
+  userId: ObjectId,
+  characterId: ObjectId | undefined,
+  rows: Array<{ characterId?: ObjectId | null }>
+): Promise<boolean> {
+  if (rows.length === 0) return false;
+  if (!characterId) return true;
+  if (rows.some((row) => row.characterId?.equals(characterId))) return true;
+  if (!rows.some((row) => !row.characterId)) return false;
+  const character = await charactersCollection<{
+    _id: ObjectId;
+    userId: ObjectId;
+    createdAt: Date;
+  }>(db).findOne({ _id: characterId }, { projection: { _id: 1, userId: 1, createdAt: 1 } });
+  if (!character) return true;
+  return !(await isAdditionalCharacter(db, { ...character, userId }));
+}
 
 async function maybeAwardCompletionist(
   userId: ObjectId,
@@ -29,10 +83,16 @@ async function maybeAwardCompletionist(
       .filter((definition) => definition.slug !== "completionist")
       .map((definition) => definition._id);
     if (requiredIds.length === 0) return;
-    const earnedCount = await db
-      .collection<CharacterAchievement>("characterAchievements")
-      .countDocuments({ userId, achievementId: { $in: requiredIds } });
-    if (earnedCount === requiredIds.length) {
+    const rows = await characterAchievementsCollection(db)
+      .find({ userId, achievementId: { $in: requiredIds } })
+      .toArray();
+    const held = new Set<string>();
+    for (const row of rows) {
+      if (characterId === undefined || (await rowsCoverCharacter(db, userId, characterId, [row]))) {
+        held.add(row.achievementId.toString());
+      }
+    }
+    if (held.size === requiredIds.length) {
       await awardAchievement(userId, "completionist", characterId);
     }
   } catch (error) {
@@ -52,7 +112,7 @@ export async function getAchievementBySlug(slug: string): Promise<Achievement | 
     }
 
     const db = await getDb();
-    const achievement = await db.collection<Achievement>("achievements").findOne({ slug });
+    const achievement = await achievementsCollection(db).findOne({ slug });
     return achievement;
   } catch (error) {
     console.error("[achievements] getAchievementBySlug error:", error);
@@ -69,11 +129,7 @@ export async function getAllAchievements(): Promise<Achievement[]> {
     if (cached) return cached;
 
     const db = await getDb();
-    const list = await db
-      .collection<Achievement>("achievements")
-      .find({})
-      .sort({ order: 1 })
-      .toArray();
+    const list = await achievementsCollection(db).find({}).sort({ order: 1 }).toArray();
     setCachedDefinitions(list);
     return list;
   } catch (error) {
@@ -88,13 +144,15 @@ export async function getAllAchievements(): Promise<Achievement[]> {
  * @param achievementSlug - slug of the achievement definition
  * @param characterId - optional: which character earned it (historical context)
  * @param grantedBy - optional: admin who granted it
+ * @param options - optional: stored character name override
  * @returns true if newly awarded, false if already had it or error
  */
 export async function awardAchievement(
   userId: ObjectId,
   achievementSlug: string,
   characterId?: ObjectId,
-  grantedBy?: ObjectId
+  grantedBy?: ObjectId,
+  options: AwardOptions = {}
 ): Promise<boolean> {
   try {
     const achievement = await getAchievementBySlug(achievementSlug);
@@ -105,20 +163,21 @@ export async function awardAchievement(
 
     const db = await getDb();
 
-    const existing = await db.collection<CharacterAchievement>("characterAchievements").findOne({
-      userId,
-      achievementId: achievement._id,
-    });
-    if (existing) return false;
+    const existingRows = await characterAchievementsCollection(db)
+      .find({ userId, achievementId: achievement._id })
+      .toArray();
+    if (await rowsCoverCharacter(db, userId, characterId, existingRows)) return false;
 
+    const characterName = await resolveAwardCharacterName(db, characterId, options);
     try {
-      await db.collection<CharacterAchievement>("characterAchievements").insertOne({
+      await characterAchievementsCollection(db).insertOne({
         _id: new ObjectId(),
         userId,
         characterId,
         achievementId: achievement._id,
         earnedAt: new Date(),
         grantedBy,
+        ...(characterName ? { characterName } : {}),
       });
     } catch (insertError: unknown) {
       // Race condition: a concurrent call passed the findOne check and inserted first.
@@ -148,17 +207,21 @@ export async function awardAchievement(
  * @param achievementSlugs - slugs to award
  * @param characterId - optional: which character earned them
  * @param grantedBy - optional: admin who granted them
+ * @param options - optional: stored character name override
  * @returns number of newly awarded achievements
  */
 export async function awardAchievements(
   userId: ObjectId,
   achievementSlugs: string[],
   characterId?: ObjectId,
-  grantedBy?: ObjectId
+  grantedBy?: ObjectId,
+  options: AwardOptions = {}
 ): Promise<number> {
   if (achievementSlugs.length === 0) return 0;
   if (achievementSlugs.length === 1) {
-    return (await awardAchievement(userId, achievementSlugs[0], characterId, grantedBy)) ? 1 : 0;
+    return (await awardAchievement(userId, achievementSlugs[0], characterId, grantedBy, options))
+      ? 1
+      : 0;
   }
 
   try {
@@ -170,8 +233,7 @@ export async function awardAchievements(
     if (cached) {
       achievements = cached.filter((a) => achievementSlugs.includes(a.slug));
     } else {
-      achievements = await db
-        .collection<Achievement>("achievements")
+      achievements = await achievementsCollection(db)
         .find({ slug: { $in: achievementSlugs } })
         .toArray();
     }
@@ -179,34 +241,40 @@ export async function awardAchievements(
 
     // 2. Check which ones the account already has (single query)
     const achievementIds = achievements.map((a) => a._id);
-    const existing = await db
-      .collection<CharacterAchievement>("characterAchievements")
+    const existing = await characterAchievementsCollection(db)
       .find(
         { userId, achievementId: { $in: achievementIds } },
-        { projection: { achievementId: 1 } }
+        { projection: { achievementId: 1, characterId: 1 } }
       )
       .toArray();
-    const existingIds = new Set(existing.map((e) => e.achievementId.toString()));
+    const rowsByAchievement = new Map<string, typeof existing>();
+    for (const row of existing) {
+      const key = row.achievementId.toString();
+      rowsByAchievement.set(key, [...(rowsByAchievement.get(key) ?? []), row]);
+    }
+    const existingIds = new Set<string>();
+    for (const [key, rows] of rowsByAchievement) {
+      if (await rowsCoverCharacter(db, userId, characterId, rows)) existingIds.add(key);
+    }
 
     // 3. Insert only new ones in a single batch
-    const toInsert: CharacterAchievement[] = achievements
-      .filter((a) => !existingIds.has(a._id.toString()))
-      .map((a) => ({
-        _id: new ObjectId(),
-        userId,
-        characterId,
-        achievementId: a._id,
-        earnedAt: new Date(),
-        grantedBy,
-      }));
-    if (toInsert.length === 0) return 0;
+    const pending = achievements.filter((a) => !existingIds.has(a._id.toString()));
+    if (pending.length === 0) return 0;
+    const characterName = await resolveAwardCharacterName(db, characterId, options);
+    const toInsert: CharacterAchievement[] = pending.map((a) => ({
+      _id: new ObjectId(),
+      userId,
+      characterId,
+      achievementId: a._id,
+      earnedAt: new Date(),
+      grantedBy,
+      ...(characterName ? { characterName } : {}),
+    }));
 
     // ordered: false so duplicate-key races (concurrent award of same achievement)
     // insert the non-duplicate documents instead of aborting the entire batch.
     try {
-      await db
-        .collection<CharacterAchievement>("characterAchievements")
-        .insertMany(toInsert, { ordered: false });
+      await characterAchievementsCollection(db).insertMany(toInsert, { ordered: false });
     } catch (bulkError: unknown) {
       // E11000 duplicate key errors are expected from race conditions — the
       // successful inserts still went through with ordered: false.
@@ -248,7 +316,7 @@ export async function revokeAchievement(
     }
 
     const db = await getDb();
-    const result = await db.collection<CharacterAchievement>("characterAchievements").deleteOne({
+    const result = await characterAchievementsCollection(db).deleteOne({
       userId,
       achievementId: achievement._id,
     });
@@ -268,36 +336,18 @@ export async function revokeAchievement(
  * Get all achievements earned by an account, with achievement details.
  * @param userId - the account owner
  */
-export async function getAccountAchievements(userId: ObjectId): Promise<
+export async function getAccountAchievements(
+  userId: ObjectId,
+  scope?: { characterId: ObjectId; includeUntagged: boolean }
+): Promise<
   Array<{
     achievement: Achievement;
     earnedAt: Date;
+    characterName?: string;
   }>
 > {
   try {
-    const db = await getDb();
-    const cas = await db
-      .collection<CharacterAchievement>("characterAchievements")
-      .find({ userId })
-      .toArray();
-
-    const achievementIds = cas.map((ca) => ca.achievementId);
-    if (achievementIds.length === 0) return [];
-
-    const achievements = await db
-      .collection<Achievement>("achievements")
-      .find({ _id: { $in: achievementIds } })
-      .toArray();
-
-    const aMap = new Map(achievements.map((a) => [a._id.toString(), a]));
-    return cas
-      .map((ca) => {
-        const a = aMap.get(ca.achievementId.toString());
-        if (!a) return null;
-        return { achievement: a, earnedAt: ca.earnedAt };
-      })
-      .filter((x): x is { achievement: Achievement; earnedAt: Date } => x !== null)
-      .sort((x, y) => x.achievement.order - y.achievement.order);
+    return await loadAccountAchievements(userId, scope);
   } catch (error) {
     console.error("[achievements] getAccountAchievements error:", error);
     return [];
@@ -305,8 +355,51 @@ export async function getAccountAchievements(userId: ObjectId): Promise<
 }
 
 /**
+ * Keep the rows a character may show: ones it earned, plus untagged legacy
+ * rows unless the character was added after the account's first.
+ */
+export function filterAchievementRowsForCharacter<T extends { characterId?: ObjectId | null }>(
+  rows: T[],
+  scope: { characterId: ObjectId; includeUntagged: boolean }
+): T[] {
+  return rows.filter((row) =>
+    row.characterId ? row.characterId.equals(scope.characterId) : scope.includeUntagged
+  );
+}
+
+export async function loadAccountAchievements(
+  userId: ObjectId,
+  scope?: { characterId: ObjectId; includeUntagged: boolean }
+) {
+  const db = await getDb();
+  const allRows = await characterAchievementsCollection(db).find({ userId }).toArray();
+  const cas = scope ? filterAchievementRowsForCharacter(allRows, scope) : allRows;
+
+  const achievementIds = cas.map((ca) => ca.achievementId);
+  if (achievementIds.length === 0) return [];
+
+  const achievements = await achievementsCollection(db)
+    .find({ _id: { $in: achievementIds } })
+    .toArray();
+
+  const aMap = new Map(achievements.map((a) => [a._id.toString(), a]));
+  return cas
+    .map((ca) => {
+      const a = aMap.get(ca.achievementId.toString());
+      if (!a) return null;
+      const characterName = normalizeEarnedAsName(ca.characterName) ?? undefined;
+      return { achievement: a, earnedAt: ca.earnedAt, characterName };
+    })
+    .filter(
+      (x): x is { achievement: Achievement; earnedAt: Date; characterName: string | undefined } =>
+        x !== null
+    )
+    .sort((x, y) => x.achievement.order - y.achievement.order);
+}
+
+/**
  * Get rarity map: achievementId (string) -> % of accounts with it.
- * Denominator: total accounts with completed setup (players who have characters).
+ * Denominator: accounts that own a character or hold an achievement.
  */
 export async function getAchievementRarityMap(): Promise<Map<string, number>> {
   try {
@@ -314,24 +407,28 @@ export async function getAchievementRarityMap(): Promise<Map<string, number>> {
     if (cached) return cached;
 
     const db = await getDb();
-    // Count accounts with characters rather than character docs
-    const totalAccounts = await db.collection("users").countDocuments({ hasCompletedSetup: true });
+    // Rarity counts accounts, and the denominator is every account that plays
+    // (owns a character or holds an achievement), so it can never pass 100%.
+    const [characterUsers, holderUsers, counts] = await Promise.all([
+      charactersCollection<{ userId: ObjectId }>(db).distinct("userId"),
+      characterAchievementsCollection(db).distinct("userId"),
+      characterAchievementsCollection(db)
+        .aggregate<{ _id: ObjectId; count: number }>([
+          { $group: { _id: { a: "$achievementId", u: "$userId" } } },
+          { $group: { _id: "$_id.a", count: { $sum: 1 } } },
+        ])
+        .toArray(),
+    ]);
+    const totalAccounts = new Set([...characterUsers, ...holderUsers].map(String)).size;
     if (totalAccounts === 0) {
       const empty = new Map<string, number>();
       setCachedRarity(empty);
       return empty;
     }
 
-    const counts = await db
-      .collection<CharacterAchievement>("characterAchievements")
-      .aggregate<{ _id: ObjectId; count: number }>([
-        { $group: { _id: "$achievementId", count: { $sum: 1 } } },
-      ])
-      .toArray();
-
     const map = new Map<string, number>();
     for (const c of counts) {
-      map.set(c._id.toString(), (c.count / totalAccounts) * 100);
+      map.set(c._id.toString(), Math.min(100, (c.count / totalAccounts) * 100));
     }
     setCachedRarity(map);
     return map;
@@ -348,9 +445,10 @@ export async function getAchievementRarityMap(): Promise<Map<string, number>> {
 export async function resolveUserIdFromCharacter(characterId: ObjectId): Promise<ObjectId | null> {
   try {
     const db = await getDb();
-    const character = await db
-      .collection<{ _id: ObjectId; userId: ObjectId }>("characters")
-      .findOne({ _id: characterId }, { projection: { userId: 1 } });
+    const character = await charactersCollection<{ _id: ObjectId; userId: ObjectId }>(db).findOne(
+      { _id: characterId },
+      { projection: { userId: 1 } }
+    );
     return character?.userId ?? null;
   } catch (error) {
     console.error("[achievements] resolveUserIdFromCharacter error:", error);

@@ -19,6 +19,8 @@ export interface SourcingOwnRoute {
   destStateId: string;
   units: number;
   freightCharge?: number;
+  /** TEU of this delivery carried on the owner's own freight capacity (no charge). */
+  ownCapacityTeu?: number;
   ownFirstAcrossStates?: boolean;
   /** Shared budgets across alternative routes; spent only by successful hauls. */
   originSupplyUnits?: number;
@@ -69,8 +71,17 @@ export function buildOwnRoutes(args: {
     const byState = books.get(key)!;
     const spare = new Map<string, number>();
     const need = new Map<string, number>();
+    const originsByCountry = new Map<string, string[]>();
     for (const [stateId, { supply, demand }] of byState) {
-      if (supply - demand > ROUTE_FLOOR_UNITS) spare.set(stateId, supply - demand);
+      if (supply - demand > ROUTE_FLOOR_UNITS) {
+        spare.set(stateId, supply - demand);
+        const country = args.stateToCountry.get(stateId);
+        if (country) {
+          const origins = originsByCountry.get(country) ?? [];
+          origins.push(stateId);
+          originsByCountry.set(country, origins);
+        }
+      }
       if (demand - supply > ROUTE_FLOOR_UNITS) need.set(stateId, demand - supply);
     }
     if (spare.size === 0 || need.size === 0) continue;
@@ -79,8 +90,7 @@ export function buildOwnRoutes(args: {
     for (const destStateId of [...need.keys()].sort()) {
       const country = args.stateToCountry.get(destStateId);
       if (!country) continue;
-      const origins = [...spare.keys()]
-        .filter((o) => args.stateToCountry.get(o) === country)
+      const origins = (originsByCountry.get(country) ?? [])
         .map((o) => ({ o, h: args.hops(country as CountryId, o, destStateId) }))
         .filter((x): x is { o: string; h: number } => x.h !== null && x.h > 0)
         .sort((a, b) => a.h - b.h || a.o.localeCompare(b.o));
@@ -114,4 +124,56 @@ export function buildOwnRoutes(args: {
     }
   }
   return routes;
+}
+
+/**
+ * Own freight TEU per route owner per state, for the own-shipments-first rule.
+ * Only non-market supply policies plan own routes.
+ */
+export function buildOwnFreightCapacity(args: {
+  sectors: readonly OwnRouteSector[];
+  supplyBySector: ReadonlyMap<string, ReadonlyMap<CommodityType, number>>;
+  policies: ReadonlyMap<string, { root: string; policy: InternalSupplyPolicy }>;
+}): Map<string, Map<string, number>> {
+  const out = new Map<string, Map<string, number>>();
+  for (const sector of args.sectors) {
+    const setting = args.policies.get(sector.corporationId);
+    if (!setting || setting.policy.priority === "market" || !sector.stateId) continue;
+    const units = args.supplyBySector.get(sector.sectorId)?.get("freight") ?? 0;
+    if (!(Number.isFinite(units) && units > 0)) continue;
+    const routeId = ownRouteIdentity(sector.corporationId, setting);
+    let byRoute = out.get(sector.stateId);
+    if (!byRoute) out.set(sector.stateId, (byRoute = new Map()));
+    byRoute.set(routeId, (byRoute.get(routeId) ?? 0) + units);
+  }
+  return out;
+}
+
+/**
+ * What each route owner produces of each commodity per state, for the
+ * own-shipments-first rule's market-sales extension (stage 2): an owner's
+ * freight capacity first carries its share of the goods that leave a state for
+ * the general market. Same owner identity and policy filter as
+ * `buildOwnFreightCapacity`, so a seller without capacity there changes nothing.
+ */
+export function buildOwnMarketSupply(args: {
+  sectors: readonly OwnRouteSector[];
+  supplyBySector: ReadonlyMap<string, ReadonlyMap<CommodityType, number>>;
+  policies: ReadonlyMap<string, { root: string; policy: InternalSupplyPolicy }>;
+}): Map<CommodityType, Map<string, Map<string, number>>> {
+  const out = new Map<CommodityType, Map<string, Map<string, number>>>();
+  for (const sector of args.sectors) {
+    const setting = args.policies.get(sector.corporationId);
+    if (!setting || setting.policy.priority === "market" || !sector.stateId) continue;
+    const routeId = ownRouteIdentity(sector.corporationId, setting);
+    for (const [commodity, units] of args.supplyBySector.get(sector.sectorId) ?? []) {
+      if (commodity === "freight" || !(Number.isFinite(units) && units > 0)) continue;
+      let byState = out.get(commodity);
+      if (!byState) out.set(commodity, (byState = new Map()));
+      let byRoute = byState.get(sector.stateId);
+      if (!byRoute) byState.set(sector.stateId, (byRoute = new Map()));
+      byRoute.set(routeId, (byRoute.get(routeId) ?? 0) + units);
+    }
+  }
+  return out;
 }

@@ -1,3 +1,10 @@
+import { namedLoanInstalment } from "@/lib/banking/rules/loans";
+import { corporateLiabilityTotal } from "@/lib/corporations/rules/liabilities";
+import { bankLoansCollection } from "@/lib/db/repositories/bankLoans";
+import { corporateCashArrearsAnchor } from "@/lib/bonds/corporateCredit";
+import { resolveCorpLiquidCurrencyCode } from "@/lib/currency/corporationCapital";
+import { restateHistoryFinancials } from "@/lib/corporations/rules/historyCurrency";
+import { loadReservedPositionsPlacedBy } from "@/lib/corporations/reservedCorporateHoldings";
 import { loadCorporationFundPortfolio } from "@/lib/indexFunds/corporationPortfolio";
 import { ObjectId, type Db } from "mongodb";
 import type { Bond, Corporation, Shareholder } from "@/lib/db/types";
@@ -25,13 +32,29 @@ import {
   sumImfLenderReceiptsAnchorPerTurnForReceivables,
 } from "@/lib/imf/imfFacilityFinancials";
 import { lastTurnSupplyAgreementCash } from "@/lib/corporations/supplyAgreementCash";
-import type { SupplyAgreement } from "@/lib/db/types/supplyAgreement";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporationHistoryCollection } from "@/lib/db/repositories/corporationHistory";
+import { supplyAgreementsCollection } from "@/lib/db/repositories/supplyAgreements";
 
 export interface LatestCorpIncomeRow {
   income?: number;
+  revenue?: number;
+  bondCouponFxFees?: number;
+  settledBondCouponIncome?: number;
+  settledBondInterestPaid?: number;
+  settledBankLoanInterestPaid?: number;
+  settledImfInterestPaid?: number;
+  settledImfInterestReceived?: number;
+  settledImfPrincipalPaid?: number;
+  settledImfPrincipalReceived?: number;
+  imfSettlementUnavailable?: boolean;
+  currencyCode?: string;
+  fxRateAtWrite?: number;
   turn?: number;
   dividendIncomeReceived?: number;
   perTurnBondCouponIncome?: number;
+  perTurnBondInterestExpense?: number;
   perTurnBondDragOnNetIncome?: number;
   dividendPaidPerTurn?: number;
 }
@@ -64,19 +87,22 @@ export interface PortfolioHoldings {
   imfReceivablesPrincipal: number;
   imfLenderReceiptsAnchor: number;
   latestCorpIncomeRow: LatestCorpIncomeRow | null;
+  historicalIncomeUnavailable?: boolean;
   turnIncomeForImf: number;
   dividendIncomeReceivedDaily: number;
-  imfFacilityPaymentDaily: number;
-  imfFacilityReceiptsDaily: number;
+  imfFacilityInterestPaidDaily: number;
+  imfFacilityInterestReceivedDaily: number;
   totalDebtAnchor: number;
+  debtBreakdownAnchor?: Record<string, number>;
   annualInterestAnchor: number;
   dailyInterestAnchor: number;
+  dailyBankLoanInterestAnchor?: number;
   supplyAgreementSettlementDaily: number;
   supplyAgreementUnpaidAnchor: number;
 }
 
 /**
- * Bonds, portfolio holdings, and corp-income reads for the detail view (#587).
+ * Bonds, portfolio holdings, and corp-income reads for the detail view.
  *
  * Held-bond values and held-corp stock values are anchor-denominated through
  * the valuation FX map (displayed and ranked values); the corp's own
@@ -90,9 +116,8 @@ export async function loadPortfolioHoldings(
   fxByCurrency: Map<CurrencyCode, number>
 ): Promise<PortfolioHoldings> {
   const [outstandingBonds, heldBondsRaw] = await Promise.all([
-    db.collection<Bond>("bonds").find({ corporationId: corporation._id, matured: false }).toArray(),
-    db
-      .collection<Bond>("bonds")
+    bondsCollection(db).find({ corporationId: corporation._id, matured: false }).toArray(),
+    bondsCollection(db)
       .find({ "holders.corporationId": corporation._id, matured: false })
       .toArray(),
   ]);
@@ -102,8 +127,7 @@ export async function loadPortfolioHoldings(
   ];
   const heldBondIssuerCorps =
     heldBondIssuerCorpIds.length > 0
-      ? await db
-          .collection<Corporation>("corporations")
+      ? await corporationsCollection(db)
           .find(
             { _id: { $in: heldBondIssuerCorpIds.map((id) => new ObjectId(id)) } },
             { projection: { _id: 1, name: 1 } }
@@ -115,9 +139,8 @@ export async function loadPortfolioHoldings(
   const GAME_DAYS_PER_YEAR_RATIO = TURNS_PER_YEAR / TURNS_PER_DAY;
   const portfolioFxByCurrency = await loadValuationFxRates(db);
   const heldBondsSummary: HeldBondSummary[] = heldBondsRaw.map((bond) => {
-    // `holders` is required by the Bond type, but legacy rows can arrive
-    // without it; an unguarded `.find` throws a TypeError and 500s the whole
-    // corporation page (#2349). A bond with no holder rows contributes nothing.
+    // `holders` is required by the Bond type, but legacy rows can arrive without it;
+    // an unguarded `.find` throws. A bond with no holder rows contributes nothing.
     const holding = (bond.holders ?? []).find(
       (h) => h.corporationId?.toString() === corporation._id.toString()
     );
@@ -159,10 +182,16 @@ export async function loadPortfolioHoldings(
   const totalBondHoldingsValue = heldBondsSummary.reduce((sum, b) => sum + b.currentValueAnchor, 0);
   const dailyCouponIncome = heldBondsSummary.reduce((sum, b) => sum + b.dailyIncomeAnchor, 0);
 
-  const heldCorps = await db
-    .collection<Corporation>("corporations")
-    .find({ "shareholders.corporationId": corporation._id })
-    .project({ _id: 1, sharePrice: 1, shareholders: 1, countryId: 1 })
+  const reserved = await loadReservedPositionsPlacedBy(db, corporation._id);
+  const reservedByTarget = new Map(reserved.map((r) => [r.targetCorpId.toString(), r.shares]));
+  const heldCorps = await corporationsCollection(db)
+    .find({
+      $or: [
+        { "shareholders.corporationId": corporation._id },
+        { _id: { $in: reserved.map((r) => r.targetCorpId) } },
+      ],
+    })
+    .project({ _id: 1, sharePrice: 1, shareholders: 1, countryId: 1, liquidCurrencyCode: 1 })
     .toArray();
 
   let totalStockHoldingsValue = 0;
@@ -170,9 +199,10 @@ export async function loadPortfolioHoldings(
     const entry = heldCorp.shareholders?.find(
       (sh: Shareholder) => sh.corporationId?.toString() === corporation._id.toString()
     );
-    if (entry && entry.shares > 0) {
+    const shares = (entry?.shares ?? 0) + (reservedByTarget.get(heldCorp._id.toString()) ?? 0);
+    if (shares > 0) {
       const sharePrice = getPublicShareQuote(heldCorp);
-      const stockValueLocal = entry.shares * sharePrice;
+      const stockValueLocal = shares * sharePrice;
       const heldFxRate = fxRateForCorpFromMap(heldCorp, portfolioFxByCurrency);
       totalStockHoldingsValue += corpLiquidCapitalToAnchor(stockValueLocal, heldCorp, heldFxRate);
     }
@@ -180,50 +210,91 @@ export async function loadPortfolioHoldings(
 
   const { receivables: imfReceivableRows, totalPrincipal: imfReceivablesPrincipal } =
     await findImfFacilityReceivablesForLender(db, corporation._id);
-  const [latestCorpIncomeRow, imfLenderReceiptsAnchor] = await Promise.all([
-    db.collection<LatestCorpIncomeRow>("corporationHistory").findOne(
+  const [rawCorpIncomeRow, imfLenderReceiptsAnchor] = await Promise.all([
+    corporationHistoryCollection<LatestCorpIncomeRow>(db).findOne(
       { corporationId: corporation._id },
       {
         sort: { turn: -1 },
         projection: {
           income: 1,
+          revenue: 1,
+          bondCouponFxFees: 1,
+          settledBondCouponIncome: 1,
+          settledBondInterestPaid: 1,
+          settledBankLoanInterestPaid: 1,
+          settledImfInterestPaid: 1,
+          settledImfInterestReceived: 1,
+          settledImfPrincipalPaid: 1,
+          settledImfPrincipalReceived: 1,
+          imfSettlementUnavailable: 1,
+          currencyCode: 1,
+          fxRateAtWrite: 1,
           turn: 1,
           dividendIncomeReceived: 1,
           perTurnBondCouponIncome: 1,
+          perTurnBondInterestExpense: 1,
           perTurnBondDragOnNetIncome: 1,
           dividendPaidPerTurn: 1,
         },
       }
     ),
     imfReceivableRows.length > 0
-      ? sumImfLenderReceiptsAnchorPerTurnForReceivables(db, imfReceivableRows)
+      ? sumImfLenderReceiptsAnchorPerTurnForReceivables(db, imfReceivableRows, "interest")
       : Promise.resolve(0),
   ]);
+  const latestCorpIncomeRow = rawCorpIncomeRow
+    ? restateHistoryFinancials(
+        rawCorpIncomeRow,
+        resolveCorpLiquidCurrencyCode(corporation),
+        fxRateForCorpFromMap(corporation, fxByCurrency),
+        [
+          "income",
+          "revenue",
+          "dividendIncomeReceived",
+          "perTurnBondCouponIncome",
+          "perTurnBondInterestExpense",
+          "perTurnBondDragOnNetIncome",
+          "dividendPaidPerTurn",
+          "bondCouponFxFees",
+          "settledBondCouponIncome",
+          "settledBondInterestPaid",
+          "settledBankLoanInterestPaid",
+          "settledImfInterestPaid",
+          "settledImfInterestReceived",
+          "settledImfPrincipalPaid",
+          "settledImfPrincipalReceived",
+        ]
+      )
+    : null;
   const turnIncomeForImf =
-    typeof latestCorpIncomeRow?.income === "number" ? latestCorpIncomeRow.income : 0;
-  // Realized dividend income (local ccy) this corp received from holdings last
-  // turn, scaled per-turn → daily to match the projected `income` units (#3109).
-  // Reporting only — the cash was already credited in the dividend phase.
+    typeof latestCorpIncomeRow?.income === "number"
+      ? corpLiquidCapitalToAnchor(
+          latestCorpIncomeRow.income,
+          corporation,
+          fxRateForCorpFromMap(corporation, fxByCurrency)
+        )
+      : 0;
+  // Realized dividend income (local ccy) this corp received last turn, scaled
+  // per-turn to daily to match projected `income` units. Reporting only; cash was already credited.
   const dividendIncomeReceivedDaily =
     typeof latestCorpIncomeRow?.dividendIncomeReceived === "number"
       ? Math.round(latestCorpIncomeRow.dividendIncomeReceived * TURNS_PER_DAY)
       : 0;
-  const imfFacilityPaymentDaily =
+  const imfFacilityInterestPaidDaily =
     corporation.imfBailoutActive === true
       ? Math.round(
           anchorPerTurnToFinancialDaily(
-            imfFacilityPaymentAnchorPerTurn(corporation, turnIncomeForImf)
+            imfFacilityPaymentAnchorPerTurn(corporation, turnIncomeForImf, "interest")
           )
         )
       : 0;
-  const imfFacilityReceiptsDaily =
+  const imfFacilityInterestReceivedDaily =
     imfReceivableRows.length > 0
       ? Math.round(anchorPerTurnToFinancialDaily(imfLenderReceiptsAnchor))
       : 0;
 
   const supplySettlementTurn = latestCorpIncomeRow?.turn ?? currentTurn;
-  const supplyAgreementDocs = await db
-    .collection<SupplyAgreement>("supplyAgreements")
+  const supplyAgreementDocs = await supplyAgreementsCollection(db)
     .find(
       {
         $or: [{ supplierCorpId: corporation._id }, { buyerCorpId: corporation._id }],
@@ -249,23 +320,86 @@ export async function loadPortfolioHoldings(
   const supplyAgreementSettlementDaily = Math.round(supplyAgreementCash.netLocal * TURNS_PER_DAY);
   const supplyAgreementUnpaidAnchor = Math.round(supplyAgreementCash.unpaidAnchor);
 
-  const totalDebtAnchor = outstandingBonds.reduce((sum, b) => {
+  const bondDebtAnchor = outstandingBonds.reduce((sum, b) => {
     const bondCcy = (b.currencyCode ??
       (b.countryId && b.countryId in COUNTRY_CURRENCY_MAP
         ? COUNTRY_CURRENCY_MAP[b.countryId as keyof typeof COUNTRY_CURRENCY_MAP]
         : undefined)) as CurrencyCode | undefined;
-    const bondFxRate = bondCcy ? (fxByCurrency.get(bondCcy) ?? 1) : 1;
+    const bondFxRate = bondCcy
+      ? fxRateForCorpFromMap({ liquidCurrencyCode: bondCcy }, fxByCurrency)
+      : 1;
     return sum + corpCapitalToAnchor(b.totalIssued, bondCcy, bondFxRate);
   }, 0);
+  const loans = await bankLoansCollection(db)
+    .find(
+      {
+        borrowerType: "corporation",
+        borrowerId: corporation._id,
+        status: { $in: ["current", "arrears", "defaulted"] },
+        outstanding: { $gt: 0 },
+      },
+      {
+        projection: {
+          outstanding: 1,
+          currency: 1,
+          ratePercent: 1,
+          status: 1,
+          originatedTurn: 1,
+          termTurns: 1,
+        },
+      }
+    )
+    .toArray();
+  const loanDebtAnchor = loans.reduce(
+    (sum, loan) =>
+      sum +
+      corpCapitalToAnchor(
+        loan.outstanding,
+        loan.currency,
+        fxRateForCorpFromMap({ liquidCurrencyCode: loan.currency }, fxByCurrency)
+      ),
+    0
+  );
+  const arrearsAnchor = corporateCashArrearsAnchor({
+    producerPayables: corporation.producerPayables?.claims,
+    operatingByCurrency: corporation.operatingCashArrearsByCurrency,
+    federalTaxByCountryAnchor: corporation.federalTaxArrearsAnchorByCountry,
+    fxByCurrency,
+  });
+  const imfDebtAnchor = corporation.imfBailoutActive
+    ? (corporation.imfFacilityPrincipalOutstanding ?? 0)
+    : 0;
+  const debtBreakdownAnchor = {
+    bonds: bondDebtAnchor,
+    loans: loanDebtAnchor,
+    arrears: arrearsAnchor,
+    imf: imfDebtAnchor,
+  };
+  const totalDebtAnchor = corporateLiabilityTotal(debtBreakdownAnchor);
   const annualInterestAnchor = outstandingBonds.reduce((sum, b) => {
     const bondCcy = (b.currencyCode ??
       (b.countryId && b.countryId in COUNTRY_CURRENCY_MAP
         ? COUNTRY_CURRENCY_MAP[b.countryId as keyof typeof COUNTRY_CURRENCY_MAP]
         : undefined)) as CurrencyCode | undefined;
-    const bondFxRate = bondCcy ? (fxByCurrency.get(bondCcy) ?? 1) : 1;
+    const bondFxRate = bondCcy
+      ? fxRateForCorpFromMap({ liquidCurrencyCode: bondCcy }, fxByCurrency)
+      : 1;
     return sum + corpCapitalToAnchor((b.couponRate / 100) * b.totalIssued, bondCcy, bondFxRate);
   }, 0);
   const dailyInterestAnchor = annualInterestAnchor / GAME_DAYS_PER_YEAR_RATIO;
+  const dailyBankLoanInterestAnchor = loans.reduce((sum, loan) => {
+    if (!["current", "arrears"].includes(loan.status)) return sum;
+    const interest = namedLoanInstalment(loan, currentTurn + 1).interestDue;
+    return (
+      sum +
+      corpCapitalToAnchor(
+        interest,
+        loan.currency,
+        fxRateForCorpFromMap({ liquidCurrencyCode: loan.currency }, fxByCurrency)
+      ) *
+        TURNS_PER_DAY
+    );
+  }, 0);
 
   return {
     outstandingBonds,
@@ -279,13 +413,16 @@ export async function loadPortfolioHoldings(
     imfReceivablesPrincipal,
     imfLenderReceiptsAnchor,
     latestCorpIncomeRow,
+    historicalIncomeUnavailable: rawCorpIncomeRow != null && latestCorpIncomeRow == null,
     turnIncomeForImf,
     dividendIncomeReceivedDaily,
-    imfFacilityPaymentDaily,
-    imfFacilityReceiptsDaily,
+    imfFacilityInterestPaidDaily,
+    imfFacilityInterestReceivedDaily,
     totalDebtAnchor,
+    debtBreakdownAnchor,
     annualInterestAnchor,
     dailyInterestAnchor,
+    dailyBankLoanInterestAnchor,
     supplyAgreementSettlementDaily,
     supplyAgreementUnpaidAnchor,
   };

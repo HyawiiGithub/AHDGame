@@ -1,7 +1,32 @@
+// Collection-only host fixtures; frozen claims and cash rollback have actual transaction tests.
+vi.mock("./frozenBondTurnInput", () => ({
+  frozenBondTurnInput: (
+    db: import("mongodb").Db,
+    _name: string,
+    _turn: number,
+    load: (db: import("mongodb").Db) => Promise<unknown>
+  ) => load(db),
+  settleBondTurnBatches: (
+    db: import("mongodb").Db,
+    _name: string,
+    _turn: number,
+    rows: unknown[],
+    apply: (db: import("mongodb").Db, rows: unknown[]) => Promise<unknown>
+  ) => apply(db, rows),
+}));
+vi.mock("./withTurnValueSettlement", () => ({
+  readTurnValueSettlement: async () => ({ worldId: "legacy", applied: false }),
+  withTurnValueSettlement: (
+    db: import("mongodb").Db,
+    _phase: string,
+    _turn: number,
+    work: (db: import("mongodb").Db) => Promise<unknown>
+  ) => work(db),
+}));
 /**
- * Unit tests for processBondTurn — bond interest, maturity, and default handling.
+ * Unit tests for processBondTurn: bond interest, maturity, and default handling.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import type { Db } from "mongodb";
 import type { Bond } from "@/lib/db/types/bond";
@@ -15,6 +40,7 @@ import { resetCorpFxRateCacheForTests } from "@/lib/currency/corporationCapital"
 // carries no per-test timeout, so no zombie can form. vi.mock is hoisted above
 // these imports, so every name below still resolves to its mock.
 import { processBondTurn } from "./bondTurn";
+import { drainDeferredTurnWork } from "./deferredTurnWork";
 import { processLegacyFederationServiceTurn } from "@/lib/world/succession/legacyServiceTurn";
 import { processContinuingFederationServiceTurn } from "@/lib/world/succession/continuingServiceTurn";
 import { getDb } from "@/lib/mongodb";
@@ -52,13 +78,16 @@ vi.mock("@/lib/bonds/sovereign", () => ({
   isCorporateBond: vi.fn((b: { isCorporate?: boolean }) => !!b.isCorporate),
   issueScheduledSovereignBondSeries: vi.fn().mockResolvedValue(undefined),
   freezeFundedSovereignBondMaturityQuote: vi.fn().mockResolvedValue({ id: "frozen" }),
-  settleFundedSovereignBondMaturity: vi.fn(async () => ({
-    status: "applied",
-    key: "sovereign-maturity:test:10",
-    appliedLegs: [],
-    appliedProjections: [],
-    newlyAppliedProjections: [],
-  })),
+  settleFundedSovereignBondMaturity: vi.fn(
+    async (_db, input: { nonBankRepaymentLocal: number }) => ({
+      status: "applied",
+      cashPaidLocal: input.nonBankRepaymentLocal,
+      key: "sovereign-maturity:test:10",
+      appliedLegs: [],
+      appliedProjections: [],
+      newlyAppliedProjections: [],
+    })
+  ),
   settleSovereignBondMaturity: vi.fn(async (_db, _bond, repaymentLocal: number) => ({
     amountLocal: repaymentLocal,
     currencyCode: "USD",
@@ -68,7 +97,8 @@ vi.mock("@/lib/banking/bankSovereignClaims", () => ({
   addBankMaturityClaims: vi.fn().mockResolvedValue([]),
   settleBankSovereignClaims: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock("@/lib/banking/settlementJournal", () => ({
+vi.mock("@/lib/banking/settlementJournal", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/banking/settlementJournal")>()),
   resumeSettlement: vi.fn(async (_db: unknown, key: string) => ({
     status: "applied",
     key,
@@ -89,7 +119,7 @@ vi.mock("@/lib/constants/bonds", async (importOriginal) => ({
   calculateBondMarketPrice: vi.fn().mockReturnValue(1.02),
   calculateCreditScore: vi.fn().mockReturnValue({ rating: "BBB", score: 50 }),
   getBondCouponRate: vi.fn().mockReturnValue(5.0),
-  // LOCAL value per post-Task-18B convention — output is in bond.currencyCode,
+  // LOCAL value per post-Task-18B convention: output is in bond.currencyCode,
   // not ₳. bondTurn normalizes LOCAL → ₳ before feeding addCharPayment /
   // corpCouponCosts, which then re-multiply by destination FX.
   perTurnCouponPayment: vi.fn().mockReturnValue(10),
@@ -138,8 +168,8 @@ vi.mock("@/lib/corporations/settlementLock", () => ({
       _id: unknown,
       _field: unknown,
       _now: unknown,
-      run: () => Promise<unknown>
-    ) => run()
+      run: (db: unknown) => Promise<unknown>
+    ) => run(_db)
   ),
 }));
 
@@ -197,6 +227,7 @@ describe("processBondTurn", () => {
   }
 
   beforeEach(() => {
+    vi.stubEnv("AHD_BOND_HISTORY_EVERY_TURNS", "1");
     vi.clearAllMocks();
     // clearAllMocks retains implementations; a preceding all-corporate test
     // must not turn the next sovereign fixture into a corporate issuer.
@@ -210,6 +241,10 @@ describe("processBondTurn", () => {
       db.collection(name);
     }
     vi.mocked(getDb).mockResolvedValue(db as unknown as Db);
+  });
+  afterEach(async () => {
+    await drainDeferredTurnWork();
+    vi.unstubAllEnvs();
   });
 
   it("returns zero counts when no active bonds exist", async () => {
@@ -239,6 +274,66 @@ describe("processBondTurn", () => {
       },
       { projection: { countryId: 1, totalIssued: 1 } }
     );
+  });
+
+  it("captures durable funded issuance receipts including late maturity refunding", async () => {
+    db.collection("financialTxLog").find.mockReturnValue(
+      makeCursor([
+        { countryId: "US", amount: 90, meta: { face: 100 } },
+        { countryId: "US", amount: 20, meta: { face: 20 } },
+      ])
+    );
+    const result = await processBondTurn(10, {
+      treasuryCashLedgerEnabled: true,
+      captureSovereignCashProceeds: true,
+    });
+    expect(result.sovereignCashProceedsByCountry).toEqual({ US: 110 });
+    expect(result.sovereignDebtFaceIssuedByCountry).toEqual({ US: 120 });
+    expect(db.collectionMocks.financialTxLog!.find).toHaveBeenCalledWith(
+      { turn: 10, type: "gov_bond_issuance", "meta.ledgerOwnedBySettlement": true },
+      { projection: { countryId: 1, amount: 1, "meta.face": 1 } }
+    );
+  });
+
+  it.each([{}, { meta: {} }, { meta: { face: NaN } }])(
+    "rejects a funded issuance receipt without valid face: %j",
+    async (extra) => {
+      db.collection("financialTxLog").find.mockReturnValue(
+        makeCursor([{ countryId: "US", amount: 90, ...extra }])
+      );
+      await expect(
+        processBondTurn(10, { treasuryCashLedgerEnabled: true, captureSovereignCashProceeds: true })
+      ).rejects.toThrow(/face|cash event/);
+    }
+  );
+
+  it("captures bank maturity escrow funding with no remaining active bonds and on replay", async () => {
+    const funding = {
+      projections: [
+        {
+          applied: true,
+          projection: {
+            collection: "ledgerEntries",
+            insert: {
+              txType: "gov_bond_maturity_payment",
+              emitSite: "banking/bankSovereignClaims:funding",
+              legs: [{ account: "government_cash:CA:CAD", amount: -2000, role: "primary" }],
+            },
+          },
+        },
+      ],
+    };
+    db.collection("bankMoneyMoves").find.mockReturnValue(makeCursor([funding]));
+    const config = { treasuryCashLedgerEnabled: true, captureSovereignCashProceeds: true };
+    const first = await processBondTurn(10, config);
+    const replay = await processBondTurn(10, config);
+    expect(first.sovereignMaturityCashPaidByCountry).toEqual({ CA: 2000 });
+    expect(replay.sovereignMaturityCashPaidByCountry).toEqual(
+      first.sovereignMaturityCashPaidByCountry
+    );
+    expect(first.sovereignDebtFaceRetiredByCountry).toEqual({});
+    db.collection("bankMoneyMoves").find.mockReturnValue(makeCursor([]));
+    expect((await processBondTurn(11, config)).sovereignMaturityCashPaidByCountry).toEqual({});
   });
 
   it("defers maturity while a funded bank treasury reservation is pending", async () => {
@@ -354,6 +449,51 @@ describe("processBondTurn", () => {
     expect(db.collectionMocks["characters"]!.bulkWrite).toHaveBeenCalled();
   });
 
+  it("debits a state-owned issuer for its coupons instead of paying them from nothing", async () => {
+    const issuerCorpId = new ObjectId();
+    const bond = {
+      _id: new ObjectId(),
+      couponRate: 5,
+      maturityTurn: 100,
+      matured: false,
+      defaulted: false,
+      isCorporate: true,
+      holders: [{ characterId: new ObjectId(), units: 5 }],
+      publicFloat: 0,
+      corporationId: issuerCorpId,
+      currencyCode: "USD" as const,
+    };
+    vi.mocked(isCorporateBond).mockReturnValue(true);
+    mockBondFinds([bond], [{ _id: bond._id, marketPrice: 1 }]);
+    db.collectionMocks["corporations"]!.find.mockReturnValue(
+      makeCursor([
+        {
+          _id: issuerCorpId,
+          liquidCapital: 1_000_000,
+          liquidCurrencyCode: "USD",
+          countryId: "US",
+          countryOwnerId: "US",
+          name: "State Oil",
+        },
+      ])
+    );
+    db.collectionMocks["centralBanks"]!.find.mockReturnValue(
+      makeCursor([{ countryId: "US", primeRate: 2.75 }])
+    );
+    db.collectionMocks["bondHistory"]!.aggregate.mockReturnValue({
+      toArray: vi.fn().mockResolvedValue([]),
+    });
+
+    await processBondTurn(10);
+
+    const ops = db.collectionMocks["corporations"]!.bulkWrite.mock.calls.flatMap(
+      (call) =>
+        call[0] as { updateOne: { filter: { _id: ObjectId }; update: Record<string, any> } }[]
+    );
+    const issuerOp = ops.find((op) => op.updateOne.filter._id.equals(issuerCorpId));
+    expect(issuerOp?.updateOne.update.$inc.liquidCapital).toBeLessThan(0);
+  });
+
   it("pays the coupon on pool-held units into the currency's bond market pool", async () => {
     const charId = new ObjectId();
     const bond = {
@@ -434,6 +574,7 @@ describe("processBondTurn", () => {
       defaulted: false,
       holders: [],
       publicFloat: 3,
+      totalIssued: 3_000,
       corporationId: new ObjectId(),
       currencyCode: "USD" as const,
     };
@@ -452,9 +593,14 @@ describe("processBondTurn", () => {
       makeCursor([{ currencyCode: "USD", rate: 1 }])
     );
 
-    const result = await processBondTurn(10, { treasuryCashLedgerEnabled: true });
+    const result = await processBondTurn(10, {
+      treasuryCashLedgerEnabled: true,
+      captureSovereignCashProceeds: true,
+    });
 
     expect(result.bondsMatured).toBe(1);
+    expect(result.sovereignDebtFaceRetiredByCountry).toEqual({ US: 3_000 });
+    expect(result.sovereignMaturityCashPaidByCountry).toEqual({ US: 3_000 });
     expect(settleFundedSovereignBondMaturity).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ bond, dueTurn: 10, nonBankRepaymentLocal: 3_000 })
@@ -493,13 +639,14 @@ describe("processBondTurn", () => {
     db.collectionMocks["exchangeRates"]!.find.mockReturnValue(
       makeCursor([{ currencyCode: "USD", rate: 1 }])
     );
-    vi.mocked(settleFundedSovereignBondMaturity).mockResolvedValueOnce({
+    vi.mocked(settleFundedSovereignBondMaturity).mockImplementationOnce(async (_db, input) => ({
       status: "partial",
+      cashPaidLocal: input.nonBankRepaymentLocal,
       key: "sovereign-maturity:exact-receipt:payout",
       appliedLegs: [],
       appliedProjections: [],
       newlyAppliedProjections: [],
-    });
+    }));
     const bankClaimId = `bank-sovereign-maturity:${bond._id.toHexString()}:bank:4`;
     db.collectionMocks["federalBudget"]!.findOne.mockResolvedValueOnce({
       _id: "federal",
@@ -577,9 +724,10 @@ describe("processBondTurn", () => {
     expect(shortWrites.some((op) => op.updateOne?.update?.$set?.matured === true)).toBe(false);
 
     // The same due-turn claim settles once the Treasury can fund it.
+    bond.sovereignMaturityClaim.escrowLocal = 500;
     db.collectionMocks["federalBudget"]!.find.mockReturnValue(
       makeCursor([
-        { _id: "federal", countryId: "US", treasuryCashLocal: 5_000, bankSovereignClaims: [] },
+        { _id: "federal", countryId: "US", treasuryCashLocal: 500, bankSovereignClaims: [] },
       ])
     );
     const paid = await processBondTurn(61, { treasuryCashLedgerEnabled: true });
@@ -592,7 +740,10 @@ describe("processBondTurn", () => {
     );
   });
 
-  it("resumes an overdue maturity with a half-applied funding receipt even when cash is short", async () => {
+  it.each([
+    "sovereign-maturity:frozen-partial:48:fund:59",
+    "sovereign-refunding:sovereign-maturity:frozen-partial:48:holders:59",
+  ])("keeps an overdue maturity with unfinished receipt %s eligible", async (receiptKey) => {
     const bond = {
       _id: new ObjectId(),
       issuerType: "sovereign",
@@ -637,9 +788,7 @@ describe("processBondTurn", () => {
       ])
     );
 
-    db.collectionMocks["bankMoneyMoves"]!.find.mockReturnValue(
-      makeCursor([{ _id: "sovereign-maturity:frozen-partial:48:fund:59" }])
-    );
+    db.collectionMocks["bankMoneyMoves"]!.find.mockReturnValue(makeCursor([{ _id: receiptKey }]));
 
     await processBondTurn(60, { treasuryCashLedgerEnabled: true });
 
@@ -735,7 +884,7 @@ describe("processBondTurn", () => {
 
     expect(result.couponsPaid).toBeGreaterThan(0);
     // V3 account wall: coupon income is an INVESTMENT return, credited to the
-    // NPP's personal forex account (nppInvestmentCashAnchor, ₳) — never to
+    // NPP's personal forex account (nppInvestmentCashAnchor, ₳): never to
     // campaign `funds` (see the nppPaymentsAnchor bulkWrite in bondTurn).
     expect(db.collectionMocks["npps"]!.bulkWrite).toHaveBeenCalled();
     const nppOps = db.collectionMocks["npps"]!.bulkWrite.mock.calls[0][0];
@@ -1025,7 +1174,7 @@ describe("processBondTurn", () => {
     // The pause skips `corporationTurn` (sector revenue, operating income,
     // dividends) but not bond servicing, so a paused corp keeps paying coupons
     // with its income switched off. Declaring it insolvent for the resulting
-    // cash hole blames the corp for the admin's pause — corporation #624 was
+    // cash hole blames the corp for the admin's pause: corporation #624 was
     // defaulted twice that way at turns 416 and 418. Settlement still runs;
     // only the decision to liquidate waits for corporations to be live again.
     function arrangeCashNegativeIssuer(paused: boolean) {
@@ -1135,7 +1284,8 @@ describe("processBondTurn", () => {
     expect(issueScheduledSovereignBondSeries).toHaveBeenCalledWith(
       expect.anything(),
       10,
-      expect.any(Date)
+      expect.any(Date),
+      expect.objectContaining({})
     );
   });
 
@@ -1203,7 +1353,7 @@ describe("processBondTurn", () => {
   it("anchor-normalizes LOCAL coupon before bond-country FX payout (forex)", async () => {
     // Post-Task-18B JP sovereign bond: perTurnCouponPayment mock = 10 (LOCAL JPY per unit).
     // bondTurn normalizes 10 JPY → 0.1 ₳ via JPY rate 100, then addCharPayment applies the
-    // same rate again to land ¥40 in currencyBalances.personal.JPY — i.e. the bond's native
+    // same rate again to land ¥40 in currencyBalances.personal.JPY: i.e. the bond's native
     // LOCAL coupon, NOT the pre-fix ¥4000 (which double-applied FX and over-paid by 100×).
     const charId = new ObjectId();
     const bond = {
@@ -1265,7 +1415,7 @@ describe("processBondTurn", () => {
     expect(jpyOp).toBeDefined();
     const jpyAmt = jpyOp!.updateOne!.update!.$inc!["currencyBalances.personal.JPY"];
     // LOCAL JPY at source = 10 × 4 = 40. After LOCAL → ₳ (÷100) and ₳ → JPY (×100)
-    // in addCharPayment, the holder lands at exactly ¥40 — the bond's face LOCAL
+    // in addCharPayment, the holder lands at exactly ¥40: the bond's face LOCAL
     // coupon. Pre-A13 (broken) this path produced ¥4000 via double FX.
     expect(jpyAmt).toBe(40);
   });
@@ -1314,8 +1464,8 @@ describe("processBondTurn", () => {
     // Bond has no currencyCode/countryId (pre-migration convention) so it
     // resolves to USD; the JPY holder corp is cross-currency, so the 1% FX
     // spread is skimmed before crediting. perTurnCouponPayment mock = 10; 3 units
-    // => 30 ₳; net after 1% spread = 29.7 ₳; anchorToCorpCapital(29.7, JPY, 106)
-    // => 3148.2 JPY credited.
+    // => 30 ₳; net after 0.4% spread = 29.88 ₳; anchorToCorpCapital(29.88, JPY, 106)
+    // => 3167.28 JPY credited.
     const corpBulkWrite = db.collectionMocks["corporations"]!.bulkWrite;
     const allOps = corpBulkWrite.mock.calls.flatMap(
       (call: unknown[]) => call[0] as unknown[]
@@ -1325,9 +1475,9 @@ describe("processBondTurn", () => {
     const holderPayOp = allOps.find(
       (op) =>
         op.updateOne?.filter?._id?.toString() === holderCorpId.toString() &&
-        op.updateOne?.update?.$inc?.liquidCapital === 3148.2
+        op.updateOne?.update?.$inc?.liquidCapital != null
     );
-    expect(holderPayOp).toBeDefined();
+    expect(holderPayOp?.updateOne?.update?.$inc?.liquidCapital).toBeCloseTo(3167.28, 2);
   });
 
   it.each([true, false])(
@@ -1664,7 +1814,7 @@ describe("processBondTurn", () => {
 
     // Post default-ordering fix the issuer is debited via Phase 2's unified
     // delta bulkWrite. Total = $10,000 face value (10 units × $1000) plus
-    // $100 turn coupon (10 units × mocked $10 coupon-per-unit) — both flow
+    // $100 turn coupon (10 units × mocked $10 coupon-per-unit): both flow
     // through the same per-corp delta so the default check observes them.
     const corpBulkWrite = db.collectionMocks["corporations"]!.bulkWrite;
     const allCorpOps = corpBulkWrite.mock.calls.flatMap(
@@ -1693,7 +1843,7 @@ describe("processBondTurn", () => {
     // Pre-fix Phase 2: bondTurn aggregated coupon costs into corpCouponCosts,
     // deducted them via $inc, and never emitted a tx row. Holder-side coupon
     // inflows were logged (per Phase 1), but the issuer's matching outflow
-    // was invisible — billions in coupon obligations went unaudited.
+    // was invisible: billions in coupon obligations went unaudited.
     const issuerCorpId = new ObjectId();
     const charHolderId = new ObjectId();
     const bondId = new ObjectId();
@@ -1821,7 +1971,7 @@ describe("processBondTurn", () => {
 
   it("emits a bond_maturity tx for the issuing corp paying out face value", async () => {
     // Pre-fix Phase 5: bondTurn deducted face value from the issuing corp's
-    // liquidCapital silently — no financialTxLog row recorded the outflow.
+    // liquidCapital silently: no financialTxLog row recorded the outflow.
     // Holder-side rows captured inflows, but the corp's matching debit was
     // invisible to wealth audits and reconciliation. This pins the new
     // issuer-side emission so every maturity is double-entry visible.
@@ -1891,7 +2041,7 @@ describe("processBondTurn", () => {
 
   it("emits a bond_maturity tx for each corporation holder receiving face value", async () => {
     // Pre-fix Phase 5: corp-holder maturity payouts only credited the
-    // corpPayments map and silently $inc'd liquidCapital — no
+    // corpPayments map and silently $inc'd liquidCapital: no
     // financialTxLog row was emitted. A corp holding e.g. a £500M
     // sovereign bond received the full face value at maturity with zero
     // ledger trail, while character/imperial holders got bond_maturity
@@ -2038,10 +2188,10 @@ describe("processBondTurn", () => {
         | undefined;
       expect(couponEntry).toBeDefined();
       expect(couponEntry!.currencyCode).toBe("JPY");
-      expect(couponEntry!.amount).toBeCloseTo(3750 * (1 - 0.01 * strength));
+      expect(couponEntry!.amount).toBeCloseTo(3750 * (1 - 0.004 * strength));
       expect(couponEntry!.meta?.bondCurrency).toBe("GBP");
       expect(couponEntry!.meta?.bondAmount).toBe(30);
-      expect(couponEntry!.meta?.fxSpreadAnchor).toBeCloseTo(0.375 * strength);
+      expect(couponEntry!.meta?.fxSpreadAnchor).toBeCloseTo(0.15 * strength);
       expect(db.collectionMocks["corporations"]!.bulkWrite).toHaveBeenCalledWith(
         expect.arrayContaining([
           expect.objectContaining({
@@ -2212,6 +2362,8 @@ describe("processBondTurn", () => {
     const result = await processBondTurn(10);
 
     expect(result.bondHistorySnapshots).toBe(1);
+    expect(db.collectionMocks["bondHistory"]!.insertMany).not.toHaveBeenCalled();
+    await drainDeferredTurnWork();
     expect(db.collectionMocks["bondHistory"]!.insertMany).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
@@ -2219,7 +2371,6 @@ describe("processBondTurn", () => {
           turn: 10,
           marketPrice: 1.02,
           totalInterestPaid: expect.any(Number),
-          createdAt: expect.any(Date),
         }),
       ]),
       { ordered: false }
@@ -2242,12 +2393,13 @@ describe("processBondTurn", () => {
 
     mockBondFinds([bond], [{ _id: bondId, marketPrice: 0.99 }]);
     db.collectionMocks["centralBanks"]!.find.mockReturnValue(makeCursor([]));
-    // Simulate prior history — bond has already paid $50 interest
+    // Simulate prior history: bond has already paid $50 interest
     db.collectionMocks["bondHistory"]!.aggregate.mockReturnValue({
       toArray: vi.fn().mockResolvedValue([{ _id: bondId, maxInterest: 50 }]),
     });
 
     await processBondTurn(10);
+    await drainDeferredTurnWork();
 
     const insertCalls = db.collectionMocks["bondHistory"]!.insertMany.mock.calls;
     expect(insertCalls.length).toBe(1);
@@ -2337,7 +2489,7 @@ describe("processBondTurn", () => {
   it("does NOT default an issuer whose coupon income covers its coupon cost", async () => {
     // Target corp is BOTH issuer (5 units publicFloat → 50 ₳ coupon owed)
     // AND holder (50 units of someone else's bond → 500 ₳ coupon income).
-    // Pre-turn liquidCapital is 2 — less than the gross coupon cost (50)
+    // Pre-turn liquidCapital is 2: less than the gross coupon cost (50)
     // but well covered by net flow (+450). Pre-fix: -48 → DEFAULT. Post-fix
     // (income credited before default check): +452 → solvent.
     const targetCorpId = new ObjectId();
@@ -2519,7 +2671,7 @@ describe("processBondTurn", () => {
     const result = await processBondTurn(10);
 
     // Both bonds belong to the defaulted issuer; the maturing bond is marked
-    // defaulted instead of matured (existing Phase 4 semantics — defaultedCorps
+    // defaulted instead of matured (existing Phase 4 semantics: defaultedCorps
     // wins over isMatured).
     expect(result.bondsDefaulted).toBeGreaterThanOrEqual(1);
     expect(result.bondsMatured).toBe(0);
@@ -2600,11 +2752,11 @@ describe("processBondTurn", () => {
   });
 
   it("cascades default through three levels (A defaults → B → C)", async () => {
-    // Three issuers. C issues bondYC (matures this turn) — C has no cash and
+    // Three issuers. C issues bondYC (matures this turn): C has no cash and
     // big maturity obligation → defaults. B holds bondYC for face-value income
-    // it relies on to cover its own coupon — clawback when C defaults pushes
+    // it relies on to cover its own coupon: clawback when C defaults pushes
     // B underwater → cascade. A holds B's maturing bondYB for the same kind
-    // of dependency — second clawback push A underwater. Each cascading corp
+    // of dependency: second clawback push A underwater. Each cascading corp
     // also issues a non-maturing bond Z to verify the issuer's bond gets
     // marked defaulted.
     const idC = new ObjectId();

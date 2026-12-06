@@ -17,23 +17,23 @@ function Harness() {
 
   const steps = buildConversationSteps({
     regionNoun: "state",
-    rpgStatsEnabled: false,
     complete: {
       country: true,
       politician: answer.trim().length >= 2,
       region: true,
       compass: true,
       party: true,
-      stats: false,
+      stats: true,
       review: true,
     },
+    blockers: { politician: "Enter a name with at least two characters." },
     summary: {
       country: "United States",
       politician: answer.trim().length >= 2 ? answer.trim() : null,
       region: "California",
       compass: "Dead center",
       party: "Independent",
-      stats: null,
+      stats: "Allocated",
       review: null,
     },
   });
@@ -64,13 +64,13 @@ function Harness() {
 }
 
 function continueButton(): HTMLElement {
-  return screen.getByRole("button", { name: /Continue|Review your file/ });
+  return screen.getByRole("button", { name: /Continue|Review your choices/ });
 }
 
 /** Walk forward until the review step renders (intermediate steps are complete). */
 function advanceToReview(): void {
   for (let i = 0; i < 10; i++) {
-    const reviewButton = screen.queryByRole("button", { name: "Review your file" });
+    const reviewButton = screen.queryByRole("button", { name: "Review your choices" });
     if (reviewButton) {
       fireEvent.click(reviewButton);
       return;
@@ -94,6 +94,7 @@ describe("ConversationShell player flow", () => {
 
     // Empty answer: Continue stays disabled under the 2+ character rule.
     expect(continueButton()).toHaveProperty("disabled", true);
+    expect(screen.getByText("Enter a name with at least two characters.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Politician name"), {
       target: { value: "Al" },
     });
@@ -110,7 +111,7 @@ describe("ConversationShell player flow", () => {
 
     expect(screen.getByText("Content for review")).toBeTruthy();
     // No Continue on the final step: review owns submission.
-    expect(screen.queryByRole("button", { name: /Continue|Review your file/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Continue|Review your choices/ })).toBeNull();
 
     const transcript = screen.getByRole("list", { name: "Your answers so far" });
     expect(transcript.textContent).toContain("United States");
@@ -168,7 +169,7 @@ describe("ConversationShell player flow", () => {
     advanceToReview();
 
     expect(screen.getByText("Content for review")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Continue|Review your file/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Continue|Review your choices/ })).toBeNull();
     expect(screen.getByRole("button", { name: "File character" })).toBeTruthy();
   });
 
@@ -201,14 +202,13 @@ describe("ConversationShell toggle round-trip", () => {
 
     const steps = buildConversationSteps({
       regionNoun: "state",
-      rpgStatsEnabled: false,
       complete: {
         country: true,
         politician: answer.trim().length >= 2,
         region: true,
         compass: true,
         party: true,
-        stats: false,
+        stats: true,
         review: true,
       },
       summary: {
@@ -217,7 +217,7 @@ describe("ConversationShell toggle round-trip", () => {
         region: "California",
         compass: "Dead center",
         party: "Independent",
-        stats: null,
+        stats: "Allocated",
         review: null,
       },
     });

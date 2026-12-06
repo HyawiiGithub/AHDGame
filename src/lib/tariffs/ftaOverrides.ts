@@ -1,10 +1,10 @@
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
 import { europeanCommonMarketPairs } from "@/lib/internationalOrganizations/europeanIntegration/rules";
 import type { OrganizationMembership } from "@/lib/db/types/internationalOrganization";
 import type { Db } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
 import type { Corporation, CorporateSector } from "@/lib/db/types";
 import { getOrganizationLegislationCollection } from "@/lib/db/collections";
+import { organizationMembershipsCollection } from "@/lib/db/repositories/organizationMemberships";
 
 /**
  * Free trade agreement override layer for the tariff system.
@@ -26,16 +26,20 @@ export type FtaPairSet = ReadonlySet<string>;
  * Load active FTA pairs and the European Community common market.
  * Each multilateral FTA contributes every C(n,2) pair from its `parties`.
  */
-export async function loadActiveFtaPairs(db: Db): Promise<Set<string>> {
+export async function loadActiveFtaPairs(
+  db: Db,
+  membershipDocs?: readonly Pick<OrganizationMembership, "countryId" | "organizationId">[]
+): Promise<Set<string>> {
   const col = await getOrganizationLegislationCollection(db);
   const [active, communityMembers] = await Promise.all([
     col
       .find({ type: "free_trade_agreement", status: "active" }, { projection: { parties: 1 } })
       .toArray(),
-    db
-      .collection<OrganizationMembership>("organizationMemberships")
-      .find({ organizationId: "EU" }, { projection: { countryId: 1 } })
-      .toArray(),
+    membershipDocs
+      ? Promise.resolve(membershipDocs.filter((member) => member.organizationId === "EU"))
+      : organizationMembershipsCollection(db)
+          .find({ organizationId: "EU" }, { projection: { countryId: 1 } })
+          .toArray(),
   ]);
 
   // The Community's common market is a membership obligation, not a second
@@ -98,8 +102,7 @@ export type FtaCoverage = {
  * yield share `0` (no foreign trade → no FTA effect to apply).
  */
 export function buildFtaCoverageLookup(
-  sectors: (Pick<CorporateSector, "corporationId" | "countryId" | "sectorType" | "revenue"> &
-    Partial<Pick<CorporateSector, "industryModel" | "mediaDiscriminator">>)[],
+  sectors: Pick<CorporateSector, "corporationId" | "countryId" | "sectorType" | "revenue">[],
   corpById: Map<string, Pick<Corporation, "_id" | "countryId">>,
   pairs: FtaPairSet
 ): FtaCoverage {
@@ -126,11 +129,7 @@ export function buildFtaCoverageLookup(
       (totalForeignByCountry.get(sectorCountry) ?? 0) + sector.revenue
     );
     // Keyed by operating lane, the same key tariffs target.
-    const sectorKey = `${sectorCountry}:${getOperatingSectorType(
-      sector.sectorType,
-      sector.industryModel,
-      sector.mediaDiscriminator
-    )}`;
+    const sectorKey = `${sectorCountry}:${sector.sectorType}`;
     totalForeignBySectorType.set(
       sectorKey,
       (totalForeignBySectorType.get(sectorKey) ?? 0) + sector.revenue

@@ -6,7 +6,6 @@ import {
 } from "./rules/liveFinance";
 import { createHash } from "node:crypto";
 import type { Db } from "mongodb";
-import type { FederalBudget } from "@/lib/db/types/budget";
 import type { GameState } from "@/lib/db/types/gameState";
 import type { State } from "@/lib/db/types/state";
 import { DEPARTMENT_DEFINITIONS } from "@/lib/governmentFinance/departmentCatalog";
@@ -23,6 +22,13 @@ import type { ResetCabinetActionState } from "@/lib/resetCabinet/rules/actionSta
 import { resetLawFamilies } from "@/lib/resetLegislation/catalog";
 import { fundingNameForLaw1991, fundingSeatForLaw } from "@/lib/resetLegislation/fundingOwner";
 import type { OpeningLawReference } from "@/lib/resetLegislation/openingLaw";
+import { openingLawReferences } from "@/lib/resetLegislation/openingLaw";
+import { withPostLaunchReferences } from "@/lib/resetLegislation/rules/postLaunchReferences";
+import {
+  completeSuccessorLawReferences,
+  splitInheritedLawAuthority,
+  splitNationalLawReferences,
+} from "./rules/lawSuccession";
 import {
   buildResetLawOpeningBoard,
   type ResetLawOpeningBoard,
@@ -31,16 +37,33 @@ import type { ResetMetricSnapshot } from "@/lib/resetMetrics/rules/snapshot";
 import { RESET_V2_READY } from "@/lib/resetVersions/availability";
 import {
   mergeResetReceiptCountries,
+  isResetV2Country,
   resetSystemVersionsForCountry,
 } from "@/lib/resetVersions/rules";
 import { groupOpeningDepartmentClaims } from "@/lib/resetFinance/rules/departmentOpening";
-import type { SecedingCountryId } from "./subRegions";
+import {
+  isResetV2Successor,
+  secessionSource,
+  type ResetV2Successor,
+  type SecedingCountryId,
+} from "./subRegions";
 import { buildSuccessorMetricRows, buildSuccessorRegionalRows } from "./rules/resetV2Promotion";
 import { verifyDemographicsV2Opening } from "@/lib/demographics/v2/verifyOpening";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { resetDepartmentAccountsCollection } from "@/lib/db/repositories/resetDepartmentAccounts";
+import { resetMetricSnapshotsCollection } from "@/lib/db/repositories/resetMetricSnapshots";
+import { resetLawOpeningBoardsCollection } from "@/lib/db/repositories/resetLawOpeningBoards";
+import { resetCabinetActionStatesCollection } from "@/lib/db/repositories/resetCabinetActionStates";
+import { resetNationalTreasuriesCollection } from "@/lib/db/repositories/resetNationalTreasuries";
+import { resetRegionalOpeningBoardsCollection } from "@/lib/db/repositories/resetRegionalOpeningBoards";
+import { resetDepartmentContinuityCollection } from "@/lib/db/repositories/resetDepartmentContinuity";
+import { resetDepartmentOpeningBoardsCollection } from "@/lib/db/repositories/resetDepartmentOpeningBoards";
 
 function rekeyReference(
   reference: OpeningLawReference,
-  country: SecedingCountryId,
+  country: ResetV2Successor,
   scope: "national" | "regional"
 ): OpeningLawReference {
   return {
@@ -52,16 +75,19 @@ function rekeyReference(
   };
 }
 
-/** Promote the live UK aggregate's v2 state when Scotland or Wales becomes sovereign. */
+/** Promote the parent's live v2 aggregate when a registered region becomes sovereign. */
 export async function promoteResetV2ForIndependence(
   db: Db,
-  countryId: SecedingCountryId,
+  successorId: SecedingCountryId,
   conversionTurn?: number
 ): Promise<{ promoted: boolean }> {
-  const gameState = await db.collection<GameState>("gameState").findOne(
+  if (!isResetV2Successor(successorId)) return { promoted: false };
+  const countryId = successorId;
+  const gameState = await gameStateCollection(db).findOne(
     { _id: "current" },
     {
       projection: {
+        preset: 1,
         currentTurn: 1,
         resetWorldId: 1,
         metricsSystemVersion: 1,
@@ -73,7 +99,11 @@ export async function promoteResetV2ForIndependence(
     }
   );
   if (!gameState?.resetWorldId) return { promoted: false };
-  const versions = resetSystemVersionsForCountry(gameState, RESET_V2_READY, "UK");
+  const { fromCountryId, regionId } = secessionSource(countryId);
+  // Only a reset-v2 parent has opening boards to split.
+  if (!isResetV2Country(fromCountryId)) return { promoted: false };
+  const sourceKey = `${fromCountryId}:${regionId}`;
+  const versions = resetSystemVersionsForCountry(gameState, RESET_V2_READY, fromCountryId);
   if (!Object.values(versions).some((version) => version === "v2")) {
     return { promoted: false };
   }
@@ -91,41 +121,40 @@ export async function promoteResetV2ForIndependence(
     await Promise.all([
       ...(versions.metrics === "v2"
         ? [
-            db
-              .collection<ResetMetricSnapshot>("resetMetricSnapshots")
-              .deleteOne({ _id: `UK:${countryId}`, worldId }),
+            resetMetricSnapshotsCollection<ResetMetricSnapshot>(db).deleteOne({
+              _id: sourceKey,
+              worldId,
+            }),
           ]
         : []),
       ...(versions.legislation === "v2"
         ? [
-            db
-              .collection<ResetLawOpeningBoard>("resetLawOpeningBoards")
-              .deleteOne({ _id: `UK:${countryId}`, worldId }),
-            db
-              .collection<ResetRegionalOpeningBoard>("resetRegionalOpeningBoards")
-              .deleteOne({ _id: `UK:${countryId}`, worldId }),
+            resetLawOpeningBoardsCollection<ResetLawOpeningBoard>(db).deleteOne({
+              _id: sourceKey,
+              worldId,
+            }),
+            resetRegionalOpeningBoardsCollection<ResetRegionalOpeningBoard>(db).deleteOne({
+              _id: sourceKey,
+              worldId,
+            }),
           ]
         : []),
     ]);
     return { promoted: false };
   }
-  const states = await db
-    .collection<State>("states")
+  const states = await statesCollection(db)
     .find({ countryId }, { projection: { _id: 1, population: 1, gdp: 1 } })
     .toArray();
   if (states.length === 0) throw new Error(`${countryId} v2 promotion has no sub-regions`);
 
-  const metricCollection = db.collection<ResetMetricSnapshot>("resetMetricSnapshots");
+  const metricCollection = resetMetricSnapshotsCollection<ResetMetricSnapshot>(db);
   const aggregateMetric =
-    versions.metrics === "v2"
-      ? await metricCollection.findOne({ _id: `UK:${countryId}`, worldId })
-      : null;
+    versions.metrics === "v2" ? await metricCollection.findOne({ _id: sourceKey, worldId }) : null;
   if (versions.metrics === "v2" && !aggregateMetric) {
-    throw new Error(`${countryId} v2 promotion is missing its UK metric source`);
+    throw new Error(`${countryId} v2 promotion is missing its parent metric source`);
   }
-  const sourceRegions = await db
-    .collection<State>("states")
-    .find({ countryId: "UK" }, { projection: { gdp: 1 } })
+  const sourceRegions = await statesCollection(db)
+    .find({ countryId: fromCountryId }, { projection: { gdp: 1 } })
     .toArray();
   const successorGdp = states.reduce((sum, state) => sum + state.gdp, 0);
   const nationalWeight =
@@ -141,15 +170,28 @@ export async function promoteResetV2ForIndependence(
         )
       : null;
   if (versions.metrics === "v2") {
+    const fiscalBudget = await federalBudgetCollection(db).findOne(
+      { _id: countryId },
+      { projection: { gdp: 1, revenue: 1, spending: 1, debt: 1, economicFactors: 1 } }
+    );
+    if (!fiscalBudget) throw new Error(`${countryId} metric promotion has no successor budget`);
     const metricRows: ResetMetricSnapshot[] = buildSuccessorMetricRows({
       countryId,
       aggregate: aggregateMetric!,
       national:
-        (await metricCollection.findOne({ _id: "UK:national", worldId })) ??
+        (await metricCollection.findOne({ _id: `${fromCountryId}:national`, worldId })) ??
         (() => {
-          throw new Error("Missing UK national metric source");
+          throw new Error(`Missing ${fromCountryId} national metric source`);
         })(),
       regions: regionSeeds,
+      turn: conversionTurn ?? gameState.currentTurn ?? aggregateMetric!.asOfTurn,
+      fiscal: {
+        gdp: fiscalBudget.gdp,
+        revenue: fiscalBudget.revenue?.total,
+        spending: fiscalBudget.spending?.total,
+        debtPrincipal: fiscalBudget.debt?.principal,
+        inflationRate: fiscalBudget.economicFactors?.inflationRate,
+      },
     });
     await metricCollection.bulkWrite(
       metricRows.map((row) => ({
@@ -159,47 +201,82 @@ export async function promoteResetV2ForIndependence(
     );
   }
   const sourcesToDelete: Array<Promise<unknown>> = [];
+  const sourceAccounts =
+    versions.legislation === "v2" || versions.cabinet === "v2"
+      ? await resetDepartmentAccountsCollection<ResetDepartmentAccountSnapshot>(db)
+          .find({ countryId: fromCountryId, worldId })
+          .toArray()
+      : [];
 
   let nationalReferences: OpeningLawReference[] = [];
   if (versions.legislation === "v2") {
-    const lawCollection = db.collection<ResetLawOpeningBoard>("resetLawOpeningBoards");
-    const aggregateLaw = await lawCollection.findOne({ _id: `UK:${countryId}`, worldId });
-    const aggregateFiscal = await db
-      .collection<ResetRegionalOpeningBoard>("resetRegionalOpeningBoards")
-      .findOne({ _id: `UK:${countryId}`, worldId });
+    const lawCollection = resetLawOpeningBoardsCollection<ResetLawOpeningBoard>(db);
+    const aggregateLaw = await lawCollection.findOne({ _id: sourceKey, worldId });
+    const aggregateFiscal = await resetRegionalOpeningBoardsCollection<ResetRegionalOpeningBoard>(
+      db
+    ).findOne({ _id: sourceKey, worldId });
     if (!aggregateLaw || !aggregateFiscal) {
-      throw new Error(`${countryId} v2 promotion is missing its UK law or fiscal source`);
+      throw new Error(`${countryId} v2 promotion is missing its parent law or fiscal source`);
     }
-    const nationalLaw = await lawCollection.findOne({ _id: "UK:national", worldId });
-    if (!nationalLaw) throw new Error("Missing UK national law source");
-    nationalReferences = Object.values(nationalLaw.references).map((reference) => ({
-      ...rekeyReference(reference, countryId, "national"),
-      sourceComponents: reference.sourceComponents.map((component) => ({
-        ...component,
-        annualBooked: component.annualBooked * nationalWeight,
-      })),
-    }));
+    const nationalLaw = await lawCollection.findOne({ _id: `${fromCountryId}:national`, worldId });
+    if (!nationalLaw) throw new Error(`Missing ${fromCountryId} national law source`);
+    nationalReferences = splitNationalLawReferences(
+      Object.values(nationalLaw.references),
+      nationalWeight,
+      true
+    ).map((reference) => rekeyReference(reference, countryId, "national"));
+    nationalReferences = completeSuccessorLawReferences({
+      current: nationalReferences,
+      fallback: openingLawReferences.filter(
+        (reference) => reference.country === fromCountryId && reference.scope === "national"
+      ),
+      countryId,
+      scope: "national",
+      inheritedAuthority: splitInheritedLawAuthority(sourceAccounts, nationalWeight, true),
+    });
+    nationalReferences = Object.values(
+      withPostLaunchReferences({
+        countryId,
+        scope: "national",
+        references: Object.fromEntries(
+          nationalReferences.map((reference) => [reference.familyId, reference])
+        ),
+      })
+    );
     if (nationalLaw) {
-      const keptReferences = Object.values(nationalLaw.references).map((reference) => ({
-        ...reference,
-        sourceComponents: reference.sourceComponents.map((component) => ({
-          ...component,
-          annualBooked: component.annualBooked * (1 - nationalWeight),
-        })),
-      }));
+      const keptReferences = completeSuccessorLawReferences({
+        current: splitNationalLawReferences(
+          Object.values(nationalLaw.references),
+          nationalWeight,
+          false
+        ),
+        fallback: openingLawReferences.filter(
+          (reference) => reference.country === fromCountryId && reference.scope === "national"
+        ),
+        countryId: fromCountryId,
+        scope: "national",
+        inheritedAuthority: splitInheritedLawAuthority(sourceAccounts, nationalWeight, false),
+      });
       await lawCollection.replaceOne(
         { _id: nationalLaw._id, worldId },
         buildResetLawOpeningBoard({
           worldId,
-          countryId: "UK",
+          countryId: fromCountryId,
           sourceTurn: nationalLaw.sourceTurn,
           references: keptReferences,
         })
       );
     }
-    const regionalReferences = Object.values(aggregateLaw.references).map((reference) =>
-      rekeyReference(reference, countryId, "regional")
-    );
+    const regionalReferences = completeSuccessorLawReferences({
+      current: Object.values(aggregateLaw.references).map((reference) =>
+        rekeyReference(reference, countryId, "regional")
+      ),
+      fallback: openingLawReferences.filter(
+        (reference) => reference.country === fromCountryId && reference.scope === "regional"
+      ),
+      countryId,
+      scope: "regional",
+    });
     const regionalRows = buildSuccessorRegionalRows({
       countryId,
       aggregate: aggregateFiscal,
@@ -231,7 +308,7 @@ export async function promoteResetV2ForIndependence(
     );
 
     const fiscalRows: ResetRegionalOpeningBoard[] = regionalRows.map((row) => row.fiscal);
-    const fiscalCollection = db.collection<ResetRegionalOpeningBoard>("resetRegionalOpeningBoards");
+    const fiscalCollection = resetRegionalOpeningBoardsCollection<ResetRegionalOpeningBoard>(db);
     await fiscalCollection.bulkWrite(
       fiscalRows.map((row) => ({
         replaceOne: { filter: { _id: row._id }, replacement: row, upsert: true },
@@ -240,15 +317,16 @@ export async function promoteResetV2ForIndependence(
     );
 
     sourcesToDelete.push(
-      lawCollection.deleteOne({ _id: `UK:${countryId}`, worldId }),
-      fiscalCollection.deleteOne({ _id: `UK:${countryId}`, worldId })
+      lawCollection.deleteOne({ _id: sourceKey, worldId }),
+      fiscalCollection.deleteOne({ _id: sourceKey, worldId })
     );
   }
 
   if (versions.cabinet === "v2") {
-    const budget = await db
-      .collection<FederalBudget>("federalBudget")
-      .findOne({ countryId }, { projection: { spending: 1, debt: 1 } });
+    const budget = await federalBudgetCollection(db).findOne(
+      { countryId },
+      { projection: { spending: 1, debt: 1 } }
+    );
     if (!budget) throw new Error(`${countryId} v2 promotion has no national budget`);
     const sourceTurn = conversionTurn ?? gameState.currentTurn ?? 1;
     const familyAmounts = Object.fromEntries(
@@ -298,18 +376,13 @@ export async function promoteResetV2ForIndependence(
       { [countryId]: { debt: budget.debt.principal, debtCeiling: budget.debt.ceiling } },
       partition.accounts
     )[0]!;
-    const sourceTreasury = await db
-      .collection<ResetNationalTreasurySnapshot>("resetNationalTreasuries")
-      .findOne({ _id: "UK", worldId });
-    const sourceAccounts = await db
-      .collection<ResetDepartmentAccountSnapshot>("resetDepartmentAccounts")
-      .find({ countryId: "UK", worldId })
-      .toArray();
+    const sourceTreasury = await resetNationalTreasuriesCollection<ResetNationalTreasurySnapshot>(
+      db
+    ).findOne({ _id: fromCountryId, worldId });
     if (!sourceTreasury || !sourceAccounts.length)
-      throw new Error("Independence requires the live UK finance books");
-    const rump = await db
-      .collection<State>("states")
-      .find({ countryId: "UK" }, { projection: { gdp: 1 } })
+      throw new Error(`Independence requires the live ${fromCountryId} finance books`);
+    const rump = await statesCollection(db)
+      .find({ countryId: fromCountryId }, { projection: { gdp: 1 } })
       .toArray();
     const newGdp = states.reduce((sum, state) => sum + state.gdp, 0);
     const weight = newGdp / (newGdp + rump.reduce((sum, state) => sum + state.gdp, 0));
@@ -337,25 +410,30 @@ export async function promoteResetV2ForIndependence(
       sourceAccounts
     );
     Object.assign(treasury, splitTreasury.moved);
-    const sourceContinuity = await db
-      .collection<ResetDepartmentContinuitySnapshot>("resetDepartmentContinuity")
-      .findOne({ _id: "UK", worldId });
-    if (!sourceContinuity) throw new Error("Independence requires the live UK continuity book");
+    const sourceContinuity =
+      await resetDepartmentContinuityCollection<ResetDepartmentContinuitySnapshot>(db).findOne({
+        _id: fromCountryId,
+        worldId,
+      });
+    if (!sourceContinuity)
+      throw new Error(`Independence requires the live ${fromCountryId} continuity book`);
     const continuitySplit = splitLiveContinuity(sourceContinuity, partition.continuity[0]!, weight);
     partition.continuity[0] = continuitySplit.moved;
     const keptContinuity = continuitySplit.kept;
-    await db
-      .collection<ResetDepartmentContinuitySnapshot>("resetDepartmentContinuity")
-      .replaceOne({ _id: "UK", worldId }, keptContinuity);
+    await resetDepartmentContinuityCollection<ResetDepartmentContinuitySnapshot>(db).replaceOne(
+      { _id: fromCountryId, worldId },
+      keptContinuity
+    );
 
-    await db.collection<ResetDepartmentAccountSnapshot>("resetDepartmentAccounts").bulkWrite(
+    await resetDepartmentAccountsCollection<ResetDepartmentAccountSnapshot>(db).bulkWrite(
       splitAccounts.kept.map((row) => ({
         replaceOne: { filter: { _id: row._id }, replacement: row },
       }))
     );
-    await db
-      .collection<ResetNationalTreasurySnapshot>("resetNationalTreasuries")
-      .replaceOne({ _id: "UK", worldId }, splitTreasury.kept);
+    await resetNationalTreasuriesCollection<ResetNationalTreasurySnapshot>(db).replaceOne(
+      { _id: fromCountryId, worldId },
+      splitTreasury.kept
+    );
 
     const actionState: ResetCabinetActionState = {
       _id: countryId,
@@ -368,24 +446,32 @@ export async function promoteResetV2ForIndependence(
       updatedTurn: sourceTurn,
     };
     await Promise.all([
-      db
-        .collection<ResetDepartmentOpeningBoard>("resetDepartmentOpeningBoards")
-        .replaceOne({ _id: countryId }, departmentBoard, { upsert: true }),
-      db.collection<ResetDepartmentAccountSnapshot>("resetDepartmentAccounts").bulkWrite(
+      resetDepartmentOpeningBoardsCollection<ResetDepartmentOpeningBoard>(db).replaceOne(
+        { _id: countryId },
+        departmentBoard,
+        { upsert: true }
+      ),
+      resetDepartmentAccountsCollection<ResetDepartmentAccountSnapshot>(db).bulkWrite(
         partition.accounts.map((row) => ({
           replaceOne: { filter: { _id: row._id }, replacement: row, upsert: true },
         })),
         { ordered: true }
       ),
-      db
-        .collection<ResetDepartmentContinuitySnapshot>("resetDepartmentContinuity")
-        .replaceOne({ _id: countryId }, partition.continuity[0]!, { upsert: true }),
-      db
-        .collection<ResetNationalTreasurySnapshot>("resetNationalTreasuries")
-        .replaceOne({ _id: countryId }, treasury, { upsert: true }),
-      db
-        .collection<ResetCabinetActionState>("resetCabinetActionStates")
-        .replaceOne({ _id: countryId }, actionState, { upsert: true }),
+      resetDepartmentContinuityCollection<ResetDepartmentContinuitySnapshot>(db).replaceOne(
+        { _id: countryId },
+        partition.continuity[0]!,
+        { upsert: true }
+      ),
+      resetNationalTreasuriesCollection<ResetNationalTreasurySnapshot>(db).replaceOne(
+        { _id: countryId },
+        treasury,
+        { upsert: true }
+      ),
+      resetCabinetActionStatesCollection<ResetCabinetActionState>(db).replaceOne(
+        { _id: countryId },
+        actionState,
+        { upsert: true }
+      ),
     ]);
   }
 
@@ -422,11 +508,12 @@ export async function promoteResetV2ForIndependence(
       countries: mergeResetReceiptCountries(existing.countries, [countryId]),
     };
   }
-  await db
-    .collection<GameState>("gameState")
-    .updateOne({ _id: "current", resetWorldId: worldId }, { $set: additions });
+  await gameStateCollection(db).updateOne(
+    { _id: "current", resetWorldId: worldId },
+    { $set: additions }
+  );
   if (versions.metrics === "v2") {
-    sourcesToDelete.push(metricCollection.deleteOne({ _id: `UK:${countryId}`, worldId }));
+    sourcesToDelete.push(metricCollection.deleteOne({ _id: sourceKey, worldId }));
   }
   await Promise.all(sourcesToDelete);
   return { promoted: true };

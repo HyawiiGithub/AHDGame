@@ -1,17 +1,14 @@
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
 /**
- * SCOTUS Nomination Lifecycle (#3598).
+ * SCOTUS Nomination Lifecycle.
  *
- * Reuses the cabinet-nomination Senate-majority-vote lifecycle's machinery
- * as-is: `nppCabinetVote` (party-line auto-vote), `computeCabinetNominationTally`
- * (seat-weighted re-tally scoped to current Senate seats), and `didPass`
- * (votesFor > votesAgainst). Mirrors `processCabinetNominationLifecycle`'s
- * two-part turn shape:
- *  A. NPP senator votes on active nominations (party-line preference)
- *  B. Close expired votes and resolve confirmed/rejected
+ * Reuses the cabinet-nomination machinery: `nppCabinetVote` (party-line
+ * auto-vote), `computeCabinetNominationTally` (seat-weighted re-tally scoped
+ * to current Senate seats), and `didPass` (votesFor > votesAgainst). Same
+ * two-part turn shape: NPP senators vote, then expired votes resolve.
  *
- * The one genuine extension over cabinet nominations: a SCOTUS nominee may be
- * a generated NPP "legal scholar" as well as a player character (cabinet
- * nominations are player-character-only today) — see `nominateJustice.ts`.
+ * The one extension: a SCOTUS nominee may be a generated NPP legal scholar
+ * as well as a player character. See `nominateJustice.ts`.
  */
 import type { AnyBulkWriteOperation, Db } from "mongodb";
 import { getDb } from "@/lib/mongodb";
@@ -21,8 +18,8 @@ import { didPass } from "@/lib/billLifecycleHelpers";
 import { computeCabinetNominationTally } from "@/lib/congress/governmentVoteBreakdown";
 import { nppCabinetVote } from "@/lib/cabinetNominationLifecycle";
 import { getGameState } from "@/lib/gameState";
-import type { ElectedOfficial, NPP, Character, PoliticalParty } from "@/lib/db/types";
-import type { ScotusNomination, SupremeCourtSeat } from "@/lib/db/types/scotus";
+import type { ElectedOfficial, NPP, Character } from "@/lib/db/types";
+import type { ScotusNomination } from "@/lib/db/types/scotus";
 import { loadNomineePersonalPositions } from "@/lib/scotus/nominateJustice";
 import { computeJusticeIdeology } from "@/lib/scotus/ideology";
 import { DIVERGENT_TENURE_FLOOR_TURNS } from "@/lib/scotus/tenure";
@@ -32,6 +29,12 @@ import { getCountryConfig, type CountryId } from "@/lib/constants/countries";
 import { awardAchievement } from "@/lib/achievements";
 import { SCOTUS_CONFIRMED_SLUG } from "@/lib/scotus/achievementDefinitions";
 import { buildScotusConfirmationCareerEvent } from "@/lib/scotus/careerEvents";
+import { getPoliticalPartiesCollection } from "@/lib/db/collections/politicalParties";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { supremeCourtSeatsCollection } from "@/lib/db/repositories/supremeCourtSeats";
+import { scotusNominationsCollection } from "@/lib/db/repositories/scotusNominations";
 
 export interface ScotusNominationLifecycleResult {
   nominationsProcessed: number;
@@ -85,7 +88,7 @@ async function castNPPScotusVotes(
     setFields[`votes.${k}`] = v;
   }
 
-  await db.collection<ScotusNomination>("scotusNominations").updateOne(
+  await scotusNominationsCollection(db).updateOne(
     { _id: nomination._id },
     {
       $set: setFields,
@@ -106,9 +109,9 @@ async function seatConfirmedJustice(
   if (personal && nomination.nomineeParty) {
     const seqId = parseInt(nomination.nomineeParty, 10);
     const party = Number.isFinite(seqId)
-      ? await db
-          .collection<PoliticalParty>("politicalParties")
-          .findOne({ sequentialId: seqId, countryId: nomination.countryId })
+      ? await (
+          await getPoliticalPartiesCollection(db)
+        ).findOne({ sequentialId: seqId, countryId: nomination.countryId })
       : null;
     if (party) {
       const ideology = computeJusticeIdeology(personal, {
@@ -120,7 +123,7 @@ async function seatConfirmedJustice(
     }
   }
 
-  await db.collection<SupremeCourtSeat>("supremeCourtSeats").updateOne(
+  await supremeCourtSeatsCollection(db).updateOne(
     { countryId: nomination.countryId, seatNumber: nomination.seatNumber },
     {
       $set: {
@@ -150,12 +153,18 @@ export async function processScotusNominationLifecycle(
   db?: Db
 ): Promise<ScotusNominationLifecycleResult> {
   const database = db ?? (await getDb());
+  return withSessionDb(database, (tx) => processScotusNominationsInTransaction(now, tx));
+}
+
+async function processScotusNominationsInTransaction(
+  now: Date,
+  database: Db
+): Promise<ScotusNominationLifecycleResult> {
   const gameState = await getGameState();
   const currentTurn = gameState?.currentTurn ?? 1;
 
   const [nppOfficials, president] = await Promise.all([
-    database
-      .collection<ElectedOfficial>("electedOfficials")
+    electedOfficialsCollection(database)
       .find({
         countryId: "US",
         officeType: "senate",
@@ -163,24 +172,20 @@ export async function processScotusNominationLifecycle(
         nppId: { $exists: true },
       })
       .toArray(),
-    database
-      .collection<ElectedOfficial>("electedOfficials")
-      .findOne({ countryId: "US", officeType: "president", characterId: { $ne: null } }),
+    electedOfficialsCollection(database).findOne({ countryId: "US", officeType: "president" }),
   ]);
   const nppIds = nppOfficials
     .map((o) => o.nppId)
     .filter((id): id is ObjectId => id instanceof ObjectId);
   const npps = nppIds.length
-    ? await database
-        .collection<NPP>("npps")
+    ? await nppsCollection(database)
         .find({ _id: { $in: nppIds } }, { projection: { party: 1 } })
         .toArray()
     : [];
   const nppMap = new Map(npps.map((n) => [n._id.toString(), n]));
   const preload: NppPreload = { nppOfficials, nppMap, presidentParty: president?.party };
 
-  const activeNominations = await database
-    .collection<ScotusNomination>("scotusNominations")
+  const activeNominations = await scotusNominationsCollection(database)
     .find({
       status: "active",
       $or: [
@@ -194,8 +199,7 @@ export async function processScotusNominationLifecycle(
     await castNPPScotusVotes(database, nom, preload);
   }
 
-  const expired = await database
-    .collection<ScotusNomination>("scotusNominations")
+  const expired = await scotusNominationsCollection(database)
     .find({
       status: "active",
       $or: [
@@ -208,8 +212,12 @@ export async function processScotusNominationLifecycle(
   const nomineeCharacterIds = [
     ...new Map(
       expired
-        .filter((nom) => nom.nomineeMode === "character" && nom.nomineeCharacterId)
-        .map((nom) => [nom.nomineeCharacterId!.toString(), nom.nomineeCharacterId!] as const)
+        .flatMap((nom) => [
+          nom.proposedByPresidentId,
+          nom.nomineeMode === "character" ? nom.nomineeCharacterId : null,
+        ])
+        .filter((id): id is ObjectId => id != null)
+        .map((id) => [id.toString(), id])
     ).values(),
   ];
   const nomineeNppIds = [
@@ -221,14 +229,12 @@ export async function processScotusNominationLifecycle(
   ];
   const [characterPortraits, nppPortraits] = await Promise.all([
     nomineeCharacterIds.length
-      ? database
-          .collection<Character>("characters")
-          .find({ _id: { $in: nomineeCharacterIds } }, { projection: { avatarUrl: 1 } })
+      ? charactersCollection(database)
+          .find({ _id: { $in: nomineeCharacterIds } }, { projection: { avatarUrl: 1, userId: 1 } })
           .toArray()
       : Promise.resolve([]),
     nomineeNppIds.length
-      ? database
-          .collection<NPP>("npps")
+      ? nppsCollection(database)
           .find({ _id: { $in: nomineeNppIds } }, { projection: { avatarUrl: 1 } })
           .toArray()
       : Promise.resolve([]),
@@ -238,6 +244,10 @@ export async function processScotusNominationLifecycle(
   );
   const nppAvatarById = new Map(nppPortraits.map((npp) => [npp._id.toString(), npp.avatarUrl]));
 
+  const participants = new Map(
+    characterPortraits.map((character) => [character._id.toString(), character])
+  );
+  const statusWrites: AnyBulkWriteOperation<ScotusNomination>[] = [];
   const notificationInputs: NotificationInput[] = [];
   const confirmationCareerWrites: AnyBulkWriteOperation<Character>[] = [];
   const confirmationAwards: Array<{ userId: ObjectId; characterId: ObjectId }> = [];
@@ -281,26 +291,25 @@ export async function processScotusNominationLifecycle(
 
     if (passed) {
       await seatConfirmedJustice(database, nom, now, currentTurn);
-      const claim = await database.collection<ScotusNomination>("scotusNominations").updateOne(
-        { _id: nom._id, status: "active" },
-        {
-          $set: {
-            status: "confirmed",
-            confirmedAt: now,
-            updatedAt: now,
-            votesFor: reTally.votesFor,
-            votesAgainst: reTally.votesAgainst,
-            votesAbstain: reTally.votesAbstain,
+      statusWrites.push({
+        updateOne: {
+          filter: { _id: nom._id, status: "active" },
+          update: {
+            $set: {
+              status: "confirmed",
+              confirmedAt: now,
+              updatedAt: now,
+              votesFor: reTally.votesFor,
+              votesAgainst: reTally.votesAgainst,
+              votesAbstain: reTally.votesAbstain,
+            },
           },
-        }
-      );
-      if (claim.modifiedCount === 0) continue;
-      announceResolution();
+        },
+      });
+      await afterCommit(database, announceResolution);
       confirmed++;
 
-      const presidentChar = await database
-        .collection<Character>("characters")
-        .findOne({ _id: nom.proposedByPresidentId });
+      const presidentChar = participants.get(nom.proposedByPresidentId?.toString() ?? "");
       if (presidentChar?.userId) {
         notificationInputs.push({
           userId: presidentChar.userId,
@@ -315,9 +324,7 @@ export async function processScotusNominationLifecycle(
         });
       }
       if (nom.nomineeMode === "character" && nom.nomineeCharacterId) {
-        const nomineeChar = await database
-          .collection<Character>("characters")
-          .findOne({ _id: nom.nomineeCharacterId });
+        const nomineeChar = participants.get(nom.nomineeCharacterId.toString());
         if (nomineeChar) {
           // Judicial seats have no OfficeType, so the profile reads this entry.
           confirmationCareerWrites.push({
@@ -354,26 +361,25 @@ export async function processScotusNominationLifecycle(
         }
       }
     } else {
-      const claim = await database.collection<ScotusNomination>("scotusNominations").updateOne(
-        { _id: nom._id, status: "active" },
-        {
-          $set: {
-            status: "rejected",
-            rejectedAt: now,
-            updatedAt: now,
-            votesFor: reTally.votesFor,
-            votesAgainst: reTally.votesAgainst,
-            votesAbstain: reTally.votesAbstain,
+      statusWrites.push({
+        updateOne: {
+          filter: { _id: nom._id, status: "active" },
+          update: {
+            $set: {
+              status: "rejected",
+              rejectedAt: now,
+              updatedAt: now,
+              votesFor: reTally.votesFor,
+              votesAgainst: reTally.votesAgainst,
+              votesAbstain: reTally.votesAbstain,
+            },
           },
-        }
-      );
-      if (claim.modifiedCount === 0) continue;
-      announceResolution();
+        },
+      });
+      await afterCommit(database, announceResolution);
       rejected++;
 
-      const presidentChar = await database
-        .collection<Character>("characters")
-        .findOne({ _id: nom.proposedByPresidentId });
+      const presidentChar = participants.get(nom.proposedByPresidentId?.toString() ?? "");
       if (presidentChar?.userId) {
         notificationInputs.push({
           userId: presidentChar.userId,
@@ -390,13 +396,20 @@ export async function processScotusNominationLifecycle(
     }
   }
 
+  if (statusWrites.length > 0) {
+    const closed = await scotusNominationsCollection(database).bulkWrite(statusWrites);
+    if (closed.matchedCount !== statusWrites.length)
+      throw new Error("Court nomination changed during resolution");
+  }
   if (confirmationCareerWrites.length > 0) {
-    await database.collection<Character>("characters").bulkWrite(confirmationCareerWrites);
+    await charactersCollection(database).bulkWrite(confirmationCareerWrites);
   }
   for (const award of confirmationAwards) {
-    await awardAchievement(award.userId, SCOTUS_CONFIRMED_SLUG, award.characterId);
+    await afterCommit(database, () =>
+      awardAchievement(award.userId, SCOTUS_CONFIRMED_SLUG, award.characterId)
+    );
   }
-  await createNotifications(notificationInputs);
+  await afterCommit(database, () => createNotifications(notificationInputs));
 
   return {
     nominationsProcessed: activeNominations.length + expired.length,

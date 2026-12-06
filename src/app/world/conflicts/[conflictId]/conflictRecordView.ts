@@ -1,4 +1,4 @@
-import { canLandMarines } from "@/lib/navair/frontSupport";
+import { marinesSustained } from "@/lib/navair/frontSupport";
 import type { PeaceOfferDoc } from "@/lib/db/types/peaceOffer";
 import type { PeaceTerm } from "@/lib/military/peaceTerm";
 import type { FrontSupport } from "@/lib/navair/types";
@@ -15,12 +15,9 @@ import { READINESS_DRIFT_STEP, readinessBaselineOf } from "@/lib/military/readin
 /**
  * The tier-scoped half of a conflict record.
  *
- * THE FOG RULE: this runs on the server and whatever it returns ends up in the HTML
- * payload, so a field a tier may not see is OMITTED here — never rendered
- * conditionally on the client. `battleReports` carry the enemy's roster and both
- * sides' strengths; only `archive` may pass them through.
- *
- * Spec: docs/superpowers/specs/2026-07-26-conflict-viewer-tiers-design.md
+ * Whatever this returns ends up in the HTML payload, so a field a tier may not
+ * see must be OMITTED here, never hidden client-side. `battleReports` carry the
+ * enemy roster and both sides' strengths; only `archive` may pass them through.
  */
 
 /** One formation in a live order of battle. */
@@ -59,12 +56,9 @@ export interface RecordBattleRow {
   attackers: string[];
   defenders: string[];
   /**
-   * Dead per attacking nation, principal first — NOT a side total under the
-   * principal's flag, which is what this used to be. A DD+RU offensive reported
-   * "DD 16,299" when DD had lost 5,360 and RU 10,939.
-   *
-   * One entry per side on a pre-coalition report, carrying that side's whole loss:
-   * accurate, because those reports describe bilateral battles.
+   * Dead per attacking nation, principal first, not a side total under the
+   * principal's flag. A coalition offensive must show each nation's loss
+   * separately. Pre-coalition reports carry one entry per side.
    */
   attackerLosses: CountryLoss[];
   /** Dead per defending nation, principal first. */
@@ -85,9 +79,8 @@ export interface RecordBattleRow {
   rosters?: EngagementRoster[];
   /**
    * True when rosters are present but the opposing side's were filtered out.
-   *
-   * The renderer used to infer this from a roster count of 1, which a two-nation
-   * coalition breaks — it would list both allies and imply nothing was hidden.
+   * A plain roster count of 1 cannot detect this: a two-nation coalition
+   * would list both allies and imply nothing was hidden.
    */
   rostersWithheld?: boolean;
 }
@@ -104,6 +97,11 @@ export interface RecordExtras {
    * It scales the same baseline, so the record must quote against it too.
    */
   readinessTier?: string | null;
+  /**
+   * The viewer nation's unmet materiel reserve share (0..1). Like the arrears, it moves the
+   * baseline every recovery figure here is quoted against.
+   */
+  arsenalSuppression?: number;
   /** `command` only — the viewer's live forces at this front. */
   ownForces?: ForceRow[];
   /** `command` only — a coarse read of the opposing force, never a number. */
@@ -131,8 +129,8 @@ export interface NavalAirPanel {
   interdiction: number;
   /** Coarse read of who holds the air, never a number. */
   airBand: string;
-  /** Whether marines could be put ashore here right now. */
-  canLandMarines: boolean;
+  /** Whether marines fighting here are supplied across the water (full strength). */
+  marinesSustained: boolean;
   /** Recent surface actions in this theatre, newest first. */
   recentActions: NavalActionRow[];
 }
@@ -231,10 +229,12 @@ export interface SideForce {
 export function recoveringCount(
   units: Pick<MilitaryUnit, "readiness" | "posture">[],
   arrearsRatio = 0,
-  readinessTier?: string | null
+  readinessTier?: string | null,
+  arsenalSuppression = 0
 ): number {
   return units.filter(
-    (u) => u.readiness < readinessBaselineOf(u.posture, arrearsRatio, readinessTier)
+    (u) =>
+      u.readiness < readinessBaselineOf(u.posture, arrearsRatio, readinessTier, arsenalSuppression)
   ).length;
 }
 
@@ -248,13 +248,17 @@ export function forceReadiness(
    */
   arrearsRatio = 0,
   /** The owning country's department-wide readiness tier, which scales the same baseline. */
-  readinessTier?: string | null
+  readinessTier?: string | null,
+  /** The owning country's unmet materiel reserve share, which suppresses it too. */
+  arsenalSuppression = 0
 ): { readiness: number; recovery: { perTurn: number; turnsToFull: number } | null } | null {
   if (units.length === 0) return null;
   const readiness = Math.round(units.reduce((s, u) => s + u.readiness, 0) / units.length);
   const target = Math.round(
-    units.reduce((s, u) => s + readinessBaselineOf(u.posture, arrearsRatio, readinessTier), 0) /
-      units.length
+    units.reduce(
+      (s, u) => s + readinessBaselineOf(u.posture, arrearsRatio, readinessTier, arsenalSuppression),
+      0
+    ) / units.length
   );
   // Already at (or above) baseline: nothing to recover, and promising a gain that
   // will not arrive is worse than saying nothing.
@@ -346,9 +350,8 @@ export function buildRecordExtras(input: RecordExtrasInput): RecordExtras {
     return Math.round((r.controlBefore - r.controlAfter) * 10) / 10;
   };
 
-  // Unopposed advances are events too. The list used to drop every report with no
-  // `result`, so a war won entirely by walkover showed a front that claimed never
-  // to have been contested next to a history that recorded nothing at all.
+  // Unopposed advances are events too; without them a walkover war shows a
+  // front that was never contested and a history that recorded nothing.
   const battles: RecordBattleRow[] = reports
     .filter((r) => r.result || r.unopposedAdvance)
     .map((r) => {
@@ -421,7 +424,7 @@ export function buildRecordExtras(input: RecordExtrasInput): RecordExtras {
           navairSupport.airSuperiority,
           navairEnemySupport?.airSuperiority ?? 0
         ),
-        canLandMarines: canLandMarines(navairSupport.seaControl),
+        marinesSustained: marinesSustained(navairSupport.seaControl),
         recentActions: navairActions ?? [],
       };
     }

@@ -59,6 +59,9 @@ export interface StateBillDisplay {
   votesAbstain: number;
   legislationTypeName?: string | null;
   proposedAt: string;
+  passedAt?: string;
+  enactedAt?: string;
+  failedAt?: string;
   votingEndsAt?: string;
   votingEndsOnTurn?: number;
   governorActionDeadline?: string;
@@ -81,9 +84,7 @@ export interface LegislationPolicyOption {
   effectDirection: -1 | 0 | 1;
   economic: number;
   social: number;
-  /** @deprecated Use archetypeApprovals instead */
-  groupApprovals?: Record<string, number>;
-  archetypeApprovals?: Record<string, number>;
+  bucketApprovals?: Record<string, number>;
 }
 
 export interface EffectTargetWeighted {

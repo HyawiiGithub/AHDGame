@@ -1,22 +1,19 @@
 /**
- * Sector tech-tree node content (v2 — branching lanes).
+ * Sector tech-tree node content (v2, branching lanes).
  *
  * Each decade tier forks into two lanes:
- *  - **generic** (Corporate): shared across all 17 sectors, authored once below;
+ *  - **generic** (Corporate): shared across all sectors, authored once below;
  *  - **sector** (Specialist): unique to each sector type.
  *
- * Each lane has 9 unique nodes per decade (slots 1-9), plus v3 slots 10-15. The CEO commits to ONE lane per
- * decade (first unlock commits); switching requires abandoning that decade. Some
- * nodes carry an `unlockStrategy` effect that makes a production method
- * (SECTOR_STRATEGIES entry) available — modern methods stay locked until then.
+ * Each lane has 9 unique nodes per decade, plus v3 slots 10-15. The CEO commits
+ * to ONE lane per decade (first unlock commits); switching abandons that decade.
+ * Some nodes carry an `unlockStrategy` effect that makes a production method
+ * available; modern methods stay locked until then.
  *
- * Cost model: rdScore cost on the first six decades is ~1/6 of v1
- * (40/55/70/85/100/120); later decades continue the table. Unlocking also
- * debits cash as a fraction of the corp's daily gross revenue
+ * Unlocking costs rdScore and a fraction of daily gross revenue
  * (TECH_NODE_CASH_REVENUE_FRACTION, optionally overridden per node).
  *
- * Tier ART is shared per (lane, sector, decade) — resolved in ./images.ts, not
- * stored on the node.
+ * Tier ART is shared per (lane, sector, decade), resolved in ./images.ts.
  */
 
 import { OPERATING_SECTOR_TYPES, type OperatingSectorType } from "../corporations";
@@ -24,6 +21,8 @@ import type { TechEffect } from "./effects";
 import { TECH_DECADES } from "./decades";
 import { SECTOR_EARLY_FILL } from "./earlySectorFill";
 import { CORPORATE_V3, SECTOR_V3 } from "./v3";
+import { TIER_2039_CORPORATE, TIER_2039_SECTOR } from "./tier2039";
+import { TIER_2049_CORPORATE, TIER_2049_SECTOR } from "./tier2049";
 
 export type TechLane = "generic" | "sector";
 
@@ -63,7 +62,7 @@ export interface NodeSpec {
 }
 
 /** rdScore cost per decade tier, 20% below the v2 curve (6/8/10/14/16/22/30/38/48/60). */
-const DECADE_COST: Record<string, number> = {
+export const DECADE_COST: Record<string, number> = {
   "1940": 5,
   "1950": 6,
   "1960": 8,
@@ -74,12 +73,15 @@ const DECADE_COST: Record<string, number> = {
   "2009": 30,
   "2019": 38,
   "2029": 48,
+  "2039": 60,
+  "2049": 75,
 };
 
 /**
- * v3 (slots 10–15): rdScore cost multipliers over DECADE_COST. Specialization
- * entries (10–12) cost double, capstones (13–15) triple — the deep tree is the
- * pacing brake, not a repricing of the legacy 9 slots players already bought.
+ * v3 (slots 10–15): rdScore cost multipliers over DECADE_COST (capped below by
+ * MAX_SPEC_RD_COST and MAX_CAPSTONE_RD_COST). Specialization entries (10–12)
+ * cost double, capstones (13–15) triple — the deep tree is the pacing brake,
+ * not a repricing of the legacy 9 slots players already bought.
  */
 export const SLOT_COST_MULT: Record<number, number> = {
   10: 2,
@@ -89,6 +91,15 @@ export const SLOT_COST_MULT: Record<number, number> = {
   14: 3,
   15: 3,
 };
+
+/**
+ * R&D score caps for specialization entries (slots 10–12) and capstones
+ * (slots 13–15). Kept below RD_DIMINISHING_THRESHOLD (100) so late-decade
+ * specializations and capstones stay reachable against the 3%/turn decay
+ * and doubled diminishing returns above 100.
+ */
+export const MAX_SPEC_RD_COST = 80;
+export const MAX_CAPSTONE_RD_COST = 95;
 
 /** First v3 slot: specialization entries begin here. */
 export const V3_SPEC_SLOTS = [10, 11, 12] as const;
@@ -532,9 +543,11 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
       },
       {
         name: "Renewables R&D",
-        description: "Early solar and wind capability diversifies output.",
+        description:
+          "Early wind and solar capability diversifies output. Unlocks Wind Power now and Solar Power from 2009.",
         effects: [
-          { kind: "unlockStrategy", strategyId: "renewables" },
+          { kind: "unlockStrategy", strategyId: "wind" },
+          { kind: "unlockStrategy", strategyId: "solar" },
           { kind: "inputEfficiency", pct: 0.03 },
         ],
       },
@@ -551,12 +564,9 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
     ],
     "2009": [
       {
-        name: "Shale Fracking",
-        description: "Horizontal fracking unlocks the high-output Hydraulic Fracturing method.",
-        effects: [
-          { kind: "unlockStrategy", strategyId: "fracking" },
-          { kind: "inputEfficiency", pct: 0.06 },
-        ],
+        name: "Plant Retrofit Programs",
+        description: "Systematic retrofits trim fuel and maintenance inputs across the fleet.",
+        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
       },
       {
         name: "Smart Grid",
@@ -1521,8 +1531,11 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
       },
       {
         name: "Social Distribution",
-        description: "Social sharing amplifies reach.",
-        effects: [{ kind: "marketingStrength", flat: 60 }],
+        description: "Social sharing amplifies reach and unlocks the Social Platform model.",
+        effects: [
+          { kind: "unlockStrategy", strategyId: "social_platform" },
+          { kind: "marketingStrength", flat: 60 },
+        ],
       },
       {
         name: "Cloud Production",
@@ -1538,8 +1551,11 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
       },
       {
         name: "Influencer Networks",
-        description: "Creator partnerships extend reach.",
-        effects: [{ kind: "marketingStrength", flat: 70 }],
+        description: "Creator partnerships extend reach and unlock the Creator Network model.",
+        effects: [
+          { kind: "unlockStrategy", strategyId: "creator_network" },
+          { kind: "marketingStrength", flat: 70 },
+        ],
       },
       {
         name: "Short-Form Video",
@@ -1563,8 +1579,9 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
     "2029": [
       {
         name: "AI-Generated Content",
-        description: "Generative pipelines slash production cost.",
+        description: "Generative pipelines slash production cost and unlock AI-Generated Media.",
         effects: [
+          { kind: "unlockStrategy", strategyId: "ai_generated_media" },
           { kind: "laborCostReduction", pct: 0.12 },
           { kind: "growthCostReduction", pct: 0.1 },
         ],
@@ -2266,235 +2283,6 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
         name: "Drone Delivery",
         description: "Aerial last-mile lowers delivery cost.",
         effects: [{ kind: "logisticsStrength", flat: 30 }],
-      },
-    ],
-  },
-  manufacturing_vehicles: {
-    "1940": [
-      {
-        name: "Wartime Vehicle Production",
-        description: "Defense vehicle contracts build large-scale manufacturing expertise.",
-        effects: [{ kind: "inputEfficiency", pct: 0.03 }],
-      },
-      {
-        name: "Full-Frame Assembly Lines",
-        description: "Standardized body-on-frame production cuts per-unit assembly cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.03 }],
-      },
-    ],
-    "1950": [
-      {
-        name: "Post-War Consumer Boom",
-        description: "Surging consumer demand for personal vehicles drives volume.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Model Year Marketing",
-        description: "Annual model refreshes and advertising drive showroom traffic.",
-        effects: [{ kind: "marketingStrength", flat: 25 }],
-      },
-    ],
-    "1960": [
-      {
-        name: "Safety Standards",
-        description: "NHTSA safety regulations improve quality reputation.",
-        effects: [{ kind: "inputEfficiency", pct: 0.03 }],
-      },
-      {
-        name: "Pony Car Segment",
-        description: "Sporty, affordable models open new demographic markets.",
-        effects: [{ kind: "marketingStrength", flat: 30 }],
-      },
-    ],
-    "1970": [
-      {
-        name: "Catalytic Converter Compliance",
-        description: "Emissions controls retain market access in regulated markets.",
-        effects: [{ kind: "inputEfficiency", pct: 0.03 }],
-      },
-      {
-        name: "CAFE Fuel Efficiency Programs",
-        description: "Fuel-efficiency investment hedges against oil-price exposure.",
-        effects: [{ kind: "growthCostReduction", pct: 0.05 }],
-      },
-    ],
-    "1979": [
-      {
-        name: "Robotic Body Assembly",
-        description: "Automated welding raises build quality.",
-        effects: [
-          { kind: "inputEfficiency", pct: 0.06 },
-          { kind: "growthCostReduction", pct: 0.06 },
-        ],
-      },
-      {
-        name: "Fuel Injection",
-        description: "Electronic injection improves efficiency.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Front-Wheel Drive",
-        description: "Compact platforms cut material cost.",
-        effects: [{ kind: "inputEfficiency", pct: 0.045 }],
-      },
-      {
-        name: "Just-in-Time Parts",
-        description: "JIT supply lowers inventory cost.",
-        effects: [{ kind: "logisticsStrength", flat: 20 }],
-      },
-      {
-        name: "Emission Controls",
-        description: "Catalytic converters meet regulations.",
-        effects: [{ kind: "inputEfficiency", pct: 0.045 }],
-      },
-    ],
-    "1989": [
-      {
-        name: "Lean Production System",
-        description: "Just-in-time and kaizen cut waste.",
-        effects: [{ kind: "inputEfficiency", pct: 0.075 }],
-      },
-      {
-        name: "Anti-Lock Brakes",
-        description: "Safety tech commands premium trims.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Platform Sharing",
-        description: "Shared platforms cut per-model cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Airbag Systems",
-        description: "Safety content lifts ASP.",
-        effects: [{ kind: "inputEfficiency", pct: 0.045 }],
-      },
-      {
-        name: "CAD Vehicle Design",
-        description: "Digital design shortens development.",
-        effects: [{ kind: "growthCostReduction", pct: 0.05 }],
-      },
-    ],
-    "1999": [
-      {
-        name: "Onboard Electronics",
-        description: "Electronic systems raise trim margins.",
-        effects: [{ kind: "inputEfficiency", pct: 0.09 }],
-      },
-      {
-        name: "Common-Rail Diesel",
-        description: "Efficient diesels win fleet demand.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Global Platforms",
-        description: "World platforms maximize scale.",
-        effects: [{ kind: "growthCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Modular Assembly",
-        description: "Module supply speeds the line.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Telematics Pilots",
-        description: "Connected services test new revenue.",
-        effects: [{ kind: "marketingStrength", flat: 30 }],
-      },
-    ],
-    "2009": [
-      {
-        name: "Hybrid Drivetrains",
-        description: "Efficient hybrids win share as fuel bites.",
-        effects: [
-          { kind: "inputEfficiency", pct: 0.075 },
-          { kind: "growthCostReduction", pct: 0.06 },
-        ],
-      },
-      {
-        name: "Turbocharging",
-        description: "Downsized turbos boost efficiency.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Lightweight Materials",
-        description: "Aluminum and composites cut weight.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Infotainment",
-        description: "Screens and connectivity lift ASP.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-      {
-        name: "Supplier Networks",
-        description: "Tiered suppliers lower input cost.",
-        effects: [{ kind: "logisticsStrength", flat: 25 }],
-      },
-    ],
-    "2019": [
-      {
-        name: "EV Platforms",
-        description: "Dedicated EV skateboards cut per-model cost and unlock EV production.",
-        effects: [
-          { kind: "unlockStrategy", strategyId: "ev" },
-          { kind: "inputEfficiency", pct: 0.09 },
-          { kind: "growthCostReduction", pct: 0.06 },
-        ],
-      },
-      {
-        name: "ADAS Sensors",
-        description: "Driver assistance commands premiums.",
-        effects: [{ kind: "inputEfficiency", pct: 0.075 }],
-      },
-      {
-        name: "Battery Gigafactories",
-        description: "Cell scale lowers pack cost.",
-        effects: [
-          { kind: "inputEfficiency", pct: 0.06 },
-          { kind: "growthCostReduction", pct: 0.05 },
-        ],
-      },
-      {
-        name: "Connected Cars",
-        description: "Connectivity opens service revenue.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-      {
-        name: "Over-the-Air Updates",
-        description: "OTA cuts recall and service cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.06 }],
-      },
-    ],
-    "2029": [
-      {
-        name: "Autonomous Drive Stack",
-        description: "Self-driving software unlocks autonomous-vehicle production.",
-        effects: [
-          { kind: "unlockStrategy", strategyId: "autonomous_driving" },
-          { kind: "inputEfficiency", pct: 0.12 },
-          { kind: "growthCostReduction", pct: 0.08 },
-        ],
-      },
-      {
-        name: "Solid-State Batteries",
-        description: "Next-gen cells extend range and margin.",
-        effects: [{ kind: "inputEfficiency", pct: 0.09 }],
-      },
-      {
-        name: "Robotaxi Fleets",
-        description: "Owned fleets add a mobility revenue layer.",
-        effects: [{ kind: "marketingStrength", flat: 70 }],
-      },
-      {
-        name: "Software-Defined Vehicles",
-        description: "Feature subscriptions compound margin.",
-        effects: [{ kind: "growthCostReduction", pct: 0.1 }],
-      },
-      {
-        name: "Vehicle-to-Grid",
-        description: "Bidirectional charging opens energy revenue.",
-        effects: [{ kind: "inputEfficiency", pct: 0.075 }],
       },
     ],
   },
@@ -3632,237 +3420,6 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
       },
     ],
   },
-  media_entertainment: {
-    "1940": [
-      {
-        name: "Hollywood Studio System",
-        description: "Vertically integrated studios maximize film revenue and control.",
-        effects: [
-          { kind: "laborCostReduction", pct: 0.06 },
-          { kind: "unlockStrategy", strategyId: "film_studio" },
-        ],
-      },
-      {
-        name: "Radio Entertainment Networks",
-        description: "Sponsored radio dramas and variety shows reach mass audiences.",
-        effects: [{ kind: "marketingStrength", flat: 20 }],
-      },
-    ],
-    "1950": [
-      {
-        name: "Television Studios",
-        description: "TV production migrates entertainment spending from radio.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Record Labels",
-        description: "LP records monetize music at consumer scale.",
-        effects: [
-          { kind: "marketingStrength", flat: 25 },
-          { kind: "unlockStrategy", strategyId: "music_label" },
-        ],
-      },
-    ],
-    "1960": [
-      {
-        name: "Concert Touring",
-        description: "Live music touring adds a high-margin revenue stream.",
-        effects: [{ kind: "laborCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Theme Parks",
-        description: "Disneyland-era destination parks create branded experiences.",
-        effects: [{ kind: "marketingStrength", flat: 25 }],
-      },
-    ],
-    "1970": [
-      {
-        name: "Home Video",
-        description: "VHS and Betamax open catalog licensing and retail channels.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Blockbuster Film Economics",
-        description: "Tent-pole films raise per-release financial returns.",
-        effects: [{ kind: "marketingStrength", flat: 25 }],
-      },
-    ],
-    "1979": [
-      {
-        name: "Home Video Distribution",
-        description: "Tape licensing creates a second window.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Multiplex Theaters",
-        description: "Multi-screen venues lift utilization.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-      {
-        name: "Arcade Games",
-        description: "Coin-op machines add cash revenue.",
-        effects: [{ kind: "laborCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Record Distribution",
-        description: "Distribution scale lowers cost.",
-        effects: [{ kind: "logisticsStrength", flat: 15 }],
-      },
-      {
-        name: "Theme Parks",
-        description: "Destination parks build the brand.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-    ],
-    "1989": [
-      {
-        name: "Console Gaming",
-        description: "Console platforms capture recurring spend.",
-        effects: [
-          { kind: "laborCostReduction", pct: 0.08 },
-          { kind: "marketingStrength", flat: 40 },
-        ],
-      },
-      {
-        name: "Cable Premium",
-        description: "Premium channels add subscription revenue.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "CD Production",
-        description: "Optical media lifts music margin.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Animation Studios",
-        description: "Owned animation builds durable IP.",
-        effects: [{ kind: "laborCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Licensing & Merch",
-        description: "Merchandising compounds franchise value.",
-        effects: [{ kind: "marketingStrength", flat: 50 }],
-      },
-    ],
-    "1999": [
-      {
-        name: "Digital Production",
-        description: "CGI and editing cut production cost.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-      {
-        name: "DVD & Home Cinema",
-        description: "DVD sales expand the home window.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Online Gaming",
-        description: "Multiplayer adds recurring revenue.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-      {
-        name: "Music Downloads",
-        description: "Digital sales bypass physical cost.",
-        effects: [{ kind: "laborCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Franchise IP",
-        description: "Tentpole franchises drive demand.",
-        effects: [{ kind: "marketingStrength", flat: 50 }],
-      },
-    ],
-    "2009": [
-      {
-        name: "Streaming Distribution",
-        description: "Direct subscribers capture recurring revenue.",
-        effects: [
-          { kind: "unlockStrategy", strategyId: "streaming_platform" },
-          { kind: "laborCostReduction", pct: 0.12 },
-          { kind: "marketingStrength", flat: 70 },
-        ],
-      },
-      {
-        name: "Mobile Gaming",
-        description: "Mobile titles reach mass audiences.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-      {
-        name: "Social Games",
-        description: "Viral games monetize networks.",
-        effects: [{ kind: "marketingStrength", flat: 50 }],
-      },
-      {
-        name: "Digital Storefronts",
-        description: "Owned stores cut distribution cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Live Events Platforms",
-        description: "Ticketing and live add high-margin revenue.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-    ],
-    "2019": [
-      {
-        name: "Mobile & Live-Service Gaming",
-        description: "Live-ops monetization unlocks the Live-Service Platforms method.",
-        effects: [
-          { kind: "unlockStrategy", strategyId: "live_service" },
-          { kind: "laborCostReduction", pct: 0.1 },
-        ],
-      },
-      {
-        name: "Esports",
-        description: "Competitive gaming opens sponsorship revenue.",
-        effects: [{ kind: "marketingStrength", flat: 60 }],
-      },
-      {
-        name: "Subscription Bundles",
-        description: "Bundled services raise retention.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-      {
-        name: "Cloud Gaming",
-        description: "Streamed games lower hardware barriers.",
-        effects: [{ kind: "growthCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Creator Platforms",
-        description: "Creator ecosystems scale content cheaply.",
-        effects: [{ kind: "marketingStrength", flat: 60 }],
-      },
-    ],
-    "2029": [
-      {
-        name: "Immersive & AI Experiences",
-        description: "Generative content scales at low cost.",
-        effects: [
-          { kind: "laborCostReduction", pct: 0.12 },
-          { kind: "growthCostReduction", pct: 0.1 },
-        ],
-      },
-      {
-        name: "VR Worlds",
-        description: "Persistent VR opens premium tiers.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-      {
-        name: "Generative Game Content",
-        description: "AI-built worlds slash production cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Holographic Entertainment",
-        description: "Holographic shows command premiums.",
-        effects: [{ kind: "marketingStrength", flat: 90 }],
-      },
-      {
-        name: "Persistent Metaverse",
-        description: "Always-on worlds add recurring revenue.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-    ],
-  },
   logistics: {
     "1940": [
       {
@@ -4237,8 +3794,12 @@ const SECTOR: Partial<Record<OperatingSectorType, Record<string, NodeSpec[]>>> =
       },
       {
         name: "Shale Extraction",
-        description: "Fracking transforms supply economics.",
-        effects: [{ kind: "plantOutput", pct: 0.025 }],
+        description:
+          "Horizontal fracking transforms supply economics and unlocks the high-output Hydraulic Fracturing method.",
+        effects: [
+          { kind: "unlockStrategy", strategyId: "hydraulic_fracturing" },
+          { kind: "plantOutput", pct: 0.025 },
+        ],
       },
       {
         name: "Autonomous Haulage",
@@ -5038,80 +4599,6 @@ const SECTOR_EXTRA: Partial<Record<OperatingSectorType, Record<string, NodeSpec[
       },
     ],
   },
-  manufacturing_vehicles: {
-    "1979": [
-      {
-        name: "Unibody Construction",
-        description: "Integrated bodies cut weight and cost.",
-        effects: [{ kind: "inputEfficiency", pct: 0.045 }],
-      },
-      {
-        name: "Robotic Painting",
-        description: "Automated paint shops lift quality.",
-        effects: [{ kind: "growthCostReduction", pct: 0.05 }],
-      },
-    ],
-    "1989": [
-      {
-        name: "Multi-Valve Engines",
-        description: "Efficient engines win premium trims.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Crash Safety Cells",
-        description: "Safety leadership lifts pricing.",
-        effects: [{ kind: "inputEfficiency", pct: 0.045 }],
-      },
-    ],
-    "1999": [
-      {
-        name: "Drive-by-Wire",
-        description: "Electronic controls cut mechanical cost.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Shared Architectures",
-        description: "Common platforms maximize scale.",
-        effects: [{ kind: "growthCostReduction", pct: 0.06 }],
-      },
-    ],
-    "2009": [
-      {
-        name: "Dual-Clutch Transmissions",
-        description: "Efficient gearboxes raise margins.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Active Safety",
-        description: "ADAS content commands premiums.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-    ],
-    "2019": [
-      {
-        name: "800V Architectures",
-        description: "High-voltage EVs charge faster.",
-        effects: [{ kind: "inputEfficiency", pct: 0.075 }],
-      },
-      {
-        name: "Cell-to-Pack Batteries",
-        description: "Packless designs cut battery cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.05 }],
-      },
-    ],
-    "2029": [
-      {
-        name: "Sensor Fusion AI",
-        description: "Robust perception enables autonomy.",
-        effects: [{ kind: "inputEfficiency", pct: 0.09 }],
-      },
-      {
-        name: "Megacasting",
-        description: "Single-piece casts slash assembly cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.1 }],
-      },
-    ],
-  },
   agriculture: {
     "1979": [
       {
@@ -5485,80 +4972,6 @@ const SECTOR_EXTRA: Partial<Record<OperatingSectorType, Record<string, NodeSpec[
         name: "Non-Terrestrial Networks",
         description: "Satellite-mobile blends reach everywhere.",
         effects: [{ kind: "growthCostReduction", pct: 0.08 }],
-      },
-    ],
-  },
-  media_entertainment: {
-    "1979": [
-      {
-        name: "Stereo Sound Systems",
-        description: "Premium audio lifts venue revenue.",
-        effects: [{ kind: "laborCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Touring Productions",
-        description: "Live tours build franchise reach.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-    ],
-    "1989": [
-      {
-        name: "Computer Animation",
-        description: "CGI opens premium production lines.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Premium Cable Bundles",
-        description: "Tiered channels add subscription revenue.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-    ],
-    "1999": [
-      {
-        name: "Motion Capture",
-        description: "Performance capture cuts animation cost.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Massively Multiplayer",
-        description: "Persistent worlds drive recurring revenue.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-    ],
-    "2009": [
-      {
-        name: "Free-to-Play Monetization",
-        description: "In-app purchases scale lifetime value.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-      {
-        name: "Second-Screen Apps",
-        description: "Companion apps deepen engagement.",
-        effects: [{ kind: "marketingStrength", flat: 50 }],
-      },
-    ],
-    "2019": [
-      {
-        name: "Live-Service Worlds",
-        description: "Persistent updates sustain spend.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-      {
-        name: "Battle Pass Models",
-        description: "Seasonal passes lift retention.",
-        effects: [{ kind: "marketingStrength", flat: 60 }],
-      },
-    ],
-    "2029": [
-      {
-        name: "Generative NPCs",
-        description: "AI characters cut content cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Volumetric Capture",
-        description: "Holographic capture opens new formats.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
       },
     ],
   },
@@ -6434,80 +5847,6 @@ const SECTOR_EXTRA2: Partial<Record<OperatingSectorType, Record<string, NodeSpec
       },
     ],
   },
-  manufacturing_vehicles: {
-    "1979": [
-      {
-        name: "Galvanized Bodies",
-        description: "Rust-proofing lifts quality reputation.",
-        effects: [{ kind: "inputEfficiency", pct: 0.045 }],
-      },
-      {
-        name: "Synchronized Supply",
-        description: "Sequenced delivery trims line inventory.",
-        effects: [{ kind: "logisticsStrength", flat: 20 }],
-      },
-    ],
-    "1989": [
-      {
-        name: "Engine Management ECUs",
-        description: "Electronic control lifts efficiency.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Modular Interiors",
-        description: "Shared modules cut assembly cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.05 }],
-      },
-    ],
-    "1999": [
-      {
-        name: "Brake-by-Wire",
-        description: "Electronic braking reduces hardware cost.",
-        effects: [{ kind: "inputEfficiency", pct: 0.06 }],
-      },
-      {
-        name: "Global Sourcing",
-        description: "Low-cost sourcing lowers BOM cost.",
-        effects: [{ kind: "logisticsStrength", flat: 25 }],
-      },
-    ],
-    "2009": [
-      {
-        name: "Stop-Start Systems",
-        description: "Idle-off boosts fuel economy ratings.",
-        effects: [{ kind: "inputEfficiency", pct: 0.045 }],
-      },
-      {
-        name: "Connected Telematics",
-        description: "Connected cars open service revenue.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-    ],
-    "2019": [
-      {
-        name: "Cylindrical-Cell Lines",
-        description: "High-volume cells lower pack cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.05 }],
-      },
-      {
-        name: "Vehicle Operating System",
-        description: "Owned OS adds recurring software value.",
-        effects: [{ kind: "inputEfficiency", pct: 0.075 }],
-      },
-    ],
-    "2029": [
-      {
-        name: "Lidar Sensor Fusion",
-        description: "Robust perception unlocks autonomy.",
-        effects: [{ kind: "inputEfficiency", pct: 0.09 }],
-      },
-      {
-        name: "Battery Swapping",
-        description: "Swap networks cut charging downtime.",
-        effects: [{ kind: "logisticsStrength", flat: 30 }],
-      },
-    ],
-  },
   agriculture: {
     "1979": [
       {
@@ -6878,80 +6217,6 @@ const SECTOR_EXTRA2: Partial<Record<OperatingSectorType, Record<string, NodeSpec
       },
     ],
   },
-  media_entertainment: {
-    "1979": [
-      {
-        name: "Surround Sound",
-        description: "Premium audio lifts ticket value.",
-        effects: [{ kind: "laborCostReduction", pct: 0.06 }],
-      },
-      {
-        name: "Merchandise Licensing",
-        description: "Character licensing compounds revenue.",
-        effects: [{ kind: "marketingStrength", flat: 40 }],
-      },
-    ],
-    "1989": [
-      {
-        name: "Direct-to-Video",
-        description: "Sell-through video adds a window.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Theme Park Attractions",
-        description: "Marquee rides drive gate revenue.",
-        effects: [{ kind: "marketingStrength", flat: 50 }],
-      },
-    ],
-    "1999": [
-      {
-        name: "Real-Time 3D Engines",
-        description: "Reusable engines cut game cost.",
-        effects: [{ kind: "laborCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Digital Rights Management",
-        description: "DRM protects distribution revenue.",
-        effects: [{ kind: "laborCostReduction", pct: 0.06 }],
-      },
-    ],
-    "2009": [
-      {
-        name: "Cloud Save Sync",
-        description: "Cross-device saves boost retention.",
-        effects: [{ kind: "growthCostReduction", pct: 0.05 }],
-      },
-      {
-        name: "Microtransactions",
-        description: "In-game purchases lift lifetime value.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-    ],
-    "2019": [
-      {
-        name: "Cross-Play Networks",
-        description: "Unified play grows the audience.",
-        effects: [{ kind: "marketingStrength", flat: 60 }],
-      },
-      {
-        name: "Live Events Streaming",
-        description: "Streamed events open new revenue.",
-        effects: [{ kind: "marketingStrength", flat: 60 }],
-      },
-    ],
-    "2029": [
-      {
-        name: "Procedural Worlds",
-        description: "Generated content slashes build cost.",
-        effects: [{ kind: "growthCostReduction", pct: 0.08 }],
-      },
-      {
-        name: "Haptic Immersion",
-        description: "Full-body feedback commands premiums.",
-        effects: [{ kind: "laborCostReduction", pct: 0.1 }],
-      },
-    ],
-  },
   logistics: {
     "1979": [
       {
@@ -7102,6 +6367,18 @@ const SECTOR_EXTRA2: Partial<Record<OperatingSectorType, Record<string, NodeSpec
   },
 };
 
+// ─── Tiers authored as one block per tier (2039 onward) ───────────────────────
+// Slots 1-9 for every lane in a single module per tier; slots 10-15 stay in ./v3.
+const LATE_TIER_CORPORATE: Record<string, NodeSpec[]> = {
+  "2039": TIER_2039_CORPORATE,
+  "2049": TIER_2049_CORPORATE,
+};
+
+const LATE_TIER_SECTOR: Record<string, Record<OperatingSectorType, NodeSpec[]>> = {
+  "2039": TIER_2039_SECTOR,
+  "2049": TIER_2049_SECTOR,
+};
+
 function specToNode(
   spec: NodeSpec,
   id: string,
@@ -7138,8 +6415,12 @@ function specToNodeV3(
   baseCost: number
 ): TechTreeNode {
   const isSpec = slot >= 10 && slot <= 12;
+  const cost = Math.min(
+    baseCost * (SLOT_COST_MULT[slot] ?? 1),
+    isSpec ? MAX_SPEC_RD_COST : MAX_CAPSTONE_RD_COST
+  );
   return {
-    ...specToNode(spec, idOf(slot), decadeId, lane, slot, baseCost * (SLOT_COST_MULT[slot] ?? 1)),
+    ...specToNode(spec, idOf(slot), decadeId, lane, slot, cost),
     prereqIds: isSpec ? [idOf(8), idOf(9)] : [idOf(slot - 3)],
     exclusiveGroup: isSpec ? `${idOf(0).replace(/-0$/, "")}-spec` : undefined,
   };
@@ -7148,13 +6429,17 @@ function specToNodeV3(
 function buildTreeForSector(sectorType: OperatingSectorType): TechTreeNode[] {
   const nodes: TechTreeNode[] = [];
   for (const decade of TECH_DECADES) {
-    const cost = DECADE_COST[decade.id] ?? 12;
+    const cost = DECADE_COST[decade.id];
+    if (cost === undefined) {
+      throw new Error(`Tech tree: no DECADE_COST entry for tier "${decade.id}"`);
+    }
     // Base 5 (slots 1–5) + extend each branch: slots 6,7 then slots 8,9 so each
     // sub-path is a chain of four (2→4→6→8 and 3→5→7→9).
     const corpSpecs = [
       ...(CORPORATE[decade.id] ?? []),
       ...(CORPORATE_EXTRA[decade.id] ?? []),
       ...(CORPORATE_EXTRA2[decade.id] ?? []),
+      ...(LATE_TIER_CORPORATE[decade.id] ?? []),
     ];
     corpSpecs.forEach((spec, i) => {
       nodes.push(specToNode(spec, corpNodeId(decade.id, i + 1), decade.id, "generic", i + 1, cost));
@@ -7171,6 +6456,7 @@ function buildTreeForSector(sectorType: OperatingSectorType): TechTreeNode[] {
       ...(SECTOR_EARLY_FILL[sectorType]?.[decade.id] ?? []),
       ...(SECTOR_EXTRA[sectorType]?.[decade.id] ?? []),
       ...(SECTOR_EXTRA2[sectorType]?.[decade.id] ?? []),
+      ...(LATE_TIER_SECTOR[decade.id]?.[sectorType] ?? []),
     ];
     sectorSpecs.forEach((spec, i) => {
       nodes.push(

@@ -1,3 +1,4 @@
+import { loadActiveCharacterNotificationClause } from "@/lib/notifications/activeScope";
 import type { Db } from "mongodb";
 import type { CurrencyCode } from "@/lib/constants/currencyCodes";
 import { COUNTRY_CURRENCY_MAP } from "@/lib/constants/currencyCodes";
@@ -6,6 +7,8 @@ import type { PortfolioHistory } from "@/lib/db/types/portfolioHistory";
 import { categoryOf, type InboxCategory } from "@/lib/inbox/categories";
 import { notificationTypeFilter } from "@/lib/notifications/visibility";
 import { loadViewerCharacter, loadViewerUser } from "./viewerContext";
+import { notificationsCollection } from "@/lib/db/repositories/notifications";
+import { portfolioHistoryCollection } from "@/lib/db/repositories/portfolioHistory";
 
 export interface HoldingMove {
   kind: "stocks" | "bonds" | "funds";
@@ -66,10 +69,10 @@ export async function loadSinceAway(
   ]);
   if (!user) return null;
 
+  const unreadScope = await loadActiveCharacterNotificationClause(db, user._id);
   const [snapshots, unreadRows] = await Promise.all([
     character
-      ? db
-          .collection<PortfolioHistory>("portfolioHistory")
+      ? portfolioHistoryCollection(db)
           .find({ characterId: character._id })
           .sort({ turn: -1 })
           .limit(2)
@@ -86,14 +89,14 @@ export async function loadSinceAway(
           })
           .toArray()
       : Promise.resolve([] as Snapshot[]),
-    db
-      .collection<Notification>("notifications")
+    notificationsCollection(db)
       .aggregate<{ _id: Notification["type"]; count: number }>([
         {
           $match: {
             userId: user._id,
             read: false,
             ...notificationTypeFilter(user.notificationPreferences, new Date()),
+            ...(unreadScope ? { $and: [unreadScope] } : {}),
           },
         },
         { $limit: UNREAD_SCAN },

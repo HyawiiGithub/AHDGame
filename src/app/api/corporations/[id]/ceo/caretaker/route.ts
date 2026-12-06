@@ -1,11 +1,10 @@
 /**
- * POST   /api/corporations/[id]/ceo/caretaker  — install an NPP caretaker CEO
- * DELETE /api/corporations/[id]/ceo/caretaker  — dismiss the caretaker, reclaim
+ * POST   /api/corporations/[id]/ceo/caretaker  - install an NPP caretaker CEO
+ * DELETE /api/corporations/[id]/ceo/caretaker  - dismiss the caretaker, reclaim
  *
- * Player-appointed caretaker CEO (NPP-autonomy V2.1). Only the sitting human CEO
- * (the corp owner, via `requireCeo`) may install or dismiss a caretaker, and the
- * country's NPP-autonomy level must be active for this country
- * (`nppAutonomyAtLeast(v1)` — true for autonomy countries at v1, player
+ * Only the sitting human CEO (via `requireCeo`) may install or dismiss.
+ * Country's NPP-autonomy level must be active for this country
+ * (`nppAutonomyAtLeast(v1)` - true for autonomy countries at v1, player
  * countries at v2). Auth: requireBasicAuth + requireCeo. Errors: 401, 403, 400.
  */
 
@@ -24,6 +23,7 @@ import {
   type CaretakerAppointmentError,
 } from "@/lib/corporations/caretakerCeo";
 import { z } from "zod";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -77,7 +77,7 @@ export async function POST(request: Request, { params }: RouteParams) {
     const { corporation } = resolved;
 
     // Only the owning CEO may install a caretaker.
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     // Feature gate: NPP autonomy must be active for this corp's country.
@@ -120,7 +120,7 @@ export async function DELETE(_request: Request, { params }: RouteParams) {
 
     // `userId` is preserved while a caretaker sits, so the appointing owner still
     // passes requireCeo and can reclaim.
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     const turn = await getCurrentTurn(db);
@@ -158,18 +158,16 @@ export async function PATCH(request: Request, { params }: RouteParams) {
     const resolved = await resolveCorporation(db, (await params).id);
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
     if (!corporation.caretakerCeo) {
       return errorResponse(400, "This corporation does not have a caretaker CEO.");
     }
 
-    const update = await db
-      .collection("corporations")
-      .updateOne(
-        { _id: corporation._id, "caretakerCeo.underlyingUserId": corporation.userId },
-        { $set: { "caretakerCeo.mandate": parsed.data.mandate, updatedAt: new Date() } }
-      );
+    const update = await corporationsCollection(db).updateOne(
+      { _id: corporation._id, "caretakerCeo.underlyingUserId": corporation.userId },
+      { $set: { "caretakerCeo.mandate": parsed.data.mandate, updatedAt: new Date() } }
+    );
     if (update.modifiedCount !== 1) {
       return errorResponse(409, "Caretaker changed. Refresh and try again.");
     }

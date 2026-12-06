@@ -1,8 +1,8 @@
 import type { Db } from "mongodb";
 import type { Corporation } from "@/lib/db/types";
-import type { OperatingSectorIdentity } from "@/lib/constants/corporationsClient";
+import type { OperatingSectorType } from "@/lib/constants/corporationsClient";
 import { getSectorTechEffects } from "@/lib/constants/techTree";
-import { isSectorTechTreesEnabled } from "@/lib/corporations/techTree/featureFlag";
+import { loadLegacyTechContext } from "@/lib/corporations/techTree/legacyTechContext";
 import { loadStrengthUpkeepStage, upkeptDominanceShield } from "@/lib/corporations/strengthUpkeep";
 
 export interface FoundingTechEffects {
@@ -10,12 +10,6 @@ export interface FoundingTechEffects {
   growthCostMultiplier: number;
   dominanceShield: number;
 }
-
-const NO_TECH: FoundingTechEffects = {
-  expansionDiscount: 0,
-  growthCostMultiplier: 1,
-  dominanceShield: 0,
-};
 
 /**
  * Tech-tree effects that price founding a sector in one lane.
@@ -28,37 +22,26 @@ const NO_TECH: FoundingTechEffects = {
  */
 export async function loadFoundingTechEffects(
   db: Db,
-  corporation: Pick<
-    Corporation,
-    "type" | "industryModel" | "mediaDiscriminator" | "unlockedTechNodeIds" | "techDecadeLane"
-  >,
-  identity: OperatingSectorIdentity,
+  corporation: Pick<Corporation, "type" | "unlockedTechNodeIds" | "techDecadeLane">,
+  sectorType: OperatingSectorType,
   currentYear: number
 ): Promise<FoundingTechEffects> {
-  if (!(await isSectorTechTreesEnabled())) return NO_TECH;
   const techView = {
     type: corporation.type,
-    industryModel: corporation.industryModel,
-    mediaDiscriminator: corporation.mediaDiscriminator,
     unlockedTechNodeIds: corporation.unlockedTechNodeIds,
     techDecadeLane: corporation.techDecadeLane,
   };
-  const effects = getSectorTechEffects(
-    techView,
-    identity.sectorType,
-    identity.industryModel,
-    identity.mediaDiscriminator
-  );
+  const legacy = await loadLegacyTechContext(db);
+  const effects = getSectorTechEffects(techView, sectorType, legacy);
   return {
     expansionDiscount: effects.expansionDiscount ?? 0,
     growthCostMultiplier: effects.growthCostMultiplier ?? 1,
     dominanceShield: upkeptDominanceShield(
       techView,
-      identity.sectorType,
-      identity.industryModel,
-      identity.mediaDiscriminator,
+      sectorType,
       currentYear,
-      await loadStrengthUpkeepStage(db)
+      await loadStrengthUpkeepStage(db),
+      legacy
     ),
   };
 }

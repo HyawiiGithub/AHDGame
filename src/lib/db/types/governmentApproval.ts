@@ -1,3 +1,4 @@
+import type { NationalCrisisApproval } from "@/lib/approval/nationalCrisisApproval";
 import type { CountryId } from "../../constants/countries";
 import type { ActiveModifier } from "../../utils/approvalModifiers";
 
@@ -6,8 +7,8 @@ import type { ActiveModifier } from "../../utils/approvalModifiers";
  *
  * One document per country, updated each turn.
  *
- * Source is always "aggregate" — computed from state metrics compared to
- * national averages, not from any individual politician's favorability.
+ * Source is "aggregate": regional outcomes plus national-only conditions,
+ * rather than an individual politician's favorability.
  *
  * The `history` array keeps the last 20 turns for charting.
  */
@@ -17,8 +18,17 @@ export interface GovernmentApproval {
   countryId: CountryId;
   /** 0–100: percentage of population approving the government */
   approvalRating: number;
+  /** Unclamped score keeps compensating decisions reversible at 0 and 100. */
+  approvalRawRating?: number;
+  /** Durable additive decisions, kept separate from recomputed performance. */
+  approvalAdjustment?: number;
+  nationalCrisisApproval?: NationalCrisisApproval;
+  /** Atomic country snapshot receipt; repeat runs do not advance smoothing. */
+  lastSnapshotTurn?: number;
   /** Political base and regional contribution consumed by this snapshot. */
   approvalBase?: number;
+  /** Regional performance before national-only effects, including clamp information. */
+  stateAverage?: number;
   activeRegionalModifiers?: import("@/lib/utils/approvalModifiers").ActiveModifier[];
 
   /** 0–100: percentage of population disapproving (computed as 100 − approvalRating) */
@@ -45,22 +55,26 @@ export interface GovernmentApproval {
   headOfGovernmentSinceTurn?: number | null;
   /** Durable idempotency witnesses for funded country-event effect replay. */
   appliedEventEffects?: string[];
+  /** Crisis approval writes already applied here, so a repeated write is a no-op. */
+  appliedCrisisEffects?: string[];
   /** Turn-by-turn history (most recent last, capped at 20 entries) */
   history: Array<{
     turn: number;
     approval: number;
     net: number;
+    /** Regional average that turn, so the rest of the move is national adjustments. */
+    stateAverage?: number;
+    /** Why this turn moved when the cause is not a game effect, e.g. a correction. */
+    note?: string;
   }>;
   /**
    * The war block's applied total as of the last snapshot: the sum of the war
-   * chips, nothing more. No longer a damped quantity in its own right — every
-   * term is now either a slow integrator or bounded and recomputed, so the block
-   * has nothing left that can jump.
+   * chips, nothing more. Every term is a slow integrator or bounded and
+   * recomputed, so the block has nothing that can jump.
    *
-   * Written for diagnostics and read by nothing. The snapshot decides when a
-   * non-playable belligerent's document can be released from `warExhaustion`
-   * instead: this total rounds to a tenth for display, so it reads zero while a
-   * real residue is still healing.
+   * Diagnostics only, read by nothing. Snapshot release of a non-playable
+   * belligerent's document keys off `warExhaustion` instead: this total rounds
+   * to a tenth for display and reads zero while residue is still healing.
    */
   warApprovalTotal?: number;
   /**

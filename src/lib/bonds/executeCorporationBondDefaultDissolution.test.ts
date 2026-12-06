@@ -1,3 +1,8 @@
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => Promise<unknown>) => work(db),
+  afterCommit: async (_db: unknown, work: () => unknown) => work(),
+}));
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId, type Db } from "mongodb";
 
@@ -45,8 +50,8 @@ vi.mock("@/lib/corporations/releaseHeldSharesToFloat", () => ({
 vi.mock("@/lib/corporations/distributeCrossEquityInKind", () => ({
   distributeCrossEquityInKind: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock("@/lib/corporations/restoreSectorsToUnowned", () => ({
-  restoreSectorsToUnowned: vi.fn().mockResolvedValue(undefined),
+vi.mock("@/lib/corporations/deleteDisposedSectors", () => ({
+  deleteDisposedSectors: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@/lib/financialTxLog/emit", () => ({
   emitTxBulk: vi.fn().mockResolvedValue(undefined),
@@ -55,12 +60,20 @@ vi.mock("@/lib/financialTxLog/emit", () => ({
 vi.mock("@/lib/financialTxLog/stampDeleted", () => ({
   stampSubjectDeleted: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock("@/lib/turn/nppBondCash", () => ({
+  payNppBondReturns: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock("@/lib/turn/currentTurn", () => ({
   getCurrentTurn: vi.fn().mockResolvedValue(251),
 }));
+vi.mock("./dissolutionCash", () => ({
+  retireDissolvedCorporationCash: vi.fn().mockResolvedValue(undefined),
+}));
 
 import { emitTxBulk } from "@/lib/financialTxLog/emit";
+import { payNppBondReturns } from "@/lib/turn/nppBondCash";
 import { executeCorporationBondDefaultDissolution } from "./executeCorporationBondDefaultDissolution";
+import { retireDissolvedCorporationCash } from "./dissolutionCash";
 import type { Corporation, Bond } from "@/lib/db/types";
 import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
 
@@ -81,39 +94,58 @@ function makeDb(opts: { corp: Record<string, unknown>; issuerBonds: Record<strin
     bonds: {
       find: (q: Record<string, unknown>) =>
         mkCursor("holders.corporationId" in q ? [] : issuerBonds),
-      updateOne: vi.fn().mockResolvedValue({}),
+      updateOne: vi.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
       deleteMany: vi.fn().mockResolvedValue({}),
     },
+    bankLoans: { findOne: async () => null },
+    supplyAgreements: { findOne: async () => null },
     corporations: {
       findOne: async () => corp,
       find: () => mkCursor([]),
-      updateOne: vi.fn().mockResolvedValue({}),
-      bulkWrite: vi.fn().mockResolvedValue({}),
+      updateOne: vi.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+      bulkWrite: vi.fn(async (ops: unknown[]) => ({
+        matchedCount: ops.length,
+        modifiedCount: ops.length,
+      })),
       deleteOne: vi.fn().mockResolvedValue({}),
     },
     corporateSectors: { find: () => mkCursor([]) },
     centralBanks: {
+      bulkWrite: vi.fn(async (ops: unknown[]) => ({
+        matchedCount: ops.length,
+        modifiedCount: ops.length,
+      })),
       find: () => mkCursor([]),
-      updateOne: vi.fn().mockResolvedValue({}),
+      updateOne: vi.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
     },
     exchangeRates: { find: () => mkCursor([]) },
+    bondMarketPools: { updateOne: vi.fn().mockResolvedValue({ matchedCount: 1 }) },
     bondHistory: { deleteMany: vi.fn().mockResolvedValue({}) },
     characters: {
       find: () => mkCursor([{ _id: CHAR_ID, name: "Holder", countryId: "US" }]),
-      bulkWrite: vi.fn().mockResolvedValue({}),
+      bulkWrite: vi.fn(async (ops: unknown[]) => ({
+        matchedCount: ops.length,
+        modifiedCount: ops.length,
+      })),
     },
     imperialCharacters: {
       find: () => mkCursor([]),
-      bulkWrite: vi.fn().mockResolvedValue({}),
+      bulkWrite: vi.fn(async (ops: unknown[]) => ({
+        matchedCount: ops.length,
+        modifiedCount: ops.length,
+      })),
     },
-    // Market tier resolution (D11 book-vs-NPV settlement basis). Absent doc ⇒
-    // mode "off", i.e. the legacy NPV path these assertions were written for.
-    gameConfig: {
-      findOne: vi.fn().mockResolvedValue(null),
+    // Plants settlement reads the clock for replacement-cost book.
+    gameState: {
+      findOne: vi.fn().mockResolvedValue({ _id: "current", currentYear: 2027, currentTurn: 10 }),
     },
     indexFunds: {
-      find: () => mkCursor([]),
-      updateOne: vi.fn().mockResolvedValue({}),
+      find: () => mkCursor([{ _id: FUND_ID_FOR_BONDS, name: "Index", anchorCurrencyCode: "USD" }]),
+      updateOne: vi.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+      bulkWrite: vi.fn(async (ops: unknown[]) => ({
+        matchedCount: ops.length,
+        modifiedCount: ops.length,
+      })),
     },
     corporationHistory: { find: () => mkCursor([{ revenue: 1_234 }]) },
     corporationExits: { updateOne: vi.fn().mockResolvedValue({}) },
@@ -132,6 +164,7 @@ function exitWrites(db: Db) {
 }
 
 const CHAR_ID = new ObjectId();
+const FUND_ID_FOR_BONDS = new ObjectId();
 
 function baseCorp(overrides: Record<string, unknown> = {}) {
   return {
@@ -153,6 +186,29 @@ function emittedEntries(): Omit<FinancialTxLogEntry, "_id" | "expiresAt" | "flag
 
 describe("executeCorporationBondDefaultDissolution ledger rows (#3237)", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it("uses the processing turn for every settlement row and exit before the game clock commits", async () => {
+    const corp = baseCorp({ shareholders: [{ characterId: CHAR_ID, shares: 100 }] });
+    const db = makeDb({ corp: corp as unknown as Record<string, unknown>, issuerBonds: [] });
+    await executeCorporationBondDefaultDissolution(db, corp, {
+      requireDefaultedBonds: false,
+      turn: 252,
+    });
+    expect(emittedEntries().length).toBeGreaterThan(0);
+    expect(emittedEntries().every((entry) => entry.turn === 252)).toBe(true);
+    expect(exitWrites(db)[0][1]).toMatchObject({ $setOnInsert: { turn: 252 } });
+    expect(retireDissolvedCorporationCash).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({
+        corporation: corp._id.toHexString(),
+        liquidCapital: corp.liquidCapital,
+        turn: 252,
+      })
+    );
+    expect(vi.mocked(retireDissolvedCorporationCash).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(db.collection("corporations").deleteOne).mock.invocationCallOrder[0]!
+    );
+  });
 
   it("does not finish the dissolution before its ledger-bearing transaction batch", async () => {
     let releaseTxBatch: (() => void) | undefined;
@@ -254,7 +310,7 @@ describe("executeCorporationBondDefaultDissolution ledger rows (#3237)", () => {
       totalIssued: 1_000,
       couponRate: 5,
       holders: [],
-      publicFloat: 0,
+      publicFloat: 1,
     };
     const defaultedDb = makeDb({
       corp: defaulted as unknown as Record<string, unknown>,
@@ -324,14 +380,60 @@ describe("executeCorporationBondDefaultDissolution ledger rows (#3237)", () => {
       requireDefaultedBonds: false,
     });
 
-    const fundUpdate = vi.mocked(db.collection("indexFunds").updateOne);
+    const fundUpdate = vi.mocked(db.collection("indexFunds").bulkWrite);
     expect(fundUpdate).toHaveBeenCalledTimes(1);
-    const [filter, update] = fundUpdate.mock.calls[0];
-    expect(filter).toEqual({ _id: FUND_ID });
+    const operation = fundUpdate.mock.calls[0][0][0] as {
+      updateOne: { filter: unknown; update: unknown };
+    };
+    const { filter, update } = operation.updateOne;
+    expect(filter).toMatchObject({ $and: [{ _id: FUND_ID }, expect.anything()] });
     // Whole 500k pool → sole fund shareholder, credited to cashAnchor.
     expect(update).toMatchObject({
       $inc: { cashAnchor: 500_000 },
       $pull: { holdings: { corporationId: corp._id } },
     });
+  });
+
+  it("pays fund and NPP bondholders their recovery share and nets out the issuer's own units", async () => {
+    const NPP_ID = new ObjectId();
+    const corp = baseCorp(); // 500k assets
+    const bond = {
+      _id: new ObjectId(),
+      corporationId: corp._id,
+      issuerType: "corporation",
+      matured: false,
+      defaulted: true,
+      totalIssued: 1_000_000,
+      couponRate: 5,
+      holders: [
+        { characterId: CHAR_ID, units: 200 },
+        { fundId: FUND_ID_FOR_BONDS, units: 300 },
+        { nppId: NPP_ID, units: 100 },
+        { corporationId: corp._id, units: 400 }, // own units: cancelled, not a claim
+      ],
+      publicFloat: 0,
+    } as unknown as Bond;
+    const db = makeDb({
+      corp: corp as unknown as Record<string, unknown>,
+      issuerBonds: [bond as unknown as Record<string, unknown>],
+    });
+
+    await executeCorporationBondDefaultDissolution(db, corp, { requireDefaultedBonds: true });
+
+    // Claims net of own units are 600k against 500k of assets: ratio 5/6.
+    const fundOps = vi.mocked(db.collection("indexFunds").bulkWrite).mock
+      .calls[0]![0] as unknown as {
+      updateOne: { update: { $inc: { cashAnchor: number } } };
+    }[];
+    expect(fundOps[0]!.updateOne.update.$inc.cashAnchor).toBeCloseTo(250_000, 0);
+    const nppReturns = vi.mocked(payNppBondReturns).mock.calls[0]![1];
+    expect(nppReturns.get(NPP_ID.toString())?.total).toBeCloseTo(83_333.33, 1);
+
+    const entries = emittedEntries();
+    const paid = entries
+      .filter((e) => e.type === "bond_dissolution_payout")
+      .reduce((s, e) => s + (e.amount ?? 0), 0);
+    // Character 166,666.67 + fund 250,000 on the ledger; NPP credit books its own witness.
+    expect(paid).toBeCloseTo(416_666.67, 1);
   });
 });

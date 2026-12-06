@@ -3,9 +3,11 @@
  * Epsilon-level tolerances; nothing has run yet at post-reset turn 1.
  */
 
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
+import { supportsNoStartingParties } from "@/lib/admin/startingPartiesPresets";
+import type { OperatingSectorType } from "@/lib/constants/corporationsClient";
 import {
   STARTING_POLITICAL_COLLECTIONS,
+  RETAINED_PARTY_COLLECTIONS,
   STARTING_POLITICAL_OFFICIAL_FILTER,
   startingPoliticalCountries,
   startingCountryFilter,
@@ -25,6 +27,7 @@ import {
   scheduledMarketizationLevel,
 } from "@/lib/constants/commandEconomy";
 import { sectorRevenueDistribution } from "./rules/sectorDistribution";
+import { openingSizeDeviations } from "./rules/openingSize";
 import { DEFAULT_STRATEGIC_SECTORS } from "@/lib/seeds/reference/strategicSectors";
 import { COUNTRY_ELECTION_PHASES } from "@/lib/turn/countryPhases";
 import {
@@ -49,12 +52,32 @@ import {
   checkForex,
 } from "./conformanceMacro";
 import { checkEconomicOpening } from "./economicOpening";
+import { checkUS2027Opening } from "./us2027Opening";
 import { checkRegionDerivedCoverage } from "./regionDerivedCoverage";
 import { regionalMetricCoverage, seedTurnoutScopeFilter } from "./regionalCoverage";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
 import { getScotusPresetSeed } from "@/lib/scotus/presetData";
 import type { ScotusPresetSeed } from "@/lib/scotus/presetData/types";
 import { TURNS_PER_YEAR } from "@/lib/constants/turnTime";
+import { isBackgroundInPreset } from "@/lib/world/eraRoster";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { countryGameStatesCollection } from "@/lib/db/repositories/countryGameStates";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import type { Document } from "mongodb";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import { stateDemographicsCollection } from "@/lib/db/repositories/stateDemographics";
+import { statePoliciesCollection } from "@/lib/db/repositories/statePolicies";
+import { stateDemographicTurnoutCollection } from "@/lib/db/repositories/stateDemographicTurnout";
+import { demographicDefaultsCollection } from "@/lib/db/repositories/demographicDefaults";
+import { supremeCourtSeatsCollection } from "@/lib/db/repositories/supremeCourtSeats";
+import { docketCasesCollection } from "@/lib/db/repositories/docketCases";
+import { strategicSectorDesignationsCollection } from "@/lib/db/repositories/strategicSectorDesignations";
 
 /** Readiness check names that are expected-empty pre-founding / pre-seat. */
 const PRE_FOUNDING_READINESS = new Set(["NPPs", "ElectedOfficials", "GovernmentFormation"]);
@@ -149,7 +172,7 @@ async function checkGameStateClock(
   expect: SeedExpectations,
   worldsimBootstrap: boolean
 ): Promise<SeedDiagnosticCheck[]> {
-  const gs = await db.collection("gameState").findOne({ _id: "current" as never });
+  const gs = await gameStateCollection<Document>(db).findOne({ _id: "current" as never });
   const checks: SeedDiagnosticCheck[] = [];
   if (!gs) {
     return [
@@ -265,9 +288,9 @@ export async function checkSectors(
 ): Promise<SeedDiagnosticCheck[]> {
   const checks: SeedDiagnosticCheck[] = [];
   const countries = expect.seededCountryIds;
-  const config = await db
-    .collection<{ _id: string; commandEconomyEnabled?: boolean }>("gameConfig")
-    .findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } });
+  const config = await gameConfigCollection<{ _id: string; commandEconomyEnabled?: boolean }>(
+    db
+  ).findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } });
   const budgetYears = new Map<string, number>(
     getNationalBudgetSeedConfigsForPreset(expect.preset).map((budget) => [
       budget.countryId,
@@ -276,47 +299,73 @@ export async function checkSectors(
   );
 
   for (const countryId of countries) {
-    // The command-band seed moves production into country-owned SOEs. Its
-    // residual unowned pool may be empty or only extraction, and is not the
-    // country's productive-sector distribution. Match the same authored era
-    // and command flag used by the SOE seeder, then require actual SOE rows.
+    // The command-band seed moves production into country-owned SOEs. Match the
+    // same authored era and command flag used by the SOE seeder, then require
+    // actual SOE rows.
     const budgetYear = budgetYears.get(countryId);
     const commandSoeSeed =
       config?.commandEconomyEnabled === true &&
       budgetYear !== undefined &&
       commandEconomySoeSectors(countryId).length > 0 &&
       scheduledMarketizationLevel(countryId, budgetYear) < COMMAND_CEILING;
-    const unownedCount = await db.collection("unownedSectors").countDocuments({ countryId });
-    checks.push(
-      commandSoeSeed
-        ? ok(
-            `sectors.${countryId}.unowned`,
-            countryId,
-            "unownedSectors.count",
-            "optional with country-owned SOE production",
-            unownedCount,
-            "command-band production is validated in the country-owned SOE pool"
+    // Background countries keep their regions but run no sectors.
+    const backgroundCountry = isBackgroundInPreset(expect.preset, countryId);
+    if (!backgroundCountry && !commandSoeSeed) {
+      const nppCorps = await corporationsCollection<{ _id: ObjectId }>(db)
+        .find({ ceoType: "npp", countryId }, { projection: { _id: 1 } })
+        .toArray();
+      const openingRows = nppCorps.length
+        ? (
+            await corporateSectorsCollection<{
+              sectorType?: string;
+              strategyId?: string | null;
+              capitalStock?: number;
+            }>(db)
+              .find(
+                {
+                  countryId,
+                  corporationId: { $in: nppCorps.map((corp) => corp._id) },
+                  $or: [{ strategyId: null }, { strategyId: "standard" }],
+                },
+                {
+                  projection: {
+                    sectorType: 1,
+                    capitalStock: 1,
+                  },
+                }
+              )
+              .toArray()
           )
-        : unownedCount > 0
+            .filter((row) => Number(row.capitalStock) > 0 && row.sectorType !== "extraction")
+            .map((row) => ({
+              lane: row.sectorType as string as OperatingSectorType,
+              capacityUnits: Number(row.capitalStock),
+            }))
+        : [];
+      const deviations = openingSizeDeviations(openingRows);
+      checks.push(
+        deviations.length === 0
           ? ok(
-              `sectors.${countryId}.unowned`,
+              `sectors.${countryId}.openingSize`,
               countryId,
-              "unownedSectors.count",
-              ">0",
-              unownedCount
+              "npp opening size per lane",
+              "standard size in every lane",
+              `${openingRows.length} sectors`
             )
-          : critical(
-              `sectors.${countryId}.unowned`,
+          : warn(
+              `sectors.${countryId}.openingSize`,
               countryId,
-              "unownedSectors.count",
-              ">0",
-              unownedCount
+              "npp opening size per lane",
+              "standard size in every lane",
+              `${deviations.length} off size`,
+              `lanes off the standard opening size: ${[...new Set(deviations.map((d) => d.lane))].join(", ")}`
             )
-    );
+      );
+    }
 
-    const strategicCount = await db
-      .collection("strategicSectorDesignations")
-      .countDocuments({ countryId });
+    const strategicCount = await strategicSectorDesignationsCollection<Document>(db).countDocuments(
+      { countryId }
+    );
     const expectedStrategic = DEFAULT_STRATEGIC_SECTORS[countryId as CountryId]?.length ?? 0;
     checks.push(
       strategicCount >= expectedStrategic
@@ -338,45 +387,29 @@ export async function checkSectors(
     );
 
     // Sanity: revenue shares must sum to ~1 and no single sector dominate.
-    // Exact weight-table match is unreliable once MIN_UNOWNED floors apply.
+    // Only command economies hold a seeded sector mix; market economies open
+    // at one standard plant per lane.
     type LaneRow = {
       sectorType?: string;
-      industryModel?: string | null;
-      mediaDiscriminator?: string | null;
       revenue?: number;
     };
-    // Shares are per operating lane, so the vehicles and entertainment lanes
-    // are measured against the weight tables that size them.
     const toLaneRow = (row: LaneRow) => ({
-      sectorType: row.sectorType
-        ? getOperatingSectorType(row.sectorType, row.industryModel, row.mediaDiscriminator)
-        : row.sectorType,
+      sectorType: row.sectorType,
       revenue: row.revenue,
     });
-    const rows = (
-      await db
-        .collection<LaneRow>("unownedSectors")
-        .find({ countryId })
-        .project<LaneRow>({ sectorType: 1, industryModel: 1, mediaDiscriminator: 1, revenue: 1 })
-        .toArray()
-    ).map(toLaneRow);
-    let productiveRows = rows;
+    let productiveRows: Array<{ sectorType?: string; revenue?: number }> = [];
     if (commandSoeSeed) {
-      const owners = await db
-        .collection<{ _id: ObjectId }>("corporations")
+      const owners = await corporationsCollection<{ _id: ObjectId }>(db)
         .find({ countryOwnerId: countryId }, { projection: { _id: 1 } })
         .toArray();
       const owned = owners.length
         ? (
-            await db
-              .collection<LaneRow>("corporateSectors")
+            await corporateSectorsCollection<LaneRow>(db)
               .find(
                 { countryId, corporationId: { $in: owners.map((owner) => owner._id) } },
                 {
                   projection: {
                     sectorType: 1,
-                    industryModel: 1,
-                    mediaDiscriminator: 1,
                     revenue: 1,
                   },
                 }
@@ -402,7 +435,7 @@ export async function checkSectors(
               producingOwned.length
             )
       );
-      productiveRows = [...rows, ...owned];
+      productiveRows = owned;
     }
     const distribution = sectorRevenueDistribution(productiveRows);
     if (distribution) {
@@ -440,8 +473,12 @@ async function checkRegions(db: Db, expect: SeedExpectations): Promise<SeedDiagn
   const checks: SeedDiagnosticCheck[] = [];
   // Structural region checks for every seeded country (not just readiness set).
   for (const countryId of expect.seededCountryIds) {
-    const regionCount = await db.collection("states").countDocuments({ countryId });
-    const expectedCount = expectedRegionCount(countryId, expect.preset);
+    const regionCount = await statesCollection<Document>(db).countDocuments({ countryId });
+    const expectedCount = expectedRegionCount(
+      countryId,
+      expect.preset,
+      expect.ruColdWarRepublicRegions
+    );
 
     if (expectedCount != null) {
       checks.push(
@@ -485,8 +522,7 @@ async function checkRegions(db: Db, expect: SeedExpectations): Promise<SeedDiagn
       );
     }
 
-    const states = await db
-      .collection<{ _id: string; population?: number }>("states")
+    const states = await statesCollection<{ _id: string; population?: number }>(db)
       .find({ countryId })
       .project({ _id: 1, population: 1 })
       .toArray();
@@ -494,8 +530,7 @@ async function checkRegions(db: Db, expect: SeedExpectations): Promise<SeedDiagn
       .filter((state) => !NATIONAL_SCOPE_IDS.has(String(state._id)))
       .map((state) => String(state._id));
     if (regionIds.length > 0) {
-      const metrics = await db
-        .collection<{ _id: string }>("macroMetrics")
+      const metrics = await macroMetricsCollection<{ _id: string }>(db)
         .find({ countryId })
         .project({ _id: 1 })
         .toArray();
@@ -519,6 +554,23 @@ async function checkRegions(db: Db, expect: SeedExpectations): Promise<SeedDiagn
   return checks;
 }
 
+/** The 16 national laws every 1991 Central European country opens with. */
+const CORE_1991_NATIONAL_POLICIES = 16;
+
+/**
+ * A 1991 country's national laws seeded. A floor, not an exact count: income
+ * tax tier rows and backfilled mechanical laws (competition, foreign
+ * investment, subsidiary limits) legitimately add rows on top of the core 16,
+ * and an exact 16 blocked every 1991 reset once they landed (25 rows each).
+ */
+export function classifyNationalPolicyCount(prefix: string, policyCount: number) {
+  const id = `policies.${prefix}.national`;
+  const scope = prefix.toUpperCase();
+  return policyCount >= CORE_1991_NATIONAL_POLICIES
+    ? ok(id, scope, "1991 national policies", CORE_1991_NATIONAL_POLICIES, policyCount)
+    : critical(id, scope, "1991 national policies", CORE_1991_NATIONAL_POLICIES, policyCount);
+}
+
 async function checkPolitical(
   db: Db,
   expect: SeedExpectations,
@@ -528,28 +580,12 @@ async function checkPolitical(
   if (expect.preset === "1991-default") {
     for (const prefix of ["pl", "cs", "hu", "ro", "bg", "yu"] as const) {
       const stateId = `${prefix}_national`;
-      const policyCount = await db.collection("statePolicies").countDocuments({
+      const policyCount = await statePoliciesCollection<Document>(db).countDocuments({
         stateId,
         scope: "national",
       });
-      checks.push(
-        policyCount === 16
-          ? ok(
-              `policies.${prefix}.national`,
-              prefix.toUpperCase(),
-              "1991 national policies",
-              16,
-              policyCount
-            )
-          : critical(
-              `policies.${prefix}.national`,
-              prefix.toUpperCase(),
-              "1991 national policies",
-              16,
-              policyCount
-            )
-      );
-      const democracy = await db.collection("statePolicies").findOne({
+      checks.push(classifyNationalPolicyCount(prefix, policyCount));
+      const democracy = await statePoliciesCollection<Document>(db).findOne({
         stateId,
         legislationTypeId: `${prefix}_political_system`,
       });
@@ -651,7 +687,7 @@ async function checkPartyRosters(
 
   for (const countryId of electionCountries) {
     if (!seeded.has(countryId)) continue; // not part of this preset's world
-    const count = await db.collection("politicalParties").countDocuments({ countryId });
+    const count = await politicalPartiesCollection<Document>(db).countDocuments({ countryId });
     checks.push(
       emptyCountries === null || emptyCountries.has(countryId)
         ? check(
@@ -687,8 +723,7 @@ async function checkPartyEra(db: Db, expect: SeedExpectations): Promise<SeedDiag
     const seeds = partySeedsForPreset(countryId, expect.preset);
     if (seeds.length > 0) rosters.set(countryId, new Set(seeds.map((seed) => seed.name)));
   }
-  const persisted = await db
-    .collection<{ countryId: string; name: string }>("politicalParties")
+  const persisted = await politicalPartiesCollection<{ countryId: string; name: string }>(db)
     .find({ isDefault: true, countryId: { $in: [...rosters.keys()] } })
     .project<{ countryId: string; name: string }>({ countryId: 1, name: 1 })
     .toArray();
@@ -732,9 +767,10 @@ async function checkDemographics(db: Db, expect: SeedExpectations): Promise<Seed
   );
 
   for (const countryId of expect.seededCountryIds) {
-    const regionCount = await db.collection("states").countDocuments({ countryId });
-    const expectedDemo = expectedRegionCount(countryId, expect.preset) ?? regionCount;
-    const demoCount = await db.collection("stateDemographics").countDocuments({ countryId });
+    const regionCount = await statesCollection<Document>(db).countDocuments({ countryId });
+    const expectedDemo =
+      expectedRegionCount(countryId, expect.preset, expect.ruColdWarRepublicRegions) ?? regionCount;
+    const demoCount = await stateDemographicsCollection<Document>(db).countDocuments({ countryId });
 
     if (expectedDemo > 0) {
       checks.push(
@@ -765,7 +801,9 @@ async function checkDemographics(db: Db, expect: SeedExpectations): Promise<Seed
       );
     }
 
-    const defaultsCount = await db.collection("demographicDefaults").countDocuments({ countryId });
+    const defaultsCount = await demographicDefaultsCollection<Document>(db).countDocuments({
+      countryId,
+    });
     checks.push(
       defaultsCount > 0
         ? ok(
@@ -783,9 +821,10 @@ async function checkDemographics(db: Db, expect: SeedExpectations): Promise<Seed
             defaultsCount
           )
     );
-    const turnoutCount = await db
-      .collection<{ _id: string; countryId?: string | null }>("stateDemographicTurnout")
-      .countDocuments(seedTurnoutScopeFilter(countryId));
+    const turnoutCount = await stateDemographicTurnoutCollection<{
+      _id: string;
+      countryId?: string | null;
+    }>(db).countDocuments(seedTurnoutScopeFilter(countryId));
     checks.push(
       turnoutCount > 0
         ? ok(
@@ -840,7 +879,7 @@ async function checkRuntimeCleanliness(db: Db): Promise<SeedDiagnosticCheck[]> {
 
 async function checkConfig(db: Db, worldsimBootstrap: boolean): Promise<SeedDiagnosticCheck[]> {
   const checks: SeedDiagnosticCheck[] = [];
-  const config = await db.collection("gameConfig").findOne({ _id: "default" as never });
+  const config = await gameConfigCollection<Document>(db).findOne({ _id: "default" as never });
   checks.push(
     config
       ? ok("config.gameConfig", "global", "gameConfig", "present", "present")
@@ -910,7 +949,10 @@ export function checkMissingScotusSeedDefinition(
       "1953-default",
       "1979-default",
       "1991-default",
+      "1999-default",
+      "2007-default",
       "2019-default",
+      "2023-default",
       "2027-default",
     ]).has(preset);
     if (!required) return [];
@@ -945,18 +987,19 @@ export async function checkScotusSeed(db: Db, preset: string): Promise<SeedDiagn
   const expectedVacancies = seed.seats.filter(
     (seat) => seat.historicalOccupants.length === 0
   ).length;
-  const persistedSeats = await db
-    .collection("supremeCourtSeats")
-    .countDocuments({ countryId: "US" });
-  const persistedVacancies = await db.collection("supremeCourtSeats").countDocuments({
+  const persistedSeats = await supremeCourtSeatsCollection<Document>(db).countDocuments({
+    countryId: "US",
+  });
+  const persistedVacancies = await supremeCourtSeatsCollection<Document>(db).countDocuments({
     countryId: "US",
     justiceMode: null,
     justiceCharacterId: null,
     justiceNppId: null,
   });
-  const persistedDocket = await db
-    .collection("docketCases")
-    .countDocuments({ countryId: "US", preset });
+  const persistedDocket = await docketCasesCollection<Document>(db).countDocuments({
+    countryId: "US",
+    preset,
+  });
 
   const proceduralFallback =
     seed.provenance?.docket.mode === "procedural-only-fallback"
@@ -1051,16 +1094,42 @@ export async function runConformanceChecks(
   db: Db,
   opts?: { preset?: string; trigger?: string }
 ): Promise<{ checks: SeedDiagnosticCheck[]; expect: SeedExpectations }> {
-  const gs = await db.collection("gameState").findOne({ _id: "current" as never });
+  const gs = await gameStateCollection<Document>(db).findOne({ _id: "current" as never });
   const preset =
     opts?.preset ?? (typeof gs?.preset === "string" ? gs.preset : null) ?? DEFAULT_SEED_PRESET;
   const expect = buildSeedExpectations(preset);
+  if (preset === "1953-default" || preset === "1979-default") {
+    const union = await countryGameStatesCollection<{
+      _id: string;
+      ruColdWarRepublicRegions?: boolean;
+    }>(db).findOne({ _id: "RU" }, { projection: { ruColdWarRepublicRegions: 1 } });
+    if (union?.ruColdWarRepublicRegions) {
+      expect.ruColdWarRepublicRegions = true;
+      const { buildColdWarUnionBalanceSheet } =
+        await import("@/lib/countries/ru/data/coldWarUnionBalanceSheet");
+      const opening = buildColdWarUnionBalanceSheet(preset);
+      const budget = expect.nationalBudgets.find((row) =>
+        countryHasFeature("ruAdmin", row.countryId as CountryId)
+      );
+      if (budget)
+        Object.assign(budget, {
+          gdp: opening.gdp,
+          population: opening.population,
+          debtPrincipal: opening.debt.principal,
+        });
+    }
+  }
   const worldsimBootstrap = opts?.trigger === "worldsim-post-bootstrap";
   const noStartingParties =
     preset === "2019-no-parties" ||
-    (preset === "1991-default" && gs?.preset === preset && gs?.startingPartiesMode === "none");
+    (supportsNoStartingParties(preset) &&
+      gs?.preset === preset &&
+      gs?.startingPartiesMode === "none");
+  const noStartingNpps =
+    preset === "2027-default" && gs?.preset === preset && gs?.startingPartiesMode === "no-npps";
 
-  const countries = noStartingParties ? await startingPoliticalCountries(db, preset) : [];
+  const countries =
+    noStartingParties || noStartingNpps ? await startingPoliticalCountries(db, preset) : [];
   const emptyCountries = countries === null ? null : new Set(countries);
 
   // Every group below is READ-ONLY (no write of any kind in this module), and
@@ -1082,14 +1151,17 @@ export async function runConformanceChecks(
     checkSectors(db, expect),
     checkRegions(db, expect),
     checkPolitical(db, expect, emptyCountries),
-    checkPartyRosters(db, expect, emptyCountries),
-    noStartingParties ? checkEmptyPoliticalStart(db, countries) : Promise.resolve([]),
+    checkPartyRosters(db, expect, noStartingParties ? emptyCountries : new Set()),
+    noStartingParties || noStartingNpps
+      ? checkEmptyPoliticalStart(db, countries, noStartingNpps)
+      : Promise.resolve([]),
     checkDemographics(db, expect),
     checkRuntimeCleanliness(db),
     checkConfig(db, worldsimBootstrap),
     checkRegionDerivedCoverage(db, expect),
     checkScotusSeed(db, preset),
     checkEconomicOpening(db, preset),
+    checkUS2027Opening(db, preset),
   ]);
   const checks: SeedDiagnosticCheck[] = groups.flat();
 
@@ -1099,18 +1171,19 @@ export async function runConformanceChecks(
 /** Intentional absence must not conceal a partial cleanup or occupied office. */
 async function checkEmptyPoliticalStart(
   db: Db,
-  countries: CountryId[] | null
+  countries: CountryId[] | null,
+  keepParties = false
 ): Promise<SeedDiagnosticCheck[]> {
   const checks: SeedDiagnosticCheck[] = [];
   const countryFilter = startingCountryFilter(countries, true);
-  const npps = await db
-    .collection("npps")
+  const npps = await nppsCollection<Document>(db)
     .find(countryFilter)
     .project<{ _id: ObjectId }>({ _id: 1 })
     .toArray();
   const nppIds = npps.map((row) => row._id);
   const artifactFilters = await startingArtifactFilters(db, countries, nppIds);
   for (const collection of STARTING_POLITICAL_COLLECTIONS) {
+    if (keepParties && RETAINED_PARTY_COLLECTIONS.has(collection)) continue;
     const count = await db.collection(collection).countDocuments(artifactFilters[collection]);
     checks.push(
       check(

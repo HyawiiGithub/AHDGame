@@ -2,17 +2,23 @@
  * Live executive + lower-chamber plurality data for the /world nation cards.
  * Kept in lib so the world page can call it from a server component without self-HTTP.
  */
+import { macroCountriesCollection } from "@/lib/db/repositories/macroCountries";
 import type { Db } from "mongodb";
 import { COUNTRY_CONFIGS, type CountryId, isParliamentarySystem } from "@/lib/constants/countries";
 import { getRegisteredCountryIds } from "@/lib/country/registeredCountries";
-import type { Character, ElectedOfficial } from "@/lib/db/types";
-import type { NPP } from "@/lib/db/types/npp";
 import { getHouseComposition } from "@/lib/congress/houseComposition";
 import { getPartyMap } from "@/lib/db/partyMap";
 import { findPartyBySequentialId } from "@/lib/db/partyLookup";
 import { getGovernmentFormationsCollection } from "@/lib/db/collections/governmentFormation";
 import type { GovernmentFormation } from "@/lib/db/types/governmentFormation";
-import { tallySeatsByParty, getLargestParty } from "@/lib/turn/parliamentaryGovernment";
+import {
+  tallySeatsByParty,
+  tallySeatsByPartyForCountries,
+  getLargestParty,
+} from "@/lib/turn/parliamentaryGovernment";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { nppsCollection } from "@/lib/db/repositories/npps";
 
 export type NationExecutiveSnapshot = {
   name: string;
@@ -43,7 +49,7 @@ async function resolvePresidentExecutive(db: Db): Promise<NationExecutiveSnapsho
   // explicitly so it cannot resolve to CN's ceremonial President row
   // (auto-populated from CCP.chairId) or any other future country's
   // president officeType.
-  const official = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+  const official = await electedOfficialsCollection(db).findOne({
     countryId: "US",
     officeType: "president",
   });
@@ -61,9 +67,7 @@ async function resolvePresidentExecutive(db: Db): Promise<NationExecutiveSnapsho
   }
 
   if (official.characterId) {
-    const char = await db
-      .collection<Character>("characters")
-      .findOne({ _id: official.characterId });
+    const char = await charactersCollection(db).findOne({ _id: official.characterId });
     if (char) {
       return {
         name: char.name,
@@ -79,7 +83,7 @@ async function resolvePresidentExecutive(db: Db): Promise<NationExecutiveSnapsho
   }
 
   if (official.isNPP && official.nppId) {
-    const npp = await db.collection<NPP>("npps").findOne({ _id: official.nppId });
+    const npp = await nppsCollection(db).findOne({ _id: official.nppId });
     if (npp) {
       return {
         name: npp.name,
@@ -129,12 +133,10 @@ async function resolveParliamentaryExecutive(
     };
   }
 
-  const char = await db
-    .collection<Character>("characters")
-    .findOne(
-      { _id: gov.pmCharacterId },
-      { projection: { name: 1, avatarUrl: 1, borderKey: 1, tintColor: 1, sequentialId: 1 } }
-    );
+  const char = await charactersCollection(db).findOne(
+    { _id: gov.pmCharacterId },
+    { projection: { name: 1, avatarUrl: 1, borderKey: 1, tintColor: 1, sequentialId: 1 } }
+  );
   if (!char) {
     return {
       name: gov.pmName ?? "Vacant",
@@ -186,7 +188,11 @@ async function snapshotForCountry(
   db: Db,
   countryId: CountryId,
   /** World preset, threaded in so each country does not re-read gameState. */
-  preset?: string
+  preset?: string,
+  /** Lower-chamber seats by party for this country, when the caller tallied them in bulk. */
+  seatsByPartyOverride?: Record<string, number>,
+  /** This country's government formation when the caller read them in bulk (null: none). */
+  govOverride?: GovernmentFormation | null
 ): Promise<NationWorldSnapshot> {
   const config = COUNTRY_CONFIGS[countryId];
   const usId = COUNTRY_CONFIGS.US.id;
@@ -206,10 +212,13 @@ async function snapshotForCountry(
   }
 
   if (isParliamentarySystem(config)) {
-    const gov = await getGovernmentFormationsCollection(db).findOne({ _id: countryId });
+    const gov =
+      govOverride !== undefined
+        ? govOverride
+        : await getGovernmentFormationsCollection(db).findOne({ _id: countryId });
     const [executive, seatsByParty] = await Promise.all([
       resolveParliamentaryExecutive(db, countryId, gov),
-      tallySeatsByParty(db, countryId, preset),
+      seatsByPartyOverride ?? tallySeatsByParty(db, countryId, preset),
     ]);
 
     let legSeq: string | null = null;
@@ -238,6 +247,41 @@ async function snapshotForCountry(
   };
 }
 
+/** Head of government names for background nations, from the same record their country page reads. */
+async function loadBackgroundHeadNames(
+  db: Db,
+  ids: readonly string[]
+): Promise<Map<string, string>> {
+  const docs = await macroCountriesCollection<{
+    entityId: string;
+    nationalPolitics?: { head?: { name?: string } };
+  }>(db)
+    .find(
+      { entityId: { $in: [...ids] } },
+      { projection: { entityId: 1, "nationalPolitics.head.name": 1 } }
+    )
+    .toArray();
+  return new Map(
+    docs.flatMap((doc) =>
+      doc.nationalPolitics?.head?.name
+        ? [[doc.entityId, doc.nationalPolitics.head.name] as const]
+        : []
+    )
+  );
+}
+
+/** Fills a vacant executive from the background head record when one exists. */
+export function withBackgroundHead(
+  snapshot: NationWorldSnapshot,
+  headName: string | undefined
+): NationWorldSnapshot {
+  if (!snapshot.executive.isVacant || !headName) return snapshot;
+  return {
+    ...snapshot,
+    executive: { ...snapshot.executive, name: headName, isVacant: false },
+  };
+}
+
 export async function getNationWorldSnapshots(
   db: Db,
   preset?: string
@@ -245,8 +289,27 @@ export async function getNationWorldSnapshots(
   // Build for every REGISTERED country (COUNTRY_ORDER ∪ runtime-activated SCO/WAL)
   // so a seceded nation's /world card has a snapshot — matching getAllCountryAccess.
   const ids = await getRegisteredCountryIds(db);
+  const parliamentaryIds = ids.filter(
+    (id) => id !== COUNTRY_CONFIGS.US.id && isParliamentarySystem(COUNTRY_CONFIGS[id])
+  );
+  // One read each for seats and government formations across every
+  // parliamentary country, instead of one per country.
+  const [seatsByCountry, formations] = await Promise.all([
+    tallySeatsByPartyForCountries(db, parliamentaryIds, preset),
+    parliamentaryIds.length > 0
+      ? getGovernmentFormationsCollection(db)
+          .find({ _id: { $in: parliamentaryIds } })
+          .toArray()
+      : Promise.resolve([] as GovernmentFormation[]),
+  ]);
+  const formationByCountry = new Map(formations.map((f) => [f._id as string, f]));
+  const headNames = await loadBackgroundHeadNames(db, ids);
   const entries = await Promise.all(
-    ids.map(async (id) => [id, await snapshotForCountry(db, id, preset)] as const)
+    ids.map(async (id) => {
+      const gov = parliamentaryIds.includes(id) ? (formationByCountry.get(id) ?? null) : undefined;
+      const snapshot = await snapshotForCountry(db, id, preset, seatsByCountry[id], gov);
+      return [id, withBackgroundHead(snapshot, headNames.get(id))] as const;
+    })
   );
   return Object.fromEntries(entries) as Record<CountryId, NationWorldSnapshot>;
 }

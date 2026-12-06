@@ -5,7 +5,9 @@ import { getDb } from "@/lib/mongodb";
 import { requireBasicAuth } from "@/lib/api/requireAuth";
 import { requireCeo, resolveCorporation } from "@/lib/api/corporations/resolveQuery";
 import { getMarketSystemMode } from "@/lib/market/featureFlag";
+import { logEconomicAction } from "@/lib/corporations/economicActionLog";
 import { GET, POST } from "./route";
+vi.mock("@/lib/corporations/economicActionLog", () => ({ logEconomicAction: vi.fn() }));
 vi.mock("@/lib/mongodb", () => ({ getDb: vi.fn() }));
 vi.mock("@/lib/api/requireAuth", () => ({ requireBasicAuth: vi.fn() }));
 vi.mock("@/lib/api/corporations/resolveQuery", () => ({
@@ -62,6 +64,31 @@ it("saves CEO settings with an authority guard and no-store", async () => {
     }
   );
 });
+it("records a supply priority change for the CEO", async () => {
+  const ceoId = new ObjectId();
+  vi.mocked(resolveCorporation).mockResolvedValue({
+    ok: true,
+    corporation: { ...corp, ceoId, internalSupplyPolicy: { priority: "own", discount: 0 } },
+  } as never);
+  expect(
+    (await POST(request("POST", { priority: "market", discount: 0 }), { params })).status
+  ).toBe(200);
+  expect(logEconomicAction).toHaveBeenCalledWith(
+    db,
+    expect.objectContaining({
+      characterId: ceoId,
+      actionType: "setInternalSupplyPolicy",
+      result: expect.objectContaining({
+        message: `${id.toHexString()} supply priority own -> market`,
+      }),
+    })
+  );
+});
+it("records nothing when the save is refused", async () => {
+  db.collectionMocks.corporations.updateOne.mockResolvedValue({ matchedCount: 0 });
+  await POST(request("POST", { priority: "market", discount: 0 }), { params });
+  expect(logEconomicAction).not.toHaveBeenCalled();
+});
 it("rejects unauthorized reads and writes before querying holdings", async () => {
   vi.mocked(requireCeo).mockReturnValue(new Response("Forbidden", { status: 403 }) as never);
   expect((await GET(request("GET"), { params })).status).toBe(403);
@@ -75,10 +102,21 @@ it("rejects invalid discounts, unknown policies and extra fields", async () => {
     { priority: "own", discount: 0.21 },
     { priority: "bad", discount: 0 },
     { priority: "own", discount: 0, unsafe: true },
+    { priority: "own", discount: 0, transferPricing: "anything" },
   ])
     expect((await POST(request("POST", body), { params })).status).toBe(400);
   expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
 });
+it.each(["free", "cost", "market"])(
+  "persists the validated %s internal transfer mode",
+  async (transferPricing) => {
+    const body = { priority: "own", discount: 0.1, transferPricing };
+    expect((await POST(request("POST", body), { params })).status).toBe(200);
+    expect(db.collectionMocks.corporations.updateOne).toHaveBeenCalledWith(expect.anything(), {
+      $set: { internalSupplyPolicy: body, updatedAt: expect.any(Date) },
+    });
+  }
+);
 it("reports a concurrent CEO change rather than false success", async () => {
   db.collectionMocks.corporations.updateOne.mockResolvedValue({ matchedCount: 0 });
   expect((await POST(request("POST", { priority: "own", discount: 0.1 }), { params })).status).toBe(
@@ -154,7 +192,7 @@ it("disables internal priority while group coordination is active without deleti
   db.collection("gameConfig");
   db.collection("gameState");
   db.collectionMocks.gameConfig.findOne.mockResolvedValue({ groupSupplyCoordinationEnabled: true });
-  db.collectionMocks.gameState.findOne.mockResolvedValue({ subsidiaryCorporationsEnabled: true });
+  db.collectionMocks.gameState.findOne.mockResolvedValue({});
   const read = await GET(request("GET"), { params });
   expect(await read.json()).toMatchObject({ available: false, groupCoordinationActive: true });
   expect((await POST(request("POST", { priority: "own", discount: 0.1 }), { params })).status).toBe(
@@ -264,4 +302,60 @@ it("shows an inherited group haul without exposing the parent's legacy own-only 
       freightPerUnitAnchor: 5,
     },
   ]);
+});
+
+it("in a funded world reads own-site deliveries from the settled receipts", async () => {
+  db.collection("gameConfig");
+  db.collection("gameState");
+  db.collectionMocks.gameConfig.findOne.mockResolvedValue({ producerMarketLiveFromTurn: 5 });
+  db.collectionMocks.gameState.findOne.mockResolvedValue({ currentTurn: 21 });
+  db.collectionMocks.corporateSectors.find.mockReturnValue({
+    toArray: async () => [
+      {
+        internalSupplyReceipt: { turn: 20, received: {}, reserved: {}, discountCostAnchor: 0 },
+        producerSettlement: {
+          turn: 20,
+          products: [
+            {
+              commodity: "energy",
+              producedUnits: 10,
+              soldUnits: 0,
+              internalDeliveredUnits: 10,
+              askingUnitPrice: 2,
+            },
+          ],
+        },
+      },
+    ],
+  });
+  const body = await (await GET(request("GET"), { params })).json();
+  expect(body.fundedMarket).toBe(true);
+  expect(body.lastTurn).toBe(20);
+  expect(body.ownSites.rows).toEqual([
+    {
+      commodity: "energy",
+      madeUnits: 240,
+      ownSiteUnits: 240,
+      soldUnits: 0,
+      valueAnchor: 480,
+    },
+  ]);
+  expect(body.received).toEqual({});
+  // No saved policy: own sites come first in a funded world.
+  expect(body.policy.priority).toBe("own");
+  expect(body.effectivePolicy.priority).toBe("own");
+});
+
+it("in a funded world keeps an explicit open market choice", async () => {
+  db.collection("gameConfig");
+  db.collection("gameState");
+  db.collectionMocks.gameConfig.findOne.mockResolvedValue({ producerMarketLiveFromTurn: 5 });
+  db.collectionMocks.gameState.findOne.mockResolvedValue({ currentTurn: 21 });
+  const chosen = { ...corp, internalSupplyPolicy: { priority: "market", discount: 0 } };
+  vi.mocked(resolveCorporation).mockResolvedValue({ ok: true, corporation: chosen } as never);
+  db.collectionMocks.corporations.find.mockReturnValue({ toArray: async () => [chosen] });
+  const body = await (await GET(request("GET"), { params })).json();
+  expect(body.policy.priority).toBe("market");
+  expect(body.effectivePolicy.priority).toBe("market");
+  expect(body.ownSites).toBeNull();
 });

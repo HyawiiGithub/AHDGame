@@ -16,7 +16,7 @@
  * inside bootstrapGameWorld's own callees — resolves to the sandbox.
  *
  * NEVER point SIM_MONGODB_URI at the production database. This agent
- * environment IS the production Hetzner box; there is no accidental-safety
+ * environment IS the production host; there is no accidental-safety
  * net here beyond this script's own guardrails.
  *
  * Usage:
@@ -45,8 +45,6 @@ import type { GameConfig } from "@/lib/db/types/gameConfig";
 import type { GameHealthSummary } from "@/lib/db/types/gameHealthSnapshot";
 import type { TurnLog } from "@/lib/db/types/turnLog";
 import type { WorldsimCorporationBootstrapResult } from "@/lib/sim/worldsimCorporationBootstrap";
-import { MARKET_MODE_ORDER, type MarketSystemMode } from "@/lib/market/modes";
-import { LABOUR_MODE_ORDER, type LabourSystemMode } from "@/lib/labour/modes";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
 import { applyCloneControllerPolicy } from "@/lib/sim/cloneControllers";
 import {
@@ -67,7 +65,6 @@ import {
   parseFrontierEntryExperimentArg,
   parseOptionalBoolean,
   SIM_ALL_FEATURE_FLAGS_EXCLUDE,
-  type FreightSettlementExperimentMode,
 } from "@/lib/sim/economicExperiment";
 
 interface SimRunDoc {
@@ -99,7 +96,6 @@ interface SimRunDoc {
   electionScope?: string[] | null;
   emptyCandidateSupplyCountries?: string[];
   economicExperiment?: {
-    freightSettlementMode?: FreightSettlementExperimentMode;
     canonicalFreightBillingEnabled?: boolean;
     shortageResponsiveSourcingEnabled?: boolean;
     indexFundBondLiquidityEnabled?: boolean;
@@ -231,40 +227,7 @@ if (!SIM_MONGODB_URI) {
 const seed = arg("seed") ?? "default";
 const preset = arg("preset") ?? DEFAULT_SEED_PRESET;
 const turns = Number(arg("turns") ?? "500");
-// Structural market rework rollout tier. Defaults to unset (leaves the
-// bootstrap default, i.e. "off") so existing runs are unchanged. Patched onto
-// the sandbox gameConfig right after bootstrap so the whole run exercises it.
-//
-// Sourced from MARKET_MODE_ORDER rather than a local literal: the literal
-// silently omitted every tier added after it was written (it stopped at
-// "capital", so the harness could not run "plants" at all — the one tier that
-// most needs sim validation before its flip). @/lib/market/modes is a pure
-// constant module — no imports, no Mongo, no env — so importing it eagerly
-// cannot race the env-var setup below, unlike @/lib/market/featureFlag.
-const marketModeRaw = arg("market-mode");
-if (marketModeRaw && !MARKET_MODE_ORDER.includes(marketModeRaw as MarketSystemMode)) {
-  console.error(`--market-mode must be one of ${MARKET_MODE_ORDER.join(", ")}`);
-  process.exit(1);
-}
-const marketMode = marketModeRaw as MarketSystemMode | undefined;
 
-// --labour-mode is the exact counterpart of --market-mode. Both tiers were
-// raised together (wages->full, ledger->capital) when fresh worlds adopted the
-// production posture, but only the market half could be exercised here, so a
-// harness A/B silently held labour at the preset default and reported itself as
-// a clean comparison. Sourced from @/lib/labour/modes for the same purity
-// reason the market import documents.
-const labourModeRaw = arg("labour-mode");
-if (labourModeRaw && !LABOUR_MODE_ORDER.includes(labourModeRaw as LabourSystemMode)) {
-  console.error(`--labour-mode must be one of ${LABOUR_MODE_ORDER.join(", ")}`);
-  process.exit(1);
-}
-const labourMode = labourModeRaw as LabourSystemMode | undefined;
-const freightSettlementRaw = arg("freight-settlement");
-if (freightSettlementRaw && !["shadow", "active"].includes(freightSettlementRaw)) {
-  throw new Error(`--freight-settlement must be shadow or active (got "${freightSettlementRaw}")`);
-}
-const freightSettlementMode = freightSettlementRaw as FreightSettlementExperimentMode | undefined;
 const canonicalFreightBillingEnabled = parseOptionalBoolean(
   arg("canonical-freight-billing"),
   "canonical-freight-billing"
@@ -360,7 +323,7 @@ const preIterationOverride = hasFlag("pre-iteration")
 
 // SIM-ONLY turn-phase profile. The elections-only and economy-only modes isolate
 // one side of the simulation for faster balance runs. Applied to the sandbox
-// gameConfig below (like --market-mode). Default: full turn.
+// gameConfig below. Default: full turn.
 const SIM_TURN_PHASE_MODES = ["full", "elections-only", "economy-only", "macro-only"];
 const modeRaw = arg("mode");
 if (modeRaw && !SIM_TURN_PHASE_MODES.includes(modeRaw)) {
@@ -494,6 +457,7 @@ function log(msg: string) {
 async function main() {
   const { getDb } = await import("@/lib/mongodb");
   const { bootstrapGameWorld } = await import("@/lib/admin/bootstrapGameWorld");
+  const { assertSeedContractForReset } = await import("@/lib/admin/resetPreflight");
   const { forceFullAutonomy, stampInitialGameClock } = await import("@/lib/sim/forceFullAutonomy");
   const { backfillMissingSeats } = await import("@/lib/sim/backfillMissingSeats");
   const { bootstrapWorldsimCorporations } = await import("@/lib/sim/worldsimCorporationBootstrap");
@@ -575,6 +539,7 @@ async function main() {
   const preIteration = preIterationOverride ?? presetDefaultsToFoundingPhase(preset);
 
   if (!alreadyBootstrapped) {
+    assertSeedContractForReset(preset);
     // Order matters: bootstrapGameWorld's OWN internal initializeGameState()
     // call is idempotent (returns the existing doc untouched if one already
     // exists) — so the gameState clock must be created and stamped to the
@@ -663,9 +628,6 @@ async function main() {
         demographicsDemand,
         macroGrowth,
         allFeatureFlags,
-        marketMode,
-        labourMode,
-        freightSettlementMode,
         canonicalFreightBillingEnabled,
         shortageResponsiveSourcingEnabled,
         indexFundBondLiquidityEnabled,
@@ -688,30 +650,6 @@ async function main() {
       );
     }
 
-    // Apply the structural-market rollout tier for this run (if requested).
-    // Sim-only: patches the sandbox gameConfig so every turn resolves
-    // getMarketSystemMode() to this tier — the NPP auto-posture path in the
-    // clearing engine then drives pricing for all AI/unowned sectors.
-    if (marketMode) {
-      await db
-        .collection<GameConfig>("gameConfig")
-        .updateOne(
-          { _id: "default" },
-          { $set: { marketSystemMode: marketMode } },
-          { upsert: true }
-        );
-      log(`Set marketSystemMode="${marketMode}" on sandbox gameConfig`);
-    }
-    if (labourMode) {
-      await db
-        .collection<GameConfig>("gameConfig")
-        .updateOne(
-          { _id: "default" },
-          { $set: { labourSystemMode: labourMode } },
-          { upsert: true }
-        );
-      log(`Set labourSystemMode="${labourMode}" on sandbox gameConfig`);
-    }
     if (scarcityDrift) {
       await db
         .collection<GameConfig>("gameConfig")
@@ -823,7 +761,7 @@ async function main() {
     // /api/admin/corporations/spawn-npp-all in production) — never automatic
     // during turn processing. Mirror that same admin tool here, once, so a
     // pure-NPP sim world actually has a corporate sector for NPPs to invest
-    // in. Three corps per sector (17 sectors) per country, NPP CEO + 49%
+    // in. Three corps per sector (15 sectors) per country, NPP CEO + 49%
     // public float each, for real intra-sector competition — market-share
     // dynamics ratio all competing corps against a shared, bounded market
     // (marketShare.ts), so this models competition rather than inflating
@@ -908,7 +846,6 @@ async function main() {
   // mirrors financialTxLog into ledgerEntries, snapshots balances, and runs the
   // per-turn reconciler. See docs/plans/2026-07-05-shadow-ledger-plan.md §3.
   const economicExperiment = {
-    freightSettlementMode,
     canonicalFreightBillingEnabled,
     shortageResponsiveSourcingEnabled,
     indexFundBondLiquidityEnabled,
@@ -967,32 +904,12 @@ async function main() {
 
   if (cloneMode && !preserveLiveConfig) {
     // The DB is a restore of the live world. By default make it AI-driven:
-    // patch the market tier, flip every human-run corp to an NPP-run one, and
+    // flip every human-run corp to an NPP-run one, and
     // open the world-level autonomy gates (forceFullAutonomy). With
     // --preserve-player-rail, retain existing corporation controllers while
-    // still applying the world-level gates. Order: market mode and any corp
+    // still applying the world-level gates. Order: any corp
     // conversion before autonomy gates, so the first turn sees the requested
     // controller and economy posture.
-    if (marketMode) {
-      await db
-        .collection<GameConfig>("gameConfig")
-        .updateOne(
-          { _id: "default" },
-          { $set: { marketSystemMode: marketMode } },
-          { upsert: true }
-        );
-      log(`[clone] set marketSystemMode="${marketMode}" on cloned gameConfig`);
-    }
-    if (labourMode) {
-      await db
-        .collection<GameConfig>("gameConfig")
-        .updateOne(
-          { _id: "default" },
-          { $set: { labourSystemMode: labourMode } },
-          { upsert: true }
-        );
-      log(`[clone] set labourSystemMode="${labourMode}" on cloned gameConfig`);
-    }
     if (scarcityDrift) {
       await db
         .collection<GameConfig>("gameConfig")
@@ -1056,13 +973,6 @@ async function main() {
     .collection<GameConfig>("gameConfig")
     .updateOne({ _id: "default" }, { $set: { simSandbox: true } }, { upsert: true });
 
-  if (macroGrowth) {
-    await db
-      .collection<GameState>("gameState")
-      .updateOne({ _id: "current" }, { $set: { macroGrowthV1: true } });
-    log("Set macroGrowthV1=true on sandbox gameState");
-  }
-
   if (allFeatureFlags) {
     const { DEFAULT_GAME_STATE_FLAGS } = await import("@/lib/seeds/reference/featureFlagDefaults");
     // Experimental gates stay out: arming the frontier-entry trial as a side
@@ -1080,7 +990,7 @@ async function main() {
 
   // ── SIM-ONLY: elections-only turn profile + country scope ──────────────────
   // Runs for fresh, resumed AND clone worlds (idempotent) so the profile always
-  // takes effect before the turn loop, mirroring how --market-mode is applied.
+  // takes effect before the turn loop.
   if (simTurnPhaseMode) {
     await db
       .collection<GameConfig>("gameConfig")

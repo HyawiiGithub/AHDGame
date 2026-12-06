@@ -121,9 +121,11 @@ export interface CongressLeader extends IterationStampFields {
   updatedAt: Date;
 }
 
-export type NominationStatus = "open" | "voting" | "confirmed" | "failed" | "cancelled";
+type NominationStatus = "open" | "voting" | "confirmed" | "failed" | "cancelled";
 
 export interface SpeakerElection {
+  rejectionVotes?: Record<string, "for">;
+  outcome?: "rejected" | null;
   _id: "current";
   status: "voting" | "closed" | "cancelled";
   startedAt: Date;
@@ -136,6 +138,8 @@ export interface SpeakerElection {
 }
 
 export interface SpeakerNomination extends IterationStampFields {
+  /** Serializes concurrent ballot moves in this race. */
+  leadershipBallotRevision?: number;
   _id: ObjectId;
   nomineeId: ObjectId;
   nomineeName: string;
@@ -218,6 +222,8 @@ export interface BundestagspraesidentElection {
  * members); eligible voters are likewise the seated MdBs.
  */
 export interface BundestagspraesidentNomination {
+  /** Serializes concurrent ballot moves in this race. */
+  leadershipBallotRevision?: number;
   _id: ObjectId;
   nomineeId: ObjectId;
   nomineeName: string;
@@ -260,6 +266,8 @@ export interface NpcscChairElection {
  * nominees and voters are seated NPC delegates.
  */
 export interface NpcscChairNomination {
+  /** Serializes concurrent ballot moves in this race. */
+  leadershipBallotRevision?: number;
   _id: ObjectId;
   nomineeId: ObjectId;
   nomineeName: string;
@@ -299,6 +307,8 @@ export interface CppccChairElection {
  * Stored in `cppccChairNominations`.
  */
 export interface CppccChairNomination {
+  /** Serializes concurrent ballot moves in this race. */
+  leadershipBallotRevision?: number;
   _id: ObjectId;
   nomineeId: ObjectId;
   nomineeName: string;
@@ -332,6 +342,8 @@ export interface HouseLeadershipElection {
 }
 
 export interface HouseLeadershipNomination extends IterationStampFields {
+  /** Serializes concurrent ballot moves in this race. */
+  leadershipBallotRevision?: number;
   _id: ObjectId;
   role: HouseLeadershipElectionRole;
   nomineeId: ObjectId;
@@ -366,6 +378,8 @@ export interface SenateLeadershipElection {
 }
 
 export interface SenateLeadershipNomination extends IterationStampFields {
+  /** Serializes concurrent ballot moves in this race. */
+  leadershipBallotRevision?: number;
   _id: ObjectId;
   role: SenateLeadershipElectionRole;
   nomineeId: ObjectId;
@@ -380,22 +394,6 @@ export interface SenateLeadershipNomination extends IterationStampFields {
   votesAgainst: number;
   votes: Record<string, "for" | "against">;
   whippedFromVote?: WhippedFromVoteMap;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-/** @deprecated Use SenateLeadershipNomination with role "pro_tempore" instead. */
-export interface ProTemporeNomination {
-  _id: ObjectId;
-  nomineeId: ObjectId;
-  nomineeName: string;
-  nomineeParty?: string;
-  nominatedById: ObjectId;
-  nominatedByName: string;
-  status: NominationStatus;
-  votesFor: number;
-  votesAgainst: number;
-  votes: Record<string, "for" | "against">;
   createdAt: Date;
   updatedAt: Date;
 }

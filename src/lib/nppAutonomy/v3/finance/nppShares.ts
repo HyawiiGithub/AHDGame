@@ -1,3 +1,7 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
+import { afterCommit } from "@/lib/db/sessionDb";
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
+import { getCurrentTurn } from "@/lib/currentTurn";
 /**
  * The trade's equity pool, read once. It prices the quote and answers pool
  * existence for the settlement legs, which would otherwise each read the same
@@ -52,6 +56,9 @@ import {
 } from "@/lib/corporations/shareEscrowSettlement";
 import { COUNTRY_CURRENCY_MAP, getSeedCurrencyCode } from "@/lib/constants/currencies";
 import { nppHomeFxRate, localToAnchor } from "./nppEconomicAccount";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { nppsCollection } from "@/lib/db/repositories/npps";
+import { witnessNppShareCash } from "./shareCashLedger";
 
 export type NppShareBuyResult =
   | {
@@ -79,7 +86,7 @@ export type NppShareBuySnapshot = Pick<
   | "shareBuybackMode"
 >;
 
-export async function nppBuyShares(
+async function buySharesInTransaction(
   db: Db,
   npp: Pick<NPP, "_id" | "countryId">,
   corporationId: ObjectId,
@@ -98,14 +105,14 @@ export async function nppBuyShares(
    */
   pools?: Map<CurrencyCode, EquityMarketPool>
 ): Promise<NppShareBuyResult> {
-  if (!Number.isInteger(shares) || shares <= 0) {
+  if (!Number.isSafeInteger(shares) || shares <= 0) {
     return { ok: false, reason: "Shares must be a positive integer." };
   }
 
   const corp =
     corpSnapshot?._id.equals(corporationId) === true
       ? corpSnapshot
-      : await db.collection<Corporation>("corporations").findOne({ _id: corporationId });
+      : await corporationsCollection(db).findOne({ _id: corporationId });
   if (!corp) return { ok: false, reason: "Corporation not found." };
   if (corp.isPrivate) return { ok: false, reason: "Corporation is private." };
   if (corp.isNationalized) return { ok: false, reason: "Corporation is nationalized." };
@@ -133,6 +140,8 @@ export async function nppBuyShares(
   const cost = Math.round(shares * executionPrice * 100) / 100;
   // Share price is LOCAL; the economic account is ₳ — convert at the FX boundary.
   const rate = homeRate ?? (await nppHomeFxRate(db, npp.countryId, undefined, preset));
+  if (!Number.isFinite(rate) || rate <= 0 || !Number.isFinite(cost) || cost <= 0)
+    return { ok: false, reason: "Share currency quote is unavailable." };
   const costAnchor = localToAnchor(cost, rate);
   const now = new Date();
 
@@ -158,7 +167,7 @@ export async function nppBuyShares(
 
   // Deduct from the personal forex account first (atomic guard), then credit
   // shares. NOT campaign `funds` — equity investing is real-economy.
-  const deducted = await db.collection<NPP>("npps").findOneAndUpdate(
+  const deducted = await nppsCollection(db).findOneAndUpdate(
     { _id: npp._id, nppInvestmentCashAnchor: { $gte: costAnchor } },
     { $inc: { nppInvestmentCashAnchor: -costAnchor }, $set: { updatedAt: now } },
     // Only the balance is read back; an NPP document is ~28 KB.
@@ -185,12 +194,10 @@ export async function nppBuyShares(
   );
   if (!credited) {
     // Float was taken between read and credit — refund and bail, no partial state.
-    await db
-      .collection<NPP>("npps")
-      .updateOne(
-        { _id: npp._id },
-        { $inc: { nppInvestmentCashAnchor: costAnchor }, $set: { updatedAt: new Date() } }
-      );
+    await nppsCollection(db).updateOne(
+      { _id: npp._id },
+      { $inc: { nppInvestmentCashAnchor: costAnchor }, $set: { updatedAt: new Date() } }
+    );
     return { ok: false, reason: "Share float no longer available; purchase refunded." };
   }
 
@@ -201,6 +208,8 @@ export async function nppBuyShares(
     sharesBought: shares,
     pools: tradePools,
   });
+
+  await witnessNppShareCash(db, npp, -costAnchor, now);
 
   return {
     ok: true,
@@ -254,7 +263,7 @@ export type NppShareSellSnapshot = Pick<
   | "ceoId"
 >;
 
-export async function nppSellShares(
+async function sellSharesInTransaction(
   db: Db,
   npp: Pick<NPP, "_id" | "countryId">,
   corporationId: ObjectId,
@@ -266,14 +275,14 @@ export async function nppSellShares(
   corpSnapshot?: NppShareSellSnapshot,
   preset?: string
 ): Promise<NppShareSellResult> {
-  if (!Number.isInteger(shares) || shares <= 0) {
+  if (!Number.isSafeInteger(shares) || shares <= 0) {
     return { ok: false, reason: "Shares must be a positive integer." };
   }
 
   const corp =
     corpSnapshot?._id.equals(corporationId) === true
       ? corpSnapshot
-      : await db.collection<Corporation>("corporations").findOne({ _id: corporationId });
+      : await corporationsCollection(db).findOne({ _id: corporationId });
   if (!corp) return { ok: false, reason: "Corporation not found." };
   if (corp.isPrivate) return { ok: false, reason: "Corporation is private." };
   if (corp.isNationalized) return { ok: false, reason: "Corporation is nationalized." };
@@ -308,6 +317,8 @@ export async function nppSellShares(
   const orderFlowEligible = isOrderFlowPriceEligible(corp.publicFloat, corp.totalShares);
   const proceeds = Math.round(shares * executionPrice * 100) / 100;
   const rate = homeRate ?? (await nppHomeFxRate(db, npp.countryId, undefined, preset));
+  if (!Number.isFinite(rate) || rate <= 0 || !Number.isFinite(proceeds) || proceeds <= 0)
+    return { ok: false, reason: "Share currency quote is unavailable." };
   const proceedsAnchor = localToAnchor(proceeds, rate);
   const now = new Date();
 
@@ -375,14 +386,16 @@ export async function nppSellShares(
     return { ok: false, reason: "Shares no longer available; sale reversed." };
   }
 
-  const credited = await db.collection<NPP>("npps").findOneAndUpdate(
+  const credited = await nppsCollection(db).findOneAndUpdate(
     { _id: npp._id },
     { $inc: { nppInvestmentCashAnchor: proceedsAnchor }, $set: { updatedAt: now } },
     // Only the balance is read back; an NPP document is ~28 KB.
     { returnDocument: "after", projection: { nppInvestmentCashAnchor: 1 } }
   );
 
-  void onFloatSellCommitted(db, corp, proceeds, { pools });
+  if (credited) await witnessNppShareCash(db, npp, proceedsAnchor, now);
+
+  await onFloatSellCommitted(db, corp, proceeds, { pools });
 
   return {
     ok: true,
@@ -392,4 +405,97 @@ export async function nppSellShares(
     proceedsAnchor,
     investmentCashAnchor: credited?.nppInvestmentCashAnchor ?? 0,
   };
+}
+
+export async function nppBuyShares(
+  db: Db,
+  npp: Pick<NPP, "_id" | "countryId">,
+  corporationId: ObjectId,
+  shares: number,
+  homeRate?: number,
+  corpSnapshot?: NppShareBuySnapshot,
+  preset?: string,
+  pools?: Map<CurrencyCode, EquityMarketPool>,
+  settlementTurn?: number
+): Promise<NppShareBuyResult> {
+  const turn = settlementTurn ?? (await getCurrentTurn(db));
+  return withAtomicResult(db, (tx) =>
+    withTurnValueSettlement(
+      tx,
+      "npp-stock-purchase",
+      turn,
+      async (inner) => {
+        const localPools = pools
+          ? new Map([...pools].map(([key, pool]) => [key, { ...pool }]))
+          : undefined;
+        const opening = new Map(
+          [...(localPools ?? [])].map(([key, pool]) => [key, pool.cashLocal ?? 0])
+        );
+        const result = await buySharesInTransaction(
+          inner,
+          npp,
+          corporationId,
+          shares,
+          homeRate,
+          corpSnapshot,
+          preset,
+          localPools
+        );
+        if (result.ok)
+          await afterCommit(inner, () => {
+            if (corpSnapshot)
+              corpSnapshot.publicFloat = (corpSnapshot.publicFloat ?? 0) - result.shares;
+            if (pools && localPools)
+              for (const [key, pool] of localPools) {
+                const original = pools.get(key),
+                  delta = (pool.cashLocal ?? 0) - (opening.get(key) ?? 0);
+                if (original && delta) original.cashLocal = (original.cashLocal ?? 0) + delta;
+              }
+          });
+        return result;
+      },
+      { sourceKey: `${turn}:${npp._id}` }
+    )
+  );
+}
+
+export async function nppSellShares(
+  db: Db,
+  npp: Pick<NPP, "_id" | "countryId">,
+  corporationId: ObjectId,
+  shares: number,
+  currentTurn: number,
+  homeRate?: number,
+  corpSnapshot?: NppShareSellSnapshot,
+  preset?: string
+): Promise<NppShareSellResult> {
+  return withAtomicResult(db, (tx) =>
+    withTurnValueSettlement(
+      tx,
+      "npp-stock-sale",
+      currentTurn,
+      async (inner) => {
+        const result = await sellSharesInTransaction(
+          inner,
+          npp,
+          corporationId,
+          shares,
+          currentTurn,
+          homeRate,
+          corpSnapshot,
+          preset
+        );
+        if (result.ok && corpSnapshot)
+          await afterCommit(inner, () => {
+            corpSnapshot.publicFloat = (corpSnapshot.publicFloat ?? 0) + result.shares;
+            const holding = corpSnapshot.shareholders?.find((holder) =>
+              holder.nppId?.equals(npp._id)
+            );
+            if (holding) holding.shares -= result.shares;
+          });
+        return result;
+      },
+      { sourceKey: `${currentTurn}:${npp._id}:${corporationId}` }
+    )
+  );
 }

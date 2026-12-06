@@ -38,6 +38,8 @@ describe("applyResetLawBillEnactment", () => {
   });
 
   it("persists a regional program and exactly-once enactment receipt", async () => {
+    db.collection("stateBudgets");
+    db.collectionMocks.stateBudgets.findOne.mockResolvedValue({ _id: "PA", countryId: "US" });
     const worldId = "world-test";
     const board = buildOpeningLawBoards1991(worldId, 1).find(
       (candidate) => candidate._id === "US:PA"
@@ -115,12 +117,32 @@ describe("applyResetLawBillEnactment", () => {
       countryId: "US" as const,
       stateId: "PA",
       provisions: [provision],
+      votes: { ["000000000000000000000001"]: "for" as const },
     };
 
     await expect(applyResetLawBillEnactment(db as unknown as Db, bill, 2)).resolves.toEqual({
       applied: true,
       programs: 1,
     });
+    expect(db.collectionMocks.characters!.bulkWrite).toHaveBeenCalledTimes(1);
+    expect(db.collectionMocks.stateBudgets.updateOne).toHaveBeenCalledTimes(1);
+    expect(db.collectionMocks.stateBudgets.updateOne).toHaveBeenCalledWith(
+      { _id: "PA", countryId: "US" },
+      expect.objectContaining({
+        $inc: expect.objectContaining({
+          "spending.total": selected.annualAllocationDelta,
+        }),
+      }),
+      { session: {} }
+    );
+    db.collectionMocks.resetLawEnactmentReceipts!.findOne.mockResolvedValue({
+      programIds: ["existing"],
+    });
+    await expect(applyResetLawBillEnactment(db as unknown as Db, bill, 2)).resolves.toEqual({
+      applied: false,
+      programs: 1,
+    });
+    expect(db.collectionMocks.characters!.bulkWrite).toHaveBeenCalledTimes(1);
     expect(db.collectionMocks.resetLawPrograms!.replaceOne).toHaveBeenCalledWith(
       { _id: `${worldId}:US:PA:L19`, worldId },
       expect.objectContaining({

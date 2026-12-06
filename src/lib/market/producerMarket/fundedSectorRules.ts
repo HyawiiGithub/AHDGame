@@ -1,23 +1,27 @@
 /**
  * Funded producer turn: how one settled receipt replaces the legacy sector
- * result (funded-market cutover, phase B slice S3).
+ * result.
  *
- * The funded settlement has already moved the cash (sales in; wages, site bills
- * and input purchases out) and written each plant's physical state. The legacy
- * per-sector pass still runs for everything the settlement does not own
- * (labour telemetry, growth, valuation inputs), but on a funded turn:
+ * The funded settlement has already moved cash and written each plant's
+ * physical state. On a funded turn:
  * - revenue, margin and costs come from the receipt;
- * - fields the settlement owns, and the legacy inventory, are never written;
+ * - settlement-owned fields and legacy inventory are never written;
  * - build-queue and capacity side ops are dropped;
- * - the corporation's cash credit excludes the producer profit the settlement
- *   already paid.
+ * - the cash credit excludes producer profit the settlement already paid.
  *
- * It also publishes the funded demand throttle (`fundedDemandThrottle`): the
- * legacy clearing pass is its other writer and a funded turn never prices that
+ * Also publishes `fundedDemandThrottle`: a funded turn never prices that
  * market, so AI saturation would otherwise read a stale value.
  *
  * Pure: plain data in, plain data out.
  */
+
+import type { SiteCostParts } from "@/lib/corporations/rules/costBreakdown";
+import {
+  computeRevenueEffects,
+  subsidyReceived,
+  type RevenueEffectLegs,
+  type RevenueEffectLine,
+} from "@/lib/corporations/rules/revenueEffects";
 
 /** Sector fields only the funded settlement writes. */
 export const SETTLEMENT_OWNED_SECTOR_FIELDS: readonly string[] = [
@@ -37,9 +41,21 @@ export const SETTLEMENT_OWNED_SECTOR_FIELDS: readonly string[] = [
   // Written from the funded receipt: the legacy throttle reads a market the
   // funded turn never priced, and would overwrite the funded reading.
   "demandThrottleFactor",
+  // Also written from the funded receipt. The legacy gauge reads commodity
+  // balances that never see funded fills, own-site deliveries included, and
+  // sat at its 0.85 governor floor for most of the world.
+  "throughputFactor",
+  "throughputBindingInput",
 ];
 
 export interface FundedReceipt {
+  /** Settled source turn, carried with the accounts rather than inferred by readers. */
+  turn?: number;
+  internalSupplyIncome?: number;
+  internalSupplyCharge?: number;
+  /** Anchor per turn, valuation only: own-site deliveries credited / charged at lane prices. */
+  valuationCredit?: number;
+  valuationCharge?: number;
   /** Anchor per turn. */
   revenue: number;
   /** Anchor per turn: revenue minus inputs consumed, wages and site bills. */
@@ -50,10 +66,18 @@ export interface FundedReceipt {
   unsoldProductionCost?: number;
   /** Anchor per turn: transition floor support this sector received. */
   transitionSupport?: number;
+  /** Anchor per turn: inputs consumed, wages and the site running bill, for the cost record. */
+  inputsConsumed?: number;
+  labour?: number;
+  siteOperating?: number;
+  /** Anchor per turn, stores only: wholesale value of the goods the store resold. Not revenue. */
+  storeGoodsResold?: number;
 }
 
 export interface LegacySectorResultLike {
   hourlyRevenue: number;
+  /** Stores only, anchor per turn: goods resold, reported beside revenue, never inside it. */
+  storeGoodsResold?: number;
   effectiveMargin: number;
   costs: number;
   hourlyGrowthCost: number;
@@ -71,6 +95,23 @@ export interface LegacySectorResultLike {
   fundedDominancePenaltyPp?: number;
   /** Compliance cost inside `costs` on a funded turn (set by `fundedSectorResult`). */
   fundedComplianceCost?: number;
+  /** The legs of `costs` the company's cost record names, per turn. */
+  costParts?: SiteCostParts;
+  /** State dominance: percent added to the site's operating costs. Absent = none. */
+  fundedDominanceCostPct?: number;
+  /**
+   * Fit, policy, event and monopoly legs, in points of sold revenue, that a
+   * funded turn turns into revenue effects. Absent = revenue effects off.
+   */
+  fundedRevenueLegs?: RevenueEffectLegs;
+  /** Subsidy legs in points of sold revenue, paid by the government on its own line. */
+  fundedSubsidyPp?: number;
+  /** Revenue the plant sold, before effects (set by `fundedSectorResult`). */
+  fundedSalesRevenue?: number;
+  /** Revenue effects that applied this turn, anchor per turn (set by `fundedSectorResult`). */
+  fundedRevenueEffects?: RevenueEffectLine[];
+  /** Subsidy the government pays the company this turn, anchor per turn, not sales revenue. */
+  fundedSubsidyReceived?: number;
 }
 
 /**
@@ -86,19 +127,46 @@ export interface LegacySectorResultLike {
 export function fundedSectorResult<T extends LegacySectorResultLike>(
   legacy: T,
   r: FundedReceipt
-): T {
+): T &
+  Pick<
+    LegacySectorResultLike,
+    "fundedSalesRevenue" | "fundedRevenueEffects" | "fundedSubsidyReceived"
+  > & { costParts: SiteCostParts } {
+  // Management allocations stay out of economic revenue, tax and valuation bases.
   const revenue = Math.max(0, finite(r.revenue));
   const producerCosts = Math.max(0, revenue - finite(r.profit));
   const growthCost = fundedGrowthCost(legacy, revenue);
   const compliance = revenue * Math.max(0, finite(legacy.fundedRegulatoryBurdenRate ?? 0));
+  // State dominance raises the site's operating bill by a share of it.
+  const dominanceCost =
+    (producerCosts * Math.max(0, finite(legacy.fundedDominanceCostPct ?? 0))) / 100;
   const costs =
     producerCosts +
+    dominanceCost +
     growthCost +
     compliance +
     (revenue * Math.max(0, finite(legacy.fundedSizeCostPp ?? 0))) / 100;
+  const managementOverhead = (revenue * Math.max(0, finite(legacy.fundedSizeCostPp ?? 0))) / 100;
+  const effects = legacy.fundedRevenueLegs
+    ? computeRevenueEffects({ soldRevenue: revenue, legs: legacy.fundedRevenueLegs })
+    : null;
+  const effectsTotal = effects?.totalAmount ?? 0;
+  const totalRevenue = revenue + effectsTotal;
+  const subsidy = effects ? subsidyReceived(revenue, legacy.fundedSubsidyPp ?? 0) : 0;
   return {
     ...legacy,
-    hourlyRevenue: revenue,
+    costParts: {
+      wages: Math.max(0, finite(r.labour ?? 0)),
+      inputs: Math.max(0, finite(r.inputsConsumed ?? 0)),
+      maintenance: Math.max(0, finite(r.siteOperating ?? 0)),
+      managementOverhead,
+      dominanceCost,
+      freight: 0,
+    },
+    hourlyRevenue: totalRevenue,
+    ...(r.storeGoodsResold != null && r.storeGoodsResold > 0
+      ? { storeGoodsResold: r.storeGoodsResold }
+      : {}),
     hourlyGrowthCost: growthCost,
     ...(legacy.growthInvestmentAnchor !== undefined
       ? { growthInvestmentAnchor: legacy.growthInvestmentAnchor > 0 ? growthCost : 0 }
@@ -106,7 +174,14 @@ export function fundedSectorResult<T extends LegacySectorResultLike>(
     regulatoryBurden: compliance,
     fundedComplianceCost: compliance,
     costs,
-    effectiveMargin: revenue > 0 ? ((revenue - costs) / revenue) * 100 : 0,
+    effectiveMargin: totalRevenue > 0 ? ((totalRevenue - costs) / totalRevenue) * 100 : 0,
+    ...(effects
+      ? {
+          fundedSalesRevenue: revenue,
+          fundedRevenueEffects: effects.lines,
+          fundedSubsidyReceived: subsidy,
+        }
+      : {}),
   };
 }
 
@@ -121,6 +196,83 @@ function fundedGrowthCost(legacy: LegacySectorResultLike, revenue: number): numb
 }
 
 type Op = { updateOne: { filter: Record<string, unknown>; update: Record<string, unknown> } };
+
+/** Stamp a sector's existing update after its funded valuation is known. */
+export function stampFundedSectorUpdate(
+  set: Record<string, unknown>,
+  receipt: FundedReceipt,
+  result: LegacySectorResultLike,
+  daily: ((anchorPerTurn: number) => number) | number,
+  turnsPerDay: number,
+  valuationProfitHistory?: readonly { turn: number; profit: number }[]
+): void {
+  for (const field of SETTLEMENT_OWNED_SECTOR_FIELDS) delete set[field];
+  Object.assign(set, {
+    realizedRevenue: fundedDailyValue(result.hourlyRevenue, daily, turnsPerDay),
+    ...(valuationProfitHistory ? { valuationProfitHistory } : {}),
+    producedUnits: Math.round(receipt.producedUnits * turnsPerDay * 100) / 100,
+    soldUnits: Math.round(receipt.soldUnits * turnsPerDay * 100) / 100,
+    effectiveProfitMargin: Math.round(result.effectiveMargin * 100) / 100,
+    ...(result.fundedDominancePenaltyPp !== undefined
+      ? { dominanceMarginPenaltyPp: Math.round(result.fundedDominancePenaltyPp * 100) / 100 }
+      : {}),
+    plantsPnl: fundedPlantsPnl(receipt, result, daily, turnsPerDay),
+  });
+}
+
+function fundedDailyValue(
+  amount: number,
+  daily: ((anchorPerTurn: number) => number) | number,
+  turnsPerDay: number
+): number {
+  return typeof daily === "number" ? amount * turnsPerDay * daily : daily(amount);
+}
+
+function fundedPlantsPnl(
+  receipt: FundedReceipt,
+  result: LegacySectorResultLike,
+  daily: ((anchorPerTurn: number) => number) | number,
+  turnsPerDay: number
+) {
+  return {
+    ...(receipt.turn != null ? { turn: receipt.turn } : {}),
+    ...(result.fundedRevenueEffects
+      ? {
+          salesRevenue: fundedDailyValue(result.fundedSalesRevenue ?? 0, daily, turnsPerDay),
+          revenueEffects: result.fundedRevenueEffects.map((line) => ({
+            key: line.key,
+            label: line.label,
+            amount: fundedDailyValue(line.amount, daily, turnsPerDay),
+          })),
+          subsidyReceived: fundedDailyValue(result.fundedSubsidyReceived ?? 0, daily, turnsPerDay),
+        }
+      : {}),
+    revenue: fundedDailyValue(result.hourlyRevenue, daily, turnsPerDay),
+    profit: fundedDailyValue(result.hourlyRevenue - result.costs, daily, turnsPerDay),
+    totalCost: fundedDailyValue(result.costs, daily, turnsPerDay),
+    compliance: fundedDailyValue(result.fundedComplianceCost ?? 0, daily, turnsPerDay),
+    source: "funded" as const,
+    stockAddedAtCost: fundedDailyValue(receipt.unsoldProductionCost ?? 0, daily, turnsPerDay),
+    transitionSupport: fundedDailyValue(receipt.transitionSupport ?? 0, daily, turnsPerDay),
+    managementOverhead: fundedDailyValue(
+      result.costParts?.managementOverhead ?? 0,
+      daily,
+      turnsPerDay
+    ),
+    dominanceCost: fundedDailyValue(result.costParts?.dominanceCost ?? 0, daily, turnsPerDay),
+    growthCost: fundedDailyValue(result.hourlyGrowthCost, daily, turnsPerDay),
+    ...((receipt.internalSupplyIncome ?? 0) > 0
+      ? {
+          internalSupplyIncome: fundedDailyValue(receipt.internalSupplyIncome!, daily, turnsPerDay),
+        }
+      : {}),
+    ...((receipt.internalSupplyCharge ?? 0) > 0
+      ? {
+          internalSupplyCharge: fundedDailyValue(receipt.internalSupplyCharge!, daily, turnsPerDay),
+        }
+      : {}),
+  };
+}
 
 /**
  * Keeps the legacy sector ops for one sector minus everything the settlement
@@ -152,6 +304,8 @@ export function fundedSectorOpsAll(
       receipt: FundedReceipt;
       result: LegacySectorResultLike;
       daily: (anchorPerTurn: number) => number;
+      /** Recent settled profit the valuation averaged, stored for the next turn. */
+      valuationProfitHistory?: readonly { turn: number; profit: number }[];
     }
   >,
   /** Turns per day: receipt units are per turn, the sector fields are daily. */
@@ -167,35 +321,13 @@ export function fundedSectorOpsAll(
       out.push(op);
       continue;
     }
-    const { receipt, result, daily } = entry;
+    const { receipt, result, daily, valuationProfitHistory } = entry;
     const update = op.updateOne.update as Record<string, Record<string, unknown> | undefined>;
     const set = Object.fromEntries(
       Object.entries(update.$set ?? {}).filter(([f]) => !owned.has(rootOf(f)))
     );
     if (!stamped.has(id) && update.$set) {
-      Object.assign(set, {
-        realizedRevenue: daily(result.hourlyRevenue),
-        producedUnits: Math.round(receipt.producedUnits * turnsPerDay * 100) / 100,
-        soldUnits: Math.round(receipt.soldUnits * turnsPerDay * 100) / 100,
-        effectiveProfitMargin: Math.round(result.effectiveMargin * 100) / 100,
-        // The legacy pass recorded its own (ramp-faded) penalty; show what this turn charged.
-        ...(result.fundedDominancePenaltyPp !== undefined
-          ? {
-              dominanceMarginPenaltyPp: Math.round(result.fundedDominancePenaltyPp * 100) / 100,
-            }
-          : {}),
-        plantsPnl: {
-          revenue: daily(result.hourlyRevenue),
-          profit: daily(result.hourlyRevenue - result.costs),
-          totalCost: daily(result.costs),
-          // Dominance compliance, part of totalCost, shown on its own line.
-          compliance: daily(result.fundedComplianceCost ?? 0),
-          source: "funded" as const,
-          // Shown to the owner beside profit; decisions keep reading profit.
-          stockAddedAtCost: daily(receipt.unsoldProductionCost ?? 0),
-          transitionSupport: daily(receipt.transitionSupport ?? 0),
-        },
-      });
+      stampFundedSectorUpdate(set, receipt, result, daily, turnsPerDay, valuationProfitHistory);
       stamped.add(id);
     }
     // Other operators ($pull / $push on buildQueue and similar) keep only fields
@@ -230,17 +362,14 @@ export function fundedCashIncome(legacyIncome: number, settledProducerProfit: nu
 }
 
 /**
- * Funded demand throttle: the share of what the plant put up for sale (this
- * turn's output plus carried stock) that found a buyer, clamped to [0, 1], 1
- * when it offered nothing. The legacy clearing pass is the only other writer of
- * `demandThrottleFactor`, and a funded turn never prices its market, so the
- * funded settlement publishes its own reading; AI placement, mothballing, the
- * retool hint and the sector page read it as a demand signal.
+ * Funded demand throttle: share of units offered (this turn's output plus
+ * carried stock) that found a buyer, clamped to [0, 1], 1 when nothing was
+ * offered. The funded settlement publishes this reading since a funded turn
+ * never prices its market; consumers include AI placement, mothballing, the
+ * retool hint and the sector page.
  *
  * Sell-through, not sold over capacity: a plant short of inputs or cash that
- * sells every unit it makes has no demand problem, and read against capacity
- * it showed as "Demand limited" (ticket 1728). The same reading NPP decisions
- * take from the receipt (`fundedSellThrough`).
+ * sells everything it makes has no demand problem.
  */
 export function fundedDemandThrottle(
   soldUnits: number | null | undefined,
@@ -249,6 +378,35 @@ export function fundedDemandThrottle(
   const offered = finite(offeredUnits ?? 0);
   if (!(offered > 0)) return 1;
   return Math.max(0, Math.min(1, finite(soldUnits ?? 0) / offered));
+}
+
+/**
+ * Funded input throughput: the share of its funded run a plant made when short
+ * inputs cut it, and the scarcest input, else 1 and none. Replaces the legacy
+ * Leontief gauge on funded turns, the same way `fundedDemandThrottle` replaces
+ * the legacy demand throttle. Cash cuts are not an input shortage.
+ */
+export function fundedInputThroughput(
+  receipt:
+    | {
+        billedRunShare?: number | null;
+        runCutBy?: readonly string[] | null;
+        bindingInput?: string | null;
+      }
+    | null
+    | undefined
+): { throughputFactor: number; throughputBindingInput: string | null } {
+  const share = receipt?.billedRunShare;
+  if (
+    !receipt?.runCutBy?.includes("inputs") ||
+    typeof share !== "number" ||
+    !Number.isFinite(share)
+  )
+    return { throughputFactor: 1, throughputBindingInput: null };
+  return {
+    throughputFactor: Math.round(Math.max(0, Math.min(1, share)) * 1000) / 1000,
+    throughputBindingInput: receipt.bindingInput ?? null,
+  };
 }
 
 function rootOf(field: string): string {

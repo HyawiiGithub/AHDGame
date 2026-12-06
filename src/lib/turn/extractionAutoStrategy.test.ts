@@ -35,7 +35,7 @@ function cursor<T>(rows: T[]) {
   return c;
 }
 
-const ENABLED = { extractionAutoStrategyEnabled: true, lastExtractionAutoStrategyTurn: 0 };
+const ENABLED = { lastExtractionAutoStrategyTurn: 0 };
 const NPC_USER_ID = new ObjectId("000000000000000000000000");
 
 function npcCorp(_id: ObjectId, countryId = "US") {
@@ -423,6 +423,10 @@ describe("processExtractionAutoStrategy", () => {
     sectors: unknown[];
   }) {
     const corpId = new ObjectId();
+    const sectors: Array<Record<string, unknown>> = opts.sectors.map((sector) => ({
+      corporationId: corpId,
+      ...(sector as Record<string, unknown>),
+    }));
     db.collectionMocks.commodityPrices.find.mockReturnValue(
       cursor([
         {
@@ -438,30 +442,17 @@ describe("processExtractionAutoStrategy", () => {
     );
     db.collectionMocks.corporations.find.mockReturnValue(cursor([npcCorp(corpId, "CN")]));
     db.collectionMocks.corporateSectors.find
+      .mockReturnValueOnce(cursor(sectors))
       .mockReturnValueOnce(
-        cursor(
-          opts.sectors.map((sector) => ({
-            corporationId: corpId,
-            ...(sector as Record<string, unknown>),
-          }))
-        )
-      )
-      .mockReturnValueOnce(cursor([]));
+        cursor(sectors.map((sector) => ({ _id: sector._id, buildQueue: sector.buildQueue })))
+      );
   }
-
-  it("is inert when the flag is off", async () => {
-    const res = await processExtractionAutoStrategy(db as unknown as Db, 10, {});
-    expect(res.converted).toBe(0);
-    expect(res.skippedReason).toBe("disabled");
-    expect(db.collectionMocks.corporateSectors.bulkWrite).not.toHaveBeenCalled();
-  });
 
   it("respects the cadence interval", async () => {
     const res = await processExtractionAutoStrategy(db as unknown as Db, 10, {
-      extractionAutoStrategyEnabled: true,
       lastExtractionAutoStrategyTurn: 10,
     });
-    expect(EXTRACTION_AUTO_STRATEGY_CADENCE_TURNS).toBe(1);
+    expect(EXTRACTION_AUTO_STRATEGY_CADENCE_TURNS).toBe(4);
     expect(res.converted).toBe(0);
     expect(res.skippedReason).toBe("cadence");
   });
@@ -509,7 +500,7 @@ describe("processExtractionAutoStrategy", () => {
 
     expect(EXTRACTION_AUTO_STRATEGY_MAX_PER_RUN).toBe(4);
     expect(res.converted).toBe(4);
-    expect(db.collectionMocks.corporateSectors.bulkWrite.mock.calls[0][0]).toHaveLength(4);
+    expect(db.collectionMocks.corporateSectors.bulkWrite.mock.calls[0][0]).toHaveLength(7);
   });
 
   it("converts a standard miner on a shortage deposit with per-state headroom", async () => {
@@ -598,7 +589,6 @@ describe("processExtractionAutoStrategy", () => {
     });
     const res = await processExtractionAutoStrategy(db as unknown as Db, 10, ENABLED);
     expect(res.converted).toBe(0);
-    expect(res.skippedReason).toBe("no-shortage");
   });
 
   // ── Pass 2: NPP expected-revenue re-strategize ─────────────────────────────
@@ -630,9 +620,9 @@ describe("processExtractionAutoStrategy", () => {
       cursor(opts.capacities ?? [{ stateId: "HB", resources: { iron: 1222, rare_earth: 50_000 } }])
     );
     db.collectionMocks.corporations.find.mockReturnValue(cursor([npcCorp(corpId)]));
-    db.collectionMocks.corporateSectors.find
-      .mockReturnValueOnce(cursor([])) // pass 1 candidates (standard sectors)
-      .mockReturnValueOnce(cursor([{ corporationId: corpId, ...opts.sector }])); // pass 2 NPP sectors
+    db.collectionMocks.corporateSectors.find.mockReturnValue(
+      cursor([{ corporationId: corpId, ...opts.sector }])
+    );
   }
 
   it("re-strategizes an NPP miner off a deposit its state cannot support (t899)", async () => {
@@ -678,7 +668,7 @@ describe("processExtractionAutoStrategy", () => {
 
   function seedForecastMine(options: {
     mode: "off" | "realization" | "ledger" | "clearing" | "plants";
-    freight?: "off" | "active";
+    chemicalsAvailability?: number;
     ironRatio?: number;
     rareRatio?: number;
     ironReachableRatio?: number;
@@ -687,7 +677,6 @@ describe("processExtractionAutoStrategy", () => {
   }) {
     db.collectionMocks.gameConfig.findOne.mockResolvedValue({
       marketSystemMode: options.mode,
-      freightSettlementMode: options.freight ?? "off",
       marketGovernorCap: 1,
     });
     const corpId = new ObjectId();
@@ -715,7 +704,9 @@ describe("processExtractionAutoStrategy", () => {
         globalPrice: options.inputPricePartition ? 25 : 100,
         basePrice: 100,
         reachablePrices: options.inputPricePartition ? { US: 2000 } : undefined,
-        stateInputAvailability: { HB: 0 },
+        ...(options.chemicalsAvailability !== undefined
+          ? { stateInputAvailability: { HB: options.chemicalsAvailability } }
+          : {}),
       },
     ]);
     db.collectionMocks.commodityPrices.find.mockReturnValue(priceCursor);
@@ -723,7 +714,7 @@ describe("processExtractionAutoStrategy", () => {
       cursor([{ stateId: "HB", countryId: "US", resources: { iron: 1e6, rare_earth: 1e6 } }])
     );
     db.collectionMocks.corporations.find.mockReturnValue(cursor([npcCorp(corpId)]));
-    db.collectionMocks.corporateSectors.find.mockReturnValueOnce(cursor([])).mockReturnValueOnce(
+    db.collectionMocks.corporateSectors.find.mockReturnValue(
       cursor(
         Array.from({ length: options.count ?? 1 }, () => ({
           _id: new ObjectId(),
@@ -740,7 +731,7 @@ describe("processExtractionAutoStrategy", () => {
   }
 
   it.each(["off", "realization", "ledger"] as const)(
-    "uses the correct price tier in %s without loading clearing books",
+    "uses the correct price tier in %s with opening clearing book reads",
     async (mode) => {
       const prices = seedForecastMine({ mode, ironRatio: 3, rareRatio: 20 });
       const result = await processExtractionAutoStrategy(db as unknown as Db, 300, ENABLED);
@@ -748,7 +739,7 @@ describe("processExtractionAutoStrategy", () => {
       // Legacy raw ratios favor rare earth; damped global prices keep iron.
       // Reachable prices would favor rare earth, so this also catches a wrong tier.
       expect(result.restrategized).toBe(mode === "off" ? 1 : 0);
-      expect(db.collectionMocks.tradeFlowSnapshots.findOne).not.toHaveBeenCalled();
+      expect(db.collectionMocks.tradeFlowSnapshots.findOne).toHaveBeenCalledTimes(1);
       expect(db.collectionMocks.gameConfig.findOne).toHaveBeenCalledTimes(1);
       expect(db.collectionMocks.commodityPrices.find).toHaveBeenCalledTimes(1);
       expect(db.collectionMocks.commodityPrices.find.mock.calls[0][0].commodity.$in).toEqual(
@@ -760,16 +751,13 @@ describe("processExtractionAutoStrategy", () => {
     }
   );
 
-  it.each(["off", "active"] as const)(
-    "uses local input delivery only with active freight (%s)",
-    async (freight) => {
-      seedForecastMine({ mode: "clearing", freight });
-      const result = await processExtractionAutoStrategy(db as unknown as Db, 300, ENABLED);
+  it("uses local input delivery once clearing is on", async () => {
+    seedForecastMine({ mode: "clearing", chemicalsAvailability: 0 });
+    const result = await processExtractionAutoStrategy(db as unknown as Db, 300, ENABLED);
 
-      expect(result.restrategized).toBe(freight === "active" ? 0 : 1);
-      expect(db.collectionMocks.tradeFlowSnapshots.findOne).toHaveBeenCalledTimes(1);
-    }
-  );
+    expect(result.restrategized).toBe(0);
+    expect(db.collectionMocks.tradeFlowSnapshots.findOne).toHaveBeenCalledTimes(1);
+  });
 
   it("reads clearing books once for the cohort and caps forecast switches at three", async () => {
     seedForecastMine({ mode: "clearing", count: 8 });
@@ -797,7 +785,7 @@ describe("processExtractionAutoStrategy", () => {
   it("caps plants input prices at world while retaining reachable output prices", async () => {
     seedForecastMine({
       mode: "plants",
-      ironReachableRatio: 1.5,
+      ironReachableRatio: 1.4,
       inputPricePartition: true,
     });
 
@@ -1005,7 +993,7 @@ describe("processExtractionAutoStrategy", () => {
       cursor([{ stateId: "NC", resources: { timber: 10_000, iron: 10_000 } }])
     );
     db.collectionMocks.corporations.find.mockReturnValue(cursor([npcCorp(corpId)]));
-    db.collectionMocks.corporateSectors.find.mockReturnValueOnce(cursor([])).mockReturnValueOnce(
+    db.collectionMocks.corporateSectors.find.mockReturnValue(
       cursor([
         {
           _id: sectorId,

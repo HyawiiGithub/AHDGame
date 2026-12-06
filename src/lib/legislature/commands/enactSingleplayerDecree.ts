@@ -1,9 +1,11 @@
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
 import type { Bill } from "@/lib/db/types";
 import { applyEnactedBillEffects } from "@/lib/legislature/commands/applyEnactedBillEffects";
 import { getGameState } from "@/lib/gameState";
 import type { Db } from "mongodb";
 import { captureBillStatusChanged } from "@/lib/analytics/billStatusAnalytics";
 import { flushServerPosthog } from "@/lib/analytics/serverPosthog";
+import { billsCollection } from "@/lib/db/repositories/bills";
 
 /**
  * Enact a newly validated bill for permanent head-of-state singleplayer.
@@ -11,8 +13,12 @@ import { flushServerPosthog } from "@/lib/analytics/serverPosthog";
  * multiplayer lifecycle workers from applying the same law twice.
  */
 export async function enactSingleplayerDecree(db: Db, bill: Bill): Promise<boolean> {
+  return withSessionDb(db, (tx) => enactSingleplayerDecreeInTransaction(tx, bill));
+}
+
+async function enactSingleplayerDecreeInTransaction(db: Db, bill: Bill): Promise<boolean> {
   const now = new Date();
-  const claimed = await db.collection<Bill>("bills").updateOne(
+  const claimed = await billsCollection(db).updateOne(
     { _id: bill._id, status: "active" },
     {
       $set: {
@@ -43,6 +49,6 @@ export async function enactSingleplayerDecree(db: Db, bill: Bill): Promise<boole
     effect: "Singleplayer decree effect failed:",
     enactment: "Singleplayer decree enactment hook failed:",
   });
-  await flushServerPosthog();
+  await afterCommit(db, () => flushServerPosthog());
   return true;
 }

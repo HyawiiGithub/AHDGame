@@ -84,6 +84,10 @@ describe("supplyAgreementReachProblem", () => {
     expect(
       supplyReachMessage(problem!, { commodityLabel: "Steel", readerIsBuyer: false })
     ).toContain("The buyer has no active plant that uses Steel");
+    const own = supplyReachMessage(problem!, { commodityLabel: "Software", readerIsBuyer: true });
+    expect(own).toContain("could not receive Software");
+    expect(own).toContain("producing it yourself does not count");
+    expect(own).not.toContain("could never deliver");
   });
 });
 
@@ -134,6 +138,30 @@ describe("agreementDeliveryStatus", () => {
     ).toEqual({ code: "supplierProducedLess", achievable: 12, cap: 70 });
   });
 
+  it("reports a funded short delivery as the market's, not the buyer's use", () => {
+    expect(
+      agreementDeliveryStatus({
+        ...base,
+        lastDeliveredUnits: 0,
+        lastAchievableUnits: 70,
+        lastBuyerConsumptionUnits: 0,
+        lastDeliveryBasis: "funded",
+      })
+    ).toEqual({ code: "marketDeliveredLess", delivered: 0, cap: 70 });
+  });
+
+  it("still blames the supplier's output on a funded delivery when it made too little", () => {
+    expect(
+      agreementDeliveryStatus({
+        ...base,
+        lastDeliveredUnits: 5,
+        lastAchievableUnits: 12,
+        lastBuyerConsumptionUnits: 80,
+        lastDeliveryBasis: "funded",
+      })
+    ).toEqual({ code: "supplierProducedLess", achievable: 12, cap: 70 });
+  });
+
   it("reports a buyer that used less than the cap", () => {
     expect(
       agreementDeliveryStatus({
@@ -156,5 +184,20 @@ describe("agreementDeliveryStatus", () => {
         lastBuyerConsumptionUnits: 0.4,
       })
     ).toEqual({ code: "buyerUsedLess", used: 0.4, cap: 1.3 });
+  });
+});
+
+describe("sectorUsesCommodity — precursor recipe pull (consumerShare)", () => {
+  it("recognizes logistics precursor inputs (oil and steel) when consumerShare > 0", () => {
+    const logistics = { sectorType: "logistics", stateId: "CA-ON", strategyId: "standard" };
+    expect(sectorUsesCommodity(logistics, "oil", 436, 1)).toBe(true);
+    expect(sectorUsesCommodity(logistics, "steel", 436, 1)).toBe(true);
+    expect(sectorUsesCommodity(logistics, "steel", 436, 0)).toBe(false);
+  });
+
+  it("recognizes representative sibling precursor inputs (telecommunications: steel, rare_earth)", () => {
+    const telecom = { sectorType: "telecommunications", stateId: "CA-ON", strategyId: "standard" };
+    expect(sectorUsesCommodity(telecom, "steel", 436, 1)).toBe(true);
+    expect(sectorUsesCommodity(telecom, "rare_earth", 436, 1)).toBe(true);
   });
 });

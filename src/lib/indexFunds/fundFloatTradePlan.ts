@@ -6,7 +6,7 @@ import { pickedStockPurchaseShares } from "./rules/mandate";
  */
 import { createHash, randomUUID } from "node:crypto";
 import { ObjectId, type Db, type Document, type ClientSession } from "mongodb";
-import type { Corporation, GameConfig, IndexFundHolding, EquityMarketPool } from "@/lib/db/types";
+import type { Corporation, IndexFundHolding, EquityMarketPool } from "@/lib/db/types";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import type { TransitionLeg, TransitionProjection } from "@/lib/banking/rules/boundary";
 import {
@@ -23,10 +23,14 @@ import { getShareBuybackMode } from "@/lib/corporations/shareBuybackMode";
 import { isOrderFlowPriceEligible } from "@/lib/corporations/marketExecution";
 import { equityPoolCurrency } from "@/lib/equities/marketPool";
 import { quoteFloatCustody } from "./rules/floatCustody";
+import { splitEquityPoolCashLeg } from "./rules/equityPoolCashLegs";
 import type { TxThresholds } from "@/lib/db/types/financialTxLog";
 import { loadTurnLengthMinutes } from "@/lib/financialTxLog/expiresAt";
 import { loadQueuedPayoutAuditContext } from "./queuedPayoutSettlement";
 import { type FundFloatPlan, type SettlementFund } from "./fundFloatSettlement";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
 
 export type FloatAuditContext = Awaited<ReturnType<typeof loadQueuedPayoutAuditContext>>;
 export async function loadFloatAuditContext(
@@ -38,7 +42,7 @@ export async function loadFloatAuditContext(
   // Existing transactions require sequential commands on their session.
   const thresholds = preloadedThresholds ?? (await loadTxThresholds(db));
   const turnLength = await loadTurnLengthMinutes(db);
-  const config = await db.collection<GameConfig>("gameConfig").findOne({ _id: "default" });
+  const config = await gameConfigCollection(db).findOne({ _id: "default" });
   return {
     thresholds,
     turnLength,
@@ -91,6 +95,29 @@ type CashSide = {
   amount: number;
   trackIssuance?: boolean;
 };
+
+function bindPoolCash(legs: TransitionLeg[], pools: ReadonlyMap<CurrencyCode, EquityMarketPool>) {
+  return legs.flatMap((leg) => {
+    if (leg.collection !== "equityMarketPools" || leg.path !== "cashLocal") return [leg];
+    const pool = pools.get(leg.filter?._id as CurrencyCode);
+    return pool ? splitEquityPoolCashLeg(leg, pool) : [leg];
+  });
+}
+
+export function applyFundFloatPoolCash(
+  pools: ReadonlyMap<CurrencyCode, EquityMarketPool>,
+  plan: FundFloatPlan
+): void {
+  for (const leg of plan.transition.legs) {
+    if (leg.collection !== "equityMarketPools") continue;
+    const pool = pools.get(leg.filter?._id as CurrencyCode);
+    if (!pool) continue;
+    const delta = leg.kind === "debit" ? -leg.amount : leg.amount;
+    if (leg.path === "cashLocal") pool.cashLocal += delta;
+    if (leg.path === "cashRemainderLocal")
+      pool.cashRemainderLocal = (pool.cashRemainderLocal ?? 0) + delta;
+  }
+}
 function receiptId(key: string, name: string) {
   return new ObjectId(createHash("sha256").update(`${key}:${name}`).digest("hex").slice(0, 24));
 }
@@ -529,7 +556,7 @@ export async function prepareFundFloatTrade(db: Db, input: Input) {
     input.shares <= 0
   )
     return undefined;
-  const fundRow = await db.collection<SettlementFund>("indexFunds").findOne(
+  const fundRow = await indexFundsCollection<SettlementFund>(db).findOne(
     { _id: input.fund._id },
     {
       projection: {
@@ -541,7 +568,14 @@ export async function prepareFundFloatTrade(db: Db, input: Input) {
       },
     }
   );
-  const snapshot = await db.collection<CorpSnapshot>("corporations").findOne(
+  const expected = input.expectedGeneration ?? input.fund.floatSettlementGeneration ?? 0;
+  if (
+    !fundRow ||
+    fundRow.floatSettlementPlan?.state === "pending" ||
+    (fundRow.floatSettlementGeneration ?? 0) !== expected
+  )
+    return undefined;
+  const snapshot = await corporationsCollection<CorpSnapshot>(db).findOne(
     { _id: input.corp._id },
     {
       projection: {
@@ -561,19 +595,15 @@ export async function prepareFundFloatTrade(db: Db, input: Input) {
       },
     }
   );
-  if (!fundRow || !snapshot || fundRow.floatSettlementPlan?.state === "pending") return undefined;
-  const expected = input.expectedGeneration ?? input.fund.floatSettlementGeneration ?? 0;
-  if ((fundRow.floatSettlementGeneration ?? 0) !== expected) return undefined;
+  if (!snapshot) return undefined;
   const fund = { ...input.fund, ...fundRow };
   if (input.direction === "buy" && fund.cashAnchor < input.amountAnchor) return undefined;
   if (input.direction === "buy" && fund.mandate?.mode === "picked_stocks") {
     const manager = fund.sponsorCorporationId
-      ? await db
-          .collection<Corporation>("corporations")
-          .findOne(
-            { _id: fund.sponsorCorporationId },
-            { projection: { bankCharter: 1, userId: 1 } }
-          )
+      ? await corporationsCollection(db).findOne(
+          { _id: fund.sponsorCorporationId },
+          { projection: { bankCharter: 1, userId: 1 } }
+        )
       : null;
     if (
       !bankMayManageFunds(manager?.bankCharter) ||
@@ -640,7 +670,10 @@ export async function prepareFundFloatTrade(db: Db, input: Input) {
       kind: `fund_float_${input.direction}`,
       turn: input.turn,
       currency,
-      legs: cashLegs(input, fund, key, assets.forward, route.sides, holdings),
+      legs: bindPoolCash(
+        cashLegs(input, fund, key, assets.forward, route.sides, holdings),
+        input.pools
+      ),
       projections,
       event: { kind: "prop.traded", command: `fund_float_${input.direction}` },
     },
@@ -648,10 +681,6 @@ export async function prepareFundFloatTrade(db: Db, input: Input) {
   return {
     fund,
     plan,
-    poolDelta: route.sides
-      .filter((side) => side.collection === "equityMarketPools")
-      .reduce((sum, side) => sum + (input.direction === "buy" ? side.amount : -side.amount), 0),
-    currency,
   };
 }
 
@@ -703,7 +732,7 @@ export async function openFundFloatBatch(
     orderFlowWindowSellValue: 1,
   };
   const [fundRow, snapshotRows] = await Promise.all([
-    db.collection<SettlementFund>("indexFunds").findOne(
+    indexFundsCollection<SettlementFund>(db).findOne(
       { _id: ctx.fund._id },
       {
         projection: {
@@ -715,8 +744,7 @@ export async function openFundFloatBatch(
         },
       }
     ),
-    db
-      .collection<CorpSnapshot>("corporations")
+    corporationsCollection<CorpSnapshot>(db)
       .find({ _id: { $in: ctx.corps.map((corp) => corp._id) } }, { projection: snapshotProjection })
       .toArray(),
   ]);
@@ -731,6 +759,7 @@ export async function openFundFloatBatch(
   const snapshots = new Map(snapshotRows.map((row) => [row._id.toString(), row]));
   const fund: SettlementFund = { ...ctx.fund, ...fundRow };
   const key = `fund-float:${fund._id}:${randomUUID()}`;
+  const openingPools = new Map([...ctx.pools].map(([currency, pool]) => [currency, { ...pool }]));
 
   type Staged = {
     input: Input;
@@ -923,7 +952,7 @@ export async function openFundFloatBatch(
           kind: "fund_float_buy",
           turn: ctx.turn,
           currency: staged[0].currency,
-          legs,
+          legs: bindPoolCash(legs, openingPools),
           projections,
           event: { kind: "prop.traded", command: "fund_float_buy" },
         },

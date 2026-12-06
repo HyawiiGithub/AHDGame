@@ -187,6 +187,29 @@ describe("getCountryAccess()", () => {
     expect(result.nppGoverned).toBe(true);
   });
 
+  it.each(["v1", "v2", "v3", "v4", "v5", "v6"] as const)(
+    "marks a disabled country nppGoverned at autonomy %s",
+    async (level) => {
+      // Regression: a hand-kept rank map here stopped at v4, so a world at v5
+      // or v6 read as autonomy off and no country was NPP-governed.
+      await setupDb();
+      db.collectionMocks["countryGameStates"]!.findOne.mockResolvedValue({
+        _id: "UK",
+        status: "coming-soon",
+      });
+      db.collection("gameState").findOne.mockResolvedValue({ nppAutonomyLevel: level });
+
+      const { getCountryAccess, getAllCountryAccess } = await import("./countryAccess");
+      expect((await getCountryAccess("UK")).nppGoverned).toBe(true);
+
+      db.collectionMocks["countryGameStates"]!.find.mockReturnValue({
+        toArray: vi.fn().mockResolvedValue([{ _id: "UK", status: "coming-soon" }]),
+      } as never);
+      const all = await getAllCountryAccess(db as unknown as Db);
+      expect(all.UK.nppGoverned).toBe(true);
+    }
+  );
+
   it("does NOT mark a player-enabled country nppGoverned even at v1", async () => {
     await setupDb();
     db.collectionMocks["countryGameStates"]!.findOne.mockResolvedValue(null); // US active
@@ -238,6 +261,54 @@ describe("getCountryAccess()", () => {
 
     expect(result.registered).toBe(false);
     expect(result.econOnly).toBe(false);
+  });
+
+  it("leaves Canada unregistered in a world seeded before it joined the roster", async () => {
+    await setupDb();
+    db.collectionMocks["countryGameStates"]!.findOne.mockImplementation(
+      async (filter: { _id?: string }) => (filter._id === "CA" ? null : { _id: "UK" })
+    );
+
+    const { getCountryAccess } = await import("./countryAccess");
+    const result = await getCountryAccess("CA");
+
+    expect(result.registered).toBe(false);
+    expect(result.econOnly).toBe(false);
+    expect(result.enabledForPlayers).toBe(false);
+  });
+
+  it("registers Canada in a world that holds no rows yet", async () => {
+    await setupDb();
+    db.collectionMocks["countryGameStates"]!.findOne.mockResolvedValue(null);
+
+    const { getCountryAccess } = await import("./countryAccess");
+    expect((await getCountryAccess("CA")).registered).toBe(true);
+  });
+
+  it("registers Canada in a world whose reset seeded its row", async () => {
+    await setupDb();
+    db.collectionMocks["countryGameStates"]!.findOne.mockResolvedValue({
+      _id: "CA",
+      status: "active",
+      enabledForPlayers: true,
+      absentInEra: false,
+    });
+
+    const { getCountryAccess } = await import("./countryAccess");
+    const result = await getCountryAccess("CA");
+
+    expect(result.registered).toBe(true);
+    expect(result.enabledForPlayers).toBe(true);
+  });
+
+  it("leaves Canada out of every country's access list when no row exists", async () => {
+    await setupDb();
+    db.collectionMocks["countryGameStates"]!.find.mockReturnValue({
+      toArray: vi.fn().mockResolvedValue([{ _id: "UK", status: "active" }]),
+    });
+
+    const { getAllCountryAccess } = await import("./countryAccess");
+    expect(Object.keys(await getAllCountryAccess())).not.toContain("CA");
   });
 
   it("registers a latent country once its row flips to active", async () => {
@@ -438,6 +509,28 @@ describe("isCountryEnabledForPlayers()", () => {
 // absentInEra — era absence, kept distinct from dissolution
 // ---------------------------------------------------------------------------
 describe("registeredBase() — absentInEra", () => {
+  it("reads era absence and dissolution when selecting countries for simulations", async () => {
+    await setupDb();
+    const find = db.collection("countryGameStates").find;
+    find.mockReturnValue({
+      toArray: vi.fn().mockResolvedValue([
+        { _id: "DD", status: "active", absentInEra: true },
+        { _id: "CS", status: "active", dissolvedTurn: 42 },
+        { _id: "US", status: "active" },
+      ]),
+    });
+
+    const { getSimulatedCountryIds } = await import("./countryAccess");
+    const countries = await getSimulatedCountryIds(db as unknown as Db);
+    expect(countries).toContain("US");
+    expect(countries).not.toContain("DD");
+    expect(countries).not.toContain("CS");
+    expect(find).toHaveBeenCalledWith(
+      {},
+      { projection: expect.objectContaining({ absentInEra: 1, dissolvedTurn: 1 }) }
+    );
+  });
+
   it("drops a country flagged absentInEra from the registered set", async () => {
     await setupDb();
     db.collectionMocks["countryGameStates"]!.find.mockReturnValue({

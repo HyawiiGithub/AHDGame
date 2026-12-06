@@ -84,10 +84,10 @@ function apiPayload() {
     myCorporationId: 7,
     myCorporationHasGroup: true,
     myUnionId: "union",
-    conflictsEnabled: true,
     unionsEnabled: true,
     settlementCrisisLive: true,
     nationalDetailSections: buildNationalDetailsSections("US", {
+      homeState,
       activePresidentElection: { id: "president", seatId: "US-president" },
       charters: { href: "/charters/charter", label: "Charter: New party" },
       hasActiveReferendumCampaign: true,
@@ -133,7 +133,6 @@ function renderWebDock() {
         myCorporationHasGroup
         myUnionId="union"
         unionsEnabled
-        conflictsEnabled
         settlementCrisisLive
       />
     </NextIntlClientProvider>
@@ -183,6 +182,30 @@ describe("the dock API matches the web dock", () => {
       // The web sheet may repeat a link (an overview that is also a card); the API need not.
       expect(new Set(api.map((link) => link.href))).toEqual(new Set(web.map((link) => link.href)));
     }
+  });
+
+  it("includes the cabinet office in the World shortcuts", () => {
+    const t = createTranslator({
+      locale: "en",
+      messages: en,
+      namespace: "nav",
+    }) as unknown as NavTranslator;
+    const menu = buildDesktopMenus({
+      t,
+      build: () => true,
+      showProfile: true,
+      pageCountry: "UK",
+      userCountry: "US",
+      countryName,
+      cabinetOffice,
+      nationalDetailSections: buildNationalDetailsSections("UK"),
+      staffSubItems: [],
+      stateLegislatureLabel: "State legislature",
+      showWiki: true,
+    });
+    expect(menu.world?.shortcuts.find((link) => link.id === "cabinetOffice")?.href).toBe(
+      "/country/us/executive/cabinet/treasury/office"
+    );
   });
 
   it("sends every icon as an 11 by 11 bitmap", () => {

@@ -14,12 +14,15 @@ import { CORPORATION_TYPE_LABELS } from "@/lib/constants/corporations";
 import type { CorporationType } from "@/lib/constants/corporations";
 import type { CountryId } from "@/lib/constants/countries";
 import {
-  loadFxRatesByCurrency,
+  loadValuationFxRates,
   resolveSectorHostCurrencyCode,
   fxRateForSectorHostFromMap,
 } from "@/lib/currency/corporationCapital";
 import { readCorpEconomicAnchor } from "@/lib/currency/corpEconomyFields";
-import { computeMarketSharePercent } from "./marketShare";
+import { computeMarketSharePercent, loadSectorOwnerCurrencyInfo } from "./marketShare";
+import { shareRevenueOf } from "@/lib/corporations/rules/marketShareBasis";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 /** The focal corporation's market position in one industry (home country). */
 export interface CorpMarketSharePosition {
@@ -33,8 +36,6 @@ export interface CorpMarketSharePosition {
   rank: number;
   /** Number of corporations (incl. the focal corp) active in this industry. */
   competitors: number;
-  /** Share held by unowned / state-residual capacity, 0–100. */
-  unownedPercent: number;
 }
 
 /** One industry's national rollup: every corp's basis plus the market total. */
@@ -57,15 +58,13 @@ export async function loadIndustryBasis(
   db: Db,
   countryId: CountryId,
   types: CorporationType[],
-  // Retained for call-site compatibility; market share is revenue-basis in every
-  // tier now (ticket #1145), so the tier no longer selects a different basis.
+  // Retained for call-site compatibility; the tier does not affect share.
   _plantsEnabled: boolean = false
 ): Promise<Map<CorporationType, IndustryBasis>> {
   const out = new Map<CorporationType, IndustryBasis>();
   if (types.length === 0) return out;
 
-  const states = await db
-    .collection<State>("states")
+  const states = await statesCollection(db)
     .find({ countryId })
     .project<{ _id: string; countryId: CountryId }>({ _id: 1, countryId: 1 })
     .toArray();
@@ -73,40 +72,47 @@ export async function loadIndustryBasis(
   const stateIds = states.map((s) => s._id);
 
   const [sectorsInScope, fxByCurrency] = await Promise.all([
-    db
-      .collection<CorporateSector>("corporateSectors")
+    corporateSectorsCollection(db)
       .find({ sectorType: { $in: types }, stateId: { $in: stateIds } })
-      .project<Pick<CorporateSector, "corporationId" | "sectorType" | "stateId" | "revenue">>({
+      .project<
+        Pick<
+          CorporateSector,
+          "corporationId" | "sectorType" | "stateId" | "revenue" | "realizedRevenue"
+        >
+      >({
         corporationId: 1,
         sectorType: 1,
         stateId: 1,
         revenue: 1,
+        realizedRevenue: 1,
       })
       .toArray(),
-    loadFxRatesByCurrency(db),
+    loadValuationFxRates(db),
   ]);
 
-  // Every in-scope sector is physically located in `countryId` (states are
-  // filtered to this country, sectors to those states), so they all share one
-  // host-state functional currency — the currency their revenue is stored in
-  // regardless of which corp (foreign or domestic) owns them. Resolve the ₳
-  // conversion rate once from the host country, not per owning corp.
-  const hostCode = resolveSectorHostCurrencyCode({ countryId }, null);
-  const hostRate = fxRateForSectorHostFromMap({ countryId }, null, fxByCurrency);
-  const anchorFor = (revenue: number): number =>
-    readCorpEconomicAnchor(revenue, hostCode, hostRate);
+  // Every in-scope sector sits in `countryId`, but its stored currency follows
+  // its owner: a domestic sector carries the owner's stamped home currency, a
+  // cross-border one the host's era-blind code. Resolve per sector with the owner.
+  const ownerById = await loadSectorOwnerCurrencyInfo(db, sectorsInScope);
+  const anchorFor = (
+    sec: Pick<CorporateSector, "corporationId" | "revenue" | "realizedRevenue">
+  ): number => {
+    const owner = ownerById.get(sec.corporationId.toString()) ?? null;
+    return readCorpEconomicAnchor(
+      shareRevenueOf(sec),
+      resolveSectorHostCurrencyCode({ countryId }, owner),
+      fxRateForSectorHostFromMap({ countryId }, owner, fxByCurrency)
+    );
+  };
 
   for (const sectorType of types) {
     const typeSectors = sectorsInScope.filter((s) => s.sectorType === sectorType);
 
-    // National market = Σ real revenue produced in this sector across the
-    // country's states (ticket #1145). No unowned pool, no GDP floor, no
-    // capacity-units twin — the denominator is what every producer actually
-    // earns, and a corp's share is its revenue over that total.
+    // The denominator is the revenue every producer actually earns across the country's states.
     const anchorByCorp = new Map<string, number>();
     let totalMarket = 0;
     for (const sec of typeSectors) {
-      const anchor = anchorFor(sec.revenue);
+      const anchor = anchorFor(sec);
       totalMarket += anchor;
       const id = sec.corporationId.toString();
       anchorByCorp.set(id, (anchorByCorp.get(id) ?? 0) + anchor);
@@ -131,11 +137,7 @@ export async function computeCorpMarketShare(
   db: Db,
   corporation: Pick<Corporation, "_id" | "countryId">,
   corpSectors: Pick<CorporateSector, "sectorType">[],
-  /**
-   * Plants tier: aggregate the national rollup on the capacity-unit basis
-   * (owned capitalStock vs unowned headroomUnits) instead of ₳ revenue. Omit
-   * for legacy revenue behavior.
-   */
+  /** @deprecated Ignored. */
   plantsEnabled: boolean = false
 ): Promise<CorpMarketSharePosition[]> {
   const focalId = corporation._id.toString();
@@ -148,14 +150,10 @@ export async function computeCorpMarketShare(
     if (!basis) continue;
     const { basisByCorp, anchorByCorp, basisMarket } = basis;
 
-    let totalOwned = 0;
-    for (const a of basisByCorp.values()) totalOwned += a;
-
     const ranked = [...basisByCorp.entries()].sort((a, b) => b[1] - a[1]);
     const rankIdx = ranked.findIndex(([id]) => id === focalId);
     const focalAnchor = anchorByCorp.get(focalId) ?? 0;
     const focalBasis = basisByCorp.get(focalId) ?? 0;
-    const unownedRevenue = Math.max(0, basisMarket - totalOwned);
 
     positions.push({
       sectorType,
@@ -165,8 +163,6 @@ export async function computeCorpMarketShare(
         Math.round(computeMarketSharePercent(focalBasis, basisMarket) * 100) / 100,
       rank: rankIdx >= 0 ? rankIdx + 1 : ranked.length + 1,
       competitors: ranked.length,
-      unownedPercent:
-        Math.round(computeMarketSharePercent(unownedRevenue, basisMarket) * 100) / 100,
     });
   }
 

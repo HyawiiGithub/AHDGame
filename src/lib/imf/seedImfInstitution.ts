@@ -1,9 +1,12 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
 import type { Db, ObjectId } from "mongodb";
 import type { Corporation, Shareholder } from "@/lib/db/types";
 import { getNextSequentialId } from "@/lib/db/sequentialId";
 import { CEO_INITIAL_SHARES, DEFAULT_SHARE_PRICE } from "@/lib/constants/corporations";
 import { getEraFounderShares } from "@/lib/constants/sectorSeedEra";
 import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
 
 export class SeedImfInstitutionError extends Error {
   constructor(message: string) {
@@ -35,7 +38,7 @@ async function requirePlayableCharacter(
   db: Db,
   characterId: ObjectId
 ): Promise<{ _id: ObjectId; userId: ObjectId }> {
-  const doc = await db.collection("characters").findOne({ _id: characterId });
+  const doc = await charactersCollection(db).findOne({ _id: characterId });
   if (!doc) {
     throw new SeedImfInstitutionError(`Character not found: ${characterId.toHexString()}`);
   }
@@ -53,6 +56,12 @@ async function requirePlayableCharacter(
  * are chosen by the admin via {@link SeedImfInstitutionInput}.
  */
 export async function seedImfInstitution(
+  db: Db,
+  input: SeedImfInstitutionInput
+): Promise<SeedImfInstitutionResult> {
+  return withSessionDb(db, (tx) => seedInTransaction(tx, input));
+}
+async function seedInTransaction(
   db: Db,
   input: SeedImfInstitutionInput
 ): Promise<SeedImfInstitutionResult> {
@@ -84,13 +93,12 @@ export async function seedImfInstitution(
     { characterId: second, shares: halfShares },
   ];
 
-  const existing = await db
-    .collection<Corporation>("corporations")
-    .findOne({ imfInstitution: true });
+  const existing = await corporationsCollection(db).findOne({ imfInstitution: true });
 
   const now = new Date();
   const baseOwnership = {
     ceoId: ceo._id,
+    ceoType: "character" as const,
     ceoVacant: false,
     userId: ceo.userId,
     totalShares: halfShares * 2,
@@ -122,9 +130,7 @@ export async function seedImfInstitution(
       createdAt: now,
     };
 
-    const { insertedId } = await db
-      .collection<Corporation>("corporations")
-      .insertOne(doc as Corporation);
+    const { insertedId } = await corporationsCollection(db).insertOne(doc as Corporation);
     return {
       corporationId: insertedId.toString(),
       created: true,
@@ -142,9 +148,42 @@ export async function seedImfInstitution(
     };
   }
 
-  const res = await db
-    .collection<Corporation>("corporations")
-    .updateOne({ _id: existing._id }, { $set: baseOwnership });
+  const existingShares = (existing.shareholders ?? []).reduce(
+    (sum, holder) => sum + holder.shares,
+    0
+  );
+  if (
+    existingShares > 0 ||
+    (existing.publicFloat ?? 0) > 0 ||
+    (existing.pendingShareIssuance?.remainingShares ?? 0) > 0
+  ) {
+    const unchanged =
+      (existing.shareholders ?? []).length === 2 &&
+      (existing.publicFloat ?? 0) === 0 &&
+      existing.totalShares === halfShares * 2 &&
+      shareholders.every((expected) =>
+        (existing.shareholders ?? []).some(
+          (actual) =>
+            actual.characterId?.equals(expected.characterId!) && actual.shares === expected.shares
+        )
+      );
+    if (!unchanged)
+      throw new SeedImfInstitutionError(
+        "Existing IMF shares must be transferred through the share market; setup cannot replace investor holdings."
+      );
+  }
+  const res = await corporationsCollection(db).updateOne(
+    { _id: existing._id },
+    {
+      $set: {
+        ...baseOwnership,
+        ...(existingShares > 0
+          ? { totalShares: existing.totalShares, shareholders: existing.shareholders }
+          : {}),
+        publicFloat: existing.publicFloat ?? 0,
+      },
+    }
+  );
 
   return {
     corporationId: existing._id.toString(),

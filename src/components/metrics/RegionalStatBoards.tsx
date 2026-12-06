@@ -36,8 +36,8 @@ function Board({
   return (
     <section className="overflow-hidden rounded-lg border border-card-border bg-card shadow-panel">
       <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-card-border px-4 py-2.5">
-        <h2 className="font-mono text-sm font-bold text-foreground">{label}</h2>
-        {sub ? <span className="font-mono text-body-xs text-muted">{sub}</span> : null}
+        <h2 className="font-mono text-body font-bold text-foreground">{label}</h2>
+        {sub ? <span className="font-mono text-body-sm text-muted">{sub}</span> : null}
       </div>
       <div className="flex flex-col gap-2.5 p-4">{children}</div>
     </section>
@@ -61,16 +61,10 @@ function StatRow({
   countryId: string;
   stateId: string;
 }) {
-  const {
-    preset,
-    eraSystemEnabled,
-    currentYear,
-    startingYear,
-    incomeBandIndexByCountry,
-    incomeStartVintages,
-  } = useWorldFlags();
+  const { preset, currentYear, startingYear, incomeBandIndexByCountry, incomeStartVintages } =
+    useWorldFlags();
   // Live year for era-aware score bands; null while the flag is off (legacy path).
-  const eraYear = eraSystemEnabled ? currentYear : null;
+  const eraYear = currentYear;
   const incomeIndex = eraYear != null ? (incomeBandIndexByCountry?.[countryId] ?? null) : null;
   const def = getMetricDefinition(category, metricId);
   // Era existence gate: inactive metrics render nothing (self-hiding row).
@@ -102,12 +96,12 @@ function StatRow({
         {score !== null && badge ? (
           <ScoreBadge score={score} label={badge.label} />
         ) : (
-          <span className="font-mono text-body-xs text-muted">—</span>
+          <span className="font-mono text-body-sm text-muted">—</span>
         )}
       </div>
       <div className="min-w-0 flex-1">
         <div className="text-body font-semibold leading-snug text-foreground">{name}</div>
-        <div className="mt-1.5 flex flex-wrap gap-3 text-body-xs text-muted">
+        <div className="mt-1.5 flex flex-wrap gap-3 text-body-sm text-muted">
           {nationalAverage != null && Number.isFinite(nationalAverage) ? (
             <span>
               National · {fmt(nationalAverage)}
@@ -131,7 +125,7 @@ function StatRow({
           {fmt(value)}
         </div>
         <div className="mt-1 flex justify-end">
-          <TrendChip trend={trend} isHigherBetter={isHigherBetter} />
+          <TrendChip trend={trend} value={value} isHigherBetter={isHigherBetter} />
         </div>
       </div>
       <span className="flex-shrink-0 text-muted" aria-hidden="true">

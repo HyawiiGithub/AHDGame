@@ -32,7 +32,6 @@ interface WorldClientProps {
   legacyFinances?: LegacyServiceSnapshot[];
   countryAccess: CountryAccessMap;
   /** Gates the Conflicts entry; mirrors the World navbar link. */
-  conflictsEnabled: boolean;
   worldEntities: WorldEntityMapSnapshot;
   /** entityId → bloc, for the globe's Blocs mode. */
   blocMapData: BlocMapData;
@@ -46,14 +45,13 @@ interface WorldLink {
   href: string;
 }
 
-const MAIN_HEADING = "text-heading-lg font-semibold tracking-tight text-foreground";
+const MAIN_HEADING = "text-heading font-semibold tracking-tight text-foreground";
 const ASIDE_HEADING = "text-body-lg font-semibold text-foreground";
 
 export default function WorldClient({
   rows: allRows,
   roadmap,
   countryAccess,
-  conflictsEnabled,
   worldEntities,
   blocMapData,
   legacyFinances = [],
@@ -74,21 +72,24 @@ export default function WorldClient({
       description: "Active world events affecting nations, economies, and metrics.",
       href: "/world/crises",
     },
-    ...(conflictsEnabled
-      ? [
-          {
-            heading: "World affairs",
-            title: "Conflicts",
-            description: "Rivalries, blocs, and confrontations between nations.",
-            href: "/world/conflicts",
-          },
-        ]
-      : []),
+    {
+      heading: "World affairs",
+      title: "Conflicts",
+      description: "Rivalries, blocs, and confrontations between nations.",
+      href: "/world/crises?view=conflicts",
+    },
     {
       heading: "World trade",
       title: "Balance of trade",
       description: "Surplus and deficit between nations by country, commodity, and pair.",
       href: "/world/trade",
+    },
+    {
+      heading: "Nations ranked",
+      title: "Every nation, ranked",
+      description:
+        "Order every nation by any national statistic, and compare any of them across a whole category.",
+      href: "/world/rankings",
     },
     {
       heading: "Hall of fame",
@@ -104,7 +105,7 @@ export default function WorldClient({
       <div className="min-h-screen bg-background pb-20">
         <main className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
           <header className="max-w-2xl">
-            <h1 className="text-display font-bold tracking-tight text-foreground sm:text-[2.25rem] sm:leading-tight">
+            <h1 className="text-display font-bold tracking-tight text-foreground sm:text-display sm:leading-tight">
               World
             </h1>
             <p className="mt-2 text-body-lg text-muted">
@@ -149,9 +150,10 @@ export default function WorldClient({
                 <section>
                   <h2 className={MAIN_HEADING}>Nations</h2>
                   <p className="mt-2 max-w-2xl text-body text-muted">
-                    Choose a nation to play. Econ-only nations are open to browse, not to play. Read
-                    their politics, their legislature, and their economy to see what you are
-                    investing in.
+                    {openRows.length} nations are open: choose one to play. Econ-only nations are
+                    open to browse, not to play. Read their politics, their legislature, and their
+                    economy to see what you are investing in. Breakaway states and nations still
+                    being built are counted separately.
                   </p>
                   <div className="mt-4">
                     <NationsTable rows={openRows} />

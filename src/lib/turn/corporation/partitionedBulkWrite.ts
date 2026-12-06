@@ -1,34 +1,20 @@
 /**
- * Split one large bulkWrite into a few concurrent ordered bulkWrites that
- * touch disjoint documents.
- *
- * The corporation turn rewrites every live supply agreement and every sector
- * each turn. A single ordered bulkWrite sends those as back-to-back batches
- * that the server applies one after another; the documents do not depend on
- * each other, so the batches can be applied side by side instead.
- *
- * The final state is the same as one ordered bulkWrite because:
- * - every op fixes one scalar `_id` (with optional document-local guards),
- *   and all ops for one `_id`
- *   land in the same partition in their original relative order, and each
- *   partition is itself an ordered bulkWrite; and
- * - an update/replace/delete keyed by `_id` reads and writes that one
- *   document only, so ops on different documents commute.
- * Anything else (inserts, filters without a scalar `_id`, an `_id` operator query)
- * falls back to the single ordered bulkWrite this replaces.
- *
- * The one behavioural difference is on failure: an ordered bulkWrite stops at
- * the first failing op, while here the other partitions still run. Every
- * caller lets the error abort the turn either way.
+ * Split one large bulkWrite into a few concurrent ordered bulkWrites touching
+ * disjoint documents. Operations are partitioned by scalar _id with document-
+ * local guards preserved in original relative order per partition, so the final
+ * state matches a single ordered bulkWrite. Inserts, non-scalar _id filters,
+ * and _id operator queries fall back to the single ordered bulkWrite.
+ * Difference: on failure other partitions still run; callers abort the turn.
  */
 
+import { runInLanes } from "@/lib/turn/settlementLanes";
 import { ObjectId, type AnyBulkWriteOperation, type Collection, type Document } from "mongodb";
 
 /** Below this many ops one round of batches is already cheap. */
 const MIN_OPS_TO_PARTITION = 2000;
 const DEFAULT_PARTITIONS = 4;
 
-function idKeyOf(op: AnyBulkWriteOperation<Document>): string | null {
+export function bulkOperationId(op: object): string | null {
   const body =
     "updateOne" in op
       ? op.updateOne
@@ -38,6 +24,7 @@ function idKeyOf(op: AnyBulkWriteOperation<Document>): string | null {
           ? op.deleteOne
           : null;
   if (!body) return null;
+  if (typeof body !== "object" || body === null || !("filter" in body)) return null;
   const filter = body.filter as Record<string, unknown> | undefined;
   if (!filter) return null;
   // Extra predicates can reject this document but cannot select another id.
@@ -60,7 +47,7 @@ export function partitionBulkOpsById<T extends Document>(
   const keys: string[] = [];
   const firstSeen = new Map<string, number>();
   for (const op of ops) {
-    const key = idKeyOf(op as AnyBulkWriteOperation<Document>);
+    const key = bulkOperationId(op);
     if (key === null) return null;
     keys.push(key);
     if (!firstSeen.has(key)) firstSeen.set(key, firstSeen.size);
@@ -89,9 +76,7 @@ export async function partitionedBulkWrite<T extends Document>(
     await collection.bulkWrite(ops);
     return;
   }
-  // allSettled, so a failure is not reported while sibling writes are still
-  // in flight.
-  const results = await Promise.allSettled(groups.map((group) => collection.bulkWrite(group)));
-  const failed = results.find((result) => result.status === "rejected");
-  if (failed) throw (failed as PromiseRejectedResult).reason;
+  await runInLanes(groups, partitions, async (group) => {
+    await collection.bulkWrite(group);
+  });
 }

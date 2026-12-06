@@ -1,3 +1,4 @@
+import { withSessionDb, afterCommit } from "@/lib/db/sessionDb";
 import { ObjectId, type Db } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
 import {
@@ -12,7 +13,10 @@ import { computeParliamentaryGovernmentTally } from "@/lib/congress/governmentVo
 import { autoAyeNPPsForParliamentaryAppointment } from "@/lib/turn/parliamentaryGovernment";
 import { createNotifications } from "@/lib/notifications";
 import { sendCountryGameEvent, DISCORD_COLORS } from "@/lib/discordWebhooks";
-import type { Character, ElectedOfficial, NPP } from "@/lib/db/types";
+import type { ElectedOfficial } from "@/lib/db/types";
+import { getElectedOfficialsCollection } from "@/lib/db/collections/electedOfficials";
+import { getCharactersCollection } from "@/lib/db/collections/characters";
+import { getNppsCollection } from "@/lib/db/collections/npps";
 
 /**
  * Resolve an expired head-of-state appointment vote (`office: "headOfState"`,
@@ -27,6 +31,18 @@ import type { Character, ElectedOfficial, NPP } from "@/lib/db/types";
  * stacks on their primary seat, partyChairHeadOfState precedent).
  */
 export async function resolveHeadOfStateAppointmentVote(
+  db: Db,
+  countryId: CountryId,
+  voteId: ObjectId,
+  now: Date,
+  officeLayout?: RuntimeCountryOffices
+): Promise<void> {
+  return withSessionDb(db, (tx) =>
+    resolveHeadOfStateAppointmentVoteInTransaction(tx, countryId, voteId, now, officeLayout)
+  );
+}
+
+async function resolveHeadOfStateAppointmentVoteInTransaction(
   db: Db,
   countryId: CountryId,
   voteId: ObjectId,
@@ -55,6 +71,9 @@ export async function resolveHeadOfStateAppointmentVote(
   );
   const passed = tally.votesFor > tally.votesAgainst;
 
+  if (passed && !offices.headOfStateOfficeType)
+    throw new Error("The active constitution has no head-of-state office");
+
   const claimed = await votesColl.findOneAndUpdate(
     { _id: voteId, status: "active" },
     {
@@ -75,29 +94,33 @@ export async function resolveHeadOfStateAppointmentVote(
   if (!hosOfficeType) return;
 
   // Replace the seated head-of-state row.
-  await db.collection<ElectedOfficial>("electedOfficials").deleteMany({
+  await (
+    await getElectedOfficialsCollection(db)
+  ).deleteMany({
     countryId,
     officeType: hosOfficeType,
   });
   const isNppVote = vote.nomineeMode === "npp";
   const nomineeChar = isNppVote
     ? null
-    : await db
-        .collection<Character>("characters")
-        .findOne(
-          { _id: vote.nomineeCharacterId! },
-          { projection: { party: 1, userId: 1, avatarUrl: 1 } }
-        );
+    : await (
+        await getCharactersCollection(db)
+      ).findOne(
+        { _id: vote.nomineeCharacterId! },
+        { projection: { party: 1, userId: 1, avatarUrl: 1 } }
+      );
   const nomineeAvatarUrl = isNppVote
     ? vote.nomineeNppId
       ? (
-          await db
-            .collection<NPP>("npps")
-            .findOne({ _id: vote.nomineeNppId }, { projection: { avatarUrl: 1 } })
+          await (
+            await getNppsCollection(db)
+          ).findOne({ _id: vote.nomineeNppId }, { projection: { avatarUrl: 1 } })
         )?.avatarUrl
       : undefined
     : nomineeChar?.avatarUrl;
-  await db.collection<ElectedOfficial>("electedOfficials").insertOne({
+  await (
+    await getElectedOfficialsCollection(db)
+  ).insertOne({
     _id: new ObjectId(),
     countryId,
     officeType: hosOfficeType,
@@ -132,31 +155,36 @@ export async function resolveHeadOfStateAppointmentVote(
   );
 
   if (nomineeChar?.userId && vote.nomineeCharacterId) {
-    await createNotifications([
-      {
-        userId: nomineeChar.userId,
-        title: `Appointed ${config.headOfStateTitle}`,
-        message: `The legislature has elected you ${config.headOfStateTitle} (${tally.votesFor} ayes, ${tally.votesAgainst} nays).`,
-        type: "system",
-        metadata: { recipientCharacterId: vote.nomineeCharacterId.toString() },
-      },
-    ]);
+    const recipientCharacterId = vote.nomineeCharacterId.toString();
+    await afterCommit(db, () =>
+      createNotifications([
+        {
+          userId: nomineeChar.userId,
+          title: `Appointed ${config.headOfStateTitle}`,
+          message: `The legislature has elected you ${config.headOfStateTitle} (${tally.votesFor} ayes, ${tally.votesAgainst} nays).`,
+          type: "system",
+          metadata: { recipientCharacterId },
+        },
+      ])
+    );
   }
-  sendCountryGameEvent(countryId, {
-    title: `New ${config.headOfStateTitle} Elected`,
-    description: `**${vote.nomineeName}** has been elected ${config.headOfStateTitle} by the legislature (${tally.votesFor}–${tally.votesAgainst}).`,
-    color: DISCORD_COLORS.govFormed,
-    footer: { text: "A House Divided" },
-    timestamp: now.toISOString(),
-    // The appointment vote is a joint sitting of the legislature.
-    cardVoteSplit: [
-      {
-        label: config.legislature?.name ?? "Legislature",
-        votesFor: tally.votesFor,
-        votesAgainst: tally.votesAgainst,
-        votesAbstain: 0,
-      },
-    ],
-    ...(nomineeAvatarUrl ? { thumbnail: { url: nomineeAvatarUrl } } : {}),
-  }).catch(() => {});
+  await afterCommit(db, () =>
+    sendCountryGameEvent(countryId, {
+      title: `New ${config.headOfStateTitle} Elected`,
+      description: `**${vote.nomineeName}** has been elected ${config.headOfStateTitle} by the legislature (${tally.votesFor}-${tally.votesAgainst}).`,
+      color: DISCORD_COLORS.govFormed,
+      footer: { text: "A House Divided" },
+      timestamp: now.toISOString(),
+      // The appointment vote is a joint sitting of the legislature.
+      cardVoteSplit: [
+        {
+          label: config.legislature?.name ?? "Legislature",
+          votesFor: tally.votesFor,
+          votesAgainst: tally.votesAgainst,
+          votesAbstain: 0,
+        },
+      ],
+      ...(nomineeAvatarUrl ? { thumbnail: { url: nomineeAvatarUrl } } : {}),
+    }).catch(() => {})
+  );
 }

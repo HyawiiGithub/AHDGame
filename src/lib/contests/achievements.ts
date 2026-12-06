@@ -4,6 +4,11 @@ import type { Achievement, CharacterAchievement } from "@/lib/db/types";
 import { invalidateRarityCache } from "@/lib/achievements/cache";
 import { getContestRoundsCollection } from "./collection";
 import { contestAchievementMilestones, type ContestPlacing } from "./rules/history";
+import { usersCollection } from "@/lib/db/repositories/users";
+import type { Document } from "mongodb";
+import { achievementsCollection } from "@/lib/db/repositories/achievements";
+import { characterAchievementsCollection } from "@/lib/db/repositories/characterAchievements";
+import { loadCharacterNames, withCharacterName } from "@/lib/achievements/characterNames";
 
 /** Reconcile from durable results, with batched reads/writes and retry-safe ids. */
 export async function reconcileContestAchievements(
@@ -51,13 +56,11 @@ export async function reconcileContestAchievements(
   if (records.length === 0) return;
   const owners = records.filter((r) => ObjectId.isValid(r._id)).map((r) => new ObjectId(r._id));
   const [definitions, existing, users] = await Promise.all([
-    db.collection<Achievement>("achievements").find({}).toArray(),
-    db
-      .collection<CharacterAchievement>("characterAchievements")
+    achievementsCollection(db).find({}).toArray(),
+    characterAchievementsCollection(db)
       .find({ userId: { $in: owners } }, { projection: { userId: 1, achievementId: 1 } })
       .toArray(),
-    db
-      .collection("users")
+    usersCollection<Document>(db)
       .find({ _id: { $in: owners }, isBanned: { $ne: true } }, { projection: { _id: 1 } })
       .toArray(),
   ]);
@@ -104,11 +107,54 @@ export async function reconcileContestAchievements(
       add(record._id, "completionist", record.placings.at(-1)?.characterId ?? undefined);
   }
   if (docs.length === 0) return;
-  await db.collection<CharacterAchievement>("characterAchievements").bulkWrite(
-    docs.map((doc) => ({
-      updateOne: { filter: { _id: doc._id }, update: { $setOnInsert: doc }, upsert: true },
-    })),
-    { ordered: false }
+  const names = await loadCharacterNames(
+    db,
+    docs.map((doc) => doc.characterId)
   );
+  // Rows written before achievements carried a userId are keyed only by
+  // (characterId, achievementId), which the unique index enforces. The userId
+  // read above cannot see them, so a fresh insert for the same character
+  // collides and fails the whole batch. Treat such a row as the award already
+  // made, and stamp the owner on it instead of inserting a duplicate.
+  const keyed = docs.filter((doc) => doc.characterId);
+  const legacy = keyed.length
+    ? await characterAchievementsCollection(db)
+        .find(
+          {
+            $or: keyed.map((doc) => ({
+              characterId: doc.characterId,
+              achievementId: doc.achievementId,
+            })),
+          },
+          { projection: { _id: 1, characterId: 1, achievementId: 1, userId: 1 } }
+        )
+        .toArray()
+    : [];
+  const pairKey = (characterId: ObjectId | undefined, achievementId: ObjectId) =>
+    `${characterId?.toString()}:${achievementId.toString()}`;
+  const legacyByPair = new Map(
+    legacy.map((row) => [pairKey(row.characterId, row.achievementId), row])
+  );
+  const writes = docs.map((doc) => {
+    const row = doc.characterId
+      ? legacyByPair.get(pairKey(doc.characterId, doc.achievementId))
+      : undefined;
+    if (!row) {
+      return {
+        updateOne: {
+          filter: { _id: doc._id },
+          update: { $setOnInsert: withCharacterName(doc, names) },
+          upsert: true,
+        },
+      };
+    }
+    return {
+      updateOne: {
+        filter: { _id: row._id, userId: { $exists: false } },
+        update: { $set: { userId: doc.userId } },
+      },
+    };
+  });
+  await characterAchievementsCollection(db).bulkWrite(writes, { ordered: false });
   invalidateRarityCache();
 }

@@ -1,15 +1,21 @@
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
+import { afterCommit, unboundDb } from "@/lib/db/sessionDb";
+import { TurnMustStopError } from "@/lib/turn/turnMustStop";
 import { financialAusteritySpending } from "@/lib/livingConflict/rules/financialFiscal";
-import type { Db } from "mongodb";
+import {
+  caProvincialServiceClaims,
+  caProvincialGrantDistribution,
+} from "@/lib/countries/ca/rules/provincialServices";
+import type { RegionalProgramClaim } from "@/lib/governmentFinance/rules/regionalSettlement";
+import type { AnyBulkWriteOperation, Db } from "mongodb";
 import type {
   FederalBudget,
-  StateBudget,
   EconomicGrowthFactors,
   FederalBudgetSnapshot,
   EnactedLaw,
+  FiscalConsolidationRecord,
 } from "@/lib/db/types/budget";
 import type { LegislationType } from "@/lib/db/types/legislation";
-import type { GameState } from "@/lib/db/types/gameState";
-import type { State } from "@/lib/db/types/state";
 import {
   calculateFederalRevenue,
   calculateStateRevenue,
@@ -17,13 +23,7 @@ import {
   normalizeStateTaxRates,
   loadLatestSourcedImportAggregates,
 } from "./revenue";
-import type { GameConfig } from "@/lib/db/types/gameConfig";
-import {
-  calculateFederalSpending,
-  calculateStateSpendingDetail,
-  normalizeStateSpending,
-} from "./spending";
-import { applyLegacyTrustDelta } from "@/lib/sovereignDefault/sideEffects/trustHit";
+import { calculateFederalSpending, calculateStateSpendingDetail } from "./spending";
 import { processAnnualDebt, resolveDebtCeilingCrisis, getDebtThreshold } from "./debt";
 import { raisedDebtCeiling } from "./rules/debtCeilingRaise";
 import { loadSovereignCouponBooks } from "@/lib/bonds/sovereignCouponBook";
@@ -33,10 +33,10 @@ import {
   countryTurnTariffInflationExposure,
   loadTurnTariffInflationExposure,
 } from "@/lib/tariffs/tariffInflationExposure";
-import type { StateMetrics } from "@/lib/db/types/stateMetrics";
 import { getNationalDocId, NATIONAL_SCOPE_IDS } from "@/lib/constants/nationalScope";
 import { resolvePipelineGdpGrowth } from "@/lib/country/nationalGdpGrowth";
 import { smoothNationalGdp } from "@/lib/metricEngine/gdpLevel";
+import { GDP_SMOOTHING_INERTIA, smoothNationalGdpPerTurn } from "@/lib/metricEngine/priceLevel";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import {
   getSharedFiscalYearStartTurnInYear,
@@ -45,9 +45,24 @@ import {
 import { evaluateSovereignAuctionForCountry } from "@/lib/sovereignDefault/crisisDetection";
 import { getRegisteredCountryIds } from "@/lib/country/registeredCountries";
 import { applyAusterityCap } from "@/lib/sovereignDefault/austerity";
+import { restructureForInterestSpiral } from "@/lib/sovereignDefault/interestSpiralRestructure";
+import { getAllCountryAccess } from "@/lib/countryAccess";
+import {
+  applyFiscalStabilizer,
+  emitFiscalConsolidationNews,
+  loadRulingEconomicPositions,
+} from "./fiscalStabilizer";
+import { shouldRestructureForInterest } from "./rules/fiscalStabilizer";
+import { backgroundBudgetDocuments, loadBackgroundBudgetSources } from "./backgroundBudget";
+import {
+  backgroundAnnualGdp,
+  closeBackgroundFiscalYear,
+} from "@/lib/world/macro/rules/backgroundBudget";
+import type { MacroCountryState } from "@/lib/world/macro/types";
 import { loadFxRatesByCurrency } from "@/lib/currency/corporationCapital";
 import { ensureBudgetDraftForFiscalYear } from "@/lib/db/collections/ukBudgets";
-import { settleRegionalBudget } from "@/lib/governmentFinance/rules/regionalSettlement";
+import { resolveRegionalSpending } from "./rules/regionalSpending";
+import { regionalLawClaims } from "./rules/regionalLawClaims";
 import { TURNS_PER_YEAR } from "@/lib/constants/turnTime";
 import {
   distributeAnnualRegionalGrantPool,
@@ -58,14 +73,26 @@ import type { ResetLawProgramDocument } from "@/lib/resetLegislation/program";
 import { buildResetRegionalProgramClaims } from "@/lib/resetLegislation/rules/regionalClaims";
 import { RESET_V2_READY } from "@/lib/resetVersions/availability";
 import { resetSystemVersionsForCountry } from "@/lib/resetVersions/rules";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import type { Document } from "mongodb";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { stateBudgetsCollection } from "@/lib/db/repositories/stateBudgets";
+import { legislationTypesCollection } from "@/lib/db/repositories/legislationTypes";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import { enactedLawsCollection } from "@/lib/db/repositories/enactedLaws";
+import { federalBudgetSnapshotsCollection } from "@/lib/db/repositories/federalBudgetSnapshots";
+import { macroCountriesCollection } from "@/lib/db/repositories/macroCountries";
+import { resetLawProgramsCollection } from "@/lib/db/repositories/resetLawPrograms";
+import type { ResetRegionalOpeningBoard } from "@/lib/resetFinance/rules/regionalOpeningBoard";
+import { regionalOpeningServiceClaims } from "@/lib/resetFinance/rules/regionalServiceClaims";
 
 // The current turn engine still processes fiscal-year rollover as one shared phase.
 // Pulling the anchor from country-systems makes the rule source explicit now, while
 // preserving existing behavior until a later wave teaches the engine divergent calendars.
 export const FISCAL_YEAR_START_TURN_IN_YEAR = getSharedFiscalYearStartTurnInYear();
-
-/** EMA weight on the prior national GDP when smoothing for debt-to-GDP (design §5.4). */
-const GDP_SMOOTHING_INERTIA = 0.7;
 
 /**
  * Check if the current turn marks the end of a fiscal year.
@@ -109,67 +136,81 @@ export async function processFiscalYear(
   newFiscalYear: number,
   currentTurn: number
 ): Promise<void> {
-  const federalBudgets = await db.collection<FederalBudget>("federalBudget").find({}).toArray();
+  try {
+    await processFiscalYearWork(db, newFiscalYear, currentTurn);
+  } catch (error) {
+    throw error instanceof TurnMustStopError ? error : new TurnMustStopError("fiscalYear", error);
+  }
+}
+
+async function processFiscalYearWork(
+  db: Db,
+  newFiscalYear: number,
+  currentTurn: number
+): Promise<void> {
+  const federalBudgets = await federalBudgetCollection(db).find({}).toArray();
   if (federalBudgets.length === 0) {
     console.log("[FiscalYear] No federal budget found, skipping fiscal year processing");
     return;
   }
 
-  const financeState = await db.collection<GameState>("gameState").findOne(
+  const financeState = await gameStateCollection(db).findOne(
     { _id: "current" },
     {
       projection: {
-        regionalLegislationFinanceEnabled: 1,
         resetWorldId: 1,
         metricsSystemVersion: 1,
         legislationSystemVersion: 1,
         resetVersionSeeds: 1,
+        preset: 1,
       },
     }
   );
-  const regionalFinanceEnabled = financeState?.regionalLegislationFinanceEnabled === true;
-  const usResetLegislationV2 =
-    resetSystemVersionsForCountry(financeState, RESET_V2_READY, "US").legislation === "v2";
-  const regionalLegislationTypes = regionalFinanceEnabled
-    ? await db
-        .collection<LegislationType>("legislationTypes")
-        .find(
-          {
-            $or: [
-              { countryScope: { $in: ["us", "uk", "jp"] } },
-              // Legacy records without a countryScope are US laws throughout
-              // the existing policy pipeline and receive administration
-              // metadata from the same compatibility rule.
-              { countryScope: { $exists: false } },
-            ],
-          },
-          { projection: { _id: 1, name: 1, administration: 1, policyOptions: 1 } }
-        )
-        .toArray()
-    : [];
+  const regionalV2Countries = (["US", "CA"] as const).filter(
+    (country) =>
+      resetSystemVersionsForCountry(financeState, RESET_V2_READY, country).legislation === "v2"
+  );
+  const regionalLegislationTypes = await legislationTypesCollection(db)
+    .find(
+      {
+        $or: [
+          { countryScope: { $in: ["us", "uk", "jp", "ca"] } },
+          // Legacy records without a countryScope are US laws throughout
+          // the existing policy pipeline and receive administration
+          // metadata from the same compatibility rule.
+          { countryScope: { $exists: false } },
+        ],
+      },
+      { projection: { _id: 1, name: 1, administration: 1, policyOptions: 1 } }
+    )
+    .toArray();
   const regionalLegislationTypeMap = new Map(
     withLawAdministration(regionalLegislationTypes).map((type) => [type._id, type])
   );
 
   // Open the UK's annual authoring window only in worlds with a UK ledger. The
   // helper is idempotent, so a retried fiscal turn cannot replace a saved draft.
-  if (federalBudgets.some((budget) => resolveBudgetCountryId(budget) === "UK")) {
+  if (federalBudgets.some((budget) => countryHasFeature("ukLib", resolveBudgetCountryId(budget)))) {
     await ensureBudgetDraftForFiscalYear(db, newFiscalYear, new Date());
   }
 
   const [states, allStateMetrics] = await Promise.all([
-    db.collection<State>("states").find({}).toArray(),
-    db.collection<StateMetrics>("macroMetrics").find({}).toArray(),
+    statesCollection(db).find({}).toArray(),
+    macroMetricsCollection(db).find({}).toArray(),
   ]);
   const usResetRegionalPrograms =
-    usResetLegislationV2 && financeState?.resetWorldId
-      ? await db
-          .collection<ResetLawProgramDocument>("resetLawPrograms")
+    regionalV2Countries.length > 0 && financeState?.resetWorldId
+      ? await resetLawProgramsCollection<ResetLawProgramDocument>(db)
           .find(
-            { country: "US", scope: "regional", worldId: financeState.resetWorldId },
+            {
+              country: { $in: regionalV2Countries },
+              scope: "regional",
+              worldId: financeState.resetWorldId,
+            },
             {
               projection: {
                 _id: 1,
+                country: 1,
                 regionId: 1,
                 familyId: 1,
                 choice: 1,
@@ -180,11 +221,49 @@ export async function processFiscalYear(
           .toArray()
       : [];
   const usResetProgramsByRegion = new Map<string, ResetLawProgramDocument[]>();
+  // One world-scoped preload, never a lookup per region. Other presets retain their rules.
+  const openingServices =
+    regionalV2Countries.length > 0 && financeState?.preset === "2027-default"
+      ? await resetRegionalOpeningBoardsCollection<ResetRegionalOpeningBoard>(db)
+          .find(
+            { countryId: { $in: regionalV2Countries }, worldId: financeState.resetWorldId },
+            {
+              projection: {
+                _id: 1,
+                countryId: 1,
+                worldId: 1,
+                regionId: 1,
+                sourceTurn: 1,
+                annualSpending: 1,
+                familyOwned: 1,
+                otherExistingServices: 1,
+                allocatedClaims: 1,
+                estimateKind: 1,
+                existingServicesByCategory: 1,
+              },
+            }
+          )
+          .toArray()
+      : [];
+  const openingServicesByRegion = new Map(
+    openingServices.map((board) => [`${board.countryId}:${board.regionId}`, board])
+  );
+  for (const board of openingServices) regionalOpeningServiceClaims(board);
+  if (
+    regionalV2Countries.length > 0 &&
+    financeState?.preset === "2027-default" &&
+    states.some(
+      (s) =>
+        (regionalV2Countries as readonly string[]).includes(s.countryId) &&
+        !openingServicesByRegion.has(`${s.countryId}:${s._id}`)
+    )
+  )
+    throw new Error("2027 v2 rollover requires current-world regional service baselines");
   for (const program of usResetRegionalPrograms) {
     if (!program.regionId) continue;
-    const programs = usResetProgramsByRegion.get(program.regionId) ?? [];
+    const programs = usResetProgramsByRegion.get(`${program.country}:${program.regionId}`) ?? [];
     programs.push(program);
-    usResetProgramsByRegion.set(program.regionId, programs);
+    usResetProgramsByRegion.set(`${program.country}:${program.regionId}`, programs);
   }
   const stateGdpGrowthMap = new Map(
     allStateMetrics
@@ -192,18 +271,22 @@ export async function processFiscalYear(
       .map((m) => [String(m._id), m.economic.gdpGrowth.value])
   );
   const processedBudgetIds = new Set<string>();
-
+  const interestSpiralCountries = new Set<string>();
+  // Background countries keep their spiral count in macro state, so the years
+  // that tripped the restructuring travel with the country to the restructure call.
+  const backgroundSpiralYears = new Map<string, number>();
   // Money wiring (interstate-logistics plan step 5, phase B): one flag check,
   // one FX table, one sourcingNetworkLoad read for the whole annual pass -
   // same hoist-once pattern as `refreshNationalBudgetRevenue`, never one read
   // per country in this per-budget loop.
   const [moneyWiringConfig, fxByCurrency, tariffExposureSnapshot, couponBooks] = await Promise.all([
-    db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { interstateMoneyWiringEnabled: 1 } }),
+    gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { interstateMoneyWiringEnabled: 1 } }
+    ),
     loadFxRatesByCurrency(db),
     loadTurnTariffInflationExposure(db, currentTurn),
-    // Debt interest is charged on the coupons the stock carries (#2089): one
+    // Debt interest is charged on the coupons the stock carries: one
     // projected read for the annual pass, never one per country.
     loadSovereignCouponBooks(db),
   ]);
@@ -218,343 +301,502 @@ export async function processFiscalYear(
   // auctions for a state that no longer exists, and write snapshots for it.
   const registeredCountries = new Set<string>(await getRegisteredCountryIds(db));
 
-  for (const federalBudget of federalBudgets) {
-    const budgetId = String(federalBudget._id);
-    const countryId = resolveBudgetCountryId(federalBudget);
+  // Fiscal stabilizer: AI-run countries enact a consolidation package at
+  // fiscal close. Player countries are never touched.
+  const countryAccess = await getAllCountryAccess(db);
+  const nppGovernedCountries = new Set<string>(
+    Object.entries(countryAccess)
+      .filter(([, access]) => access.nppGoverned)
+      .map(([id]) => id)
+  );
+  const rulingEconomicPositions = await loadRulingEconomicPositions(db, [...nppGovernedCountries]);
+  // Background countries: budget derived from the macro economy, stabilizer
+  // paid for by their own politics. Fiscal state is written back in one batch.
+  const backgroundSources = await loadBackgroundBudgetSources(db);
+
+  for (const observed of federalBudgets) {
+    const budgetId = String(observed._id);
+    const countryId = resolveBudgetCountryId(observed);
     if (!registeredCountries.has(countryId)) continue;
-    const normalizedTaxRates = normalizeFederalTaxRates(federalBudget.taxRates);
-    // The fiscal-year phase iterates every country's budget in one shared turn
-    // step, so one malformed document must not abort rollover for the
-    // rest of the world. Skip and surface the bad budget instead.
-    if (!normalizedTaxRates || !federalBudget.debt) {
-      console.warn(
-        `[FiscalYear] Skipping ${countryId} budget ${budgetId} because required fiscal fields are missing`
-      );
-      continue;
-    }
-    const nationalDocId = getNationalDocId(countryId);
-    const nationalMetrics = nationalDocId
-      ? (allStateMetrics.find((metric) => String(metric._id) === nationalDocId) ?? null)
-      : null;
-    // Canonical national growth, not a flat 2.5. The 17 countries with no
-    // national metrics doc used to record +2.5% here while several of their
-    // economies were contracting 6-9% (CS -8.9%, HU -7.4%, RO -6.9% at turn
-    // 369). `states` and `allStateMetrics` are already loaded above, so the
-    // regional leg reuses them rather than querying per country.
-    //
-    // Blast radius is narrow and was verified live: `economicFactors.gdpGrowth`
-    // does NOT drive tax-base growth (fiscalBaseGrowth.ts builds its own factors
-    // from the national macroMetrics doc), and the fallbacks at :173/:313/:427
-    // below are unreachable while every country has regional GDP and every
-    // region has a growth metric. Its one live consumer is
-    // `moneySupply/nppPolicy.ts` (NPP open-market decisions), which was choosing
-    // operations against a fictitious +2.5%.
-    const countryRegionGdp = new Map(
-      states
-        .filter((s) => s.countryId === countryId && !NATIONAL_SCOPE_IDS.has(String(s._id)))
-        .map((s) => [String(s._id), s.gdp ?? 0])
-    );
-    const pipelineGdpGrowth = resolvePipelineGdpGrowth({
-      nationalDocGrowth: nationalMetrics?.economic?.gdpGrowth?.value,
-      regions: allStateMetrics
-        .filter((m) => countryRegionGdp.has(String(m._id)))
-        .map((m) => ({
-          growth: m.economic?.gdpGrowth?.value,
-          gdp: countryRegionGdp.get(String(m._id)) ?? 0,
-        })),
-    });
-
-    const economicFactors = federalBudget.economicFactors || {
-      gdpGrowth: pipelineGdpGrowth,
-      wageGrowth: 3.0,
-      inflationRate: 2.5,
-      tradeGrowth: 2.0,
-      lastUpdated: new Date(),
-    };
-    economicFactors.gdpGrowth = pipelineGdpGrowth;
-
-    const newInflation = await calculateCountryInflation(
+    const outcome = await withTurnValueSettlement(
       db,
-      countryId,
-      federalBudget,
-      0,
-      0,
-      0,
-      0,
-      undefined,
-      undefined,
-      countryTurnTariffInflationExposure(tariffExposureSnapshot, countryId).tariffRate
-    );
-    economicFactors.inflationRate = newInflation;
+      "fiscal-year-country",
+      currentTurn,
+      async (db) => {
+        const federalBudget = await federalBudgetCollection(db).findOne({ _id: observed._id });
+        if (!federalBudget) throw new Error(`Fiscal budget ${budgetId} disappeared`);
+        const stabilizerWrites: AnyBulkWriteOperation<FederalBudget>[] = [];
+        const backgroundFiscalWrites: AnyBulkWriteOperation<MacroCountryState>[] = [];
+        let interestSpiral = false,
+          spiralYears: number | undefined;
 
-    const newTaxBases = federalBudget.taxBases;
-    let newGdp = federalBudget.gdp || 27_000_000_000_000;
-    // EMA-smoothed national GDP for the debt-to-GDP ratio (design §5.4) — dampens
-    // year-over-year GDP swings so they can't trip a sovereign-default threshold.
-    let newGdpSmoothed = smoothNationalGdp(
-      federalBudget.gdpSmoothed,
-      newGdp,
-      GDP_SMOOTHING_INERTIA
-    );
-    if (federalBudget.taxBases) {
-      // Base growth moved to the per-turn `fiscalBaseGrowth` phase (the annual
-      // jump became a 1/TURNS_PER_YEAR slice each turn). fiscalYear keeps the
-      // annual GDP derivation, inflation snapshot, grants, debt, and revenue
-      // recompute — off the now per-turn-grown bases — but no longer grows them
-      // (that would double-count). `newTaxBases` stays the current bases.
-      // A1 SSOT (design §5.4): federalBudget.gdp DERIVES from Σ regional state.gdp
-      // (the engine grew each region's level per turn) rather than compounding
-      // independently. Fall back to annual compounding only for countries whose
-      // states carry no SSOT gdp yet (pre-reconciliation safety).
-      const countryStateGdpMillions = states
-        .filter((s) => s.countryId === countryId && !NATIONAL_SCOPE_IDS.has(String(s._id)))
-        .reduce((sum, s) => sum + (s.gdp || 0), 0);
-      newGdp =
-        countryStateGdpMillions > 0
-          ? countryStateGdpMillions * 1_000_000
-          : newGdp * (1 + economicFactors.gdpGrowth / 100);
-      newGdpSmoothed = smoothNationalGdp(federalBudget.gdpSmoothed, newGdp, GDP_SMOOTHING_INERTIA);
-
-      await db.collection<FederalBudget>("federalBudget").updateOne(
-        { _id: federalBudget._id },
-        {
-          $set: {
-            taxBases: newTaxBases,
-            gdp: newGdp,
-            gdpSmoothed: newGdpSmoothed,
-            "economicFactors.gdpGrowth": pipelineGdpGrowth,
-            "economicFactors.inflationRate": newInflation,
-            "economicFactors.lastUpdated": new Date(),
-          },
+        const normalizedTaxRates = normalizeFederalTaxRates(federalBudget.taxRates);
+        // The fiscal-year phase iterates every country's budget in one shared turn
+        // step, so one malformed document must not abort rollover for the
+        // rest of the world. Skip and surface the bad budget instead.
+        if (!normalizedTaxRates || !federalBudget.debt) {
+          console.warn(
+            `[FiscalYear] Skipping ${countryId} budget ${budgetId} because required fiscal fields are missing`
+          );
+          return { processed: false as const };
         }
-      );
-
-      console.log(
-        `[FiscalYear] ${countryId} annual reconciliation: GDP ${economicFactors.gdpGrowth}%, ` +
-          `inflation ${economicFactors.inflationRate}% (tax bases grow per-turn via fiscalBaseGrowth)`
-      );
-    }
-
-    const sourcedAgg = sourcedImportsByCountry.get(countryId);
-    const federalRevenue = await calculateFederalRevenue(
-      db,
-      normalizedTaxRates,
-      budgetId,
-      undefined,
-      undefined,
-      undefined,
-      fxByCurrency,
-      sourcedAgg
-        ? { tariffPaidAnchor: sourcedAgg.tariffPaid, importValueAnchor: sourcedAgg.importValue }
-        : undefined
-    );
-
-    // Formula-grant programs (Medicaid, Highway Trust Fund, Education Block,
-    // SNAP) are US-only — running them for UK/JP/DE wedges 27% of national
-    // revenue into a phantom "Westminster Funding"/"Local Allocation Tax"
-    // line that doesn't actually reach the country's regional pools. Other
-    // countries route central-to-regional grants through their own enacted
-    // legislation (uk_local_government_funding, jp_local_allocation_tax),
-    // which is folded into spending.stateGrants by calculateFederalSpending
-    // via the isGrant flag on enacted laws.
-    const isUS = countryId === COUNTRY_CONFIGS.US.id;
-    const formulaGrantDistribution = isUS
-      ? await processFormulaGrants(db, federalRevenue.total, countryId)
-      : {};
-    const departmentGrant =
-      isUS && regionalFinanceEnabled
-        ? resolveAnnualRegionalGrantPool({
-            accounts: federalBudget.departmentAccounts ?? {},
-            currentTurn,
-          })
-        : { hasProgram: false, annualPool: 0 };
-    const departmentGrantDistribution = departmentGrant.hasProgram
-      ? distributeAnnualRegionalGrantPool(
-          departmentGrant.annualPool,
+        const nationalDocId = getNationalDocId(countryId);
+        const nationalMetrics = nationalDocId
+          ? (allStateMetrics.find((metric) => String(metric._id) === nationalDocId) ?? null)
+          : null;
+        // Canonical national growth, not a flat 2.5: the no-metrics fallback
+        // misrecorded +2.5% for contracting economies. `states` and
+        // `allStateMetrics` are already loaded, so reuse them. The only live
+        // consumer is `moneySupply/nppPolicy.ts` (NPP open-market decisions).
+        const countryRegionGdp = new Map(
           states
-            .filter(
-              (state) => state.countryId === countryId && !NATIONAL_SCOPE_IDS.has(String(state._id))
+            .filter((s) => s.countryId === countryId && !NATIONAL_SCOPE_IDS.has(String(s._id)))
+            .map((s) => [String(s._id), s.gdp ?? 0])
+        );
+        const pipelineGdpGrowth = resolvePipelineGdpGrowth({
+          nationalDocGrowth: nationalMetrics?.economic?.gdpGrowth?.value,
+          regions: allStateMetrics
+            .filter((m) => countryRegionGdp.has(String(m._id)))
+            .map((m) => ({
+              growth: m.economic?.gdpGrowth?.value,
+              gdp: countryRegionGdp.get(String(m._id)) ?? 0,
+            })),
+        });
+
+        const economicFactors = federalBudget.economicFactors || {
+          gdpGrowth: pipelineGdpGrowth,
+          wageGrowth: 3.0,
+          inflationRate: 2.5,
+          tradeGrowth: 2.0,
+          lastUpdated: new Date(),
+        };
+        economicFactors.gdpGrowth = pipelineGdpGrowth;
+
+        const newInflation = await calculateCountryInflation(
+          db,
+          countryId,
+          federalBudget,
+          0,
+          0,
+          0,
+          0,
+          undefined,
+          undefined,
+          countryTurnTariffInflationExposure(tariffExposureSnapshot, countryId).tariffRate
+        );
+        economicFactors.inflationRate = newInflation;
+
+        const newTaxBases = federalBudget.taxBases;
+        const background = backgroundSources.get(countryId) ?? null;
+        const backgroundGdp = background
+          ? backgroundAnnualGdp(background.fiscal, background.output)
+          : null;
+        let newGdp = backgroundGdp ?? (federalBudget.gdp || 27_000_000_000_000);
+        // EMA-smoothed national GDP for the debt-to-GDP ratio (design §5.4) — dampens
+        // year-over-year GDP swings so they can't trip a sovereign-default threshold.
+        let newGdpSmoothed = smoothNationalGdp(
+          federalBudget.gdpSmoothed,
+          newGdp,
+          GDP_SMOOTHING_INERTIA
+        );
+        if (federalBudget.taxBases) {
+          // Base growth happens in the per-turn fiscalBaseGrowth phase; growing here
+          // would double-count. newTaxBases stays the current bases.
+          // GDP derives from Σ regional state.gdp; fall back to annual compounding
+          // only when states carry no SSOT gdp yet.
+          const countryStateGdpMillions = states
+            .filter((s) => s.countryId === countryId && !NATIONAL_SCOPE_IDS.has(String(s._id)))
+            .reduce((sum, s) => sum + (s.gdp || 0), 0);
+          newGdp =
+            backgroundGdp ??
+            (countryStateGdpMillions > 0
+              ? countryStateGdpMillions * 1_000_000
+              : newGdp * (1 + economicFactors.gdpGrowth / 100));
+          newGdpSmoothed = smoothNationalGdp(
+            federalBudget.gdpSmoothed,
+            newGdp,
+            GDP_SMOOTHING_INERTIA
+          );
+          if (backgroundGdp === null && countryStateGdpMillions > 0) {
+            // One basis for every budget GDP reader: the per-turn smoothed level the
+            // metric engine keeps current, stepped once more from the live sum.
+            newGdpSmoothed = smoothNationalGdpPerTurn(
+              federalBudget.gdpSmoothed ?? federalBudget.gdp,
+              newGdp,
+              GDP_SMOOTHING_INERTIA,
+              TURNS_PER_YEAR
+            );
+            newGdp = newGdpSmoothed;
+          }
+
+          await federalBudgetCollection(db).updateOne(
+            { _id: federalBudget._id },
+            {
+              $set: {
+                taxBases: newTaxBases,
+                gdp: newGdp,
+                gdpSmoothed: newGdpSmoothed,
+                "economicFactors.gdpGrowth": pipelineGdpGrowth,
+                "economicFactors.inflationRate": newInflation,
+                "economicFactors.lastUpdated": new Date(),
+              },
+            }
+          );
+
+          console.log(
+            `[FiscalYear] ${countryId} annual reconciliation: GDP ${economicFactors.gdpGrowth}%, ` +
+              `inflation ${economicFactors.inflationRate}% (tax bases grow per-turn via fiscalBaseGrowth)`
+          );
+        }
+
+        const sourcedAgg = sourcedImportsByCountry.get(countryId);
+        // A background budget is derived after the debt pass below; skip pricing
+        // its laws and tax bases here.
+        const backgroundOpening =
+          background && backgroundGdp !== null ? backgroundBudgetDocuments(background, 0) : null;
+        let federalRevenue = backgroundOpening
+          ? backgroundOpening.revenue
+          : await calculateFederalRevenue(
+              db,
+              normalizedTaxRates,
+              budgetId,
+              undefined,
+              undefined,
+              undefined,
+              fxByCurrency,
+              sourcedAgg
+                ? {
+                    tariffPaidAnchor: sourcedAgg.tariffPaid,
+                    importValueAnchor: sourcedAgg.importValue,
+                  }
+                : undefined
+            );
+
+        // Formula-grant programs (Medicaid, Highway Trust Fund, Education Block,
+        // SNAP) are US-only — running them for UK/JP/DE wedges 27% of national
+        // revenue into a phantom "Westminster Funding"/"Local Allocation Tax"
+        // line that doesn't actually reach the country's regional pools. Other
+        // countries route central-to-regional grants through their own enacted
+        // legislation (uk_local_government_funding, jp_local_allocation_tax),
+        // which is folded into spending.stateGrants by calculateFederalSpending
+        // via the isGrant flag on enacted laws.
+        const isUS = countryId === COUNTRY_CONFIGS.US.id;
+        const formulaGrantDistribution = isUS
+          ? await processFormulaGrants(db, federalRevenue.total, countryId)
+          : caProvincialGrantDistribution(
+              countryId,
+              financeState?.preset,
+              states
+                .filter((state) => state.countryId === countryId)
+                .map((state) => ({ id: String(state._id), gdp: state.gdp ?? 0 }))
+            );
+        const departmentGrant = isUS
+          ? resolveAnnualRegionalGrantPool({
+              accounts: federalBudget.departmentAccounts ?? {},
+              currentTurn,
+            })
+          : { hasProgram: false, annualPool: 0 };
+        const departmentGrantDistribution = departmentGrant.hasProgram
+          ? distributeAnnualRegionalGrantPool(
+              departmentGrant.annualPool,
+              states
+                .filter(
+                  (state) =>
+                    state.countryId === countryId && !NATIONAL_SCOPE_IDS.has(String(state._id))
+                )
+                .map((state) => ({ id: String(state._id), population: state.population ?? 0 }))
             )
-            .map((state) => ({ id: String(state._id), population: state.population ?? 0 }))
-        )
-      : {};
-    const grantStateIds = new Set([
-      ...Object.keys(formulaGrantDistribution),
-      ...Object.keys(departmentGrantDistribution),
-    ]);
-    const grantDistribution = Object.fromEntries(
-      [...grantStateIds].map((stateId) => [
-        stateId,
-        (formulaGrantDistribution[stateId] ?? 0) + (departmentGrantDistribution[stateId] ?? 0),
-      ])
-    );
+          : {};
+        const grantStateIds = new Set([
+          ...Object.keys(formulaGrantDistribution),
+          ...Object.keys(departmentGrantDistribution),
+        ]);
+        const grantDistribution = Object.fromEntries(
+          [...grantStateIds].map((stateId) => [
+            stateId,
+            (formulaGrantDistribution[stateId] ?? 0) + (departmentGrantDistribution[stateId] ?? 0),
+          ])
+        );
 
-    if (isUS) {
-      for (const [stateId, grantAmount] of Object.entries(grantDistribution)) {
-        await updateStateGrantRevenue(db, stateId, countryId, grantAmount);
-      }
-    }
+        if (Object.keys(grantDistribution).length > 0) {
+          for (const [stateId, grantAmount] of Object.entries(grantDistribution)) {
+            await updateStateGrantRevenue(db, stateId, countryId, grantAmount);
+          }
+        }
 
-    // Debt-to-GDP uses the SMOOTHED national GDP (not the raw Σ) — default-stability guard.
-    const debtResult = await processAnnualDebt(
-      db,
-      federalBudget,
-      newGdpSmoothed,
-      couponBooks.get(countryId) ?? null
-    );
-    const federalSpending = await calculateFederalSpending(
-      db,
-      {
-        ...federalBudget,
-        revenue: federalRevenue,
-        gdp: newGdp,
+        // Debt-to-GDP uses the SMOOTHED national GDP (not the raw Σ) — default-stability guard.
+        const debtResult = await processAnnualDebt(
+          db,
+          federalBudget,
+          newGdpSmoothed,
+          couponBooks.get(countryId) ?? null
+        );
+        let federalSpending = backgroundOpening
+          ? backgroundOpening.spending
+          : await calculateFederalSpending(
+              db,
+              {
+                ...federalBudget,
+                revenue: federalRevenue,
+                gdp: newGdp,
+              },
+              debtResult.interestPayment
+            );
+
+        // Background country: close its derived budget instead. The stabilizer
+        // plans against the macro budget and its approval cost is charged by the
+        // country's politics on the next kernel tick.
+        let backgroundPackage: FiscalConsolidationRecord | null = null;
+        if (background && backgroundGdp !== null) {
+          const closed = closeBackgroundFiscalYear({
+            fiscal: background.fiscal,
+            gdp: newGdp,
+            fiscalCapacity: background.fiscalCapacity,
+            debtInterest: debtResult.interestPayment,
+            debtToGdpRatio: debtResult.debtToGdpRatio,
+            debtThreshold: getDebtThreshold(
+              debtResult.debtToGdpRatio,
+              federalBudget.sovereignRiskAnchor
+            ),
+            governmentEconomicPosition: background.governmentEconomicPosition,
+            fiscalYear: newFiscalYear,
+            turn: currentTurn,
+            consolidate:
+              (federalBudget.financialCrisisAusterityUntilTurn ?? -1) < currentTurn &&
+              !federalBudget.imfSovereignBailoutActive,
+          });
+          const derived = backgroundBudgetDocuments(
+            background,
+            debtResult.interestPayment,
+            closed.fiscal
+          );
+          if (derived) {
+            federalRevenue = derived.revenue;
+            federalSpending = derived.spending;
+          }
+          backgroundFiscalWrites.push({
+            updateOne: {
+              filter: {
+                entityId: countryId,
+                simulationTier: "background-macro",
+                "dataQuality.provenance": "authored-2027",
+              },
+              update: { $set: { nationalFiscal: closed.fiscal } },
+            },
+          });
+          if (closed.restructure) {
+            interestSpiral = true;
+            spiralYears = closed.interestSpiralYears;
+          }
+          if (closed.package) {
+            backgroundPackage = {
+              fiscalYear: newFiscalYear,
+              appliedTurn: currentTurn,
+              primaryBalanceGdpShare: closed.package.primaryBalanceGdpShare,
+              targetPrimaryBalanceGdpShare: closed.package.targetPrimaryBalanceGdpShare,
+              size: closed.package.size,
+              sizeGdpShare: closed.package.sizeGdpShare,
+              plannedTaxShare: closed.package.plannedTaxShare,
+              taxRise: closed.package.taxRise,
+              spendingCut: closed.package.spendingCut,
+              unfunded: closed.package.unfunded,
+              categoryCuts: closed.package.categoryCuts,
+              taxRateTargets: closed.package.taxRateTargets,
+              approvalCost: closed.package.approvalCost,
+            };
+          }
+        }
+
+        if (Object.keys(formulaGrantDistribution).length > 0) {
+          // Book the annual US formula or Canadian modeled pool with its regional receipts.
+          // Department-delivered grants remain charged through their enacted category.
+          const totalStateGrants = Object.values(formulaGrantDistribution).reduce(
+            (a, b) => a + b,
+            0
+          );
+          federalSpending.total += totalStateGrants - federalSpending.stateGrants;
+          federalSpending.stateGrants = totalStateGrants;
+        }
+
+        const surplus = federalRevenue.total - federalSpending.total;
+
+        let finalSpending = federalSpending;
+        let finalSurplus = surplus;
+        if ((federalBudget.financialCrisisAusterityUntilTurn ?? -1) >= currentTurn) {
+          finalSpending = financialAusteritySpending(federalSpending, federalRevenue.total);
+          finalSurplus = federalRevenue.total - finalSpending.total;
+        } else if (federalBudget.imfSovereignBailoutActive) {
+          const austerity = applyAusterityCap(
+            {
+              byCategory: federalSpending.byCategory ?? {},
+              stateGrants: federalSpending.stateGrants ?? 0,
+              debtInterest: federalSpending.debtInterest ?? 0,
+              total: federalSpending.total,
+            },
+            federalRevenue.total
+          );
+          finalSpending = {
+            byCategory: austerity.scaledByCategory,
+            stateGrants: austerity.scaledStateGrants,
+            debtInterest: austerity.scaledDebtInterest,
+            total: austerity.scaledTotal,
+          };
+          finalSurplus = federalRevenue.total - austerity.scaledTotal;
+          if (austerity.scaleFactor < 1) {
+            console.log(
+              `[FiscalYear] ${countryId} austerity cap applied: factor ${austerity.scaleFactor.toFixed(3)} ` +
+                `(spending $${(federalSpending.total / 1e9).toFixed(1)}B → $${(austerity.scaledTotal / 1e9).toFixed(1)}B)`
+            );
+          }
+        }
+
+        // Crisis austerity already forces the budget toward balance; the stabilizer
+        // runs only for AI-run countries outside it, and is cleared once players
+        // run the country so their budget is exactly what their laws price.
+        const financialAusterityActive =
+          (federalBudget.financialCrisisAusterityUntilTurn ?? -1) >= currentTurn;
+        let stabilizerSet: Record<string, unknown> = {};
+        let consolidationPackage: FiscalConsolidationRecord | null = backgroundPackage;
+        const stabilizerUnset: Record<string, ""> = {};
+        if (background) {
+          // Handled above against the derived budget.
+        } else if (nppGovernedCountries.has(countryId)) {
+          const stabilized = applyFiscalStabilizer({
+            budget: federalBudget,
+            revenue: federalRevenue,
+            spending: finalSpending,
+            gdp: newGdp,
+            debtToGdpRatio: debtResult.debtToGdpRatio,
+            rulingEconomicPosition: rulingEconomicPositions.get(countryId) ?? null,
+            fiscalYear: newFiscalYear,
+            currentTurn,
+            consolidate: !financialAusterityActive && !federalBudget.imfSovereignBailoutActive,
+          });
+          finalSpending = stabilized.spending;
+          finalSurplus = federalRevenue.total - finalSpending.total;
+          stabilizerSet = stabilized.set;
+          consolidationPackage = stabilized.package;
+          if (shouldRestructureForInterest(stabilized.interestSpiralYears)) {
+            interestSpiral = true;
+          }
+        } else if (federalBudget.fiscalConsolidation) {
+          stabilizerUnset.fiscalConsolidation = "";
+        }
+
+        // The legislature raises the statutory ceiling as the stock nears it; no law
+        // does, so the stored limit would otherwise only ever be breached.
+        const raisedCeiling = raisedDebtCeiling({
+          principal: debtResult.newPrincipal,
+          ceiling: federalBudget.debt.ceiling,
+        });
+
+        // `debt.principal` is owned by the bond ledger (bonds/sovereignPrincipal.ts);
+        // never re-derive it from the balance here, or same-turn issuance/maturity is
+        // clobbered. Rate/ratio/rating below refresh off the bond-owned stock.
+        await federalBudgetCollection(db).updateOne(
+          { _id: federalBudget._id },
+          {
+            $set: {
+              fiscalYear: newFiscalYear,
+              taxRates: normalizedTaxRates,
+              revenue: federalRevenue,
+              spending: finalSpending,
+              ...((federalBudget.financialCrisisAusterityUntilTurn ?? -1) >= currentTurn
+                ? { financialCrisisAusterityBaseSpending: federalSpending }
+                : {}),
+              "debt.interestRate": debtResult.interestRate,
+              ...(raisedCeiling !== null
+                ? { "debt.ceiling": raisedCeiling, "debt.ceilingLastRaisedYear": newFiscalYear }
+                : {}),
+              debtToGdpRatio: debtResult.debtToGdpRatio,
+              creditRating: debtResult.creditRating,
+              surplus: finalSurplus,
+              updatedAt: new Date(),
+            },
+          }
+        );
+        if (Object.keys(stabilizerSet).length > 0 || Object.keys(stabilizerUnset).length > 0) {
+          stabilizerWrites.push({
+            updateOne: {
+              filter: { _id: federalBudget._id },
+              update: {
+                ...(Object.keys(stabilizerSet).length > 0 ? { $set: stabilizerSet } : {}),
+                ...(Object.keys(stabilizerUnset).length > 0 ? { $unset: stabilizerUnset } : {}),
+              },
+            },
+          });
+        }
+        if (consolidationPackage) {
+          const record = consolidationPackage;
+          await afterCommit(db, async () => {
+            try {
+              await emitFiscalConsolidationNews(unboundDb(db), countryId, record, newGdp);
+            } catch (error) {
+              console.error(`[FiscalYear] Consolidation news failed for ${countryId}:`, error);
+            }
+          });
+        }
+
+        console.log(
+          `[FiscalYear] ${countryId} FY${newFiscalYear} processed: Revenue $${(federalRevenue.total / 1e9).toFixed(1)}B, ` +
+            `Spending $${(finalSpending.total / 1e9).toFixed(1)}B, ` +
+            `${finalSurplus >= 0 ? "Surplus" : "Deficit"} $${(Math.abs(finalSurplus) / 1e9).toFixed(1)}B, ` +
+            `Debt/GDP ${(debtResult.debtToGdpRatio * 100).toFixed(1)}% (${debtResult.creditRating})`
+        );
+
+        if (countryId === COUNTRY_CONFIGS.US.id && raisedCeiling !== null) {
+          // Any breach is cured by the raise above, which is the resolution the
+          // crisis flag was waiting for (nothing else ever cleared it).
+          await resolveDebtCeilingCrisis(db);
+          console.log(
+            `[FiscalYear] US debt ceiling raised to ${raisedCeiling} for FY${newFiscalYear}`
+          );
+        }
+
+        // Background countries run no regional budgets.
+        const countryStates = background
+          ? []
+          : states.filter((state) => state.countryId === countryId);
+        for (const state of countryStates) {
+          const stateId = String(state._id);
+          const stateGrantAmount = grantDistribution[stateId] || 0;
+          const stateGdpGrowth = stateGdpGrowthMap.get(stateId) ?? economicFactors.gdpGrowth;
+          const stateFactors = { ...economicFactors, gdpGrowth: stateGdpGrowth };
+          await processStateFiscalYear(
+            db,
+            stateId,
+            countryId,
+            newFiscalYear,
+            stateGrantAmount,
+            stateFactors,
+            state.gdp,
+            currentTurn,
+            countryId === COUNTRY_CONFIGS.US.id,
+            regionalLegislationTypeMap,
+            usResetProgramsByRegion.get(`${countryId}:${stateId}`) ?? [],
+            openingServicesByRegion.get(`${countryId}:${stateId}`),
+            (regionalV2Countries as readonly string[]).includes(countryId)
+              ? []
+              : caProvincialServiceClaims(countryId, financeState?.preset, stateId)
+          );
+        }
+
+        if (stabilizerWrites.length) await federalBudgetCollection(db).bulkWrite(stabilizerWrites);
+        if (backgroundFiscalWrites.length)
+          await macroCountriesCollection<MacroCountryState>(db).bulkWrite(backgroundFiscalWrites);
+        await saveFiscalYearSnapshot(db, countryId, budgetId, newFiscalYear);
+        return { processed: true as const, interestSpiral, spiralYears };
       },
-      debtResult.interestPayment
+      { sourceKey: `${newFiscalYear}:${countryId}` }
     );
-
-    if (isUS) {
-      // US still uses the formulaGrants pool for state grants and overrides
-      // the enacted-law-derived total. Non-US countries already populated
-      // stateGrants from isGrant=true enacted laws inside calculateFederalSpending.
-      // The department-delivered pool is already charged in byCategory through
-      // its enacted law. Only the legacy formula-grant line is added here.
-      const totalStateGrants = Object.values(formulaGrantDistribution).reduce((a, b) => a + b, 0);
-      federalSpending.stateGrants = totalStateGrants;
-      federalSpending.total += totalStateGrants;
-    }
-
-    const surplus = federalRevenue.total - federalSpending.total;
-
-    let finalSpending = federalSpending;
-    let finalSurplus = surplus;
-    if ((federalBudget.financialCrisisAusterityUntilTurn ?? -1) >= currentTurn) {
-      finalSpending = financialAusteritySpending(federalSpending, federalRevenue.total);
-      finalSurplus = federalRevenue.total - finalSpending.total;
-    } else if (federalBudget.imfSovereignBailoutActive) {
-      const austerity = applyAusterityCap(
-        {
-          byCategory: federalSpending.byCategory ?? {},
-          stateGrants: federalSpending.stateGrants ?? 0,
-          debtInterest: federalSpending.debtInterest ?? 0,
-          total: federalSpending.total,
-        },
-        federalRevenue.total
-      );
-      finalSpending = {
-        byCategory: austerity.scaledByCategory,
-        stateGrants: austerity.scaledStateGrants,
-        debtInterest: austerity.scaledDebtInterest,
-        total: austerity.scaledTotal,
-      };
-      finalSurplus = federalRevenue.total - austerity.scaledTotal;
-      if (austerity.scaleFactor < 1) {
-        console.log(
-          `[FiscalYear] ${countryId} austerity cap applied: factor ${austerity.scaleFactor.toFixed(3)} ` +
-            `(spending $${(federalSpending.total / 1e9).toFixed(1)}B → $${(austerity.scaledTotal / 1e9).toFixed(1)}B)`
-        );
+    if (outcome.processed) {
+      processedBudgetIds.add(budgetId);
+      if (outcome.interestSpiral) {
+        interestSpiralCountries.add(countryId);
+        if (outcome.spiralYears !== undefined)
+          backgroundSpiralYears.set(countryId, outcome.spiralYears);
       }
     }
-
-    // The legislature raises the statutory ceiling as the stock nears it; no law
-    // does, so the stored limit would otherwise only ever be breached.
-    const raisedCeiling = raisedDebtCeiling({
-      principal: debtResult.newPrincipal,
-      ceiling: federalBudget.debt.ceiling,
-    });
-
-    // `debt.principal` is owned by the bond ledger (see bonds/sovereignPrincipal.ts)
-    // and is deliberately absent from this write: the old rollover re-derived it
-    // from the treasury balance here, clobbering same-turn issuance/maturity state
-    // every fiscal boundary (#1975). Rate/ratio/rating below are refreshed off the
-    // bond-owned stock, never the balance.
-    await db.collection<FederalBudget>("federalBudget").updateOne(
-      { _id: federalBudget._id },
-      {
-        $set: {
-          fiscalYear: newFiscalYear,
-          taxRates: normalizedTaxRates,
-          revenue: federalRevenue,
-          spending: finalSpending,
-          ...((federalBudget.financialCrisisAusterityUntilTurn ?? -1) >= currentTurn
-            ? { financialCrisisAusterityBaseSpending: federalSpending }
-            : {}),
-          "debt.interestRate": debtResult.interestRate,
-          ...(raisedCeiling !== null
-            ? { "debt.ceiling": raisedCeiling, "debt.ceilingLastRaisedYear": newFiscalYear }
-            : {}),
-          debtToGdpRatio: debtResult.debtToGdpRatio,
-          creditRating: debtResult.creditRating,
-          surplus: finalSurplus,
-          updatedAt: new Date(),
-        },
-      }
-    );
-
-    console.log(
-      `[FiscalYear] ${countryId} FY${newFiscalYear} processed: Revenue $${(federalRevenue.total / 1e9).toFixed(1)}B, ` +
-        `Spending $${(finalSpending.total / 1e9).toFixed(1)}B, ` +
-        `${finalSurplus >= 0 ? "Surplus" : "Deficit"} $${(Math.abs(finalSurplus) / 1e9).toFixed(1)}B, ` +
-        `Debt/GDP ${(debtResult.debtToGdpRatio * 100).toFixed(1)}% (${debtResult.creditRating})`
-    );
-
-    if (countryId === COUNTRY_CONFIGS.US.id && raisedCeiling !== null) {
-      // Any breach is cured by the raise above, which is the resolution the
-      // crisis flag was waiting for (nothing else ever cleared it).
-      await resolveDebtCeilingCrisis(db);
-      console.log(`[FiscalYear] US debt ceiling raised to ${raisedCeiling} for FY${newFiscalYear}`);
-    }
-
-    const countryStates = states.filter((state) => state.countryId === countryId);
-    for (const state of countryStates) {
-      const stateId = String(state._id);
-      const stateGrantAmount = grantDistribution[stateId] || 0;
-      const stateGdpGrowth = stateGdpGrowthMap.get(stateId) ?? economicFactors.gdpGrowth;
-      const stateFactors = { ...economicFactors, gdpGrowth: stateGdpGrowth };
-      await processStateFiscalYear(
-        db,
-        stateId,
-        countryId,
-        newFiscalYear,
-        stateGrantAmount,
-        stateFactors,
-        state.gdp,
-        currentTurn,
-        regionalFinanceEnabled && countryId === COUNTRY_CONFIGS.US.id,
-        regionalLegislationTypeMap,
-        countryId === COUNTRY_CONFIGS.US.id ? (usResetProgramsByRegion.get(stateId) ?? []) : []
-      );
-    }
-
-    const threshold = getDebtThreshold(
-      debtResult.debtToGdpRatio,
-      federalBudget.sovereignRiskAnchor
-    );
-    if (threshold.gdpPenalty > 0 || threshold.trustPenalty > 0) {
-      await applyDebtPenalties(db, countryId, threshold.gdpPenalty, threshold.trustPenalty);
-      if (threshold.gdpPenalty > 0) {
-        console.log(
-          `[FiscalYear] ${countryId} applied GDP penalty: -${threshold.gdpPenalty}% growth`
-        );
-      }
-      if (threshold.trustPenalty > 0) {
-        console.log(
-          `[FiscalYear] ${countryId} applied public trust penalty: -${threshold.trustPenalty}`
-        );
-      }
-    }
-
-    processedBudgetIds.add(budgetId);
-  }
-
-  try {
-    const allBudgets = await db.collection<FederalBudget>("federalBudget").find({}).toArray();
-    for (const budget of allBudgets) {
-      if (!processedBudgetIds.has(String(budget._id))) continue;
-      const countryId = resolveBudgetCountryId(budget);
-      await saveFiscalYearSnapshot(db, countryId, String(budget._id), newFiscalYear);
-    }
-  } catch (e) {
-    console.error(`[FiscalYear] Failed to save budget snapshots for FY${newFiscalYear}:`, e);
   }
 
   // Sovereign auction outcome detection — runs once per processed country at
@@ -564,10 +806,23 @@ export async function processFiscalYear(
     const matchingBudget = federalBudgets.find((b) => String(b._id) === budgetIdProcessed);
     if (!matchingBudget) continue;
     const countryId = resolveBudgetCountryId(matchingBudget);
-    try {
-      await evaluateSovereignAuctionForCountry(db, countryId, currentTurn, realtimeMs);
-    } catch (err) {
-      console.error(`[FiscalYear] Sovereign auction evaluation failed for ${countryId}:`, err);
+    await evaluateSovereignAuctionForCountry(db, countryId, currentTurn, realtimeMs, {
+      eventKey: `fiscal:${newFiscalYear}:${countryId}`,
+    });
+    // After the auction verdict, so a crisis the auctions fired keeps its own
+    // resolution; this only fires one for a country still outside a crisis.
+    if (interestSpiralCountries.has(countryId)) {
+      await withTurnValueSettlement(
+        db,
+        "fiscal-year-interest-spiral",
+        currentTurn,
+        async (db) => {
+          await restructureForInterestSpiral(db, countryId, currentTurn, realtimeMs, {
+            spiralYears: backgroundSpiralYears.get(countryId),
+          });
+        },
+        { sourceKey: `${newFiscalYear}:${countryId}` }
+      );
     }
   }
 }
@@ -589,11 +844,11 @@ async function processStateFiscalYear(
   currentTurn = 0,
   regionalFinanceEnabled = false,
   legislationTypeMap: ReadonlyMap<string, LegislationType> = new Map(),
-  resetPrograms: readonly ResetLawProgramDocument[] = []
+  resetPrograms: readonly ResetLawProgramDocument[] = [],
+  openingServices?: ResetRegionalOpeningBoard,
+  standingServices: readonly (RegionalProgramClaim & { category: string })[] = []
 ): Promise<void> {
-  const stateBudget = await db
-    .collection<StateBudget>("stateBudgets")
-    .findOne({ _id: stateId, countryId });
+  const stateBudget = await stateBudgetsCollection(db).findOne({ _id: stateId, countryId });
   if (!stateBudget) {
     // State budget doesn't exist yet, skip
     return;
@@ -620,20 +875,16 @@ async function processStateFiscalYear(
   const newTaxBases = stateBudget.taxBases;
   let newStateGdp = stateBudget.stateGdp || 0;
   if (stateBudget.taxBases) {
-    // Base growth moved to the per-turn `fiscalBaseGrowth` phase (grows each
-    // state's bases by that state's own factors). fiscalYear no longer grows
-    // them (double-count); it reconciles stateGdp + state revenue annually off
-    // the per-turn-grown bases (`newTaxBases` stays the current bases).
-    // A1 SSOT: stateGdp is a snapshot of `state.gdp × 1M` (the engine grew the
-    // region's level per turn). Fall back to annual compounding only when the
-    // region carries no SSOT gdp yet (pre-reconciliation safety).
+    // stateGdp is a snapshot of `state.gdp × 1M` (SSOT, grown per turn by the
+    // fiscalBaseGrowth phase). Fall back to annual compounding only when the
+    // region carries no SSOT gdp yet.
     newStateGdp =
       stateGdpMillions && stateGdpMillions > 0
         ? stateGdpMillions * 1_000_000
         : newStateGdp * (1 + economicFactors.gdpGrowth / 100);
 
     // Update tax bases in DB before revenue calculation
-    await db.collection<StateBudget>("stateBudgets").updateOne(
+    await stateBudgetsCollection(db).updateOne(
       { _id: stateId, countryId },
       {
         $set: {
@@ -659,103 +910,42 @@ async function processStateFiscalYear(
     revenue,
     stateGdp: newStateGdp,
   });
-  const resetProgramAnnualCost = resetPrograms.reduce(
-    (sum, program) => sum + program.annualAgencyAllocation,
-    0
-  );
-  const authorizedSpending: StateBudget["spending"] = {
-    ...spendingDetail.spending,
-    byCategory: {
-      ...spendingDetail.spending.byCategory,
-      resetLegislation:
-        (spendingDetail.spending.byCategory.resetLegislation ?? 0) + resetProgramAnnualCost,
-    },
-    total: spendingDetail.spending.total + resetProgramAnnualCost,
-  };
-  let spending = authorizedSpending;
-  let regionalProgramSettlements = stateBudget.regionalProgramSettlements;
-
-  const regionalSettlementEnabled = regionalFinanceEnabled || resetPrograms.length > 0;
-  if (regionalSettlementEnabled) {
-    const previousIds = new Set(Object.keys(stateBudget.regionalProgramSettlements ?? {}));
-    const claims = [
-      ...spendingDetail.lawCosts.flatMap(({ law, annualCost }) => {
-        const type = legislationTypeMap.get(law.legislationTypeId);
-        const option =
-          typeof law.policyOptionIndex === "number"
-            ? type?.policyOptions?.[law.policyOptionIndex]
-            : undefined;
-        const implementation = option?.implementation;
-        const programId =
-          implementation?.programId ??
-          `${law.legislationTypeId}:${option?.id ?? law.policyOptionIndex ?? "current"}`;
-        return [
+  const serviceClaims = [
+    ...(openingServices ? regionalOpeningServiceClaims(openingServices) : []),
+    ...standingServices,
+  ];
+  const previousIds = new Set(Object.keys(stateBudget.regionalProgramSettlements ?? {}));
+  const result = resolveRegionalSpending({
+    baseSpending: spendingDetail.spending,
+    services: serviceClaims,
+    laws: regionalLawClaims(spendingDetail.lawCosts, legislationTypeMap, previousIds),
+    programs: buildResetRegionalProgramClaims({
+      programs: resetPrograms,
+      previousProgramIds: previousIds,
+    }),
+    revenue: revenue.total,
+    cash: stateBudget.balance ?? 0,
+    settle: regionalFinanceEnabled || resetPrograms.length > 0 || serviceClaims.length > 0,
+  });
+  const { spending, authorizedSpending } = result;
+  const regionalSettlementEnabled = result.settlement !== undefined;
+  const regionalProgramSettlements = result.settlement
+    ? Object.fromEntries(
+        result.settlement.programs.map((program) => [
+          program.programId,
           {
-            programId,
-            legislationTypeId: law.legislationTypeId,
-            policyOptionId: option?.id ?? String(law.policyOptionIndex ?? "current"),
-            authorizedCost: Math.max(0, annualCost),
-            obligationPriority: implementation?.obligationPriority ?? 5,
-            fundingSemantics: implementation?.fundingSemantics ?? "appropriation_included",
-            continuing: previousIds.has(programId),
-          } as const,
-        ];
-      }),
-      ...buildResetRegionalProgramClaims({
-        programs: resetPrograms,
-        previousProgramIds: previousIds,
-      }),
-    ];
-    const negativeCostCredit = spendingDetail.lawCosts.reduce(
-      (sum, row) => sum + Math.max(0, -row.annualCost),
-      0
-    );
-    const settlement = settleRegionalBudget({
-      availableBudget: revenue.total + Math.max(0, stateBudget.balance ?? 0) + negativeCostCredit,
-      reservedNonProgramSpending: authorizedSpending.resourceProspecting ?? 0,
-      claims,
-    });
-    const settlementByLawId = new Map(
-      settlement.programs.map((program) => [program.legislationTypeId, program])
-    );
-    const actualByCategory: Record<string, number> = {};
-    for (const row of spendingDetail.lawCosts) {
-      const funded =
-        row.annualCost <= 0
-          ? row.annualCost
-          : (settlementByLawId.get(row.law.legislationTypeId)?.fundedAmount ?? 0);
-      actualByCategory[row.category] = (actualByCategory[row.category] ?? 0) + funded;
-    }
-    actualByCategory.resetLegislation = resetPrograms.reduce(
-      (sum, program) =>
-        sum +
-        (settlement.programs.find((item) => item.programId === program._id)?.fundedAmount ?? 0),
-      0
-    );
-    spending = normalizeStateSpending({
-      byCategory: actualByCategory,
-      resourceProspecting: settlement.reservedNonProgramSpending,
-      total: 0,
-    });
-    regionalProgramSettlements = Object.fromEntries(
-      settlement.programs.map((program) => [
-        program.programId,
-        {
-          ...program,
-          lastSettledTurn: currentTurn,
-          validThroughTurn: currentTurn + TURNS_PER_YEAR - 1,
-        },
-      ])
-    );
-  }
+            ...program,
+            lastSettledTurn: currentTurn,
+            validThroughTurn: currentTurn + TURNS_PER_YEAR - 1,
+          },
+        ])
+      )
+    : stateBudget.regionalProgramSettlements;
 
   // Calculate surplus/deficit
   const surplus = revenue.total - spending.total;
 
-  // Update balance (accumulated surplus/deficit over time)
-  const newBalance = (stateBudget.balance ?? 0) + surplus;
-
-  await db.collection<StateBudget>("stateBudgets").updateOne(
+  await stateBudgetsCollection(db).updateOne(
     { _id: stateId, countryId },
     {
       $set: {
@@ -765,41 +955,10 @@ async function processStateFiscalYear(
         spending,
         ...(regionalSettlementEnabled ? { authorizedSpending, regionalProgramSettlements } : {}),
         surplus,
-        balance: newBalance,
         updatedAt: new Date(),
       },
     }
   );
-}
-
-/**
- * Apply economic penalties due to high debt levels.
- *
- * GDP growth is NOT directly mutated here — debt already reduces sector
- * profitability via the debtToGdpMod margin modifier in sectorCalculations.ts,
- * which naturally lowers revenue growth and thus GDP growth through the
- * realized-output pipeline. Directly $inc-ing gdpGrowth was double-counting.
- *
- * Public trust is still directly penalized as it has no indirect mechanism.
- */
-async function applyDebtPenalties(
-  db: Db,
-  countryId: CountryId,
-  gdpPenalty: number,
-  trustPenalty: number
-): Promise<void> {
-  if (gdpPenalty > 0) {
-    console.log(
-      `[FiscalYear] Debt GDP penalty: ${gdpPenalty}% (applied via sector margin modifier, not direct metric mutation)`
-    );
-  }
-
-  if (trustPenalty > 0) {
-    // Debt→trust now lands on the political BOARD, via the same events channel
-    // as the sovereign-default hit. It previously $inc'd a legacy path that no
-    // country has any more, so the penalty had silently stopped applying.
-    await applyLegacyTrustDelta(db, countryId, -trustPenalty);
-  }
 }
 
 /**
@@ -819,15 +978,15 @@ export async function saveFiscalYearSnapshot(
   // singleton for all of them, so both reads below were pure repetition there.
   // Omitted by the fiscal-year rollover caller, which fetches as before.
   const budget =
-    preloaded?.budget ??
-    (await db.collection<FederalBudget>("federalBudget").findOne({ _id: budgetDocId }));
+    preloaded?.budget ?? (await federalBudgetCollection(db).findOne({ _id: budgetDocId }));
   if (!budget) return;
 
   let turn = preloaded?.currentTurn;
   if (turn === undefined) {
-    const gameState = await db
-      .collection("gameState")
-      .findOne({ _id: "current" } as Record<string, unknown>, { projection: { currentTurn: 1 } });
+    const gameState = await gameStateCollection<Document>(db).findOne(
+      { _id: "current" } as Record<string, unknown>,
+      { projection: { currentTurn: 1 } }
+    );
     turn = (gameState as { currentTurn?: number } | null)?.currentTurn ?? 0;
   }
 
@@ -841,18 +1000,16 @@ export async function saveFiscalYearSnapshot(
   } else {
     lawQuery.countryId = countryId;
   }
-  const laws = await db.collection<EnactedLaw>("enactedLaws").find(lawQuery).toArray();
+  const laws = await enactedLawsCollection(db).find(lawQuery).toArray();
 
   // State grants breakdown
   const [states, stateBudgets] = await Promise.all([
-    db
-      .collection<State>("states")
+    statesCollection(db)
       .find({ countryId } as Record<string, unknown>)
       .toArray(),
     // Scope the budget fetch to the same country so a cross-country state-ID
     // collision (e.g. CN HB / DE HB) can't surface the wrong budget below.
-    db
-      .collection<StateBudget>("stateBudgets")
+    stateBudgetsCollection(db)
       .find({ countryId } as Record<string, unknown>)
       .toArray(),
   ]);
@@ -914,9 +1071,11 @@ export async function saveFiscalYearSnapshot(
     createdAt: new Date(),
   };
 
-  await db
-    .collection<FederalBudgetSnapshot>("federalBudgetSnapshots")
-    .replaceOne({ _id: snapshot._id }, snapshot, { upsert: true });
+  await federalBudgetSnapshotsCollection(db).replaceOne({ _id: snapshot._id }, snapshot, {
+    upsert: true,
+  });
 
   console.log(`[FiscalYear] Snapshot saved: ${snapshot._id}`);
 }
+
+import { resetRegionalOpeningBoardsCollection } from "@/lib/db/repositories/resetRegionalOpeningBoards";

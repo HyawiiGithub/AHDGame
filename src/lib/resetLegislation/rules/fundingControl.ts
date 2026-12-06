@@ -46,6 +46,7 @@ const REQUIRED_CHOICES: Readonly<Record<string, ReadonlySet<LawChoice>>> = {
  * later law in that family can create an entitlement.
  */
 const REQUIRED_OPENING_FAMILIES: Readonly<Record<ResetCountry, ReadonlySet<string>>> = {
+  CA: new Set(["L02", "L08", "L16", "L17"]),
   US: new Set(["L02", "L08", "L16", "L17", "L37"]),
   UK: new Set(["L02", "L08", "L10", "L16", "L17"]),
   JP: new Set(["L01", "L02", "L08", "L10", "L16", "L21", "L43", "L46"]),
@@ -53,6 +54,9 @@ const REQUIRED_OPENING_FAMILIES: Readonly<Record<ResetCountry, ReadonlySet<strin
   SCO: new Set(["L02", "L08", "L10", "L16", "L17"]),
   WAL: new Set(["L02", "L08", "L10", "L16", "L17"]),
 };
+
+/** Defence and intelligence money is paid through their own ledgers, not the account. */
+const EXTERNALLY_SETTLED_FAMILIES: ReadonlySet<string> = new Set(["L48", "L53"]);
 
 export function openingLawFundingControl(input: {
   country: ResetCountry;
@@ -62,7 +66,7 @@ export function openingLawFundingControl(input: {
   if (!Number.isSafeInteger(input.annualAllocation) || input.annualAllocation < 0) {
     throw new Error(`Invalid opening allocation for ${input.country}:${input.familyId}`);
   }
-  if (input.familyId === "L48") return "externally_settled";
+  if (EXTERNALLY_SETTLED_FAMILIES.has(input.familyId)) return "externally_settled";
   if (input.annualAllocation === 0) return "no_separate_allocation";
   return REQUIRED_OPENING_FAMILIES[input.country].has(input.familyId) ? "required" : "adjustable";
 }
@@ -75,7 +79,7 @@ export function enactedLawFundingControl(input: {
   if (!Number.isSafeInteger(input.annualAllocation) || input.annualAllocation < 0) {
     throw new Error(`Invalid enacted allocation for ${input.familyId}:${input.choice}`);
   }
-  if (input.familyId === "L48") return "externally_settled";
+  if (EXTERNALLY_SETTLED_FAMILIES.has(input.familyId)) return "externally_settled";
   if (input.choice === "leave_to_states" || input.annualAllocation === 0) {
     return "no_separate_allocation";
   }

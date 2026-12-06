@@ -1,4 +1,10 @@
-import { ObjectId, type Db } from "mongodb";
+import { withSessionDb } from "@/lib/db/sessionDb";
+import {
+  loadValuationFxRates,
+  resolveCorpLiquidCurrencyCode,
+} from "@/lib/currency/corporationCapital";
+import { restitutionQuote } from "@/lib/currency/rules/restitutionQuote";
+import { ObjectId, type Db, type AnyBulkWriteOperation } from "mongodb";
 import type { BankCharterType, Corporation } from "@/lib/db/types";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
@@ -12,51 +18,28 @@ import type {
   HealResult,
   VerifyResult,
 } from "../types";
+import { financialTxLogCollection } from "@/lib/db/repositories/financialTxLog";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
 
 /**
- * Support incident #1694. US central bank liquidity injections (turns 274,
- * 365, 392, 405, 449 and 455) credited private banks' vaults and booked the
- * same amount as INTEREST-BEARING central bank margin debt. The banks never
- * asked for the cash. The margin interest exceeded their income and consumed
- * their own capital, until the solvency pass failed them or supervision
- * revoked them as undercapitalized. Resolution then repaid the injected debt
- * from the vault and paid the owners nothing.
+ * Restores banks charged margin interest on central bank liquidity injections
+ * they never requested.
  *
- * The code half (injected debt is interest-free) is PR #5035.
+ * Each bank that paid injection interest gets it refunded to the owning
+ * corporation's liquidCapital, summed from its `cb-margin-interest` money moves.
+ * Banks closed by the injections and not yet rechartered are reopened through
+ * `issueCharter`, which posts the required capital out of the refund.
  *
- * WHAT IS RESTITUTED
+ * Deliberately NOT reopened: banks whose owners already rechartered (refund
+ * only), and banks whose estate never resolved (recharter refused).
  *
- * 1. Every bank that received an injection gets back the margin interest it
- *    paid, credited to the owning corporation's liquidCapital. Every dollar of
- *    these banks' margin debt came from injections (debt at closure equals the
- *    injected total for each), so all of their `cb_margin_interest` payments
- *    are injection interest. Totals are summed from the applied
- *    `cb-margin-interest:<bank>:<turn>` money moves, to the cent.
+ * Idempotency: the refund writes a durable marker in the same atomic update as
+ * the increment, under a filter requiring its absence; the reopen step runs only
+ * on a pending marker with an inactive charter.
  *
- * 2. Banks closed by the injections and not yet rechartered by their owners
- *    are reopened with their original charter type through `issueCharter`,
- *    the normal player path, which posts the required capital out of the
- *    refunded cash. Books start clean: the household deposit book already
- *    went back to the money supply at resolution.
- *
- * Deliberately NOT reopened here:
- *   - American Broadcasting Company and the corporation at sequential 883:
- *     their owners already rechartered; refund only.
- *   - Continental Merchants Bancorp (AI): its estate never resolved
- *     (no depositorsResolvedTurn), so a recharter is refused until it does.
- *   - Greenbaum Group and Artemis Global: injection interest refunded, but
- *     their failures were driven mainly by a deposit run, assessed separately.
- *
- * IDEMPOTENCY
- *
- * The refund writes a durable `remediation["AHD-1694-..."]` marker in the
- * same atomic update as the increment, under a filter requiring its absence.
- * The reopen step only runs on a corporation whose marker has
- * `reopen: "pending"` and whose charter is not active, and stamps the result.
- *
- * This heal MINTS MONEY on purpose: it restores capital the injection
- * interest destroyed. Each credit emits a `restitution_credit` tx row so the
- * shadow ledger books an attributed mint.
+ * This heal MINTS MONEY on purpose, restoring capital the interest destroyed.
+ * Each credit emits a `restitution_credit` tx row so the shadow ledger books it.
  */
 
 export const DEFECT_ID = "AHD-1694-injected-bank-restoration";
@@ -166,16 +149,27 @@ interface Marker {
   reopen: "pending" | "done" | "not-planned" | `refused: ${string}`;
 }
 
-type CorpDoc = Pick<Corporation, "_id" | "name" | "bankCharter" | "liquidCapital"> & {
+type CorpDoc = Pick<
+  Corporation,
+  "_id" | "name" | "bankCharter" | "liquidCapital" | "countryId" | "liquidCurrencyCode"
+> & {
   remediation?: Record<string, Marker | undefined>;
 };
 
 async function load(db: Db): Promise<Map<string, CorpDoc>> {
-  const docs = await db
-    .collection<CorpDoc>("corporations")
+  const docs = await corporationsCollection<CorpDoc>(db)
     .find(
       { _id: { $in: ROWS.map((row) => new ObjectId(row.corporationId)) } },
-      { projection: { name: 1, bankCharter: 1, liquidCapital: 1, remediation: 1 } }
+      {
+        projection: {
+          name: 1,
+          bankCharter: 1,
+          liquidCapital: 1,
+          countryId: 1,
+          liquidCurrencyCode: 1,
+          remediation: 1,
+        },
+      }
     )
     .toArray();
   return new Map(docs.map((doc) => [doc._id.toString(), doc]));
@@ -234,9 +228,7 @@ async function plan(db: Db): Promise<HealPlan> {
     const doc = docs.get(row.corporationId);
     if (!doc) continue;
     // Eligibility is checked as if the refund had landed: capital comes from it.
-    const corp = (await db
-      .collection<Corporation>("corporations")
-      .findOne({ _id: doc._id })) as Corporation;
+    const corp = (await corporationsCollection(db).findOne({ _id: doc._id })) as Corporation;
     const marker = markerOf(doc);
     const refunded = marker ? 0 : row.refund;
     const eligibility = await checkCharterEligibility(
@@ -274,37 +266,60 @@ async function plan(db: Db): Promise<HealPlan> {
 }
 
 async function apply(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<HealResult> {
+  return withSessionDb(db, (db) => applyRestitution(db, healPlan, ctx));
+}
+
+async function applyRestitution(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<HealResult> {
   const payload = healPlan.payload as { refunds: Row[]; reopens: Row[] } | undefined;
   const refunds = payload?.refunds ?? [];
   const reopens = payload?.reopens ?? [];
-  const credited: Row[] = [];
+  const credited: (Row & { quote: ReturnType<typeof restitutionQuote> })[] = [];
   const notes: string[] = [];
+  const refundOps: AnyBulkWriteOperation<CorpDoc>[] = [];
 
+  const [docs, rates] = await Promise.all([load(db), loadValuationFxRates(db)]);
   for (const row of refunds) {
+    const doc = docs.get(row.corporationId);
+    if (!doc || markerOf(doc)) continue;
+    const quote = restitutionQuote(
+      row.refund,
+      CURRENCY,
+      resolveCorpLiquidCurrencyCode(doc) ?? "USD",
+      rates
+    );
     const marker: Marker = {
       ticket: TICKET,
       refund: row.refund,
       reopen: row.reopenAs ? "pending" : "not-planned",
     };
-    const res = await db.collection<CorpDoc>("corporations").updateOne(
-      { _id: new ObjectId(row.corporationId), [MARKER_PATH]: { $exists: false } },
-      {
-        $inc: { liquidCapital: row.refund },
-        $set: {
-          [MARKER_PATH]: { ...marker, creditedAt: ctx.now, runId: ctx.runId ?? null },
-          updatedAt: ctx.now,
+    refundOps.push({
+      updateOne: {
+        filter: { _id: new ObjectId(row.corporationId), [MARKER_PATH]: { $exists: false } },
+        update: {
+          $inc: { liquidCapital: quote.amountLocal },
+          $set: {
+            [MARKER_PATH]: { ...marker, quote, creditedAt: ctx.now, runId: ctx.runId ?? null },
+            updatedAt: ctx.now,
+          },
         },
-      }
-    );
-    if (res.modifiedCount === 1) credited.push(row);
+      },
+    });
+    credited.push({ ...row, quote });
   }
+  if (
+    refundOps.length &&
+    (await corporationsCollection<CorpDoc>(db).bulkWrite(refundOps)).modifiedCount !==
+      refundOps.length
+  )
+    throw new Error("Restitution recipient changed before credit");
 
   if (credited.length > 0) {
     const turn =
       (
-        await db
-          .collection<{ _id: string; currentTurn?: number }>("gameState")
-          .findOne({ _id: "current" }, { projection: { currentTurn: 1 } })
+        await gameStateCollection<{ _id: string; currentTurn?: number }>(db).findOne(
+          { _id: "current" },
+          { projection: { currentTurn: 1 } }
+        )
       )?.currentTurn ?? 0;
     const entries: Omit<FinancialTxLogEntry, "_id" | "expiresAt" | "flagged">[] = credited.map(
       (row) => ({
@@ -314,9 +329,9 @@ async function apply(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<Heal
         subjectType: "corporation" as const,
         subjectId: new ObjectId(row.corporationId),
         subjectName: row.name,
-        amount: row.refund,
-        currencyCode: CURRENCY,
-        anchorAmount: row.refund,
+        amount: row.quote.amountLocal,
+        currencyCode: row.quote.currencyCode,
+        anchorAmount: row.quote.anchorAmount,
         meta: {
           ticket: TICKET,
           defectId: DEFECT_ID,
@@ -330,27 +345,27 @@ async function apply(db: Db, healPlan: HealPlan, ctx: HealContext): Promise<Heal
   }
 
   let reopened = 0;
+  const currentDocs = reopens.length ? await load(db) : new Map<string, CorpDoc>();
+  const reopenOps: AnyBulkWriteOperation<CorpDoc>[] = [];
   for (const row of reopens) {
     const id = new ObjectId(row.corporationId);
-    const doc = await db
-      .collection<CorpDoc>("corporations")
-      .findOne({ _id: id }, { projection: { bankCharter: 1, remediation: 1 } });
+    const doc = currentDocs.get(row.corporationId);
     if (!doc || doc.bankCharter?.status === "active" || markerOf(doc)?.reopen !== "pending")
       continue;
     const result = await issueCharter(db, id, row.reopenAs!, CURRENCY);
     const outcome: Marker["reopen"] = result.ok
       ? "done"
       : `refused: ${(result.reasons[0] ?? "ineligible").slice(0, 120)}`;
-    await db
-      .collection<CorpDoc>("corporations")
-      .updateOne({ _id: id }, { $set: { [`${MARKER_PATH}.reopen`]: outcome } });
+    reopenOps.push({
+      updateOne: { filter: { _id: id }, update: { $set: { [`${MARKER_PATH}.reopen`]: outcome } } },
+    });
     if (result.ok) reopened += 1;
     notes.push(`${row.name}: reopen as ${row.reopenAs} ${outcome}`);
   }
 
+  if (reopenOps.length) await corporationsCollection<CorpDoc>(db).bulkWrite(reopenOps);
   const insertedTxIds = ctx.runId
-    ? await db
-        .collection<FinancialTxLogEntry>("financialTxLog")
+    ? await financialTxLogCollection(db)
         .find({ type: "restitution_credit", "meta.runId": ctx.runId }, { projection: { _id: 1 } })
         .toArray()
     : [];

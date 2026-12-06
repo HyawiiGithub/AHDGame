@@ -10,11 +10,8 @@ import type { Db } from "mongodb";
 import { effectiveBorrowingLimit } from "@/lib/budget/borrowingLimit";
 import { COST_INCOME_ANCHORS } from "@/lib/politicalLegislation/costAnchors";
 import { countryFiscalBase, regionFiscalBase } from "@/lib/politicalLegislation/fiscalBase";
-import type { FederalBudget, StateBudget } from "@/lib/db/types/budget";
-import type { RegionalBudget } from "@/lib/db/types/regionalBudget";
-import type { Bill, LegislationType } from "@/lib/db/types/legislation";
+import type { Bill } from "@/lib/db/types/legislation";
 import { isPolicyProvision } from "@/lib/db/types/legislation";
-import type { State } from "@/lib/db/types/state";
 import {
   COUNTRY_CONFIGS,
   getCountryConfig,
@@ -26,8 +23,14 @@ import {
   getSelectedPolicyOption,
   type BudgetCostContext,
 } from "./costs";
+import { resolveProvisionFiscal } from "@/lib/legislature/provisionEnrichment/fiscal";
 import { resolveNationalGdpPerCapita, resolveNationalMedianIncome } from "./spending";
 import { getEraContext } from "@/lib/era/context";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { stateBudgetsCollection } from "@/lib/db/repositories/stateBudgets";
+import { legislationTypesCollection } from "@/lib/db/repositories/legislationTypes";
+import { regionalBudgetsCollection } from "@/lib/db/repositories/regionalBudgets";
 
 /** Era year for the cost basis; defensive so a mock db (no gameState) ⇒ flag off. */
 async function resolveEraYear(db: Db): Promise<number | null> {
@@ -73,7 +76,7 @@ function getBillSelections(
 }
 
 async function getCountryPopulation(db: Db, countryId: CountryId): Promise<number> {
-  const states = await db.collection<State>("states").find({ countryId }).toArray();
+  const states = await statesCollection(db).find({ countryId }).toArray();
   return states.reduce((sum, state) => sum + (state.population ?? 0), 0);
 }
 
@@ -93,8 +96,7 @@ async function calculateBillAnnualCost(
   const legislationTypeIds = [
     ...new Set(selections.map((selection) => selection.legislationTypeId)),
   ];
-  const legislationTypes = await db
-    .collection<LegislationType>("legislationTypes")
+  const legislationTypes = await legislationTypesCollection(db)
     .find({ _id: { $in: legislationTypeIds } })
     .toArray();
   const legislationTypeMap = new Map(
@@ -125,9 +127,7 @@ export async function validateFederalBudgetImpact(
   bill: Pick<Bill, "legislationTypeId" | "effectDirection" | "provisions">,
   budgetId: string = "federal"
 ): Promise<BudgetValidationResult> {
-  const federalBudget = await db
-    .collection<FederalBudget>("federalBudget")
-    .findOne({ _id: budgetId });
+  const federalBudget = await federalBudgetCollection(db).findOne({ _id: budgetId });
   if (!federalBudget) {
     return { allowed: true, costAmount: 0, newTotalSpending: 0 };
   }
@@ -197,16 +197,16 @@ export async function validateStateBudgetImpact(
   // stateBudgets row here can reject a bill while the region page shows ample
   // funding from the live regional budget.
   const regionalBudget = isParliamentarySystem(getCountryConfig(countryId))
-    ? await db.collection<RegionalBudget>("regionalBudgets").findOne({ _id: stateId, countryId })
+    ? await regionalBudgetsCollection(db).findOne({ _id: stateId, countryId })
     : null;
   const stateBudget = regionalBudget
     ? null
-    : await db.collection<StateBudget>("stateBudgets").findOne({ _id: stateId, countryId });
+    : await stateBudgetsCollection(db).findOne({ _id: stateId, countryId });
   if (!regionalBudget && !stateBudget) {
     return { allowed: true, costAmount: 0, newTotalSpending: 0 };
   }
 
-  const state = await db.collection<State>("states").findOne({ _id: stateId, countryId });
+  const state = await statesCollection(db).findOne({ _id: stateId, countryId });
   const budgetCapacity = regionalBudget?.totalBudget ?? stateBudget?.revenue.total ?? 0;
   const currentSpending = regionalBudget
     ? regionalBudget.totalBudget - regionalBudget.surplus
@@ -230,15 +230,20 @@ export async function validateStateBudgetImpact(
     return { allowed: true, costAmount: 0, newTotalSpending: currentSpending };
   }
 
+  // Revenue the same bill raises through its own tax-rate provisions funds its
+  // spending. Only a net rise is credited, so a tax cut never adds a new refusal.
+  const revenueCredit = await calculateBillTaxRevenueCredit(db, stateId, countryId, bill);
+  const fundsWithBill = availableFunds + revenueCredit;
   const newTotalSpending = currentSpending + costAmount;
 
-  if (newTotalSpending > availableFunds) {
+  if (newTotalSpending > fundsWithBill) {
     return {
-      allowed: false,
-      error: "INSUFFICIENT_FUNDS",
+      allowed: true,
+      warning: "HIGH_DEBT",
       costAmount,
       newTotalSpending,
-      shortfall: newTotalSpending - availableFunds,
+      newBalance: fundsWithBill - newTotalSpending,
+      shortfall: newTotalSpending - fundsWithBill,
     };
   }
 
@@ -246,8 +251,51 @@ export async function validateStateBudgetImpact(
     allowed: true,
     costAmount,
     newTotalSpending,
-    newBalance: availableFunds - newTotalSpending,
+    newBalance: fundsWithBill - newTotalSpending,
   };
+}
+
+/**
+ * Net annual revenue the bill's tax-slider provisions add (never negative),
+ * priced the same way the provision preview prices them.
+ */
+async function calculateBillTaxRevenueCredit(
+  db: Db,
+  stateId: string,
+  countryId: CountryId,
+  bill: Pick<Bill, "provisions">
+): Promise<number> {
+  const sliderProvisions = (bill.provisions ?? []).filter(
+    (provision) => isPolicyProvision(provision) && provision.proposedRate !== undefined
+  );
+  if (sliderProvisions.length === 0) return 0;
+
+  const typeIds = [
+    ...new Set(
+      sliderProvisions.map(
+        (provision) => (provision as { legislationTypeId: string }).legislationTypeId
+      )
+    ),
+  ];
+  const legislationTypes = await legislationTypesCollection(db)
+    .find({ _id: { $in: typeIds } })
+    .toArray();
+  const typeMap = new Map(legislationTypes.map((type) => [type._id, type]));
+
+  let net = 0;
+  for (const provision of sliderProvisions) {
+    if (!isPolicyProvision(provision)) continue;
+    const { fiscal } = await resolveProvisionFiscal(
+      db,
+      { scope: "region", countryId, regionId: stateId },
+      typeMap.get(provision.legislationTypeId),
+      { proposedRate: provision.proposedRate },
+      undefined,
+      undefined
+    );
+    net += fiscal?.revenueDelta ?? 0;
+  }
+  return Math.max(0, net);
 }
 
 export async function validateBudgetImpact(

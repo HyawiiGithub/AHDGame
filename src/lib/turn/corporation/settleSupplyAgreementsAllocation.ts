@@ -5,6 +5,7 @@ import type { CurrencyCode } from "@/lib/constants/currencies";
 import { supplyAgreementScopeKey } from "@/lib/market/commodityMarketScope";
 import type { FinancialTxLogEntry } from "@/lib/db/types/financialTxLog";
 import { anchorToCorpCapital } from "@/lib/currency/corporationCapital";
+import type { SupplyAgreementPriceMode } from "@/lib/db/types/supplyAgreement";
 
 export interface SettleableSupplyAgreement {
   /**
@@ -27,10 +28,16 @@ export interface SettleableSupplyAgreement {
   volumeCap: number;
   /** Price offset vs market, already clamped to ±SUPPLY_AGREEMENT_PRICE_BAND. */
   pricePremium: number;
+  /** Absent on a legacy agreement, which settles exactly as it always has. */
+  priceMode?: SupplyAgreementPriceMode;
+  lastMarketUnitPrice?: number;
+  lastContractUnitPrice?: number;
+  /** Fixed mode: the agreed per-unit price. */
+  fixedUnitPrice?: number;
   /**
    * Grandfather gate for the shortfall leg. `false` marks a contract signed
    * before the propose-time validator had any physical basis for `volumeCap`
-   * (pre-plants), so damages must NOT be assessed on it — the supplier never
+   * (pre-plants), so damages must NOT be assessed on it - the supplier never
    * agreed to a number its plants were sized against. Absent/undefined means
    * "assess", which keeps every existing caller and test unchanged.
    */
@@ -43,7 +50,7 @@ export interface SettleableSupplyAgreement {
   previousBuyerConsumptionUnits?: number;
   /**
    * Turn this agreement last notified its supplier's owner about damages.
-   * Read by the damages-notice cooldown; see NOTICE_COOLDOWN_TURNS.
+   * Used by the damages-notice cooldown.
    */
   lastDamagesNoticeTurn?: number;
 }
@@ -55,7 +62,7 @@ export interface SettleCorpInfo {
   ccy: CurrencyCode | undefined;
   fxRate: number;
   /**
-   * The corp's liquid capital, in ₳ — the SOLVENCY FLOOR for damages (C6).
+   * The corp's liquid capital, in ₳ - the SOLVENCY FLOOR for damages (C6).
    *
    * Settlement `$inc`s a corp's balance with no lower bound, so an uncapped
    * damages leg could drive a supplier straight through zero and credit the
@@ -121,27 +128,31 @@ export interface SupplyAgreementDelivery {
   commodity: CommodityType;
   contractedUnits: number;
   deliveredUnits: number;
+  /** "funded" when `deliveredUnits` is the pair's settled funded trade. */
+  deliveryBasis?: "funded";
   turn: number;
   buyerConsumptionUnits?: number;
   previousTurn?: number;
   previousDeliveredUnits?: number;
   previousBuyerConsumptionUnits?: number;
   /**
-   * Ticket #1147: why the supplier was charged, persisted so the corporation
-   * UI can say it in words instead of the player watching cash vanish. A
-   * shortfall with no explanation is what made this bug unreadable: the
-   * reporter saw "120k profit became 119k" and had no way to connect it to a
-   * contract they signed turns earlier.
-   *
+   * Persisted so the UI can explain a supply-agreement charge in words.
    * `achievableUnits` is the involuntary-constraint ceiling used to clamp the
-   * obligation; when it sits below `contractedUnits` the contract is asking
-   * for more than the plants can currently make, which is the single most
-   * useful thing a supplier can be told.
+   * obligation; when below `contractedUnits` the contract demands more than
+   * the plants can make.
    */
   shortfallUnits?: number;
   achievableUnits?: number;
   creditedProductionUnits?: number;
   penaltyAnchor?: number;
+  /** Fixed and indexed modes: market price used, per unit. */
+  marketUnitPrice?: number;
+  /** Fixed and indexed modes: which price `marketUnitPrice` is. */
+  marketPriceSource?: "realised" | "published";
+  /** Fixed and indexed modes: contract price per unit this turn. */
+  contractUnitPrice?: number;
+  previousMarketUnitPrice?: number;
+  previousContractUnitPrice?: number;
   supplierCashDeltaLocal?: number;
   supplierCurrencyCode?: CurrencyCode;
   buyerCashDeltaLocal?: number;
@@ -150,14 +161,13 @@ export interface SupplyAgreementDelivery {
 }
 
 /**
- * Ticket #1147: shortfall damages assessed on one agreement in one turn.
+ * Shortfall damages assessed on one agreement in one turn.
  *
- * Damages are a large, recurring, and previously INVISIBLE cash drain: the
- * penalty leg settles silently while the corp's income statement still shows
- * a healthy per-turn profit, so a CEO whose plants under-produce against a
- * signed volume sees cash stay flat forever with no explanation anywhere in
- * the UI. Reported alongside deliveries so the turn phase can notify the
- * paying corp's owner.
+ * Damages are a large, recurring, otherwise INVISIBLE cash drain: the penalty
+ * leg settles silently while the income statement still shows a healthy
+ * per-turn profit, so a CEO whose plants under-produce against a signed volume
+ * sees cash stay flat with no explanation in the UI. Surfaced here so the turn
+ * phase can notify the paying corp's owner.
  */
 export interface SupplyAgreementDamages {
   agreementId?: string;
@@ -358,7 +368,7 @@ export function allocateDeliveriesToBuyers(args: {
   const deliveredByAgreement = new Map<number, number>();
   // One flow graph per scope: a state freight book is its own physical market.
   // Bucket the book once. The old shape re-scanned every agreement for every
-  // scope — re-deriving `scopeOf` each time — which is O(scopes × agreements)
+  // scope - re-deriving `scopeOf` each time - which is O(scopes × agreements)
   // on a book that runs to thousands of rows. Each scope's graph is
   // independent, so bucket order cannot change the result.
   const byScope = new Map<string, { agreement: SettleableSupplyAgreement; index: number }[]>();
@@ -535,8 +545,6 @@ export function computeDemandCappedContractReservations(args: {
 export interface SupplyAgreementDemandSector {
   corporationId: string;
   sectorType: CorporationType;
-  industryModel?: string | null;
-  mediaDiscriminator?: string | null;
   revenueAnchor: number;
   strategyId?: string;
   transitionFromStrategyId?: string | null;

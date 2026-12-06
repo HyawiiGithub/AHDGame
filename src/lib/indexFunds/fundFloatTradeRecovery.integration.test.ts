@@ -63,11 +63,10 @@ function fixture(direction: "buy" | "sell") {
     createdAt: now,
     updatedAt: now,
   };
+  memory.seed("exchangeRates", [{ currencyCode: "USD", rate: 1 }]);
   memory.seed("indexFunds", [{ ...fund }]);
   memory.seed("corporations", [corp]);
-  memory.seed("gameConfig", [
-    { _id: "default", ledgerShadow: true, auditLog: true, indexFundsMode: "full" },
-  ]);
+  memory.seed("gameConfig", [{ _id: "default", ledgerShadow: true, auditLog: true }]);
   // Turn 6 is processed; turn 7 is accumulating.
   memory.seed("gameState", [{ _id: "current", currentTurn: 6 }]);
   vi.mocked(getDb).mockResolvedValue(db);
@@ -292,12 +291,12 @@ describe("fund float sale policies", () => {
       }>("equityMarketPools")
       .insertOne({
         _id: "USD",
-        cashLocal: 495,
-        targetCashLocal: 495,
+        cashLocal: 497.5,
+        targetCashLocal: 497.5,
         lifetime: { salesOut: 0 },
       });
     const result = await sellFundHoldingShares(f.db, f.fund, f.corpId, 10, { turn: 7 });
-    expect(result).toMatchObject({ sharesSold: 5, cashRaisedAnchor: 495 });
+    expect(result).toMatchObject({ sharesSold: 5, cashRaisedAnchor: 497.5 });
     expect(
       await f.db
         .collection<{
@@ -307,13 +306,13 @@ describe("fund float sale policies", () => {
           lifetime?: { salesOut: number };
         }>("equityMarketPools")
         .findOne({ _id: "USD" })
-    ).toMatchObject({ cashLocal: 0, lifetime: { salesOut: 495 } });
+    ).toMatchObject({ cashLocal: 0, lifetime: { salesOut: 497.5 } });
     expect(await f.db.collection("corporations").findOne({ _id: f.corpId })).toMatchObject({
       liquidCapital: 1000,
     });
     expect(
       await f.db.collection("financialTxLog").find({ subjectType: "fund" }).toArray()
-    ).toMatchObject([{ amount: 495, anchorAmount: 495 }]);
+    ).toMatchObject([{ amount: 497.5, anchorAmount: 497.5 }]);
   });
   it("keeps an explicit issuer buyout at mid with a depleted pool", async () => {
     const f = fixture("sell");

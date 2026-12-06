@@ -12,6 +12,8 @@ export interface BlendShellProps {
   children: ReactNode;
   /** Right rail width. The design uses 296px on the campaign screen, 300px on the election screens. */
   rightWidth?: number;
+  /** Left rail width; 206px everywhere except screens whose rail holds a finder. */
+  leftWidth?: number;
   /**
    * Run the frame edge to edge: the rails hug the viewport edges, the centre
    * column takes all the width between them, and each rail sticks under the
@@ -24,23 +26,21 @@ export interface BlendShellProps {
 /**
  * The Blend three-column frame.
  *
- * Desktop is `206px | minmax(0,1fr) | 296-300px` over a 900px minimum (none when
- * full bleed). Below `lg` the rails drop out and the centre column runs full width, which is what
- * the design's mobile artboards show; the screens supply their own sticky
- * mobile header and fold the rails' content into the stacked body.
+ * Desktop is `206px | minmax(0,1fr) | 296-300px` over a 900px minimum (none
+ * when full bleed). Below `lg` the rails drop out and the centre column runs
+ * full width; screens supply their own sticky mobile header and fold the
+ * rails' content into the stacked body.
  *
- * The frame sits in the app's standard page container (`BLEND_CONTAINER`)
- * rather than running edge to edge. The Claude Design artboards are full-bleed
- * because an artboard has no browser chrome around it; on a real 1920px screen
- * that left the rails pinned to the viewport edges while every other page in
- * the app is a centred `max-w-7xl` column. The dark ground still bleeds to the
- * edges, so the treatment reads the same.
+ * The frame uses the app's standard page container (`BLEND_CONTAINER`) rather
+ * than running edge to edge, so it aligns with the centred `max-w-7xl` column
+ * every other page uses. The dark ground still bleeds to the edges.
  */
 export function BlendShell({
   left,
   right,
   children,
   rightWidth = 296,
+  leftWidth = 206,
   fullBleed = false,
 }: BlendShellProps) {
   const frame = (
@@ -56,6 +56,7 @@ export function BlendShell({
       style={
         {
           "--blend-right-width": `${rightWidth}px`,
+          "--blend-left-width": `${leftWidth}px`,
           ...(fullBleed ? {} : { border: `1px solid ${BLEND.hairline}` }),
         } as React.CSSProperties
       }
@@ -83,7 +84,7 @@ export function BlendShell({
         @media (min-width: 1024px) {
           .blend-shell {
             display: grid;
-            grid-template-columns: 206px minmax(0, 1fr) var(--blend-right-width);
+            grid-template-columns: var(--blend-left-width, 206px) minmax(0, 1fr) var(--blend-right-width);
           }
           .blend-shell--no-left { grid-template-columns: minmax(0, 1fr) var(--blend-right-width); }
           .blend-shell__rail { display: block; }
@@ -95,7 +96,7 @@ export function BlendShell({
            * viewport. The rails draw their own divider for the contained
            * frame, so it is dropped here rather than doubled.
            */
-          .blend-shell--bleed { min-height: 0; }
+          .blend-shell--bleed { min-height: calc(100vh - 3.5rem); }
           .blend-shell--bleed > .blend-shell__rail {
             background: ${BLEND.rail};
           }
@@ -165,9 +166,7 @@ export function BlendHeader({
         >
           {kicker}
         </div>
-        <div style={{ fontFamily: FONT.mono, fontSize: 10.5, color: BLEND.mutedDim }}>
-          {readout}
-        </div>
+        <div style={{ fontFamily: FONT.mono, fontSize: 12, color: BLEND.mutedDim }}>{readout}</div>
       </div>
       <h1
         style={{
@@ -186,7 +185,7 @@ export function BlendHeader({
           style={{
             marginTop: 7,
             fontFamily: FONT.sans,
-            fontSize: 15,
+            fontSize: 14,
             color: BLEND.muted,
           }}
         >
@@ -219,7 +218,7 @@ export function BlendSection({ title, lede, children, ruled = true }: BlendSecti
         style={{
           margin: lede ? "0 0 4px" : "0 0 16px",
           fontFamily: FONT.sans,
-          fontSize: 23,
+          fontSize: 20,
           fontWeight: 600,
         }}
       >
@@ -230,7 +229,7 @@ export function BlendSection({ title, lede, children, ruled = true }: BlendSecti
           style={{
             margin: "0 0 18px",
             fontFamily: FONT.sans,
-            fontSize: 14.5,
+            fontSize: 14,
             lineHeight: 1.55,
             color: BLEND.muted,
           }}

@@ -1,21 +1,23 @@
 /**
- * Honest producer-market shadow (funded-market cutover, phase A).
+ * Honest producer-market shadow.
  *
- * The shadow must run on its own money: every turn starts from the cash, stock
- * and prices the previous shadow turn settled, households spend only what they
- * were paid, and each turn proves its books balance. These rules carry that
- * state, close the turn and reconcile it. Nothing here touches live money.
+ * The shadow runs on its own money: every turn starts from the cash, stock
+ * and prices the previous shadow turn settled, households spend only what
+ * they were paid, and each turn proves its books balance. Nothing here
+ * touches live money.
  *
- * Timing (documented so no buyer spends proceeds of its own unsettled orders):
- * - wages are paid inside settlement, before households place orders, and are
+ * Timing (no buyer may spend proceeds of its own unsettled orders):
+ * - wages are paid inside settlement before households place orders, and are
  *   spendable the same turn;
  * - AI profit distribution (60% of positive profit, 40% retained) and payments
  *   to operating payees are booked at close and become household cash next turn;
  * - public buyers get this turn's funding at open; unspent funding returns to
- *   the treasury at close (an identified sink, never carried).
+ *   the treasury at close.
  *
  * Pure: plain data in, plain data out.
  */
+import type { ProductionPlan } from "./production";
+import { isCountryBookCommodity } from "@/lib/market/rules/commodityMarketScope";
 import { distributeProfits, type ProfitOwnerKind } from "./profitDistributionRules";
 import type { MarketAccount } from "./rules";
 import type { ProducedStock, PurchasedStock } from "./production";
@@ -94,10 +96,7 @@ export function plantEconomyShare(valueAddedPerTurn: number, gdpPerTurn: number)
  * Construction services follow (owner yes, 2026-10-30): crews travel within a
  * country, and a state book left plants that need a trace of them idle.
  */
-const COUNTRY_SCOPED_SHADOW_COMMODITIES: ReadonlySet<string> = new Set([
-  "freight",
-  "construction_services",
-]);
+const COUNTRY_SCOPED_SHADOW_COMMODITIES = { has: isCountryBookCommodity };
 
 /**
  * A stock row's book with a country-scoped commodity's state or country book
@@ -113,6 +112,24 @@ export function scopeNeutralBook(book: string, commodity: string): string {
 export function shadowBook(book: string, commodity: string, countryId: string): string {
   if (!COUNTRY_SCOPED_SHADOW_COMMODITIES.has(commodity) || !book.startsWith("state:")) return book;
   return `country:${countryId}`;
+}
+
+export function remapShadowLaneRecord<V>(
+  rec: Readonly<Record<string, V>> | undefined,
+  countryId: string
+): Record<string, V> | undefined {
+  if (!rec) return undefined;
+  const out: Record<string, V> = {};
+  for (const [lane, value] of Object.entries(rec)) {
+    const sep = lane.indexOf("|");
+    if (sep <= 0) {
+      out[lane] = value;
+      continue;
+    }
+    const commodity = lane.slice(0, sep);
+    out[`${commodity}|${shadowBook(lane.slice(sep + 1), commodity, countryId)}`] = value;
+  }
+  return out;
 }
 
 export interface ShadowAccountRole {
@@ -243,6 +260,53 @@ export function checkCohort(cohort: string, f: CohortFlows): CohortCheck {
       f.settledSpend === 0,
     pass: Number.isFinite(residualShare) && residualShare <= MONEY_LOOP_TOLERANCE,
   };
+}
+
+/** Parse book scope ("state:XX" / "country:YY" / "world") into (stateId, countryId) for reference lookup. */
+export function parseBookLocation(book: string): { stateId: string; countryId?: string } {
+  return {
+    stateId: book.startsWith("state:") ? book.slice(6) : "",
+    countryId: book.startsWith("country:") ? book.slice(8) : undefined,
+  };
+}
+
+/** Freight (and any other country-scoped shadow commodity) trades on one book per country. */
+export function shadowCountryBooks(plan: ProductionPlan, countryId: string): ProductionPlan {
+  const remap = <T extends { book: string; commodity: string }>(rows: readonly T[]): T[] =>
+    rows.map((r) => ({ ...r, book: shadowBook(r.book, r.commodity, countryId) }));
+  return {
+    ...plan,
+    inputs: remap(plan.inputs),
+    outputs: remap(plan.outputs),
+    outputStock: remap(plan.outputStock),
+    ...(plan.costPlusUnitCostByOutput
+      ? {
+          costPlusUnitCostByOutput: remapShadowLaneRecord(plan.costPlusUnitCostByOutput, countryId),
+        }
+      : {}),
+    ...(plan.askBracketByOutput
+      ? { askBracketByOutput: remapShadowLaneRecord(plan.askBracketByOutput, countryId) }
+      : {}),
+  };
+}
+
+/** Legacy plantsPnl this turn, read from the sector writes already computed (no I/O). */
+export function legacyPnlBySectorId(
+  sectorOps: readonly unknown[]
+): Map<string, { revenue: number; profit: number }> {
+  const out = new Map<string, { revenue: number; profit: number }>();
+  for (const op of sectorOps as {
+    updateOne?: {
+      filter?: { _id?: { toString(): string } };
+      update?: { $set?: { plantsPnl?: { revenue?: number; profit?: number } } };
+    };
+  }[]) {
+    const id = op.updateOne?.filter?._id?.toString();
+    const pnl = op.updateOne?.update?.$set?.plantsPnl;
+    if (id && pnl && Number.isFinite(pnl.revenue) && Number.isFinite(pnl.profit))
+      out.set(id, { revenue: pnl.revenue!, profit: pnl.profit! });
+  }
+  return out;
 }
 
 /**

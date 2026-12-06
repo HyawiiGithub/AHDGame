@@ -4,12 +4,12 @@
  * a majority or deadline result only while the same ballot remains open.
  */
 import { ObjectId, type Db } from "mongodb";
+import { afterCommit, withSessionDb } from "@/lib/db/sessionDb";
 import type {
   BargainingCampaign,
   BargainingRatification,
   BargainingRatificationBallot,
   Character,
-  Corporation,
   Union,
 } from "@/lib/db/types";
 import { createNotification, createNotifications } from "@/lib/notifications";
@@ -32,13 +32,17 @@ import {
 } from "@/lib/unions/ratification";
 import { persistBargainingSettlement, restoreEscalationExpectations } from "./bargaining";
 import { rejectIfTurnProcessing, type UnionActionResult } from "./unionActions";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { unionsCollection } from "@/lib/db/repositories/unions";
+import { bargainingCampaignsCollection } from "@/lib/db/repositories/bargainingCampaigns";
+import { bargainingRatificationBallotsCollection } from "@/lib/db/repositories/bargainingRatificationBallots";
 
 export const RATIFICATION_BALLOTS = "bargainingRatificationBallots";
 
 /** Ballots cast on one campaign, newest write per organizer per offer. */
 async function loadBallots(db: Db, campaignId: ObjectId): Promise<BargainingRatificationBallot[]> {
-  return db
-    .collection<BargainingRatificationBallot>(RATIFICATION_BALLOTS)
+  return bargainingRatificationBallotsCollection<BargainingRatificationBallot>(db)
     .find({ campaignId })
     .toArray();
 }
@@ -79,7 +83,7 @@ export async function openSettlementRatification(
   });
   if (!ratification) return null;
 
-  const result = await db.collection<BargainingCampaign>("bargainingCampaigns").updateOne(
+  const result = await bargainingCampaignsCollection(db).updateOne(
     {
       _id: campaign._id,
       status: campaign.status,
@@ -100,9 +104,10 @@ export async function openSettlementRatification(
   // Ballots from an earlier vote on an earlier offer are not part of this one.
   // They are filtered out by revision anyway; clearing them keeps the
   // collection from growing a tail of dead rows per campaign.
-  await db
-    .collection<BargainingRatificationBallot>(RATIFICATION_BALLOTS)
-    .deleteMany({ campaignId: campaign._id, offerRevision: { $ne: ratification.offerRevision } });
+  await bargainingRatificationBallotsCollection<BargainingRatificationBallot>(db).deleteMany({
+    campaignId: campaign._id,
+    offerRevision: { $ne: ratification.offerRevision },
+  });
   await notifyOrganizers(db, union, campaign, ratification);
 
   return {
@@ -122,27 +127,28 @@ async function notifyOrganizers(
   campaign: BargainingCampaign,
   ratification: BargainingRatification
 ): Promise<void> {
-  const characters = await db
-    .collection<Character>("characters")
+  const characters = await charactersCollection(db)
     .find(
       { _id: { $in: ratification.weights.map((weight) => weight.characterId) } },
       { projection: { userId: 1 } }
     )
     .toArray();
-  await createNotifications(
-    characters
-      .filter((character) => character.userId)
-      .map((character) => ({
-        userId: character.userId,
-        type: "bargaining_ratification_open" as const,
-        title: "Settlement put to the members",
-        message: `${union.name} has a settlement on the table at ${ratification.offerRevision > 1 ? "revision " + ratification.offerRevision : "the opening offer"}: ${campaign.currentOffer.wageLevel.toFixed(2)}x wage floor over ${campaign.currentOffer.agreementDurationTurns} turns, with ${campaign.currentOffer.noStrikeTurns} turns of labour peace. Vote to ratify or reject before turn ${ratification.closesAtTurn}.`,
-        metadata: {
-          campaignId: campaign._id,
-          unionId: union._id,
-          closesAtTurn: ratification.closesAtTurn,
-        },
-      }))
+  await afterCommit(db, () =>
+    createNotifications(
+      characters
+        .filter((character) => character.userId)
+        .map((character) => ({
+          userId: character.userId,
+          type: "bargaining_ratification_open" as const,
+          title: "Settlement put to the members",
+          message: `${union.name} has a settlement on the table at ${ratification.offerRevision > 1 ? "revision " + ratification.offerRevision : "the opening offer"}: ${campaign.currentOffer.wageLevel.toFixed(2)}x wage floor over ${campaign.currentOffer.agreementDurationTurns} turns, with ${campaign.currentOffer.noStrikeTurns} turns of labour peace. Vote to ratify or reject before turn ${ratification.closesAtTurn}.`,
+          metadata: {
+            campaignId: campaign._id,
+            unionId: union._id,
+            closesAtTurn: ratification.closesAtTurn,
+          },
+        }))
+    )
   );
 }
 
@@ -173,6 +179,19 @@ export async function castRatificationBallot(
   vote: "ratify" | "reject",
   currentTurn: number
 ): Promise<CastRatificationResult> {
+  return withSessionDb(db, (tx) =>
+    castRatificationBallotInTransaction(tx, character, unionRouteId, campaignId, vote, currentTurn)
+  );
+}
+
+async function castRatificationBallotInTransaction(
+  db: Db,
+  character: Character,
+  unionRouteId: string,
+  campaignId: string,
+  vote: "ratify" | "reject",
+  currentTurn: number
+): Promise<CastRatificationResult> {
   if (await isUnionProsecutionBarred(db, character._id)) {
     return { ok: false, status: 403, error: UNION_PROSECUTION_MESSAGE };
   }
@@ -181,15 +200,16 @@ export async function castRatificationBallot(
   if (!ObjectId.isValid(campaignId) || !ObjectId.isValid(unionRouteId)) {
     return { ok: false, status: 400, error: "Invalid campaign ID." };
   }
-  const campaign = await db
-    .collection<BargainingCampaign>("bargainingCampaigns")
-    .findOne({ _id: new ObjectId(campaignId) });
+  const campaign = await bargainingCampaignsCollection(db).findOne({
+    _id: new ObjectId(campaignId),
+  });
   if (!campaign || !campaign.unionId.equals(new ObjectId(unionRouteId))) {
     return { ok: false, status: 404, error: "Bargaining campaign not found for this union." };
   }
-  const union = await db
-    .collection<Union>("unions")
-    .findOne({ _id: campaign.unionId }, { projection: { name: 1, countryId: 1 } });
+  const union = await unionsCollection(db).findOne(
+    { _id: campaign.unionId },
+    { projection: { name: 1, countryId: 1 } }
+  );
   if (!union) return { ok: false, status: 404, error: "Union not found" };
   // Same country gate the leadership ballot applies, and the same ban freeze.
   if (!isSameCountry(character, { countryId: union.countryId })) {
@@ -230,7 +250,20 @@ export async function castRatificationBallot(
   }
 
   const now = new Date();
-  await db.collection<BargainingRatificationBallot>(RATIFICATION_BALLOTS).updateOne(
+  const admitted = await bargainingCampaignsCollection(db).updateOne(
+    {
+      _id: campaign._id,
+      status: campaign.status,
+      "currentOffer.revision": ratification.offerRevision,
+      "ratification.status": "open",
+      "ratification.openedAtTurn": ratification.openedAtTurn,
+    },
+    { $set: { updatedAt: now } }
+  );
+  if (admitted.matchedCount !== 1) {
+    return { ok: false, status: 409, error: "Campaign state changed. Reload and try again." };
+  }
+  await bargainingRatificationBallotsCollection<BargainingRatificationBallot>(db).updateOne(
     {
       campaignId: campaign._id,
       offerRevision: ratification.offerRevision,
@@ -271,13 +304,10 @@ export interface CloseRatificationResult {
 /**
  * Decide one open vote and apply the consequence.
  *
- * A ratified vote settles the campaign exactly as accepting used to. A rejected
- * one leaves the campaign where it stands, with the employer's offer still on
- * the table: the union must move the package or live with the clocks. That is
- * the only rejection path that obeys the rule in the `lapsed` docblock, because
- * it invents no new state to be stuck in. The deadline still runs the campaign
- * into dispute and the dispute still lapses, so a membership that rejects
- * everything ends the campaign by the existing exit rather than freezing it.
+ * A ratified vote settles the campaign as accepting would. A rejected vote
+ * leaves the campaign intact with the employer's offer still on the table;
+ * no new state is introduced, so the deadline still routes through dispute
+ * and lapse as the existing exit.
  */
 export async function closeRatificationVote(
   db: Db,
@@ -285,16 +315,29 @@ export async function closeRatificationVote(
   currentTurn: number,
   options?: { ballots?: BargainingRatificationBallot[] }
 ): Promise<CloseRatificationResult> {
+  return withSessionDb(db, async (tx) => {
+    const current = await bargainingCampaignsCollection(tx).findOne({ _id: campaign._id });
+    if (!current) return { outcome: null, campaignStatus: campaign.status };
+    return closeRatificationVoteInTransaction(tx, current, currentTurn, options);
+  });
+}
+
+async function closeRatificationVoteInTransaction(
+  db: Db,
+  campaign: BargainingCampaign,
+  currentTurn: number,
+  options?: { ballots?: BargainingRatificationBallot[] }
+): Promise<CloseRatificationResult> {
   const ratification = campaign.ratification;
-  if (!ratification || ratification.status !== "open") {
+  if (!ratification || !["open", "ratified"].includes(ratification.status)) {
     return { outcome: null, campaignStatus: campaign.status };
   }
 
-  const campaigns = db.collection<BargainingCampaign>("bargainingCampaigns");
+  const campaigns = bargainingCampaignsCollection(db);
   const now = new Date();
   const ballotFilter = {
     _id: campaign._id,
-    "ratification.status": "open",
+    "ratification.status": ratification.status,
     "ratification.offerRevision": ratification.offerRevision,
     "ratification.openedAtTurn": ratification.openedAtTurn,
   };
@@ -322,9 +365,10 @@ export async function closeRatificationVote(
   // A settlement needs a counterparty. A dissolved employer cannot be bound by
   // an agreement, and leaving the campaign open would hold the union in a
   // campaign no answer can ever end.
-  const employer = await db
-    .collection<Corporation>("corporations")
-    .findOne({ _id: campaign.employerCorporationId }, { projection: { _id: 1 } });
+  const employer = await corporationsCollection(db).findOne(
+    { _id: campaign.employerCorporationId },
+    { projection: { _id: 1 } }
+  );
   if (!employer) {
     await voidVote(campaign.status);
     await campaigns.updateOne(
@@ -346,7 +390,10 @@ export async function closeRatificationVote(
 
   const ballots = options?.ballots ?? (await loadBallots(db, campaign._id));
   const tally = tallyRatificationBallots(ratification, ballots);
-  const outcome = resolveRatification(ratification, tally, currentTurn);
+  const outcome =
+    ratification.status === "ratified"
+      ? "ratified"
+      : resolveRatification(ratification, tally, currentTurn);
   if (!outcome) return { outcome: null, campaignStatus: campaign.status };
 
   const claimed = await campaigns.updateOne(
@@ -411,38 +458,42 @@ async function notifyRatificationClosed(
   outcome: RatificationOutcome | "void",
   currentTurn: number
 ): Promise<void> {
-  const union = await db
-    .collection<Union>("unions")
-    .findOne({ _id: campaign.unionId }, { projection: { name: 1, ownerId: 1, ownerType: 1 } });
+  const union = await unionsCollection(db).findOne(
+    { _id: campaign.unionId },
+    { projection: { name: 1, ownerId: 1, ownerType: 1 } }
+  );
   // An NPP-led union has no User behind its leader, and a vacant presidency has
   // nobody to tell. The vote still closed on schedule either way.
   if (!union?.ownerId || union.ownerType === "npp") return;
-  const leader = await db
-    .collection<Character>("characters")
-    .findOne({ _id: union.ownerId }, { projection: { userId: 1 } });
+  const leader = await charactersCollection(db).findOne(
+    { _id: union.ownerId },
+    { projection: { userId: 1 } }
+  );
   if (!leader?.userId) return;
-  await createNotification({
-    userId: leader.userId,
-    type: "bargaining_ratification_closed",
-    title:
-      outcome === "ratified"
-        ? "Members ratified the settlement"
-        : outcome === "rejected"
-          ? "Members rejected the settlement"
-          : "Ratification vote void",
-    message:
-      outcome === "ratified"
-        ? `Organizers of ${union.name} ratified the settlement on turn ${currentTurn}. The collective agreement is in force.`
-        : outcome === "rejected"
-          ? `Organizers of ${union.name} rejected the settlement on turn ${currentTurn}. The offer is still on the table and the campaign clocks are still running: move the package or the campaign runs its course.`
-          : `The ratification vote at ${union.name} ended without a decision on turn ${currentTurn} because the campaign could no longer be settled.`,
-    metadata: {
-      campaignId: campaign._id,
-      unionId: campaign.unionId,
-      employerCorporationId: campaign.employerCorporationId,
-      turn: currentTurn,
-    },
-  });
+  await afterCommit(db, () =>
+    createNotification({
+      userId: leader.userId,
+      type: "bargaining_ratification_closed",
+      title:
+        outcome === "ratified"
+          ? "Members ratified the settlement"
+          : outcome === "rejected"
+            ? "Members rejected the settlement"
+            : "Ratification vote void",
+      message:
+        outcome === "ratified"
+          ? `Organizers of ${union.name} ratified the settlement on turn ${currentTurn}. The collective agreement is in force.`
+          : outcome === "rejected"
+            ? `Organizers of ${union.name} rejected the settlement on turn ${currentTurn}. The offer is still on the table and the campaign clocks are still running: move the package or the campaign runs its course.`
+            : `The ratification vote at ${union.name} ended without a decision on turn ${currentTurn} because the campaign could no longer be settled.`,
+      metadata: {
+        campaignId: campaign._id,
+        unionId: campaign.unionId,
+        employerCorporationId: campaign.employerCorporationId,
+        turn: currentTurn,
+      },
+    })
+  );
 }
 
 /**
@@ -455,9 +506,12 @@ export async function closeDueRatificationVotes(
   currentTurn: number
 ): Promise<{ ratified: number; rejected: number; voided: number }> {
   const counts = { ratified: 0, rejected: 0, voided: 0 };
-  const due = await db
-    .collection<BargainingCampaign>("bargainingCampaigns")
-    .find({ "ratification.status": "open", "ratification.closesAtTurn": { $lte: currentTurn } })
+  const due = await bargainingCampaignsCollection(db)
+    .find({
+      status: { $in: ["negotiating", "dispute"] },
+      "ratification.status": { $in: ["open", "ratified"] },
+      "ratification.closesAtTurn": { $lte: currentTurn },
+    })
     .toArray();
   for (const campaign of due) {
     const closed = await closeRatificationVote(db, campaign, currentTurn);

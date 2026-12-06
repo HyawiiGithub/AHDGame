@@ -1,7 +1,8 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
 import { useState, useMemo } from "react";
-import { STATE_NAMES, type StateResult } from "./generalElectionHelpers";
+import { computeStateResults } from "./generalElectionHelpers";
 import type { CandidateDetail, GeneralVotes } from "./ElectionDetailTypes";
 import { formatVotes } from "./ElectionDetailHelpers";
 
@@ -18,40 +19,10 @@ export function StateByStateResultsTable({
   const [sortBy, setSortBy] = useState<"state" | "ev" | "margin">("ev");
   const [sortDesc, setSortDesc] = useState(true);
 
-  const stateResults = useMemo(() => {
-    if (!tally.stateVoteData) return [];
-
-    const results: StateResult[] = [];
-    for (const [stateId, data] of Object.entries(tally.stateVoteData)) {
-      const stateVotes = Object.entries(data.votesByCandidate);
-      if (stateVotes.length === 0) continue;
-
-      const sorted = stateVotes.sort((a, b) => b[1] - a[1]);
-      const winnerId = sorted[0][0];
-      const winner = candidates.find((c) => c.id === winnerId);
-      if (!winner) continue;
-
-      const totalVotes = stateVotes.reduce((sum, [, votes]) => sum + votes, 0);
-      const winnerVotes = sorted[0][1];
-      const secondVotes = sorted[1]?.[1] ?? 0;
-      const winnerPct = totalVotes > 0 ? (winnerVotes / totalVotes) * 100 : 0;
-      const margin = totalVotes > 0 ? ((winnerVotes - secondVotes) / totalVotes) * 100 : 0;
-
-      results.push({
-        stateId,
-        stateName: STATE_NAMES[stateId] || stateId,
-        ev: tally.evByState?.[stateId] ?? 0,
-        winnerId,
-        winnerName: winner.characterName,
-        winnerColor: colorMap.get(winnerId)!,
-        margin,
-        winnerPct,
-        totalVotes,
-      });
-    }
-
-    return results;
-  }, [tally.stateVoteData, tally.evByState, candidates, colorMap]);
+  const stateResults = useMemo(
+    () => computeStateResults(tally.stateVoteData, tally.evByState, candidates, colorMap),
+    [tally.stateVoteData, tally.evByState, candidates, colorMap]
+  );
 
   const sortedResults = useMemo(() => {
     const sorted = [...stateResults];
@@ -81,14 +52,16 @@ export function StateByStateResultsTable({
   return (
     <div className="rounded-xl border border-card-border bg-card overflow-hidden">
       <div className="px-5 py-3 bg-card-elevated border-b border-card-border">
-        <h3 className="text-lg font-semibold">State-by-state results</h3>
-        <p className="text-xs text-muted mt-1">All 50 states + DC · Click column headers to sort</p>
+        <h3 className="text-body-lg font-semibold">State-by-state results</h3>
+        <p className="text-body-sm text-muted mt-1">
+          All 50 states + DC · Click column headers to sort
+        </p>
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full text-sm">
+        <table className="w-full text-body">
           <thead>
-            <tr className="border-b border-card-border bg-background text-left text-sm font-semibold text-foreground">
+            <tr className="border-b border-card-border bg-background text-left text-body font-semibold text-foreground">
               <th
                 className="px-4 py-3 cursor-pointer hover:text-foreground transition-colors"
                 onClick={() => handleSort("state")}
@@ -131,7 +104,9 @@ export function StateByStateResultsTable({
                 <td className="px-4 py-3">
                   <div className="flex items-center gap-2">
                     <span className="font-medium">{result.stateName}</span>
-                    <span className="text-xs text-muted">({result.stateId})</span>
+                    <span className="text-body-sm text-muted">
+                      ({displayCanadianRegionCode(result.stateId)})
+                    </span>
                   </div>
                 </td>
                 <td className="px-4 py-3 text-right">
@@ -161,7 +136,7 @@ export function StateByStateResultsTable({
                     {result.winnerPct.toFixed(1)}%
                   </span>
                 </td>
-                <td className="px-4 py-3 text-right tabular-nums text-muted text-xs">
+                <td className="px-4 py-3 text-right tabular-nums text-muted text-body-sm">
                   {formatVotes(result.totalVotes)}
                 </td>
               </tr>

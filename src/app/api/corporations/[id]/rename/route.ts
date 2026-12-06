@@ -1,3 +1,4 @@
+import { writeParentBranding } from "@/lib/corporations/subsidiaries/parentBrandingWrite";
 import { corporateDiscretionaryCashGuard } from "@/lib/corporations/rules/discretionaryCash";
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
@@ -7,7 +8,10 @@ import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { parseJsonBody } from "@/lib/api/validate";
 import { renameCorporationSchema } from "@/lib/api/schemas/corporations";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
-import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
+import {
+  resolveCorporation,
+  requireCeoOrDirectingParent,
+} from "@/lib/api/corporations/resolveQuery";
 import { getGameState } from "@/lib/gameState";
 import {
   CORPORATION_RENAME_COST,
@@ -21,7 +25,7 @@ import {
 } from "@/lib/currency/corporationCapital";
 import { logWireEvent } from "@/lib/wireEvent";
 import { formatFundsCompact } from "@/lib/utils/formatters";
-import type { Corporation } from "@/lib/db/types";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -57,8 +61,8 @@ export async function POST(request: Request, { params }: RouteParams) {
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
 
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
-    if (ceoCheck) return ceoCheck;
+    const authorization = await requireCeoOrDirectingParent(db, corporation, auth.user);
+    if (!authorization.ok) return authorization.response;
 
     // Same name — no-op
     if (corporation.name === newName) {
@@ -81,7 +85,7 @@ export async function POST(request: Request, { params }: RouteParams) {
 
     // Check name uniqueness (case-insensitive), same pattern as corporation founding
     const escapedName = newName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const nameTaken = await db.collection<Corporation>("corporations").findOne({
+    const nameTaken = await corporationsCollection(db).findOne({
       _id: { $ne: corporation._id },
       name: { $regex: new RegExp(`^${escapedName}$`, "i") },
     });
@@ -114,26 +118,46 @@ export async function POST(request: Request, { params }: RouteParams) {
 
     const oldName = corporation.name;
 
-    const renamed = await db.collection<Corporation>("corporations").updateOne(
-      {
-        _id: corporation._id,
-        liquidCapital: { $gte: costInCorpCurrency },
-        ...corporateDiscretionaryCashGuard(),
+    const renameFilter = {
+      _id: corporation._id,
+      name: oldName,
+      ceoId: corporation.ceoId ?? null,
+      lastRenameTurn: corporation.lastRenameTurn ?? null,
+      ...(corporation.liquidCurrencyCode != null
+        ? { liquidCurrencyCode: corporation.liquidCurrencyCode }
+        : {
+            $or: [
+              { liquidCurrencyCode: { $exists: false } },
+              { liquidCurrencyCode: { $type: "null" as const } },
+            ],
+          }),
+      marketingStrength: corporation.marketingStrength,
+      liquidCapital: { $gte: costInCorpCurrency },
+      ...corporateDiscretionaryCashGuard(),
+    };
+    const renameUpdate = {
+      $set: {
+        name: newName,
+        lastRenameTurn: currentTurn,
+        updatedAt: new Date(),
       },
-      {
-        $set: {
-          name: newName,
-          lastRenameTurn: currentTurn,
-          updatedAt: new Date(),
-        },
-        $inc: {
-          liquidCapital: -costInCorpCurrency,
-          marketingStrength: -msPenalty,
-        },
-      }
-    );
+      $inc: {
+        liquidCapital: -costInCorpCurrency,
+        marketingStrength: -msPenalty,
+      },
+    };
+    const renamed = authorization.directingParentId
+      ? await writeParentBranding(
+          db,
+          auth.user,
+          corporation._id,
+          authorization.directingParentId,
+          renameFilter,
+          renameUpdate
+        )
+      : (await corporationsCollection(db).updateOne(renameFilter, renameUpdate)).matchedCount === 1;
 
-    if (renamed.matchedCount !== 1)
+    if (!renamed)
       return errorResponse(
         409,
         "Insufficient spendable corporate funds, or outstanding taxes and payables."

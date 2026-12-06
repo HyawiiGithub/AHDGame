@@ -64,7 +64,6 @@ function renderNav(overrides: Partial<ExperimentalNavbarProps> = {}) {
         myCorporationHasGroup
         myUnionId="union"
         unionsEnabled
-        conflictsEnabled
         settlementCrisisLive
         {...overrides}
       />
@@ -85,19 +84,22 @@ function sheetHrefs(tab: string) {
 }
 
 describe("phone navigation dock", () => {
-  it("puts the company and Actions one tap away", () => {
+  it("puts the company one tap away and Campaign one sheet away", () => {
     renderNav();
     const links = within(dock()).getAllByRole<HTMLAnchorElement>("link");
-    expect(links.map((a) => a.getAttribute("href"))).toEqual(["/corporation/7", "/actions"]);
+    expect(links.map((a) => a.getAttribute("href"))).toEqual(["/api/corporations/mine"]);
+    // The Campaign tab holds exactly Actions and the Campaign Manager.
+    expect(sheetHrefs(en.nav.campaignMenu.label)).toEqual(["/actions", "/campaign-manager"]);
     expect(
       within(dock()).getByRole("button", { name: "United States" }).getAttribute("aria-expanded")
     ).toBe("false");
   });
 
-  it("swaps the company tab for the market without a company, and drops Actions in imperial mode", () => {
+  it("swaps the company tab for the market without a company, and drops Campaign in imperial mode", () => {
     renderNav({ myCorporationId: null, isImperialMode: true });
     const links = within(dock()).getAllByRole<HTMLAnchorElement>("link");
     expect(links.map((a) => a.getAttribute("href"))).toEqual(["/market"]);
+    expect(within(dock()).queryByRole("button", { name: en.nav.campaignMenu.label })).toBeNull();
   });
 
   it("keeps every state and nation destination in the section sheets", () => {
@@ -109,7 +111,7 @@ describe("phone navigation dock", () => {
         "/country/us/region/NY/party/1",
         "/country/us/region/NY/legislature",
         "/country/us/region/NY?tab=economy",
-        "/elections/NY-senate",
+        "/campaign-manager?race=election",
         "/country/us/region/NY/office",
       ])
     );
@@ -146,13 +148,13 @@ describe("phone navigation dock", () => {
         "/world",
         "/market",
         "/world/trade",
-        "/world/conflicts",
+        "/world/crises?view=conflicts",
         "/unions",
         "/unions/union",
         "/corporation/7/group",
         "/about",
         "/privacy",
-        "/admin",
+        "/control",
       ])
     );
   });

@@ -8,6 +8,7 @@ import {
 } from "./foundingRecipeChoice";
 import { foundingSectorWeights } from "./foundingSectorChoice";
 import { SECTOR_STRATEGIES } from "@/lib/constants/sectorStrategies";
+import { TECH_TREE } from "@/lib/constants/techTree/nodes";
 
 const prices =
   (ratios: Partial<Record<CommodityType, number>>) =>
@@ -65,5 +66,51 @@ describe("recipe-aware founding weights", () => {
     });
     expect(legacy[0]).toBe(legacy[1]);
     expect(funded[0]).toBeGreaterThan(funded[1] * 5);
+  });
+});
+
+describe("foundingRecipeAvailable under technology diffusion", () => {
+  const pharma = SECTOR_STRATEGIES.chemical_industries.find((r) => r.id === "pharmaceuticals")!;
+  const tierYear = Number(pharma.minDecade);
+  const world = {
+    currentYear: tierYear + 5,
+    techTreesEnabled: true,
+    techDiffusion: {
+      readinessByCountry: new Map([
+        ["DE", 0.8],
+        ["NG", 0.2],
+      ]),
+      operatorCountriesByStrategy: new Map([["pharmaceuticals", new Set(["DE"])]]),
+    },
+  };
+
+  it("founds on a new method only once it has reached the founder's country", () => {
+    expect(foundingRecipeAvailable("chemical_industries", world, "DE")(pharma)).toBe(true);
+    expect(foundingRecipeAvailable("chemical_industries", world, "NG")(pharma)).toBe(false);
+    expect(
+      foundingRecipeAvailable(
+        "chemical_industries",
+        { ...world, currentYear: tierYear + 12 },
+        "NG"
+      )(pharma)
+    ).toBe(true);
+  });
+
+  it("lets autopilot found a player site using the company's research", () => {
+    const freight = SECTOR_STRATEGIES.logistics.find((r) => r.id === "autonomous_freight")!;
+    const node = TECH_TREE.logistics.find((candidate) => candidate.name === "Autonomous Freight")!;
+    const company = {
+      type: "logistics" as const,
+      ceoType: "character" as const,
+      unlockedTechNodeIds: [node.id],
+    };
+    const freightWorld = { ...world, currentYear: 2032 };
+
+    expect(foundingRecipeAvailable("logistics", freightWorld, "NG", company)(freight)).toBe(true);
+    expect(foundingRecipeAvailable("logistics", freightWorld, "NG")(freight)).toBe(false);
+  });
+
+  it("keeps the calendar gate when no country is given", () => {
+    expect(foundingRecipeAvailable("chemical_industries", world)(pharma)).toBe(true);
   });
 });

@@ -1,3 +1,4 @@
+import { appendMetricHistory } from "./rules/history";
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "mongodb";
 import type { GameState } from "@/lib/db/types/gameState";
@@ -14,7 +15,7 @@ import {
 const worldId = "metrics-world";
 const boards = buildOpeningMetricSnapshots1991(worldId, 1);
 const state = {
-  currentTurn: 1,
+  currentTurn: 2,
   resetWorldId: worldId,
   metricsSystemVersion: "v2",
   resetVersionSeeds: {
@@ -50,6 +51,77 @@ function ownerReadings(
 }
 
 describe("v2 metric turn persistence shell", () => {
+  it("repairs converted observations before owner reads and persists normalized metadata", async () => {
+    const db = createMockDb();
+    const stored = structuredClone(boards);
+    const nir = stored.find((b) => b._id === "UK:NIR")!;
+    nir._id = "IE:NIR";
+    nir.countryId = "IE";
+    nir.observations["03"] = {
+      ...nir.observations["03"],
+      definitionVersion: 2,
+      countryBasis: { countryId: "UK", coverageKey: "old-uk", measurementTurn: 1, value: 20 },
+    };
+    db.collection("resetMetricSnapshots").find.mockReturnValue({
+      toArray: vi.fn().mockResolvedValue(stored),
+    });
+    db.collection("resetMetricSnapshots").bulkWrite.mockResolvedValue({
+      matchedCount: stored.length,
+    });
+    await refreshResetMetricSnapshotsTurn({
+      db: db as unknown as Db,
+      gameState: state,
+      turn: 2,
+      ready,
+      ownerReadings: async (current) => {
+        expect(
+          current.find((b) => b._id === "IE:NIR")!.observations["03"].definitionVersion
+        ).toBeUndefined();
+        const readings = ownerReadings(current);
+        return readings;
+      },
+    });
+    const operations = db.collection("resetMetricSnapshots").bulkWrite.mock.calls[0][0];
+    const operation = operations.find(
+      (op: { updateOne: { filter: { _id: string } } }) => op.updateOne.filter._id === "IE:NIR"
+    );
+    expect(operation.updateOne.update.$set["observations.03"].definitionVersion).toBeUndefined();
+    expect(operation.updateOne.update.$set["observations.03"].status).toBe("proxy");
+    expect(operation.updateOne.update.$set).not.toHaveProperty("history");
+    expect(stored.find((b) => b._id === "IE:NIR")!.observations["03"].definitionVersion).toBe(2);
+  });
+
+  it("refreshes and unsets legacy national BSON-null region ids in the existing batch", async () => {
+    const db = createMockDb();
+    const stored = boards.map((board) => ({
+      ...board,
+      ...(board.scope === "national" ? { regionId: null } : {}),
+    }));
+    db.collection("resetMetricSnapshots").find.mockReturnValue({
+      toArray: vi.fn().mockResolvedValue(stored),
+    });
+    db.collection("resetMetricSnapshots").bulkWrite.mockResolvedValue({
+      matchedCount: stored.length,
+    });
+    await refreshResetMetricSnapshotsTurn({
+      db: db as unknown as Db,
+      gameState: state,
+      turn: 2,
+      ready,
+      ownerReadings: async (current) => {
+        for (const board of current.filter((row) => row.scope === "national"))
+          expect(board).not.toHaveProperty("regionId");
+        return ownerReadings(current);
+      },
+    });
+    const operations = db.collectionMocks.resetMetricSnapshots!.bulkWrite.mock.calls[0]![0];
+    for (const operation of operations) {
+      if (operation.updateOne.filter._id.endsWith(":national"))
+        expect(operation.updateOne.update.$unset).toEqual({ regionId: "" });
+      else expect(operation.updateOne.update).not.toHaveProperty("$unset");
+    }
+    expect(db.collectionMocks.resetMetricSnapshots!.bulkWrite).toHaveBeenCalledOnce();
+  });
   it("captures a legacy opening baseline once without replacing observations or history", async () => {
     const db = createMockDb();
     const legacy = boards.map(({ openingValues: _openingValues, ...board }) => board);
@@ -102,7 +174,7 @@ describe("v2 metric turn persistence shell", () => {
     );
     await refreshResetMetricSnapshotsTurn({
       db: db as unknown as Db,
-      gameState: { ...state, currentTurn: 13 },
+      gameState: { ...state, currentTurn: 14 },
       turn: 14,
       ownerReadings: readings,
       ready,
@@ -219,7 +291,7 @@ describe("v2 metric turn persistence shell", () => {
     await expect(
       refreshResetMetricSnapshotsTurn({
         db: db as unknown as Db,
-        gameState: { ...state, currentTurn: 11 },
+        gameState: { ...state, currentTurn: 12 },
         turn: 12,
         ownerReadings: ownerReader,
         ready,
@@ -284,7 +356,7 @@ describe("v2 metric turn persistence shell", () => {
     db.collection("resetMetricSnapshots").bulkWrite.mockResolvedValue({ matchedCount: 83 });
     await refreshResetMetricSnapshotsTurn({
       db: db as unknown as Db,
-      gameState: { ...state, currentTurn: 12 },
+      gameState: { ...state, currentTurn: 13 },
       turn: 13,
       ownerReadings: ownerReadings(annualBoards, 13),
       ready,
@@ -300,4 +372,81 @@ describe("v2 metric turn persistence shell", () => {
       $slice: -120,
     });
   });
+});
+
+it("keeps sampled weights immutable across a partial bulk failure and retry", async () => {
+  const db = createMockDb();
+  const previous = boards.map((board) => ({ ...board, asOfTurn: 12 }));
+  const firstReadings = ownerReadings(previous, 13);
+  const completed = previous.map((board) => {
+    const next = refreshResetMetricBoard({
+      board,
+      turn: 13,
+      ...firstReadings[board._id]!,
+      allowCatchUp: true,
+    }).board;
+    return {
+      ...next,
+      history: appendMetricHistory(
+        next.history!,
+        next.observations,
+        13,
+        Object.fromEntries(Object.keys(next.observations).map((id) => [id, 100]))
+      ),
+    };
+  });
+  const partial = completed.map((board, i) => (i < 10 ? board : previous[i]!));
+  const readings = Object.fromEntries(
+    Object.entries(ownerReadings(partial, 13)).map(([id, bundle]) => [
+      id,
+      {
+        ...bundle,
+        historyWeights: Object.fromEntries(
+          Object.keys(partial.find((board) => board._id === id)!.observations).map((metricId) => [
+            metricId,
+            200,
+          ])
+        ),
+      },
+    ])
+  );
+  db.collection("resetMetricSnapshots").find.mockReturnValue({
+    toArray: vi.fn().mockResolvedValue(partial),
+  });
+  db.collection("resetMetricSnapshots").bulkWrite.mockResolvedValue({
+    matchedCount: boards.length - 10,
+  });
+  const input = {
+    db: db as unknown as Db,
+    gameState: { ...state, currentTurn: 13 },
+    turn: 13,
+    ownerReadings: readings,
+    ready,
+  };
+  expect(await refreshResetMetricSnapshotsTurn(input)).toMatchObject({
+    advanced: boards.length - 10,
+    replayed: 10,
+  });
+  const operations = db.collection("resetMetricSnapshots").bulkWrite.mock.calls[0][0];
+  expect(operations).toHaveLength(boards.length - 10);
+  expect(
+    operations.some(
+      (op: { updateOne: { filter: { _id: string } } }) =>
+        op.updateOne.filter._id === partial[0]!._id
+    )
+  ).toBe(false);
+  expect(
+    partial[0]!.history![Object.keys(partial[0]!.observations)[0]!]!.at(-1)!.aggregationWeight
+  ).toBe(100);
+  const push = Object.values(operations[0].updateOne.update.$push)[0] as {
+    $each: { aggregationWeight: number }[];
+  };
+  expect(push.$each[0].aggregationWeight).toBe(200);
+  db.collection("resetMetricSnapshots").find.mockReturnValue({
+    toArray: vi.fn().mockResolvedValue(completed),
+  });
+  expect(
+    await refreshResetMetricSnapshotsTurn({ ...input, ownerReadings: ownerReadings(completed, 13) })
+  ).toMatchObject({ advanced: 0, replayed: boards.length });
+  expect(db.collection("resetMetricSnapshots").bulkWrite).toHaveBeenCalledTimes(1);
 });

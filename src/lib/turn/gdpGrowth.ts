@@ -2,8 +2,8 @@
  * What drives GDP growth and what corporations can do to raise it. GDP growth is
  * the revenue-weighted average of sector growth rates in the region
  * (computeWeightedGrowthRate), so owned sectors that grow realized revenue
- * (computeRealizedRevenueGrowthRate) lift it while unowned sectors grow at
- * DEFAULT_UNOWNED_GROWTH_RATE. Unemployment follows growth by Okun's law, and sales
+ * (computeRealizedRevenueGrowthRate) lift it while the background economy grows at
+ * DEFAULT_BACKGROUND_GROWTH_RATE. Unemployment follows growth by Okun's law, and sales
  * or VAT rates above a country's neutral rate cut growth (computeConsumptionTaxAdjustedGrowthRate).
  */
 /**
@@ -28,9 +28,10 @@ import { CN_ECONOMY } from "@/lib/countries/cn/economy";
 import { IE_ECONOMY } from "@/lib/countries/ie/economy";
 import { BR_ECONOMY } from "@/lib/countries/br/economy";
 import { realRevenueGrowth } from "@/lib/metricEngine/rules/revenueGrowthSignal";
+import { CA_ECONOMY } from "@/lib/countries/ca/economy";
 
-/** Default daily growth rate for unowned sectors (background economy) */
-export const DEFAULT_UNOWNED_GROWTH_RATE = 0.5;
+/** Default growth rate of the background economy (regional output outside simulated plants) */
+export const DEFAULT_BACKGROUND_GROWTH_RATE = 0.5;
 
 /** Inertia weight for smoothing with previous reading (prevents jarring jumps) */
 export const INERTIA = 0.4;
@@ -42,10 +43,9 @@ export const INERTIA = 0.4;
  * into the policy delta permanently. Capping it lets natural decay actually
  * pull gdpGrowth back toward sector fundamentals.
  */
-// v0 balance fix (2026-06-30): 8 → 4. The policy-coexistence delta was a large
-// part of the structural demand–potential wedge (+5–13% sector signal vs ~1–2%
-// potential) that pinned the output gap. Halving the cap keeps the impulse closer
-// to cyclical. See docs/plans/2026-06-30-macro-balance-v0.md (#2).
+// Cap on the policy-coexistence delta. A larger cap made the structural
+// demand-potential wedge dominate the output gap; keep the impulse cyclical.
+// See docs/plans/2026-06-30-macro-balance-v0.md.
 export const MAX_POLICY_DELTA = 4;
 
 /**
@@ -61,6 +61,7 @@ export const NEUTRAL_FEDERAL_SALES_TAX_BY_COUNTRY: Partial<Record<CountryId, num
   UK: UK_ECONOMY.tax.neutralFederalSalesTax,
   JP: JP_ECONOMY.tax.neutralFederalSalesTax,
   DE: DE_ECONOMY.tax.neutralFederalSalesTax,
+  CA: CA_ECONOMY.tax.neutralFederalSalesTax,
 };
 
 export const NEUTRAL_STATE_SALES_TAX_BY_COUNTRY: Partial<Record<CountryId, number>> = {
@@ -71,6 +72,7 @@ export const NEUTRAL_STATE_SALES_TAX_BY_COUNTRY: Partial<Record<CountryId, numbe
   IE: IE_ECONOMY.tax.neutralStateSalesTax,
   BR: BR_ECONOMY.tax.neutralStateSalesTax,
   CN: CN_ECONOMY.tax.neutralStateSalesTax,
+  CA: CA_ECONOMY.tax.neutralStateSalesTax,
 };
 
 // ── Unemployment (simplified Okun's law) ────────────────────────────
@@ -102,12 +104,12 @@ export const UNEMPLOYMENT_MAX = 15.0;
 
 /**
  * Compute revenue-weighted average growth rate for a collection of sectors.
- * Owned sectors contribute their growthRate; unowned sectors use a low background growth
+ * Owned sectors contribute their growthRate; the background economy uses a low growth
  * rate so owned-sector contractions can still pull state GDP negative.
  */
 export function computeWeightedGrowthRate(
   ownedSectors: Array<{ revenue: number; currentGrowthRate: number; sectorType?: string }>,
-  unownedSectors: Array<{ revenue: number; sectorType?: string }>,
+  backgroundSectors: Array<{ revenue: number; sectorType?: string }>,
   /**
    * §6.1 economic-model concentration (P7b): multiplies each sector's WEIGHT by
    * its alignment to the region's model. Defaults to 1 (no concentration) — when
@@ -126,27 +128,26 @@ export function computeWeightedGrowthRate(
     weightedGrowth += sector.currentGrowthRate * w;
   }
 
-  for (const sector of unownedSectors) {
+  for (const sector of backgroundSectors) {
     const w = sector.revenue * wm(sector.sectorType);
     totalRevenue += w;
-    // Unowned sectors contribute default background growth
-    weightedGrowth += DEFAULT_UNOWNED_GROWTH_RATE * w;
+    // The background economy contributes default growth
+    weightedGrowth += DEFAULT_BACKGROUND_GROWTH_RATE * w;
   }
 
-  if (totalRevenue === 0) return DEFAULT_UNOWNED_GROWTH_RATE;
+  if (totalRevenue === 0) return DEFAULT_BACKGROUND_GROWTH_RATE;
 
   return weightedGrowth / totalRevenue;
 }
 
 /**
- * Σ owned-sector realized revenue in HOST-STATE currency (the unit
+ * Sum of owned-sector realized revenue in HOST-STATE currency (the unit
  * `CorporateSector.revenue` / `realizedRevenue` are stored in).
  *
  * The plants cyclical signal MUST compare this sum turn-to-turn, not the
- * ₳-normalized one. ₳ restatement uses each turn's FX, so a 0.2% GBP move
- * annualizes to ~10pp of phantom GDP growth — the UK "jig every turn"
- * (ticket #1084). Host/host cancels FX. Same per-sector realized-vs-nameplate
- * preference as {@link sumRealizedRevenue} under plants.
+ * ₳-normalized one: ₳ restatement uses each turn's FX, so small FX moves
+ * annualize to large phantom GDP growth. Host/host cancels FX. Same
+ * realized-vs-nameplate preference as {@link sumRealizedRevenue} under plants.
  */
 export function sumHostRealizedRevenue(
   sectors: Array<{ hostRevenue: number; hostRealizedRevenue?: number }>
@@ -174,30 +175,21 @@ export const SECTOR_SIGNAL_MIN = -10;
 export const SECTOR_SIGNAL_MAX = 15;
 
 /**
- * Plants mode (P2, decision D7) — the cyclical sector signal from REALIZED
- * revenue instead of the sector `currentGrowthRate` field.
- *
- * Under `marketSystemMode >= "plants"` revenue is derived from produced units
- * against plant capacity, so `currentGrowthRate` no longer drives revenue and is
- * vestigial: feeding it into the GDP demand impulse would read a number nothing
- * else respects. The honest replacement is the region's realized-revenue delta,
- * annualized:
+ * Plants mode: cyclical sector signal from realized revenue instead of the
+ * vestigial `currentGrowthRate` field, which no longer drives revenue when
+ * revenue comes from produced units vs plant capacity.
  *
  *   growth = (now / prev − 1) × 100 × (turnsPerYear / turnsSincePrev)
  *
- * Region level, not per sector: there is no per-sector previous-revenue snapshot
- * in the engine's pipeline, whereas the phase already persists per-region stocks
- * on the `states` doc (`outputGap`, `capitalStock`) — the region rollup rides
- * that same pattern and needs one number per region.
+ * Region level, not per sector: no per-sector prior-revenue snapshot exists,
+ * but the phase already persists per-region stocks on the `states` doc.
  *
- * The unowned mass does NOT enter this formula. Its old job was the 0.5 pin that
- * damped owned-sector swings in a weighted average; a realized-revenue delta is
- * already bounded here and smoothed by the node EMA downstream, so the pin would
- * only be a constant drag.
+ * The background 0.5 pin is omitted: realized-revenue delta is already bounded
+ * and EMA-smoothed downstream, so the pin would be a constant drag.
  *
  * Returns `null` when there is no usable baseline (flip turn, unseeded region,
- * zero/absent prior, non-positive turn gap) — the caller then falls back to the
- * legacy signal so the flip turn produces no artificial spike.
+ * zero/absent prior, non-positive turn gap) so the caller falls back without a
+ * flip-turn spike.
  */
 export function computeRealizedRevenueGrowthRate(
   realizedNow: number,
@@ -291,11 +283,14 @@ export function updateRevenueSnapshots(
   turn: number,
   emaNow: number
 ): RevenueSnapshot[] {
+  // A zero level carries no baseline information and would otherwise hold the
+  // cadence slot for a full interval while the world is still founding.
   const log = (snapshots ?? []).filter(
-    (s) => Number.isFinite(s.turn) && Number.isFinite(s.value) && s.turn < turn
+    (s) => Number.isFinite(s.turn) && Number.isFinite(s.value) && s.value > 0 && s.turn < turn
   );
   const newest = log[log.length - 1];
   if (newest !== undefined && turn - newest.turn < REVENUE_SNAPSHOT_EVERY) return log;
+  if (!(emaNow > 0)) return log;
   return [...log, { turn, value: emaNow }].slice(-REVENUE_SNAPSHOT_KEEP);
 }
 
@@ -357,18 +352,16 @@ export function interpolateRevenueBaselineValue(bracket: RevenueBaselineBracket)
 
 /**
  * The baseline the trend measures against: the interpolated EMA level exactly
- * `REVENUE_TREND_TARGET_SPAN` turns back, linearly interpolated between the
- * two snapshots bracketing that target turn (span 48, so the annualizer is 1).
- * The interpolated value rolls continuously as the target turn advances one
- * turn at a time and meets each snapshot exactly as the target crosses it, so
- * baseline handoff carries no discontinuity.
+ * `REVENUE_TREND_TARGET_SPAN` turns back, linearly interpolated between the two
+ * snapshots bracketing that target turn. The interpolated value rolls
+ * continuously as the target advances and meets each snapshot exactly as the
+ * target crosses it, so baseline handoff has no discontinuity.
  *
- * Fallbacks, in order: an exact snapshot hit returns that snapshot; when the
- * target falls outside the log (shallow history above the minimum span, stale
- * snapshots, or a single point) the nearest snapshot at least
- * `REVENUE_TREND_MIN_SPAN` turns old is returned with its actual span, exactly
- * as before. Null while the log is too young — the caller falls back to the
- * one-turn signal.
+ * Fallbacks: an exact snapshot hit returns that snapshot; when the target is
+ * outside the log (shallow history, stale snapshots, or a single point), the
+ * nearest snapshot at least `REVENUE_TREND_MIN_SPAN` turns old is returned with
+ * its actual span. Null while the log is too young; the caller then falls back
+ * to the one-turn signal.
  */
 export function selectRevenueTrendBaseline(
   snapshots: RevenueSnapshot[] | undefined,
@@ -426,24 +419,21 @@ export function computeTrailingRevenueGrowthRate(
 /**
  * Σ owned-sector REALIZED revenue for a region (the plants-mode realized rollup).
  *
- * Prefers each sector's persisted `realizedRevenue` — what it actually earned
- * after every realization leg — falling back to nominal `revenue` for sectors
- * the turn processor has not written one for yet. Same basis as
- * `sectorEconomicRevenue` (src/lib/corporations/sectorRevenueBasis.ts).
+ * Uses each sector's persisted `realizedRevenue` (what it actually earned after
+ * every realization leg), falling back to nominal `revenue` where the turn
+ * processor has not written one yet. Same basis as `sectorEconomicRevenue`
+ * (src/lib/corporations/sectorRevenueBasis.ts).
  *
- * The distinction is load-bearing under plants: there `revenue` is the capacity
- * NAMEPLATE (capacity × mixPrice), and P2 capacity only depreciates. Summing
- * nameplate made both this rollup AND the baseline snapshot the phase persists
- * fall at the depreciation rate every turn, so the cyclical signal read a
- * permanent ~-2.4%/yr recession with no player cause. Both ends must use the
- * realized basis or the delta compares unlike quantities.
+ * Under plants, `revenue` is the capacity NAMEPLATE (capacity × mixPrice) and
+ * only depreciates, so summing it makes this rollup and the persisted baseline
+ * fall at the depreciation rate every turn and reads a permanent false
+ * recession. Both ends must use the realized basis or the delta compares
+ * unlike quantities.
  *
- * BELOW plants the realized basis must NOT be used. `realizedRevenue` is written
- * by the sector turn in EVERY mode, so preferring it unconditionally would shift
- * state GDP and the persisted `sectorRealizedRevenue` baseline from nameplate to
- * realized on every capital-mode and legacy-mode world. `plantsEnabled` is
- * therefore required, not optional: callers must thread the mode they already
- * resolved for the phase rather than defaulting it.
+ * Below plants the realized basis must NOT be used: `realizedRevenue` is written
+ * in every mode, so preferring it unconditionally would shift state GDP and the
+ * baseline from nameplate to realized. `plantsEnabled` is required, not
+ * optional: callers must thread the mode they already resolved.
  */
 export function sumRealizedRevenue(
   sectors: Array<{ revenue: number; realizedRevenue?: number }>,

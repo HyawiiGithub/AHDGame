@@ -5,9 +5,15 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { buildChapterTour, buildTourSteps } from "@/lib/tutorial/chapters";
-import { coachCountryContext, type CoachCharacter, type TourStep } from "@/lib/tutorial/coachSteps";
+import {
+  coachCountryContext,
+  resolveResumeIndex,
+  type CoachCharacter,
+  type TourStep,
+} from "@/lib/tutorial/coachSteps";
 import { parseTutorialFacts, type TutorialFacts } from "@/lib/tutorial/facts";
 import { tutorialWorldFromFlags, type TutorialWorld } from "@/lib/tutorial/world";
+import { MIN_STARTING_DONOR_BASE_LEVEL } from "@/lib/constants/startingDonorLevel";
 import { useWorldFlags } from "@/hooks/useWorldFlags";
 import { captureProductEvent } from "@/lib/analytics/capture";
 import {
@@ -18,30 +24,20 @@ import {
 } from "@/lib/onboarding/tutorialPlan";
 
 /**
- * Interactive tutorial coach — a spotlight-tooltip walkthrough over the real
- * app, modeled on the Electioneer / MetroForge onboarding coach and adapted for
- * A House Divided's multi-route shell.
- *
- * Mounted once in the root layout so it survives route navigation. Each step
- * highlights a real `data-coach="…"` element, and steps that live on another
- * page offer a button that navigates there; when the player arrives and the
- * anchor renders, the spotlight rides it.
- *
- * The tour is assembled from chapters (see chapters.ts), so the card carries a
- * chapter rail the player can read and jump around in, a back button, and live
- * world numbers for the steps that declare them. Progress is written to the
- * character so a device switch resumes mid-tour; localStorage is kept as the
- * offline fast path and as the "already finished this" memory.
- *
- * Replay: dispatch `window` event `ahd:start-tutorial`, optionally with a
- * chapter id in `detail` to replay that chapter alone.
+ * Mounted once in the root layout so it survives navigation. Steps highlight
+ * real data-coach anchors; cross-page steps navigate, and the spotlight picks
+ * up the anchor when it renders. Progress is written to the character (localStorage
+ * is the offline fast path and done-flag memory). Replay via the ahd:start-tutorial
+ * window event, optionally with a chapter id in detail.
  */
 
 // v2: bumped with the chapter redesign. A player who finished or skipped the
 // old flat tour still carries the v1 done flag, and reusing the key would hide
 // the new tour from them permanently.
 const TUTORIAL_DONE_KEY = "ahd-tutorial-done-v2";
-const TUTORIAL_STEP_KEY = "ahd-tutorial-step-v2";
+// v3: stores the step id, not a list index. An index saved under one world or
+// plan points at a different step (or past the end) once the list changes.
+const TUTORIAL_STEP_KEY = "ahd-tutorial-step-v3";
 const TUTORIAL_START_EVENT = "ahd:start-tutorial";
 
 /** Fire from anywhere (the /tutorial hub) to (re)start the tour. */
@@ -118,6 +114,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
       countryName: ctx.countryName,
       legislatureName: ctx.legislatureName,
       region: t.has(`regionNouns.${nounKey}`) ? t(`regionNouns.${nounKey}`) : ctx.region,
+      startingDonorLevel: MIN_STARTING_DONOR_BASE_LEVEL,
       primaryEndTurn: world.founding?.primaryEndTurn ?? 0,
       generalEndTurn: world.founding?.generalEndTurn ?? 0,
     };
@@ -209,17 +206,13 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
     let startTimer: number | undefined;
     if (!startedRef.current) {
       let done = false;
-      let resume = 0;
       try {
         done = window.localStorage.getItem(TUTORIAL_DONE_KEY) === "1";
-        resume = Number(window.localStorage.getItem(TUTORIAL_STEP_KEY) ?? "0");
       } catch {
         done = false;
       }
-      if (autoStart && !done) {
-        const from = Number.isFinite(resume) && resume > 0 ? resume : 0;
-        startTimer = window.setTimeout(() => begin(from), 0);
-      }
+      // Always begin at the top; the resume effect moves to the saved step by id.
+      if (autoStart && !done) startTimer = window.setTimeout(() => begin(0), 0);
     }
     return () => {
       window.removeEventListener(TUTORIAL_START_EVENT, onStart);
@@ -241,9 +234,16 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
         const res = await fetch("/api/tutorial/plan", { credentials: "same-origin" });
         if (!res.ok) return;
         const data = (await res.json()) as { progress?: { stepId?: string } | null };
-        const stepId = data.progress?.stepId;
+        let stepId = data.progress?.stepId;
+        if (!stepId) {
+          try {
+            stepId = window.localStorage.getItem(TUTORIAL_STEP_KEY) ?? undefined;
+          } catch {
+            /* private mode */
+          }
+        }
         if (cancelled || !stepId) return;
-        const index = steps.findIndex((s) => s.id === stepId);
+        const index = resolveResumeIndex(steps, stepId);
         // Only ever move forward: never drag a player back to an older step.
         if (index > 0) setStep((currentStep) => (index > currentStep ? index : currentStep));
       } catch {
@@ -277,16 +277,11 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
     };
   }, [active]);
 
-  // Arm ~450ms after going active or navigating, so a fresh route settles and
-  // its anchor mounts before we try to spotlight. Re-running on pathname is
-  // what makes cross-page highlighting reliable: after "Take me there" lands on
-  // the new page we disarm and re-detect against fresh DOM.
-  //
-  // A plain "Next" on the same page does NOT disarm. The anchors of the current
-  // page are already mounted, so there is nothing to wait for, and disarming
-  // used to blank the whole widget for 450ms on every Next press — the reported
-  // flicker. Only a route change re-opens the settle window, and `step` is
-  // deliberately not a dependency here. `finish` owns the teardown.
+  // Arm ~450ms after going active or navigating so a fresh route's anchor
+  // mounts before spotlighting. Re-running on pathname re-detects against fresh
+  // DOM after a cross-page jump. A same-page Next does NOT disarm: anchors are
+  // already mounted and disarming blanked the widget. `step` is deliberately not
+  // a dependency; `finish` owns teardown.
   useEffect(() => {
     // Wait for the world flags too: they decide which steps exist, so the card
     // must not show step 3 of one list and then jump when the flags land.
@@ -316,7 +311,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
   useEffect(() => {
     if (!active || !current || !resumeSettled) return;
     try {
-      window.localStorage.setItem(TUTORIAL_STEP_KEY, String(step));
+      window.localStorage.setItem(TUTORIAL_STEP_KEY, current.id);
     } catch {
       /* private mode */
     }
@@ -405,6 +400,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
   // votes, campaigns, files for a race, invests, takes a company, backs a union).
   useEffect(() => {
     const signal = current?.advanceSignal;
+    const stepId = current?.id;
     if (!active || !signal) return;
     let cancelled = false;
     const check = async () => {
@@ -412,7 +408,11 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
         const res = await fetch("/api/onboarding/signals", { credentials: "same-origin" });
         if (!res.ok) return;
         const data = (await res.json()) as Record<string, boolean>;
-        if (!cancelled && data[signal] === true) setStep((s) => s + 1);
+        // Advance only if the player is still on the step this poll belongs to,
+        // so a late answer can never skip the step they moved to meanwhile.
+        if (!cancelled && data[signal] === true) {
+          setStep((s) => (steps[s]?.id === stepId ? s + 1 : s));
+        }
       } catch (err) {
         if (process.env.NODE_ENV !== "production") {
           console.debug("TutorialCoach: advance poll failed", err);
@@ -425,7 +425,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
       cancelled = true;
       window.clearInterval(iv);
     };
-  }, [active, current]);
+  }, [active, current, steps]);
 
   const finish = useCallback(() => {
     try {
@@ -584,7 +584,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
                   aria-label={t("coach.goToChapter", { title: t(chapter.title) })}
                   aria-current={here ? "step" : undefined}
                   onClick={() => setStep(chapter.firstStep)}
-                  className={`flex min-w-0 items-center gap-1 rounded-full px-1.5 py-1 text-[11px] leading-none transition-colors ${
+                  className={`flex min-w-0 items-center gap-1 rounded-full px-1.5 py-1 text-body-sm leading-none transition-colors ${
                     here
                       ? "flex-1 bg-primary/15 font-semibold text-primary"
                       : done
@@ -608,18 +608,21 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
               ? t("coach.chapterProgress", { number: chapterNumber, total: chapters.length })
               : t(current.chapterTitle)}
           </span>
-          <span className="text-[11px] tabular-nums text-muted">
+          <span className="text-body-sm tabular-nums text-muted">
             {t("coach.stepProgress", { step: step + 1, total: steps.length })}
           </span>
         </div>
 
-        <h4 className="mt-1 text-base font-semibold leading-snug">{t(current.title, values)}</h4>
-        <p className="mt-1 text-sm leading-relaxed text-muted">{t(current.body, values)}</p>
+        <h4 className="mt-1 text-body-lg font-semibold leading-snug">{t(current.title, values)}</h4>
+        <p className="mt-1 text-body leading-relaxed text-muted">{t(current.body, values)}</p>
 
         {visibleFacts.length > 0 && (
           <dl className="mt-2 space-y-0.5 rounded-lg bg-card-muted px-2.5 py-2">
             {visibleFacts.map((fact) => (
-              <div key={fact.label} className="flex items-baseline justify-between gap-3 text-xs">
+              <div
+                key={fact.label}
+                className="flex items-baseline justify-between gap-3 text-body-sm"
+              >
                 <dt className="shrink-0 text-muted">{fact.label}</dt>
                 <dd className="text-right font-medium tabular-nums">{fact.value}</dd>
               </div>
@@ -628,13 +631,13 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
         )}
 
         {current.hint && (
-          <p className="mt-2 text-xs font-medium text-primary">{t(current.hint, values)}</p>
+          <p className="mt-2 text-body-sm font-medium text-primary">{t(current.hint, values)}</p>
         )}
 
         {current.readMore && (
           <Link
             href={current.readMore.href}
-            className="mt-2 inline-block text-xs font-medium text-primary underline-offset-2 hover:underline"
+            className="mt-2 inline-block text-body-sm font-medium text-primary underline-offset-2 hover:underline"
           >
             {t(current.readMore.label)} →
           </Link>
@@ -645,7 +648,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
             <button
               type="button"
               onClick={close}
-              className="text-xs text-muted hover:text-foreground"
+              className="text-body-sm text-muted hover:text-foreground"
             >
               {t("coach.close")}
             </button>
@@ -653,7 +656,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
               <button
                 type="button"
                 onClick={goBack}
-                className="text-xs text-muted hover:text-foreground"
+                className="text-body-sm text-muted hover:text-foreground"
               >
                 {t("coach.back")}
               </button>
@@ -669,7 +672,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
               <button
                 type="button"
                 onClick={() => window.open(current.link, "_blank", "noopener,noreferrer")}
-                className="rounded-md border border-card-border px-3 py-1.5 text-sm font-medium text-foreground hover:border-primary/50 hover:text-primary"
+                className="rounded-md border border-card-border px-3 py-1.5 text-body font-medium text-foreground hover:border-primary/50 hover:text-primary"
               >
                 {t(current.next)} <span aria-hidden>↗</span>
               </button>
@@ -678,7 +681,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
               <button
                 type="button"
                 onClick={() => current.link && router.push(current.link)}
-                className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-white hover:opacity-90"
+                className="rounded-md bg-primary px-3 py-1.5 text-body font-medium text-primary-foreground hover:opacity-90"
               >
                 {t("coach.takeMeThere")}
               </button>
@@ -686,7 +689,7 @@ export function TutorialCoach({ character, plan, autoStart }: TutorialCoachProps
               <button
                 type="button"
                 onClick={advance}
-                className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-white hover:opacity-90"
+                className="rounded-md bg-primary px-3 py-1.5 text-body font-medium text-primary-foreground hover:opacity-90"
               >
                 {current.external ? t("coach.next") : t(current.next)}
               </button>

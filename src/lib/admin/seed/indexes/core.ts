@@ -1,32 +1,56 @@
+import { ensureFundsVoteIndexes } from "@/lib/parties/fundsVoteIndexes";
 import { ensureGovernmentContractIndexes } from "@/lib/governmentContracts/persistence";
 import { ensureProviderIdentityIndexes } from "@/lib/auth/providerIdentityIndexes";
 import type { Db } from "mongodb";
 import { assertUniqueCorporationSequentialIds } from "./assertUniqueCorporationIds";
 import { ensureIndex } from "./helpers";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 export const CORPORATE_SECTOR_IDENTITY_INDEX_NAME =
-  "corporateSectors_corporation_state_type_models_unique";
+  "corporateSectors_corporation_state_type_site_unique";
 export const CORPORATE_SECTOR_IDENTITY_INDEX_KEY = {
   corporationId: 1,
   stateId: 1,
   sectorType: 1,
-  industryModel: 1,
-  mediaDiscriminator: 1,
+  nationalizationSiteKey: 1,
 } as const;
-
-function hasCorporateSectorIdentityIndex(
-  indexes: Array<{ key?: unknown; unique?: boolean }>
-): boolean {
-  const serializedKey = JSON.stringify(CORPORATE_SECTOR_IDENTITY_INDEX_KEY);
-  return indexes.some(
-    (index) => JSON.stringify(index.key ?? {}) === serializedKey && index.unique === true
-  );
-}
 
 // Core identity and lookup indexes on user-facing collections.
 // These are the bare-minimum indexes the app needs to function.
 export async function seedCoreIndexes(db: Db, log: (msg: string) => void) {
   log("Core indexes:");
+  await ensureIndex(
+    db,
+    "presidentialBillRequests",
+    { status: 1, _id: -1 },
+    { name: "presidentialBillRequests_status_id" },
+    log
+  );
+  await ensureIndex(
+    db,
+    "senateExpulsions",
+    { seatId: 1, electedAt: 1 },
+    {
+      name: "senateExpulsions_open_seat_term",
+      unique: true,
+      partialFilterExpression: { status: "voting" },
+    },
+    log
+  );
+  await ensureIndex(
+    db,
+    "senateExpulsions",
+    { status: 1, endsOnTurn: 1 },
+    { name: "senateExpulsions_due" },
+    log
+  );
+  await ensureIndex(
+    db,
+    "senateExpulsions",
+    { seatId: 1, status: 1 },
+    { name: "senateExpulsions_seat_status" },
+    log
+  );
   await ensureIndex(
     db,
     "counties",
@@ -116,7 +140,7 @@ export async function seedCoreIndexes(db: Db, log: (msg: string) => void) {
 
   // One row per (country, state, party). The compound `_id` (`${stateId}_${partyId}`)
   // is derived from these fields, and a drifted `_id` is how one party's org
-  // ended up readable as another's (ticket #1256). Unique at the field level so
+  // ended up readable as another's. Unique at the field level so
   // a future writer can never double-claim a (state, party) chapter row.
   await ensureIndex(
     db,
@@ -126,11 +150,9 @@ export async function seedCoreIndexes(db: Db, log: (msg: string) => void) {
     log
   );
 
-  // characterStateOrg: presidential-primary regional bases. Unique compound
-  // key guarantees the atomic findOneAndUpdate in
-  // /api/political-operations/state-org/build cannot create duplicate rows
-  // under concurrent requests. See
-  // docs/plans/archive/2026-05/2026-05-27-presidential-primary-regional-bases-design.md
+  // characterStateOrg: presidential-primary regional bases. Unique compound key
+  // guarantees the atomic findOneAndUpdate in the state-org build API cannot
+  // create duplicates under concurrent requests.
   await ensureIndex(
     db,
     "characterStateOrg",
@@ -181,10 +203,8 @@ export async function seedCoreIndexes(db: Db, log: (msg: string) => void) {
     log
   );
 
-  // Pre-index invariant (issue #2028): enumerate every seeded corporation and
-  // fail with ALL colliding ids + holder names before attempting index
-  // creation, so one seed fix can close every duplicate at once instead of
-  // tripping over a bare E11000 one key at a time.
+  // Fail with ALL colliding ids + holder names before creating the index, so
+  // one seed fix closes every duplicate instead of tripping E11000 one at a time.
   await assertUniqueCorporationSequentialIds(db);
   // Created directly (not via the tolerant ensureIndex helper), so a genuine
   // failure stays fatal and visible instead of degrading to a log line that
@@ -194,20 +214,17 @@ export async function seedCoreIndexes(db: Db, log: (msg: string) => void) {
   // tolerant (same contract ensureIndex offers other indexes): anything else,
   // including a post-guard E11000 from a concurrent writer, still throws.
   try {
-    await db
-      .collection("corporations")
-      .createIndex(
-        { sequentialId: 1 },
-        { unique: true, sparse: true, name: "corporations_sequentialId" }
-      );
+    await corporationsCollection(db).createIndex(
+      { sequentialId: 1 },
+      { unique: true, sparse: true, name: "corporations_sequentialId" }
+    );
     log("  ✓ corporations.corporations_sequentialId");
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes("already exists")) {
       log("  = corporations.corporations_sequentialId (already exists)");
     } else {
-      const indexes = await db
-        .collection("corporations")
+      const indexes = await corporationsCollection(db)
         .indexes()
         .catch(() => []);
       const equivalentGuard = indexes.find(
@@ -268,15 +285,6 @@ export async function seedCoreIndexes(db: Db, log: (msg: string) => void) {
     { name: "corporateSectors_stateId" },
     log
   );
-  // Registered startup migration installs the model-aware unique key before
-  // bootstrap reaches this seeder. Do not normalize existing sector documents
-  // here: taxonomy deployment is index-only and must not heal old worlds.
-  const corporateSectorIndexes = await db.collection("corporateSectors").indexes();
-  if (!hasCorporateSectorIdentityIndex(corporateSectorIndexes)) {
-    throw new Error(
-      `Required corporate sector identity index ${CORPORATE_SECTOR_IDENTITY_INDEX_NAME} is missing; run registered startup migrations first`
-    );
-  }
   await ensureIndex(
     db,
     "corporateSectors",
@@ -312,6 +320,7 @@ export async function seedCoreIndexes(db: Db, log: (msg: string) => void) {
     log
   );
 
+  await ensureFundsVoteIndexes(db);
   await ensureGovernmentContractIndexes(db);
   log("Core indexes ensured");
 }

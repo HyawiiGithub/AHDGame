@@ -1,4 +1,6 @@
 "use client";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
+
 import { useMemo, useState } from "react";
 import { useAbortableEffectFetch } from "@/hooks/useAbortableEffectFetch";
 import Link from "next/link";
@@ -18,7 +20,7 @@ import {
 } from "@/lib/utils/demographics";
 import { LeanSpectrum } from "./LeanSpectrum";
 import { listOverrides } from "@/lib/positionEditor/storage";
-import { computeDerivedComposition } from "@/lib/positionEditor/derive";
+import { fetchDerivedPreviews } from "@/lib/positionEditor/previewClient";
 import { allStatesFullToCsv, downloadCsv } from "@/lib/positionEditor/csv";
 import type { EraId, EditorStateConfig } from "@/lib/positionEditor/types";
 
@@ -61,13 +63,19 @@ export function PositionMapView() {
       const d = await response.json();
       {
         const overrides = new Map(listOverrides(era, country).map((o) => [o.stateId, o]));
-        const merged: PresetState[] = (d.states ?? []).map((s: PresetState) => {
-          const ov = overrides.get(s.stateId);
-          if (!ov) return s;
-          const derived = computeDerivedComposition(ov);
+        const presetStates: PresetState[] = d.states ?? [];
+        const edited = presetStates.filter((s) => overrides.has(s.stateId));
+        const previews = await fetchDerivedPreviews(
+          edited.map((s) => overrides.get(s.stateId)!),
+          signal
+        );
+        const previewById = new Map(edited.map((s, i) => [s.stateId, previews[i]]));
+        const merged: PresetState[] = presetStates.map((s) => {
+          const derived = previewById.get(s.stateId);
+          if (!derived) return s;
           return {
             stateId: s.stateId,
-            config: ov,
+            config: overrides.get(s.stateId)!,
             lean: {
               economic: derived.stateEconomicLean,
               social: derived.stateSocialLean,
@@ -151,19 +159,20 @@ export function PositionMapView() {
     <div className="mx-auto max-w-7xl px-4 pb-16 sm:px-6">
       <div className="flex flex-col gap-3 border-b border-card-border py-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-2xl text-foreground">Position editor</h1>
-          <p className="mt-0.5 text-sm text-muted">
+          <h1 className="text-heading text-foreground">Position editor</h1>
+          <p className="mt-0.5 text-body text-muted">
             Author Layer-1 demographic positions and turnout by state.
           </p>
         </div>
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => {
-            const fullStates = states.map((s) => ({
+          onClick={async () => {
+            const previews = await fetchDerivedPreviews(states.map((s) => s.config));
+            const fullStates = states.map((s, i) => ({
               stateId: s.stateId,
               config: s.config,
-              derived: computeDerivedComposition(s.config),
+              derived: previews[i],
             }));
             downloadCsv(
               `positions-full-${era}-${country}.csv`,
@@ -201,7 +210,7 @@ export function PositionMapView() {
       </div>
 
       {states.length === 0 ? (
-        <div className="mt-6 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning">
+        <div className="mt-6 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-body text-warning">
           No Layer-1 model for {country} {era}. (Only 2019 is populated until a preset reseed runs.)
         </div>
       ) : (
@@ -214,8 +223,10 @@ export function PositionMapView() {
           <div>
             {selected ? (
               <div className="sticky top-4 rounded-xl border border-card-border bg-card p-4 shadow-card">
-                <h2 className="text-lg text-foreground">{selected.stateId}</h2>
-                <div className="mt-3 space-y-2 text-sm">
+                <h2 className="text-heading text-foreground">
+                  {displayCanadianRegionCode(selected.stateId)}
+                </h2>
+                <div className="mt-3 space-y-2 text-body">
                   <div className="flex justify-between">
                     <span className="text-muted">Economic</span>
                     <span className="tabular-nums text-foreground">
@@ -244,14 +255,14 @@ export function PositionMapView() {
                 <Link
                   // Era and country come from picker values (DOM text), so every
                   // part of the URL is encoded rather than trusted.
-                  href={`/admin/position-editor/${encodeURIComponent(country)}/${encodeURIComponent(selected.stateId)}?era=${encodeURIComponent(era)}`}
-                  className="mt-4 block rounded-lg bg-primary px-3 py-2 text-center text-sm font-semibold text-white transition-colors hover:bg-primary-dark"
+                  href={`/control/world/position-editor/${encodeURIComponent(country)}/${encodeURIComponent(selected.stateId)}?era=${encodeURIComponent(era)}`}
+                  className="mt-4 block rounded-lg bg-primary px-3 py-2 text-center text-body font-semibold text-primary-foreground transition-colors hover:bg-primary-dark"
                 >
                   Edit state demographics →
                 </Link>
               </div>
             ) : (
-              <div className="rounded-xl border border-dashed border-card-border bg-card/40 px-4 py-8 text-center text-sm text-muted">
+              <div className="rounded-xl border border-dashed border-card-border bg-card/40 px-4 py-8 text-center text-body text-muted">
                 Click a state on the map to inspect its lean.
               </div>
             )}
@@ -279,7 +290,7 @@ function ToolbarSelect({
       <select
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-sm text-foreground transition-colors hover:border-primary/50 focus:border-primary focus:outline-none"
+        className="rounded-lg border border-card-border bg-card px-3 py-1.5 text-body text-foreground transition-colors hover:border-primary/50 focus:border-primary focus:outline-none"
       >
         {options.map((o) => (
           <option key={o.value} value={o.value}>

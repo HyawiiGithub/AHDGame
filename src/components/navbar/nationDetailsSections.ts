@@ -7,6 +7,7 @@
  * their option is supplied; empty sections are dropped.
  */
 import { isDirectElection, type CountryId } from "@/lib/constants/countriesCore";
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 import { getCountryNavLabels } from "@/lib/country/countryNavLabels";
 import { getCountryMapPath } from "@/lib/country/mapPaths";
 import {
@@ -23,6 +24,7 @@ import {
   unionsUrl,
 } from "@/lib/urls";
 import { POLITICAL_METRIC_COUNTRY_IDS } from "@/lib/politicalMetrics/types";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 export type NationDetailItemId =
   | "executive"
@@ -64,6 +66,8 @@ export interface NationDetailSection {
 }
 
 export interface NationDetailsOpts {
+  /** Home region resolved from the active character and states collection. */
+  homeState?: { id: string; countryId: string } | null;
   /** Active direct-election presidential race (direct-election countries only). */
   activePresidentElection?: { id: string; seatId?: string } | null;
   /** Resolved charter entry (active founders only). */
@@ -87,7 +91,11 @@ export function buildNationalDetailsSections(
       id: "elections",
       label: "Elections",
       labelKey: "menus.nation.elections",
-      href: countryElectionsUrl(countryId),
+      href:
+        opts.homeState?.id?.trim() &&
+        opts.homeState.countryId.toUpperCase() === countryId.toUpperCase()
+          ? `${countryElectionsUrl(countryId)}?${new URLSearchParams({ state: displayCanadianRegionCode(opts.homeState.id) })}`
+          : countryElectionsUrl(countryId),
     },
     {
       id: "parties",
@@ -175,23 +183,17 @@ export function buildNationalDetailsSections(
     });
   }
 
-  // Section and item order below is set by measured traffic (Umami, 24 days
-  // to 2026-07-23, 318k pageviews) rather than by taxonomy. Shares quoted as
-  // % of all site pageviews:
-  //   Politics  ~8%   — /elections/[id] 4.45 (the #6 page site-wide),
-  //                     party pages 2.46 + party list 1.07, politicians 0.37
-  //   Other     4.58% — Map alone, and it is the gateway into
-  //                     /country/[code]/region/[id] and its sub-pages, the
-  //                     ~20% traffic cluster that is the largest in the app
-  //   Government 2.8% — legislature 2.24, executive 0.47, policy 0.12
-  //   Economy   ~1.2% — central bank 0.68, economy 0.24, metrics 0.17,
-  //                     budget 0.13
+  // Section and item order reflects measured site traffic, not taxonomy:
+  // Politics is the largest share (elections pages rank high site-wide);
+  // "Other" is the Map alone, the gateway to the region cluster.
+  // Map outranks every Government and Economy link and no longer sits last.
+  // Its section title is still "Other" which undersells a top destination;
+  // renaming or pinning it is a separate structural decision.
   const sections: NationDetailSection[] = [
     { title: "Politics", titleKey: "menus.nation.sections.politics", items: politics },
-    // Map outranks every Government and Economy link and no longer sits last.
-    // Its section title is still "Other", which undersells a top-five
-    // destination — renaming or promoting it to a pinned link is a structural
-    // change left for a separate decision.
+    // Map outranks every Government and Economy link but still sits under
+    // the "Other" section title, which undersells a top-five destination.
+    // Renaming or pinning it is a separate structural decision.
     {
       title: "Other",
       titleKey: "menus.nation.sections.other",
@@ -218,7 +220,7 @@ export function buildNationalDetailsSections(
         },
         // SCOTUS is a US-only mechanic (#3581) — same country-literal
         // convention as the executive surface / CountryOverviewClient.
-        ...(config.id === "US"
+        ...(countryHasFeature("usUi", config.id)
           ? [
               {
                 id: "scotus" as const,

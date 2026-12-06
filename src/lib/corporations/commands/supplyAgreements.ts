@@ -1,3 +1,6 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
+import { fenceNewSupplyAgreement } from "@/lib/corporations/supplyExchange/tradePolicyFence";
+import { observedSupplyOffer } from "@/lib/corporations/supplyExchange/observedOffer";
 import { controllerTransferBarrierError } from "./acquisitions/controllerTransferBarrier";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import { ObjectId, type Db, type UpdateFilter } from "mongodb";
@@ -12,13 +15,9 @@ import {
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
 import { createNotification } from "@/lib/notifications";
-import type { Corporation, CorporateSector } from "@/lib/db/types";
-import type { GameState } from "@/lib/db/types/gameState";
-import type { GameConfig } from "@/lib/db/types/gameConfig";
+import type { Corporation } from "@/lib/db/types";
+
 import {
-  isAgreementPremiumLegal,
-  SUPPLY_AGREEMENT_PRICE_BAND,
-  CONTRACT_OVERCOMMIT_TOLERANCE,
   contractCancelEffectiveTurn,
   type SupplyAgreementOffer,
   type SupplyAgreement,
@@ -26,18 +25,35 @@ import {
 import { COMMODITY_TYPES, type CommodityType } from "@/lib/constants/commodities";
 import { getMarketSystemModeForDb, marketAtLeast } from "@/lib/market/featureFlag";
 import { recordAudit } from "@/lib/audit/recordAudit";
-import { computeSupplierCommodityCapacityUnits } from "@/lib/corporations/supplyAgreementCapacity";
+import {
+  computeSupplierCommodityAchievableUnits,
+  computeSupplierCommodityCapacityUnits,
+  maxContractableUnits,
+} from "@/lib/corporations/supplyAgreementCapacity";
 import {
   isStateScopedCommodity,
   supplyAgreementRequiresState,
 } from "@/lib/market/commodityMarketScope";
-import type { State } from "@/lib/db/types/state";
+
 import {
   checkSupplyAgreementReach,
   checkSupplyContractParties,
   requireSupplyExchangeAccess,
 } from "@/lib/corporations/supplyExchange/guards";
 import { notifySupplyAgreementEvent } from "@/lib/corporations/supplyExchange/notifications";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { supplyAgreementsCollection } from "@/lib/db/repositories/supplyAgreements";
+import { commodityPricesCollection } from "@/lib/db/repositories/commodityPrices";
+import {
+  fixedPriceOffset,
+  pricingTermsError,
+  roundFixedPrice,
+} from "@/lib/corporations/supplyExchange/rules/contractPricing";
+import type { SupplyAgreementPricing } from "@/lib/db/types/supplyAgreement";
 
 /**
  * Private supply agreement lifecycle (bilateral, both-consent). Either CEO can
@@ -48,7 +64,58 @@ import { notifySupplyAgreementEvent } from "@/lib/corporations/supplyExchange/no
 type AgreementTerms = Pick<
   SupplyAgreement,
   "commodity" | "stateId" | "volumeCap" | "pricePremium" | "exclusive" | "durationTurns"
->;
+> &
+  SupplyAgreementPricing;
+
+/** The market price a new price is bounded against: the published price now. */
+async function currentMarketPrice(db: Db, commodity: CommodityType): Promise<number | null> {
+  const row = await commodityPricesCollection(db).findOne(
+    { commodity },
+    { projection: { globalPrice: 1 } }
+  );
+  return typeof row?.globalPrice === "number" && row.globalPrice > 0 ? row.globalPrice : null;
+}
+
+/**
+ * Validates a new offer's price terms against the market now and returns the
+ * fields to store, or a plain refusal. A fixed price also stores the market
+ * price it was bounded against and its offset from it.
+ */
+export function resolvePricingTerms(
+  input: { priceMode?: "fixed" | "indexed"; pricePremium?: number; fixedUnitPrice?: number },
+  marketPrice: number | null
+):
+  | {
+      ok: true;
+      terms: Required<Pick<SupplyAgreement, "pricePremium" | "priceMode">> & SupplyAgreementPricing;
+    }
+  | { ok: false; error: string } {
+  const error = pricingTermsError(input, marketPrice);
+  if (error) return { ok: false, error };
+  if (input.priceMode === "fixed") {
+    const price = roundFixedPrice(input.fixedUnitPrice!);
+    return {
+      ok: true,
+      terms: {
+        priceMode: "fixed",
+        fixedUnitPrice: price,
+        signingMarketPrice: marketPrice!,
+        pricePremium: fixedPriceOffset(price, marketPrice!),
+      },
+    };
+  }
+  return { ok: true, terms: { priceMode: "indexed", pricePremium: input.pricePremium! } };
+}
+
+function pricingFieldsOf(terms: SupplyAgreementPricing): SupplyAgreementPricing {
+  return {
+    ...(terms.priceMode ? { priceMode: terms.priceMode } : {}),
+    ...(terms.fixedUnitPrice !== undefined ? { fixedUnitPrice: terms.fixedUnitPrice } : {}),
+    ...(terms.signingMarketPrice !== undefined
+      ? { signingMarketPrice: terms.signingMarketPrice }
+      : {}),
+  };
+}
 
 export function makeOffer(args: {
   revision: number;
@@ -62,6 +129,7 @@ export function makeOffer(args: {
     proposedByCorpId: args.proposedByCorpId,
     volumeCap: args.terms.volumeCap,
     pricePremium: args.terms.pricePremium,
+    ...pricingFieldsOf(args.terms),
     exclusive: args.terms.exclusive,
     ...(args.terms.durationTurns !== undefined ? { durationTurns: args.terms.durationTurns } : {}),
     ...(args.proposedAtTurn !== undefined ? { proposedAtTurn: args.proposedAtTurn } : {}),
@@ -90,17 +158,17 @@ export async function validateCapacity(
   supplier: Corporation,
   terms: Pick<AgreementTerms, "commodity" | "stateId" | "volumeCap">
 ): Promise<{ volumeCapValidated: boolean; currentTurn: number; currentYear?: number }> {
-  const world = await db
-    .collection<GameState>("gameState")
-    .findOne({ _id: "current" }, { projection: { currentTurn: 1, currentYear: 1 } });
+  const world = await gameStateCollection(db).findOne(
+    { _id: "current" },
+    { projection: { currentTurn: 1, currentYear: 1 } }
+  );
   const currentTurn = world?.currentTurn ?? 0;
   if (!marketAtLeast(await getMarketSystemModeForDb(db), "plants")) {
     return { volumeCapValidated: false, currentTurn, currentYear: world?.currentYear };
   }
 
   const [sectors, config] = await Promise.all([
-    db
-      .collection<CorporateSector>("corporateSectors")
+    corporateSectorsCollection(db)
       .find(
         { corporationId: supplier._id },
         {
@@ -118,15 +186,17 @@ export async function validateCapacity(
             embargoExportExposure: 1,
             countryId: 1,
             stateId: 1,
+            contractAchievableUnits: 1,
           },
         }
       )
       .toArray(),
-    db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } }),
+    gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { commandEconomyEnabled: 1 } }
+    ),
   ]);
-  const capacityUnits = computeSupplierCommodityCapacityUnits({
+  const scope = {
     sectors,
     commodity: terms.commodity,
     isNatcorp: !!supplier.countryOwnerId,
@@ -134,8 +204,12 @@ export async function validateCapacity(
     currentYear: world?.currentYear,
     commandEconomyEnabled: config?.commandEconomyEnabled === true,
     stateId: terms.stateId,
-  });
-  const maxCap = capacityUnits * CONTRACT_OVERCOMMIT_TOLERANCE;
+  };
+  const capacityUnits = computeSupplierCommodityCapacityUnits(scope);
+  const maxCap = maxContractableUnits(
+    capacityUnits,
+    computeSupplierCommodityAchievableUnits(scope)
+  );
   if (!(maxCap > 0)) {
     throw new SupplyAgreementCommandError(
       terms.stateId
@@ -145,7 +219,7 @@ export async function validateCapacity(
   }
   if (terms.volumeCap > maxCap) {
     throw new SupplyAgreementCommandError(
-      `volumeCap exceeds what your plants can make. Usable output for ${terms.commodity} at your current production policy is about ${Math.round(capacityUnits)} units per turn, so the most you can contract is ${Math.round(maxCap)}.`
+      `volumeCap exceeds what your plants can make. Usable output for ${terms.commodity} at your current production policy is about ${Math.round(capacityUnits)} units per day, so the most you can contract is ${Math.round(maxCap)}.`
     );
   }
   return { volumeCapValidated: true, currentTurn, currentYear: world?.currentYear };
@@ -184,8 +258,7 @@ async function loadParties(
   db: Db,
   agreement: Pick<SupplyAgreement, "supplierCorpId" | "buyerCorpId">
 ): Promise<{ supplier: Corporation; buyer: Corporation } | null> {
-  const corps = await db
-    .collection<Corporation>("corporations")
+  const corps = await corporationsCollection(db)
     .find({ _id: { $in: [agreement.supplierCorpId, agreement.buyerCorpId] } })
     .toArray();
   const supplier = corps.find((c) => c._id.equals(agreement.supplierCorpId));
@@ -207,7 +280,7 @@ export async function proposeSupplyAgreement(request: Request, initiatingCorpId:
     const resolved = await resolveCorporation(db, initiatingCorpId);
     if (!resolved.ok) return resolved.response;
     const initiator = resolved.corporation;
-    const ceoCheck = requireCeo(initiator, auth.user.userId);
+    const ceoCheck = requireCeo(initiator, auth.user);
     if (ceoCheck) return ceoCheck;
     const transferRestriction = await controllerTransferBarrierError(
       db,
@@ -244,25 +317,20 @@ export async function proposeSupplyAgreement(request: Request, initiatingCorpId:
         );
       }
       stateId = body.stateId;
-      const state = await db
-        .collection<State>("states")
-        .findOne({ _id: stateId }, { projection: { _id: 1 } });
+      const state = await statesCollection(db).findOne(
+        { _id: stateId },
+        { projection: { _id: 1 } }
+      );
       if (!state) {
         return errorResponse(400, "Unknown state");
       }
     }
     const volumeCap = body.volumeCap;
-    const pricePremium = body.pricePremium;
-    if (!isAgreementPremiumLegal(pricePremium)) {
-      return errorResponse(
-        400,
-        `Contract price must be within ±${Math.round(SUPPLY_AGREEMENT_PRICE_BAND * 100)}% of market`
-      );
-    }
+    const pricing = resolvePricingTerms(body, await currentMarketPrice(db, commodity));
+    if (!pricing.ok) return errorResponse(400, pricing.error);
+    const pricePremium = pricing.terms.pricePremium;
 
-    const counterparty = await db
-      .collection<Corporation>("corporations")
-      .findOne({ _id: counterpartyId });
+    const counterparty = await corporationsCollection(db).findOne({ _id: counterpartyId });
     if (!counterparty) {
       return errorResponse(
         404,
@@ -302,7 +370,7 @@ export async function proposeSupplyAgreement(request: Request, initiatingCorpId:
       proposedByCorpId: initiator._id,
       terms: {
         volumeCap,
-        pricePremium,
+        ...pricing.terms,
         exclusive: body.exclusive,
         ...(body.durationTurns !== undefined ? { durationTurns: body.durationTurns } : {}),
       },
@@ -329,7 +397,7 @@ export async function proposeSupplyAgreement(request: Request, initiatingCorpId:
       commodity,
       ...(stateId ? { stateId } : {}),
       volumeCap,
-      pricePremium,
+      ...pricing.terms,
       exclusive: body.exclusive,
       ...(body.durationTurns !== undefined ? { durationTurns: body.durationTurns } : {}),
       status: "pending",
@@ -339,7 +407,7 @@ export async function proposeSupplyAgreement(request: Request, initiatingCorpId:
       createdAt: now,
       updatedAt: now,
     };
-    const res = await db.collection<SupplyAgreement>("supplyAgreements").insertOne(doc);
+    const res = await supplyAgreementsCollection(db).insertOne(doc);
 
     recordAudit({
       source: "api",
@@ -354,6 +422,10 @@ export async function proposeSupplyAgreement(request: Request, initiatingCorpId:
         ...(stateId ? [{ field: "stateId", before: null, after: stateId }] : []),
         { field: "volumeCap", before: null, after: volumeCap },
         { field: "pricePremium", before: null, after: pricePremium },
+        { field: "priceMode", before: null, after: pricing.terms.priceMode },
+        ...(pricing.terms.fixedUnitPrice !== undefined
+          ? [{ field: "fixedUnitPrice", before: null, after: pricing.terms.fixedUnitPrice }]
+          : []),
       ],
       outcome: "ok",
     });
@@ -394,12 +466,12 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
     const resolved = await resolveCorporation(db, corpId);
     if (!resolved.ok) return resolved.response;
     const corp = resolved.corporation;
-    const ceoCheck = requireCeo(corp, auth.user.userId);
+    const ceoCheck = requireCeo(corp, auth.user);
     if (ceoCheck) return ceoCheck;
 
-    const agreement = await db
-      .collection<SupplyAgreement>("supplyAgreements")
-      .findOne({ _id: new ObjectId(agreementId) });
+    const agreement = await supplyAgreementsCollection(db).findOne({
+      _id: new ObjectId(agreementId),
+    });
     if (!agreement) {
       return errorResponse(404, "Agreement not found");
     }
@@ -454,31 +526,69 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
         readerIsBuyer: isBuyer,
       });
       if (reachError) return errorResponse(409, reachError);
-      const gameState = await db
-        .collection<GameState>("gameState")
-        .findOne({ _id: "current" }, { projection: { currentTurn: 1 } });
+      const gameState = await gameStateCollection(db).findOne(
+        { _id: "current" },
+        { projection: { currentTurn: 1 } }
+      );
       const currentTurn = gameState?.currentTurn ?? 0;
       const durationTurns = currentOffer.durationTurns ?? agreement.durationTurns;
       const now = new Date();
+      // A set price is signed against the market of the moment it is signed.
+      let acceptedPricing: SupplyAgreementPricing = pricingFieldsOf(currentOffer);
+      let acceptedPremium = currentOffer.pricePremium;
+      if (currentOffer.priceMode) {
+        const signing = resolvePricingTerms(
+          currentOffer,
+          await currentMarketPrice(db, agreement.commodity)
+        );
+        if (!signing.ok) {
+          return errorResponse(
+            409,
+            `${signing.error} The market has moved since this offer was made. Counter with a new price.`
+          );
+        }
+        acceptedPricing = pricingFieldsOf(signing.terms);
+        acceptedPremium = signing.terms.pricePremium;
+      }
       const acceptedTerms = {
         volumeCap: currentOffer.volumeCap,
-        pricePremium: currentOffer.pricePremium,
+        pricePremium: acceptedPremium,
+        ...acceptedPricing,
         exclusive: currentOffer.exclusive,
         ...(durationTurns !== undefined ? { durationTurns } : {}),
       };
-      const accepted = await db.collection<SupplyAgreement>("supplyAgreements").updateOne(
-        { _id: agreement._id, status: "pending", proposedByCorpId: currentOfferAuthor },
-        {
-          $set: {
-            ...acceptedTerms,
-            status: "active",
-            startsAtTurn: currentTurn,
-            ...(durationTurns !== undefined ? { expiresAtTurn: currentTurn + durationTurns } : {}),
-            updatedAt: now,
+      const accepted = await withSessionDb(db, async (transactionDb) => {
+        if (
+          !(await fenceNewSupplyAgreement(
+            transactionDb,
+            agreement.supplierCorpId,
+            agreement.buyerCorpId
+          ))
+        )
+          return null;
+        return supplyAgreementsCollection(transactionDb).updateOne(
+          {
+            _id: agreement._id,
+            status: "pending",
+            proposedByCorpId: currentOfferAuthor,
+            ...observedSupplyOffer(agreement),
           },
-          ...(durationTurns === undefined ? { $unset: { expiresAtTurn: "" } } : {}),
-        }
-      );
+          {
+            $set: {
+              ...acceptedTerms,
+              status: "active",
+              startsAtTurn: currentTurn,
+              ...(durationTurns !== undefined
+                ? { expiresAtTurn: currentTurn + durationTurns }
+                : {}),
+              updatedAt: now,
+            },
+            ...(durationTurns === undefined ? { $unset: { expiresAtTurn: "" } } : {}),
+          }
+        );
+      });
+      if (!accepted)
+        return errorResponse(403, "One of these companies has blocked trade with the other.");
       if (accepted.matchedCount === 0) {
         return errorResponse(409, "This offer is no longer current");
       }
@@ -527,14 +637,11 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
           "This legacy proposal cannot be countered because this service now sells in a local state market. Ask the supplier to propose it again naming the state."
         );
       }
-      if (!isAgreementPremiumLegal(body.pricePremium)) {
-        return errorResponse(
-          400,
-          `Contract price must be within ±${Math.round(
-            SUPPLY_AGREEMENT_PRICE_BAND * 100
-          )}% of market`
-        );
-      }
+      const counterPricing = resolvePricingTerms(
+        body,
+        await currentMarketPrice(db, agreement.commodity)
+      );
+      if (!counterPricing.ok) return errorResponse(400, counterPricing.error);
 
       const parties = await loadParties(db, agreement);
       if (!parties) return errorResponse(404, "Counterparty corporation not found");
@@ -571,7 +678,7 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
         proposedByCorpId: corp._id,
         terms: {
           volumeCap: body.volumeCap,
-          pricePremium: body.pricePremium,
+          ...counterPricing.terms,
           exclusive: body.exclusive,
           ...(body.durationTurns !== undefined ? { durationTurns: body.durationTurns } : {}),
         },
@@ -581,7 +688,7 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
       const update: UpdateFilter<SupplyAgreement> = {
         $set: {
           volumeCap: body.volumeCap,
-          pricePremium: body.pricePremium,
+          ...counterPricing.terms,
           exclusive: body.exclusive,
           proposedByCorpId: corp._id,
           currentOffer: offer,
@@ -590,13 +697,20 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
           ...(capacity.volumeCapValidated ? { volumeCapBasis: "scaledCapacity" } : {}),
         },
         $push: { offers: offer },
-        ...(body.durationTurns === undefined ? { $unset: { durationTurns: "" } } : {}),
+        $unset: {
+          ...(body.durationTurns === undefined ? { durationTurns: "" } : {}),
+          ...(counterPricing.terms.priceMode === "indexed"
+            ? { fixedUnitPrice: "", signingMarketPrice: "" }
+            : {}),
+        },
       };
-      const result = await db.collection<SupplyAgreement>("supplyAgreements").updateOne(
+      if (Object.keys(update.$unset ?? {}).length === 0) delete update.$unset;
+      const result = await supplyAgreementsCollection(db).updateOne(
         {
           _id: agreement._id,
           status: "pending",
           proposedByCorpId: currentOfferAuthor,
+          ...observedSupplyOffer(agreement),
           // An amendment rewrites the author's own offer, so it must lose to
           // any counter that landed after this agreement was read.
           ...(amending ? { updatedAt: agreement.updatedAt } : {}),
@@ -620,7 +734,12 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
         delta: [
           { field: "offerRevision", before: currentOffer.revision, after: revision },
           { field: "volumeCap", before: agreement.volumeCap, after: body.volumeCap },
-          { field: "pricePremium", before: agreement.pricePremium, after: body.pricePremium },
+          {
+            field: "pricePremium",
+            before: agreement.pricePremium,
+            after: counterPricing.terms.pricePremium,
+          },
+          { field: "priceMode", before: agreement.priceMode ?? null, after: body.priceMode },
         ],
         outcome: "ok",
       });
@@ -653,17 +772,18 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
       // free option — the supplier can see its own production before settlement
       // runs, so it could cancel on exactly the turns it was going to be short
       // and the shortfall penalty only ever hit players who forgot to click.
-      const gameState = await db
-        .collection<GameState>("gameState")
-        .findOne({ _id: "current" }, { projection: { currentTurn: 1 } });
+      const gameState = await gameStateCollection(db).findOne(
+        { _id: "current" },
+        { projection: { currentTurn: 1 } }
+      );
       const currentTurn = gameState?.currentTurn ?? 0;
       const immediate = agreement.status === "pending";
       const nextStatus: SupplyAgreement["status"] = immediate ? "cancelled" : "cancelling";
       // Notice scales with the term left on a fixed-term contract.
       const cancelEffectiveTurn = contractCancelEffectiveTurn(currentTurn, agreement.expiresAtTurn);
       const noticeTurns = cancelEffectiveTurn - currentTurn;
-      await db.collection<SupplyAgreement>("supplyAgreements").updateOne(
-        { _id: agreement._id, status: agreement.status },
+      const cancelled = await supplyAgreementsCollection(db).updateOne(
+        { _id: agreement._id, status: agreement.status, ...observedSupplyOffer(agreement) },
         {
           $set: {
             status: nextStatus,
@@ -672,6 +792,8 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
           },
         }
       );
+      if (cancelled.matchedCount !== 1)
+        return errorResponse(409, "This agreement changed. Refresh and review its current terms.");
       recordAudit({
         source: "api",
         action: "commodity.trade",
@@ -685,12 +807,10 @@ export async function updateSupplyAgreement(request: Request, corpId: string, ag
         delta: [{ field: "status", before: agreement.status, after: nextStatus }],
         outcome: "ok",
       });
-      const other = await db
-        .collection<Corporation>("corporations")
-        .findOne(
-          { _id: isSupplier ? agreement.buyerCorpId : agreement.supplierCorpId },
-          { projection: { userId: 1 } }
-        );
+      const other = await corporationsCollection(db).findOne(
+        { _id: isSupplier ? agreement.buyerCorpId : agreement.supplierCorpId },
+        { projection: { userId: 1 } }
+      );
       if (other) {
         await notifySupplyAgreementEvent({
           recipient: other,

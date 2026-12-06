@@ -1,3 +1,13 @@
+vi.mock("@/lib/internationalOrganizations/resolvePendingResolution", () => ({
+  withPendingOrganizationResolution: async (
+    db: unknown,
+    item: unknown,
+    work: (db: unknown, item: unknown) => Promise<void>
+  ) => {
+    await work(db, item);
+    return true;
+  },
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId, type Db } from "mongodb";
 
@@ -21,6 +31,17 @@ vi.mock("@/lib/db/collections", () => ({
   getOrganizationMembershipsCollection: vi.fn(),
   getOrganizationProposalsCollection: vi.fn(),
   getOrganizationFundsCollection: vi.fn(),
+}));
+
+// Background countries (#5702) vote through their own suite; these bare db
+// stubs model a world without any.
+vi.mock("@/lib/country/countryTier", () => ({
+  loadCountryTiers: vi.fn().mockResolvedValue({
+    tierOf: () => "npp",
+    registeredIds: [],
+    fullSimulationIds: [],
+    backgroundIds: [],
+  }),
 }));
 const recordOrgHistoryEvent = vi.fn();
 vi.mock("@/lib/internationalOrganizations/service", () => ({

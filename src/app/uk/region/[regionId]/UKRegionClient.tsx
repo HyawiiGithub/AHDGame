@@ -18,7 +18,7 @@ import { RelocateButton } from "@/components/RelocateButton";
 import { UKRegionPageTabs } from "@/components/uk/UKRegionPageTabs";
 import { ApprovalTooltip } from "@/components/ApprovalTooltip";
 import { regionUrl, regionApprovalUrl } from "@/lib/urls";
-import type { State, StateDemographics, DemographicCategory } from "@/lib/db/types";
+import type { State, StateDemographics } from "@/lib/db/types";
 import type {
   PartyOrgDisplay,
   SerializedPlayer,
@@ -65,7 +65,6 @@ interface UKRegionClientProps {
       })
     | null;
   demographics: (Omit<StateDemographics, "lastUpdated"> & { lastUpdated: string | null }) | null;
-  categories: DemographicCategory[];
   censusData: RegionCensus | null;
   partyOrg: PartyOrgDisplay[];
   calculatedLeans: { economicLean: number; socialLean: number } | null;
@@ -110,19 +109,11 @@ interface UKRegionClientProps {
   approvalModifiersForOverview?: ActiveModifier[];
 }
 
-const NATION_COLORS: Record<string, string> = {
-  ENG: "#4f7ac7",
-  SCO: "#1a5fa8",
-  WAL: "#2a7c3e",
-  NIR: "#7a4ba8",
-};
-
 export default function UKRegionClient({
   region,
   nation,
   state,
   demographics,
-  categories,
   censusData,
   partyOrg,
   calculatedLeans,
@@ -146,8 +137,6 @@ export default function UKRegionClient({
   regionalConditionsOverviewEnabled = false,
   approvalModifiersForOverview = [],
 }: UKRegionClientProps) {
-  const _nationColor = NATION_COLORS[region.nationId] ?? "#4f7ac7";
-
   const population = state?.population ?? nation?.population ?? 0;
   const gdp = state?.gdp ?? 0;
   const constituencies = region.constituencies;
@@ -193,7 +182,7 @@ export default function UKRegionClient({
                 </div>
               </div>
               <div className="min-w-0">
-                <p className="text-xs text-white/80 drop-shadow italic mb-1">
+                <p className="text-body-sm text-white/80 drop-shadow italic mb-1">
                   United Kingdom · {nation?.name ?? region.nationId}
                 </p>
                 <div className="flex items-center gap-2">
@@ -205,7 +194,7 @@ export default function UKRegionClient({
                     className="h-8 w-12 sm:h-10 sm:w-15 object-cover rounded shadow-sm"
                     unoptimized={bypassNextImageOptimization(getCountryFlagUrl("GB"))}
                   />
-                  <h1 className="text-xl font-bold tracking-tight text-white drop-shadow-md sm:text-3xl lg:text-4xl leading-tight">
+                  <h1 className="text-heading font-bold tracking-tight text-white drop-shadow-md sm:text-display lg:text-display leading-tight">
                     {region.name}
                   </h1>
                 </div>
@@ -217,19 +206,19 @@ export default function UKRegionClient({
           <div className="flex items-center overflow-x-auto divide-x divide-card-border border-t border-card-border">
             <div className="flex flex-col px-5 py-3 min-w-max">
               <span className="text-body-sm font-medium text-muted">Population</span>
-              <span className="text-base font-bold tabular-nums">
+              <span className="text-body-lg font-bold tabular-nums">
                 {formatPopulation(population)}
               </span>
             </div>
             <div className="flex flex-col px-5 py-3 min-w-max">
               <span className="text-body-sm font-medium text-muted">GDP</span>
-              <span className="text-base font-bold tabular-nums">
+              <span className="text-body-lg font-bold tabular-nums">
                 {gdp > 0 ? formatGDP(gdp, "£") : "—"}
               </span>
             </div>
             <div className="flex flex-col px-5 py-3 min-w-max">
               <span className="text-body-sm font-medium text-muted">Constituencies</span>
-              <span className="text-base font-bold tabular-nums">{constituencies}</span>
+              <span className="text-body-lg font-bold tabular-nums">{constituencies}</span>
             </div>
             {calculatedLeans && (
               <div className="flex flex-col px-5 py-3 min-w-max gap-1">
@@ -244,7 +233,7 @@ export default function UKRegionClient({
             )}
             <div className="flex flex-col px-5 py-3 min-w-max">
               <span className="text-body-sm font-medium text-muted">Government approval</span>
-              <span className="text-base font-bold tabular-nums">
+              <span className="text-body-lg font-bold tabular-nums">
                 {governmentApproval != null ? (
                   <span
                     className={
@@ -270,7 +259,7 @@ export default function UKRegionClient({
             {executiveLabel && (
               <div className="flex flex-col px-5 py-3 min-w-max">
                 <span className="text-body-sm font-medium text-muted">{executiveLabel}</span>
-                <span className="text-base font-bold tabular-nums mt-0.5 flex flex-wrap items-center gap-2">
+                <span className="text-body-lg font-bold tabular-nums mt-0.5 flex flex-wrap items-center gap-2">
                   {executive && (executive.characterId || executive.nppId)
                     ? (executive.characterName ?? "Unknown")
                     : "Vacant"}
@@ -296,7 +285,6 @@ export default function UKRegionClient({
           region={region}
           state={state}
           demographics={demographics}
-          categories={categories}
           censusData={censusData}
           partyOrg={partyOrg}
           calculatedLeans={calculatedLeans}

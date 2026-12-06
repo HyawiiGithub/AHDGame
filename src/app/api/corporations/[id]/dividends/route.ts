@@ -1,3 +1,4 @@
+import { approveAutopilotDividend } from "@/lib/corporations/commands/approveAutopilotDividend";
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
 import { requireCorporationActionsEnabled } from "@/lib/api/requireCorporationActions";
@@ -7,10 +8,10 @@ import { setDividendRateSchema } from "@/lib/api/schemas/corporations";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { resolveCorporation, requireCeo } from "@/lib/api/corporations/resolveQuery";
 import { hasOpenPrivatizationVote } from "@/lib/corporations/commands/privatization/openVoteGuard";
-import type { Corporation } from "@/lib/db/types";
 import { logWireEvent, wireHeadlineDividend } from "@/lib/wireEvent";
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { recordAudit } from "@/lib/audit/recordAudit";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -48,7 +49,7 @@ export async function POST(request: Request, { params }: RouteParams) {
     if (!resolved.ok) return resolved.response;
     const { corporation } = resolved;
 
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
 
     if (await hasOpenPrivatizationVote(db, corporation._id)) {
@@ -73,26 +74,41 @@ export async function POST(request: Request, { params }: RouteParams) {
 
     const now = new Date();
     const cooldownCutoff = new Date(now.getTime() - DIVIDEND_COOLDOWN_MS);
-    const update = await db.collection<Corporation>("corporations").updateOne(
-      {
-        _id: corporation._id,
-        $or: [
-          { lastDividendChange: { $exists: false } },
-          { lastDividendChange: { $lte: cooldownCutoff } },
-        ],
-      },
-      {
-        $set: {
-          dividendRate: parsed.data.dividendRate,
-          lastDividendChange: now,
-          updatedAt: now,
-        },
-      }
-    );
+    const update = parsed.data.autopilotProposalId
+      ? {
+          matchedCount: (await approveAutopilotDividend(
+            db,
+            corporation,
+            parsed.data.autopilotProposalId,
+            parsed.data.dividendRate,
+            now,
+            DIVIDEND_COOLDOWN_MS
+          ))
+            ? 1
+            : 0,
+        }
+      : await corporationsCollection(db).updateOne(
+          {
+            _id: corporation._id,
+            $or: [
+              { lastDividendChange: { $exists: false } },
+              { lastDividendChange: { $lte: cooldownCutoff } },
+            ],
+          },
+          {
+            $set: {
+              dividendRate: parsed.data.dividendRate,
+              lastDividendChange: now,
+              updatedAt: now,
+            },
+          }
+        );
     if (update.matchedCount === 0) {
       return errorResponse(
-        429,
-        "Dividend rate was changed by another request. Try again after the cooldown."
+        parsed.data.autopilotProposalId ? 409 : 429,
+        parsed.data.autopilotProposalId
+          ? "The proposal or corporation changed. Refresh and review it again."
+          : "Dividend rate was changed by another request. Try again after the cooldown."
       );
     }
 

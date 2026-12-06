@@ -4,16 +4,17 @@ import { useTranslations } from "next-intl";
 import { WestminsterDevolutionTab } from "./components/WestminsterDevolutionTab";
 import { useState, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
+import { CountryAnnouncement } from "@/app/whitehouse/CountryAnnouncement";
 import { WhiteHouseAddressTab } from "@/app/whitehouse/WhiteHouseAddressTab";
 import { WhiteHouseOrdersTab } from "@/app/whitehouse/WhiteHouseOrdersTab";
 import { WhiteHouseEndorsementsTab } from "@/app/whitehouse/WhiteHouseEndorsementsTab";
 import { RegimeHealthTab } from "./RegimeHealthTab";
-import { AdminRegimePanel } from "@/app/admin/country/[code]/regime/AdminRegimePanel";
+import { AdminRegimePanel } from "@/components/admin/AdminRegimePanel";
 import { AdminAppointPmButton } from "./components/AdminAppointPmModal";
 import { type CountryId, type GovernmentType } from "@/lib/constants/countriesCore";
 import { ExecutiveActivitySection } from "./components/ExecutiveActivitySection";
 import { ForeignAffairsTab } from "./components/ForeignAffairsTab";
-import { useConflictsEnabled } from "@/contexts/AuthDataContext";
+import { pillClass } from "@/components/ui/selectedState";
 
 type TabKey =
   | "devolution"
@@ -89,15 +90,12 @@ export function ExecutiveTabsClient({
   const t = useTranslations("nav.devolution");
   const canSeePrivateTabs = viewerIsLeader || viewerIsAdmin;
   const canSeeDevolution = chrome.hasDevolution && canSeePrivateTabs;
-  // Seeded from `?tab=`, so a link can open a specific tab. Follows the pattern
-  // `CentralBankClient` and `CongressClient` already use. Initial state only: once
-  // the page is open, clicking a tab keeps working exactly as before without
-  // rewriting the URL.
+  // Seeded from `?tab=` so a link can open a specific tab. Initial state only:
+  // once open, tab clicks do not rewrite the URL.
   //
-  // GATED THE SAME WAY THE NAV IS. `active` used to be reachable only by clicking a
-  // button the viewer could see, which is why the `address` and `orders` bodies
-  // below carry no guard of their own. A URL that could set it directly would route
-  // around that, so an unopenable tab falls back to the overview here instead.
+  // Gated the same way the nav is. The `address` and `orders` bodies carry no
+  // guard of their own, so an unopenable tab falls back to the overview here.
+
   const searchParams = useSearchParams();
   const [active, setActive] = useState<TabKey>(() => {
     const requested = searchParams.get("tab");
@@ -109,7 +107,6 @@ export function ExecutiveTabsClient({
       (requested === "admin" ? viewerIsAdmin : canSeePrivateTabs);
     return openable ? requested : "overview";
   });
-  const conflictsEnabled = useConflictsEnabled();
   const ordersLabel = chrome.ordersLabel;
 
   return (
@@ -119,7 +116,7 @@ export function ExecutiveTabsClient({
           Foreign Affairs and Regime Health — sat off the edge of a phone with no
           way to reach them. */}
       <nav
-        className="mb-6 flex min-w-0 overflow-x-auto border-b border-card-border"
+        className="mb-6 flex min-w-0 gap-1 overflow-x-auto border-b border-card-border pb-2"
         aria-label="Executive sections"
       >
         <TabButton active={active === "overview"} onClick={() => setActive("overview")}>
@@ -137,7 +134,7 @@ export function ExecutiveTabsClient({
         )}
         {canSeePrivateTabs && (
           <TabButton active={active === "endorsements"} onClick={() => setActive("endorsements")}>
-            Endorsements
+            Candidate endorsements
           </TabButton>
         )}
         {canSeeDevolution && (
@@ -145,7 +142,7 @@ export function ExecutiveTabsClient({
             {t("tab")}
           </TabButton>
         )}
-        {canSeePrivateTabs && conflictsEnabled && (
+        {canSeePrivateTabs && (
           <TabButton active={active === "foreign"} onClick={() => setActive("foreign")}>
             Foreign affairs
           </TabButton>
@@ -164,6 +161,7 @@ export function ExecutiveTabsClient({
       {active === "overview" && (
         <div className="space-y-8">
           {overview}
+          <CountryAnnouncement countryId={countryId} />
           {/* X instruments + acts ledger + cabinet roster (locked composite) —
               rendered below the hub's leadership grid so the page reads
               leadership → instruments → acts + roster, the same macro order as
@@ -184,10 +182,7 @@ export function ExecutiveTabsClient({
       {active === "address" && <WhiteHouseAddressTab countryId={countryId} />}
       {active === "orders" && <WhiteHouseOrdersTab countryId={countryId} />}
       {active === "endorsements" && <WhiteHouseEndorsementsTab countryId={countryId} />}
-      {/* Guards repeated on the BODY, not just the button: `active` is component
-          state, so a flag flipping off while this tab is open would otherwise leave
-          it rendered. */}
-      {active === "foreign" && canSeePrivateTabs && conflictsEnabled && (
+      {active === "foreign" && canSeePrivateTabs && (
         <ForeignAffairsTab countryId={countryId} canAct={canSeePrivateTabs} />
       )}
       {active === "regime" && isOnePartyState && <RegimeHealthTab countryCode={countryId} />}
@@ -195,8 +190,8 @@ export function ExecutiveTabsClient({
         <div data-testid="executive-admin-tab" className="space-y-8">
           <section data-testid="executive-admin-appoint">
             <div className="mb-4">
-              <h2 className="text-sm font-semibold text-muted">Executive appointment</h2>
-              <p className="mt-1 text-xs text-muted">
+              <h2 className="text-body font-semibold text-muted">Executive appointment</h2>
+              <p className="mt-1 text-body-sm text-muted">
                 Admin override: directly appoint or vacate the head of government, bypassing the
                 chamber vote.
               </p>
@@ -229,19 +224,17 @@ function TabButton({
   let className: string;
   if (variant === "admin") {
     className = active
-      ? "border-b-2 border-error text-error font-medium"
-      : "text-error/70 hover:text-error";
+      ? pillClass(true)
+      : "rounded-full border border-dashed border-card-border text-muted hover:text-foreground";
   } else {
-    className = active
-      ? "border-b-2 border-primary text-foreground font-medium"
-      : "text-muted hover:text-foreground";
+    className = pillClass(active);
   }
   return (
     <button
       onClick={onClick}
       // shrink-0 + nowrap so the strip scrolls instead of squeezing the labels
       // into unreadable slivers on a phone.
-      className={`shrink-0 whitespace-nowrap px-4 py-3 text-sm transition-colors ${className}`}
+      className={`shrink-0 whitespace-nowrap px-4 py-1.5 text-body ${className}`}
       aria-current={active ? "page" : undefined}
     >
       {children}

@@ -2,8 +2,9 @@
  * @vitest-environment happy-dom
  */
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, within } from "@testing-library/react";
 import OverviewTab from "./OverviewTab";
+import { siteStatement } from "@/lib/corporations/rules/siteStatement";
 import { redactPrivateCorporation } from "@/lib/corporations/redaction";
 
 vi.mock("@/contexts/CurrencyContext", () => ({
@@ -74,6 +75,8 @@ const corporation = {
 
 const financials = {
   totalRevenue: 48_000,
+  bondCouponIncome: 0,
+  imfFacilityInterestReceivedDaily: 0,
   operatingIncome: 9_600,
   income: 7_200,
   totalCosts: 38_400,
@@ -153,8 +156,9 @@ describe("OverviewTab", () => {
     renderOverview({
       corporation: { ...corporation, isPrivate: true, viewerIsControllingParentCeo: true },
     });
-    expect(screen.getByText("Share price")).toBeTruthy();
-    expect(screen.getByText("Market cap")).toBeTruthy();
+    expect(screen.queryByText("Share price")).toBeNull();
+    expect(screen.getByText("Valuation")).toBeTruthy();
+    expect(screen.queryByText("Market cap")).toBeNull();
     expect(screen.queryByText("Trade")).toBeNull();
     expect(screen.queryByText("Buy / sell")).toBeNull();
   });
@@ -262,6 +266,88 @@ describe("OverviewTab", () => {
     expect(screen.getByText("+0.50")).toBeTruthy();
   });
 
+  it("labels the per-turn changes as forecasts and shows last turn's realized change", () => {
+    const { container } = render(
+      <OverviewTab
+        corporation={
+          {
+            ...corporation,
+            lastTurnStrengthChange: { turn: 5, marketing: 0.05, logistics: 3.22, rd: -1.5 },
+          } as never
+        }
+        financials={financials as never}
+        balanceSheet={null}
+        bondInfo={null}
+        sectors={[] as never}
+        corpId="7"
+        periodView="turn"
+        financialFogOfWar={null}
+        isCeo={false}
+        myCharacterId={null}
+        onTabChange={vi.fn()}
+        onPeriodViewChange={vi.fn()}
+        onTrade={vi.fn()}
+      />
+    );
+    expect(container.textContent).toContain("forecast next turn, last turn +0.05");
+    expect(container.textContent).toContain("last turn +3.22");
+    expect(container.textContent).toContain("last turn -1.50");
+  });
+
+  it("names the pillar behind a quality move, and keeps the plain text for old rows", () => {
+    const withChange = (averageQualityChange: Record<string, unknown>) => ({
+      ...corporation,
+      averageQuality: 56,
+      averageQualityChange,
+    });
+    renderOverview({
+      corporation: withChange({
+        from: 79,
+        fromTurn: 160,
+        delta: -23,
+        biggestPillar: { key: "inputs", delta: -40 },
+      }),
+    });
+    expect(screen.getByText(/mostly input quality \(-40\)/)).toBeTruthy();
+    cleanup();
+    renderOverview({ corporation: withChange({ from: 79, fromTurn: 160, delta: -23 }) });
+    expect(screen.getByText(/down 23 from 79 at\s+turn 160/)).toBeTruthy();
+    expect(screen.queryByText(/mostly/)).toBeNull();
+  });
+
+  it("always shows the four quality pillars with weights, and links the term", () => {
+    renderOverview({
+      corporation: {
+        ...corporation,
+        averageQuality: 68,
+        averageQualityPillars: {
+          turn: 165,
+          pillars: { tech: 63.3, inputs: 56.3, wages: 54.8, operations: 100 },
+        },
+      },
+    });
+    expect(screen.getByText(/R&D 63.3 \(weight 0.4\)/)).toBeTruthy();
+    expect(screen.getByText(/operations strength 100 \(weight 0.2\)/)).toBeTruthy();
+    expect(screen.queryByText(/Biggest move/)).toBeNull();
+    expect(screen.getByRole("link", { name: "Average quality" }).getAttribute("href")).toBe(
+      "/wiki/output-quality"
+    );
+    cleanup();
+    renderOverview({
+      corporation: {
+        ...corporation,
+        averageQuality: 68,
+        averageQualityPillars: {
+          turn: 165,
+          previousTurn: 164,
+          pillars: { tech: 63.3, inputs: 56.3, wages: 54.8, operations: 100 },
+          mover: { key: "inputs", delta: -4.2 },
+        },
+      },
+    });
+    expect(screen.getByText(/Biggest move since turn 164: input quality \(-4.2\)/)).toBeTruthy();
+  });
+
   it("counts plants in the sectors table and labels running and sold", () => {
     const plantsSector = {
       ...sector(1, 50_000),
@@ -313,4 +399,22 @@ describe("OverviewTab", () => {
     expect(within(table).getByText("Not running yet")).toBeTruthy();
     expect(within(table).getByText(/\+3 building/)).toBeTruthy();
   });
+});
+
+it("uses site accounts in overview rows and removes internal income from its total", () => {
+  renderOverview({
+    corporation: { ...corporation, plantsMode: true },
+    sectors: [
+      {
+        ...sector(1, 0),
+        profit: -2400,
+        effectiveProfitMargin: 0,
+        siteStatement: siteStatement({ revenue: 0, totalCost: 2400, income: 4800 }),
+      },
+    ],
+  });
+  const row = screen.getAllByRole("row").find((r) => within(r).queryByText("Region 1"))!;
+  expect(within(row).getByText("$200")).toBeTruthy();
+  expect(within(row).getByText("+$100")).toBeTruthy();
+  expect(within(row).getByText("50.0%")).toBeTruthy();
 });

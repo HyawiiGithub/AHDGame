@@ -1,16 +1,15 @@
 /**
- * Shortage growth (funded-market cutover). Under the demand plan a line that
- * sells out at a profit grows a fixed step a turn, while a glut drops it to the
- * probe run at once. A line knocked to the floor by one bad turn therefore
- * needs a couple of dozen turns to climb back even when funded buyers ask for
- * many times what the market supplies, and the wages that run would pay never
- * reach households.
+ * Shortage growth. Under the demand plan a line that sells out at a profit grows
+ * a fixed step a turn, while a glut drops it to the probe run at once. A line
+ * knocked to the floor by one bad turn therefore needs a couple dozen turns to
+ * climb back even when funded buyers ask for many times what the market
+ * supplies, and the wages that run would pay never reach households.
  *
  * Here the step follows the measured shortage of the line's own book: units
  * funded buyers asked for over units delivered, from last turn's settled
  * orders. A sold-out line grows by that ratio, at least the normal step and at
  * most SHORTAGE_GROWTH_CAP a turn, so a deep shortage refills capacity in a
- * few turns without one turn's reading overshooting into a glut.
+ * few turns without overshooting into a glut.
  *
  * Pure: settled order outcomes in, pressure per book out; pressure in, growth out.
  */
@@ -36,14 +35,17 @@ export function bookPressure(
     book: string;
     requestedUnits: number;
     deliveredUnits: number;
+    spilloverRequestedUnits?: number;
   }[]
 ): Record<string, number> {
   const asked = new Map<string, number>();
   const got = new Map<string, number>();
   for (const o of outcomes) {
     const k = bookKey(o.commodity, o.book);
-    asked.set(k, (asked.get(k) ?? 0) + positive(o.requestedUnits));
-    got.set(k, (got.get(k) ?? 0) + positive(o.deliveredUnits));
+    const req = positive(o.requestedUnits);
+    const firstChoice = Math.max(0, req - Math.min(req, positive(o.spilloverRequestedUnits)));
+    asked.set(k, (asked.get(k) ?? 0) + firstChoice);
+    got.set(k, (got.get(k) ?? 0) + Math.min(firstChoice, positive(o.deliveredUnits)));
   }
   const out: Record<string, number> = {};
   for (const [k, a] of [...asked].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))) {
@@ -68,9 +70,19 @@ export function plantPressure(
   products:
     | readonly { commodity: string; book: string; deliveredUnits?: number; soldUnits?: number }[]
     | undefined,
-  pressureByBook: ReadonlyMap<string, number> | undefined
+  pressureByBook: ReadonlyMap<string, number> | undefined,
+  /** Score the plant's most pressed product instead of its biggest by units. */
+  shortestProduct = false
 ): number | undefined {
   if (!products || products.length === 0 || !pressureByBook) return undefined;
+  if (shortestProduct) {
+    let top: number | undefined;
+    for (const p of products) {
+      const v = pressureByBook.get(bookKey(p.commodity, p.book));
+      if (v !== undefined && (top === undefined || v > top)) top = v;
+    }
+    return top;
+  }
   let best: { key: string; units: number } | null = null;
   for (const p of products) {
     const units = positive(p.deliveredUnits ?? p.soldUnits);

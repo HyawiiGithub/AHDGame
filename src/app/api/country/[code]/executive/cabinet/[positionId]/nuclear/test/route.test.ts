@@ -1,3 +1,21 @@
+// Collection-spy route fixtures isolate admission and session transport.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+}));
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  fenceEconomicTurn: async () => null,
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", async (original) => ({
+  ...(await original<typeof import("@/lib/turn/withTurnValueSettlement")>()),
+  withTurnValueSettlement: (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => work(db),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -41,7 +59,6 @@ describe("POST nuclear/test", () => {
     db.collection("politicalMetrics");
     db.collection("newsPosts");
     db.collectionMocks.gameState.findOne.mockResolvedValue({
-      coldWarEnabled: true,
       currentYear: 1953,
       currentTurn: 42,
       startingYear: 1953,
@@ -89,13 +106,6 @@ describe("POST nuclear/test", () => {
     );
   });
 
-  it("404s when the Cold War subsystem is off", async () => {
-    db.collectionMocks.gameState.findOne.mockResolvedValue({ coldWarEnabled: false });
-    const { POST } = await import(ROUTE);
-    const res = await POST(req({ nodeKey: "device-fission" }), call);
-    expect(res.status).toBe(404);
-  });
-
   it("403s a nation outside the capable set", async () => {
     const { POST } = await import(ROUTE);
     const res = await POST(req({ nodeKey: "device-fission" }), {
@@ -132,7 +142,6 @@ describe("POST nuclear/test", () => {
 
   it("400s a device node not yet available in the current year", async () => {
     db.collectionMocks.gameState.findOne.mockResolvedValue({
-      coldWarEnabled: true,
       currentYear: 1950,
       currentTurn: 10,
       startingYear: 1950,

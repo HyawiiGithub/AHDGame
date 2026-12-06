@@ -79,15 +79,8 @@ const METRIC_NAMES: Record<string, string> = {
   newsTrust: "News Trust",
 };
 
-export type MetricFilter =
-  | { type: "none" }
-  | { type: "overall" }
-  | { type: "category"; categoryId: MetricCategoryId }
-  | { type: "metric"; categoryId: MetricCategoryId; metricId: string }
-  | { type: "party" }
-  | { type: "corps" }
-  /** Treaty Blocs, including player-founded poles. See `worldBlocs.ts`. */
-  | { type: "blocs" };
+import type { MetricFilter } from "@/lib/world/metricFilter";
+export type { MetricFilter };
 
 interface GlobeMetricPanelProps {
   filter: MetricFilter;
@@ -120,8 +113,9 @@ export default function GlobeMetricPanel({
   return (
     <div className="absolute bottom-4 left-4 right-4 z-10 pointer-events-none flex justify-center">
       <div className="pointer-events-auto max-w-3xl w-full bg-card rounded-xl border border-card-border shadow-lg overflow-hidden">
-        {/* Top row: quick filters */}
-        <div className="flex items-center gap-1 px-3 py-2 border-b border-card-border overflow-x-auto scrollbar-none">
+        {/* Top row: quick filters. Wraps on wider screens so no filter hides
+            past the edge with no scroll cue; a phone keeps one swipeable row. */}
+        <div className="scroll-cue-x flex items-center gap-1 gap-y-1.5 px-3 py-2 border-b border-card-border overflow-x-auto scrollbar-none sm:flex-wrap sm:overflow-visible">
           {blocsAvailable && (
             <FilterChip
               label="Blocs"
@@ -252,7 +246,7 @@ function FilterChip({
         small ? "px-2 py-0.5" : "px-2.5 py-1"
       } ${
         active
-          ? "bg-primary/20 text-primary border border-primary/30"
+          ? "bg-primary/20 text-red-300 border border-primary/30"
           : "text-muted hover:text-foreground hover:bg-card-elevated border border-transparent"
       }`}
     >

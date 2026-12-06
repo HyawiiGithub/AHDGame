@@ -6,19 +6,13 @@ import type { LegalStructureId } from "@/lib/constants/legalStructures";
 /**
  * SE's money.
  *
- * ⚠ GENERATED FROM `__snapshots__/se.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
- *
+ * GENERATED, not transcribed. Regenerate with:
  *     npx tsx scripts/countries/gen-country-economy.ts SE --force
  *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
+ * The exchange rate is deliberately absent: a rate is a fact about a currency
+ * PAIR in a YEAR and belongs beside the rate table it must stay consistent with.
  *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
+ * All figures are in local currency and not comparable across countries.
  */
 
 const currencyCode = "SEK" as CurrencyCode;
@@ -30,12 +24,11 @@ const baselineMonetary = {
   neutralPrimeRate: 9,
 };
 const sectorWeightsBase = {
-  manufacturing: 16,
+  manufacturing: 23,
   real_estate: 11,
   healthcare: 9,
   retail: 8,
   technology: 7,
-  manufacturing_vehicles: 7,
   financial: 6,
   energy: 6,
   extraction: 6,
@@ -43,8 +36,7 @@ const sectorWeightsBase = {
   logistics: 4,
   agriculture: 3,
   defense: 3,
-  media_entertainment: 2,
-  media: 1,
+  media: 3,
 };
 // No REP_ECON row; the folder omits `repEcon` rather than defaulting it.
 // No COST_SCALE_ANCHORS row; the folder omits `costScaleAnchors` rather than defaulting it.
@@ -101,31 +93,28 @@ export const SE_ECONOMY: CountryEconomy = {
     base: sectorWeightsBase,
     byEra: {
       "1953": {
-        manufacturing: 26,
+        manufacturing: 32,
         energy: 10,
         agriculture: 8,
         construction: 8,
         financial: 7,
-        manufacturing_vehicles: 6,
         logistics: 5,
         chemical_industries: 5,
         retail: 5,
         defense: 4,
         real_estate: 3,
-        media: 2,
+        media: 3,
         telecommunications: 2,
         healthcare: 3,
         extraction: 2,
-        media_entertainment: 1,
         technology: 0,
       },
       "1979": {
-        manufacturing: 20,
+        manufacturing: 26,
         healthcare: 10,
         energy: 7,
         retail: 8,
         construction: 7,
-        manufacturing_vehicles: 6,
         chemical_industries: 5,
         defense: 4,
         real_estate: 5,
@@ -134,17 +123,15 @@ export const SE_ECONOMY: CountryEconomy = {
         logistics: 5,
         telecommunications: 4,
         technology: 3,
-        media: 4,
-        media_entertainment: 2,
+        media: 6,
         extraction: 2,
       },
       "1991": {
-        manufacturing: 16,
+        manufacturing: 23,
         real_estate: 11,
         healthcare: 9,
         retail: 8,
         technology: 7,
-        manufacturing_vehicles: 7,
         financial: 6,
         energy: 6,
         extraction: 6,
@@ -152,8 +139,7 @@ export const SE_ECONOMY: CountryEconomy = {
         logistics: 4,
         agriculture: 3,
         defense: 3,
-        media_entertainment: 2,
-        media: 1,
+        media: 3,
       },
     },
   },

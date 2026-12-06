@@ -6,23 +6,18 @@ import type { LegalStructureId } from "@/lib/constants/legalStructures";
 /**
  * US's money.
  *
- * ⚠ GENERATED FROM `__snapshots__/us.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
+ * GENERATED FROM `__snapshots__/us.pre-move.json`. Regenerate with:
  *
  *     npx tsx scripts/countries/gen-country-economy.ts US --force
  *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
+ * The exchange rate is deliberately NOT here: a rate is a fact about a pair
+ * of countries in a year, not a country fact.
  *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
+ * EVERY FIGURE BELOW IS IN LOCAL CURRENCY; do not reconcile toward
+ * neighbours.
  *
- * ⚠ NO MONETARY BASELINE FOR 1953: US has no entry in
- * those era tables and takes the base baseline. The key is ABSENT rather than
- * defaulted, because inventing one would turn a fallback into an authored value.
+ * NO MONETARY BASELINE FOR 1953: the key is ABSENT rather than defaulted,
+ * because inventing one would turn a fallback into an authored value.
  */
 
 const currencyCode = "USD" as CurrencyCode;
@@ -40,18 +35,16 @@ const sectorWeightsBase = {
   real_estate: 14,
   financial: 10,
   technology: 9,
-  manufacturing: 9,
+  manufacturing: 13,
   healthcare: 9,
   retail: 7,
   construction: 6,
   logistics: 5,
   chemical_industries: 5,
-  manufacturing_vehicles: 4,
   defense: 4,
-  media: 4,
+  media: 7,
   telecommunications: 4,
   energy: 3,
-  media_entertainment: 3,
   agriculture: 2,
   extraction: 2,
 };
@@ -114,9 +107,8 @@ export const US_ECONOMY: CountryEconomy = {
     base: sectorWeightsBase,
     byEra: {
       "1953": {
-        manufacturing: 26,
+        manufacturing: 36,
         defense: 14,
-        manufacturing_vehicles: 10,
         agriculture: 8,
         energy: 7,
         construction: 6,
@@ -126,17 +118,15 @@ export const US_ECONOMY: CountryEconomy = {
         logistics: 8,
         financial: 3,
         healthcare: 2,
-        media: 2,
+        media: 4,
         telecommunications: 2,
-        media_entertainment: 2,
         extraction: 2,
         technology: 0,
       },
       "1979": {
-        manufacturing: 18,
+        manufacturing: 26,
         real_estate: 10,
         retail: 8,
-        manufacturing_vehicles: 8,
         energy: 7,
         agriculture: 6,
         construction: 6,
@@ -148,27 +138,24 @@ export const US_ECONOMY: CountryEconomy = {
         logistics: 4,
         telecommunications: 3,
         technology: 2,
-        media: 2,
-        media_entertainment: 2,
+        media: 4,
       },
       "1991": {
-        manufacturing: 14,
+        manufacturing: 20,
         financial: 9,
         real_estate: 11,
         retail: 9,
         healthcare: 7,
         construction: 7,
-        manufacturing_vehicles: 6,
         defense: 7,
         chemical_industries: 6,
         energy: 5,
         telecommunications: 3,
         logistics: 4,
-        media: 3,
+        media: 4,
         technology: 3,
         agriculture: 3,
         extraction: 2,
-        media_entertainment: 1,
       },
     },
   },

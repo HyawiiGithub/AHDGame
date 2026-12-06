@@ -7,21 +7,18 @@ import { creditIncomeAfterTax } from "@/lib/budget/incomePayout";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { ObjectId, type Db, type Document } from "mongodb";
-import type { GameConfig } from "@/lib/db/types/gameConfig";
 import { deriveLedgerEntries } from "@/lib/ledger/deriveFromTx";
 import { finalizeLedgerEntry } from "@/lib/ledger/emit";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { buildTxDocs, loadAnchorRateMap, loadTxThresholds } from "@/lib/financialTxLog/emit";
 import { loadTurnLengthMinutes } from "@/lib/financialTxLog/expiresAt";
 import type { TxInput } from "@/lib/financialTxLog/emit";
-import {
-  claimMoneyMove,
-  MONEY_MOVE_COLLECTION,
-  SETTLED_KEYS_CAP,
-  SETTLED_KEYS_FIELD,
-  legStamp,
-} from "./moneyMove";
+import { claimMoneyMove, SETTLED_KEYS_CAP, SETTLED_KEYS_FIELD, legStamp } from "./moneyMove";
 import type { SettlementResult } from "./settlementJournal";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { bankMoneyMovesCollection } from "@/lib/db/repositories/bankMoneyMoves";
 
 interface Credit {
   characterId: ObjectId;
@@ -59,6 +56,33 @@ export interface LegacyInterestResult {
   newlyCredited: Map<string, number>;
 }
 
+export async function loadLegacyInterestAudit(
+  db: Db,
+  currencies: readonly CurrencyCode[],
+  thresholds?: Awaited<ReturnType<typeof loadTxThresholds>>
+) {
+  const [txThresholds, cadence, rates, config] = await Promise.all([
+    thresholds ?? loadTxThresholds(db),
+    loadTurnLengthMinutes(db),
+    loadAnchorRateMap(
+      db,
+      currencies.map((currencyCode) => ({ currencyCode }))
+    ),
+    gameConfigCollection(db).findOne({ _id: "default" }, { projection: { ledgerShadow: 1 } }),
+  ]);
+  return { thresholds: txThresholds, cadence, rates, ledgerShadow: config?.ledgerShadow === true };
+}
+
+export async function loadLegacyInterestReceipts(db: Db, keys: string[]) {
+  const rows = await bankMoneyMovesCollection<InterestRecord>(db)
+    .find(
+      { _id: { $in: keys } },
+      { projection: { status: 1, turn: 1, createdAt: 1, legacyInterestBatch: 1 } }
+    )
+    .toArray();
+  return new Map(rows.map((row) => [row._id, row]));
+}
+
 export async function settleLegacyDepositInterest(
   db: Db,
   input: {
@@ -72,10 +96,15 @@ export async function settleLegacyDepositInterest(
     npcInterestPaid: number;
     ratePercent: number;
     shortfall?: number;
+  },
+  options?: {
+    receipt?: InterestRecord | null;
+    loadAudit?: () => ReturnType<typeof loadLegacyInterestAudit>;
   }
 ): Promise<LegacyInterestResult> {
-  const journal = db.collection<InterestRecord>(MONEY_MOVE_COLLECTION);
-  let original = await journal.findOne({ _id: input.key });
+  const journal = bankMoneyMovesCollection<InterestRecord>(db);
+  let original =
+    options?.receipt === undefined ? await journal.findOne({ _id: input.key }) : options.receipt;
   if (!original && input.credits.length) {
     const paid = input.credits.reduce((sum, credit) => sum + credit.amount, 0);
     if (
@@ -103,14 +132,8 @@ export async function settleLegacyDepositInterest(
       counterpartyName: input.bankName,
       meta: { ratePercent: input.ratePercent, settlementKey: input.key, incomeTaxAtSource: true },
     }));
-    const [thresholds, cadence, rates, config] = await Promise.all([
-      loadTxThresholds(db),
-      loadTurnLengthMinutes(db),
-      loadAnchorRateMap(db, entries),
-      db
-        .collection<GameConfig>("gameConfig")
-        .findOne({ _id: "default" }, { projection: { ledgerShadow: 1 } }),
-    ]);
+    const { thresholds, cadence, rates, ledgerShadow } = await (options?.loadAudit?.() ??
+      loadLegacyInterestAudit(db, [input.currency]));
     const receipts = buildTxDocs(entries, thresholds, cadence, rates).map((entry, i) => {
       entry._id = new ObjectId(
         createHash("sha256").update(`${input.key}:tx:${i}`).digest("hex").slice(0, 24)
@@ -122,17 +145,14 @@ export async function settleLegacyDepositInterest(
       }
       return { ...entry };
     });
-    const ledgerReceipts =
-      config?.ledgerShadow === true
-        ? deriveLedgerEntries(receipts, "banking/legacyDepositInterest:journal").map(
-            (entry, i) => ({
-              ...finalizeLedgerEntry(entry),
-              _id: new ObjectId(
-                createHash("sha256").update(`${input.key}:ledger:${i}`).digest("hex").slice(0, 24)
-              ),
-            })
-          )
-        : [];
+    const ledgerReceipts = ledgerShadow
+      ? deriveLedgerEntries(receipts, "banking/legacyDepositInterest:journal").map((entry, i) => ({
+          ...finalizeLedgerEntry(entry),
+          _id: new ObjectId(
+            createHash("sha256").update(`${input.key}:ledger:${i}`).digest("hex").slice(0, 24)
+          ),
+        }))
+      : [];
     const bankGuard = {
       _id: input.bankId,
       "bankCharter.status": "active",
@@ -176,7 +196,10 @@ export async function settleLegacyDepositInterest(
       record: { legacyInterestBatch: plan },
     });
     if (claim.status === "rejected") throw new Error(claim.error);
-    original = await journal.findOne({ _id: input.key });
+    original =
+      claim.status === "claimed" && claim.record
+        ? { ...claim.record, legacyInterestBatch: plan }
+        : await journal.findOne({ _id: input.key });
     if (!original) throw new Error("Claimed legacy interest journal is unavailable");
   }
   if (!original)
@@ -206,8 +229,7 @@ async function deliverLegacyDepositInterest(
     newlyCredited: new Map(),
   };
   if (record.status === "applied") return result;
-  const recipients = await db
-    .collection<InterestBalanceDocument>("characters")
+  const recipients = await charactersCollection<InterestBalanceDocument>(db)
     .find(
       { _id: { $in: plan.credits.map((credit) => credit.characterId) } },
       { projection: { [SETTLED_KEYS_FIELD]: 1 } }
@@ -217,7 +239,7 @@ async function deliverLegacyDepositInterest(
   if (before.size !== plan.credits.length)
     throw new Error("Legacy interest recipient missing; original allocation retained for recovery");
   const bankStamp = legStamp(record._id, 0);
-  const bank = db.collection<InterestBalanceDocument>("corporations");
+  const bank = corporationsCollection<InterestBalanceDocument>(db);
   const debited = await bank.updateOne(
     {
       ...plan.bankGuard,
@@ -240,10 +262,15 @@ async function deliverLegacyDepositInterest(
     throw new Error("Bank could not fund the original legacy interest allocation");
 
   const netCreditsByCharacter = new Map<string, number>();
-  if (plan.incomeTaxAtSource) {
+  const allIncomeCreditsDelivered = plan.credits.every((credit, index) =>
+    (before.get(credit.characterId.toHexString())?.[SETTLED_KEYS_FIELD] ?? []).includes(
+      legStamp(record._id, index + 1)
+    )
+  );
+  if (plan.incomeTaxAtSource && !allIncomeCreditsDelivered) {
     const incomeCredits = await creditIncomeAfterTax(
       db,
-      "bank-interest:" + plan.bankId.toHexString(),
+      "bank-interest:" + plan.bankId.toHexString() + ":" + record._id,
       record.turn as number,
       (record.createdAt as Date) ?? new Date(),
       plan.credits.map((credit, i) => ({
@@ -260,8 +287,8 @@ async function deliverLegacyDepositInterest(
     result.withheld = incomeCredits.reduce((sum, credit) => sum + credit.gross - credit.net, 0);
     for (const credit of incomeCredits)
       netCreditsByCharacter.set(credit.characterId.toHexString(), credit.net);
-  } else {
-    await db.collection<InterestBalanceDocument>("characters").bulkWrite(
+  } else if (!plan.incomeTaxAtSource) {
+    await charactersCollection<InterestBalanceDocument>(db).bulkWrite(
       plan.credits.map((credit, i) => ({
         updateOne: {
           filter: {
@@ -286,8 +313,7 @@ async function deliverLegacyDepositInterest(
       { ordered: false }
     );
   }
-  const after = await db
-    .collection<InterestBalanceDocument>("characters")
+  const after = await charactersCollection<InterestBalanceDocument>(db)
     .find(
       { _id: { $in: plan.credits.map((credit) => credit.characterId) } },
       { projection: { [SETTLED_KEYS_FIELD]: 1 } }
@@ -304,9 +330,14 @@ async function deliverLegacyDepositInterest(
     if (!(before.get(id)?.[SETTLED_KEYS_FIELD] ?? []).includes(stamp))
       result.newlyCredited.set(id, netCreditsByCharacter.get(id) ?? credit.amount);
   }
-  await persistReceipts(db, "financialTxLog", plan.receipts);
-  await persistReceipts(db, "ledgerEntries", plan.ledgerReceipts);
-  await db.collection<InterestRecord>(MONEY_MOVE_COLLECTION).updateOne(
+  const publications = await Promise.allSettled([
+    persistReceipts(db, "financialTxLog", plan.receipts),
+    persistReceipts(db, "ledgerEntries", plan.ledgerReceipts),
+  ]);
+  for (const publication of publications) {
+    if (publication.status === "rejected") throw publication.reason;
+  }
+  await bankMoneyMovesCollection<InterestRecord>(db).updateOne(
     { _id: record._id },
     {
       $set: {
@@ -345,7 +376,7 @@ async function persistReceipts(db: Db, collection: string, receipts: Document[])
 
 /** The journal worker uses this path, never a per-leg reinterpretation of the batch. */
 export async function resumeLegacyDepositInterest(db: Db, key: string): Promise<SettlementResult> {
-  const record = await db.collection<InterestRecord>(MONEY_MOVE_COLLECTION).findOne({ _id: key });
+  const record = await bankMoneyMovesCollection<InterestRecord>(db).findOne({ _id: key });
   const empty: SettlementResult = {
     key,
     status: "partial",

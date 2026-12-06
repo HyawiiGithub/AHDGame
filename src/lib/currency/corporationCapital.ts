@@ -1,39 +1,35 @@
 /**
  * Corporation liquidCapital currency helpers.
  *
- * Invariant after the forex migration:
+ * Invariants:
  *   - `corporation.liquidCapital` is denominated in `liquidCurrencyCode` (the
- *     corp's home currency, e.g. JPY for JP corps, GBP for UK corps, USD for
- *     US corps). Pre-forex corps have no `liquidCurrencyCode` and their
- *     balance is still in ₳ (internal / anchor units).
- *   - Internal turn-processor math runs in ₳ (anchor), and the client's
- *     `formatAmount()` likewise assumes ₳ input and multiplies by the display
- *     FX rate. BUT since v0.2.6 several STORED per-corp economic fields —
- *     `CorporateSector.revenue` / `currentGrowthCost`, `sharePrice`,
- *     `marketingBudget` / `logisticsBudget`, `ceoSalary` — are persisted in
- *     the corp's `liquidCurrencyCode`, NOT ₳ (see `corpEconomyFields.ts`).
- *     Normalize those via `readCorpEconomicAnchor` before any ₳ math; never
- *     treat a stored `sector.revenue` as ₳ directly (doing so silently scaled
- *     a sector-revenue-derived cost by the FX rate and broke affordability
- *     gates for non-USD corps).
- *   - ALL forex-active currencies — including USD — float against ₳ and must
- *     use the live exchange rate when converting. ₳ is its own anchor unit;
- *     there is no currency that is 1:1 with ₳ by definition. (Early forex
- *     code treated USD as identical to ₳; that assumption is no longer true
- *     once USD is in `FOREX_ACTIVE_CURRENCIES` and the rate floats.)
+ *     corp's home currency). Corps without that field hold their balance in
+ *     ₳ (anchor units).
+ *   - Internal turn-processor math runs in ₳, as does `formatAmount()`. But
+ *     several STORED per-corp economic fields (`CorporateSector.revenue` /
+ *     `currentGrowthCost`, `sharePrice`, `marketingBudget` /
+ *     `logisticsBudget`, `ceoSalary`) are persisted in `liquidCurrencyCode`,
+ *     NOT ₳. Normalize those via `readCorpEconomicAnchor` before any ₳ math;
+ *     never treat a stored `sector.revenue` as ₳ directly.
+ *   - ALL forex-active currencies, including USD, float against ₳ and must
+ *     use the live rate. There is no currency 1:1 with ₳ by definition.
  *
- * Any code path that wants to `$inc` or compare against `liquidCapital` in
- * home-currency units MUST first convert through one of these helpers.
- * Otherwise we leak value: a 1 ₳ payment gets added literally to a JPY
- * balance (~0.01 ¥ instead of ~87 ¥), so non-anchor corps accrue ~100× less
- * cash than the UI claims they are earning.
+ * Any path that `$inc`s or compares `liquidCapital` in home-currency units
+ * MUST convert through these helpers, otherwise value leaks: a 1 ₳ payment
+ * lands as ~0.01 ¥ instead of ~87 ¥.
  */
 
 import type { Db } from "mongodb";
 import type { CurrencyCode } from "@/lib/constants/currencies";
-import { COUNTRY_CURRENCY_MAP, eraRateForCurrency } from "@/lib/constants/currencies";
+import {
+  COUNTRY_CURRENCY_MAP,
+  FOREX_ACTIVE_CURRENCIES,
+  eraRateForCurrency,
+} from "@/lib/constants/currencies";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
-import type { ExchangeRate } from "@/lib/db/types";
+import { authoritativeCurrencyRates } from "./rules/authoritativeCurrencyRates";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { exchangeRatesCollection } from "@/lib/db/repositories/exchangeRates";
 // Re-exported so server-side callers keep importing them from here. The
 // definitions live in the client-safe module because two client components need
 // them, and this file reaches `mongodb` — see corpWalletSpend.ts.
@@ -49,21 +45,23 @@ type FxRateCacheEntry = {
   rates: Map<CurrencyCode, number>;
 };
 
-let fxRateCache: FxRateCacheEntry | null = null;
-let fxRateCachePromise: Promise<Map<CurrencyCode, number>> | null = null;
+interface ScopedFxRateCache {
+  epoch: string;
+  entry?: FxRateCacheEntry;
+  pending?: Promise<Map<CurrencyCode, number>>;
+}
+let fxRateCaches = new WeakMap<Db, ScopedFxRateCache>();
 
 export interface CorpCapitalCurrencyInfo {
   countryId?: string | null;
   liquidCurrencyCode?: CurrencyCode | string | null;
 }
 
-function buildFxRateMap(docs: ExchangeRate[]): Map<CurrencyCode, number> {
-  const map = new Map<CurrencyCode, number>();
-  for (const doc of docs) {
-    if (doc.rate && doc.rate > 0) map.set(doc.currencyCode as CurrencyCode, doc.rate);
-  }
-  if (!map.has("USD")) map.set("USD", 1.0);
-  return map;
+/** Named currencies require a finite, positive quote before money can move. */
+export function requireCurrencyRate(code: string, rate: number | undefined): number {
+  if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0)
+    throw new Error(`Exchange rate unavailable for ${code}`);
+  return rate;
 }
 
 /**
@@ -88,12 +86,10 @@ export function resolveCorpLiquidCurrencyCode(
 
 /**
  * FX rate (local per 1 ₳) for a corp's home currency using a preloaded map.
- * Missing currency in the map falls back to `1.0` — same operational risk as
- * a missing `exchangeRates` row (corps then receive anchor amounts literally
- * and look under-credited vs intended local denomination).
+ * Missing named-currency quotes refuse conversion.
  *
  * Note: USD is a forex-active currency and floats against ₳ — it must use the
- * live rate, not a hardcoded 1.0. Only truly-missing codes return 1.0.
+ * live rate, not a hardcoded 1.0. Only anchor-denominated accounts bypass FX.
  */
 export function fxRateForCorpFromMap(
   corp: CorpCapitalCurrencyInfo | null | undefined,
@@ -101,7 +97,7 @@ export function fxRateForCorpFromMap(
 ): number {
   const code = resolveCorpLiquidCurrencyCode(corp);
   if (!code) return 1.0;
-  return fxByCurrency.get(code) ?? 1.0;
+  return requireCurrencyRate(code, fxByCurrency.get(code));
 }
 
 /**
@@ -143,7 +139,7 @@ export function resolveSectorHostCurrencyCode(
 
 /**
  * FX rate (local per 1 ₳) for a sector's host currency using a preloaded map.
- * Missing currency falls back to `1.0` — same operational risk profile as
+ * Missing named-currency quotes refuse conversion, as in
  * {@link fxRateForCorpFromMap}.
  */
 export function fxRateForSectorHostFromMap(
@@ -153,7 +149,7 @@ export function fxRateForSectorHostFromMap(
 ): number {
   const code = resolveSectorHostCurrencyCode(sector, corp);
   if (!code) return 1.0;
-  return fxByCurrency.get(code) ?? 1.0;
+  return requireCurrencyRate(code, fxByCurrency.get(code));
 }
 
 /**
@@ -187,7 +183,7 @@ export function corpLiquidCapitalToAnchor(
  * @param liquidCurrencyCode The corp's `liquidCurrencyCode` field (undefined
  *   = pre-forex).
  * @param fxRate Current FX rate for the corp's home currency (local per 1 ₳).
- *   Must be > 0; caller should default to `1.0` if unknown.
+ *   Must be finite and positive; missing quotes refuse conversion.
  */
 export function anchorToCorpCapital(
   amountAnchor: number,
@@ -197,7 +193,7 @@ export function anchorToCorpCapital(
   // Pre-forex corps (no liquidCurrencyCode) hold their balance directly in ₳.
   // All named currencies — including USD — float against ₳ and must use the live rate.
   if (!liquidCurrencyCode) return amountAnchor;
-  if (!Number.isFinite(fxRate) || fxRate <= 0) return amountAnchor;
+  requireCurrencyRate(liquidCurrencyCode, fxRate);
   return amountAnchor * fxRate;
 }
 
@@ -214,14 +210,13 @@ export function corpCapitalToAnchor(
   // Pre-forex corps (no liquidCurrencyCode) hold their balance directly in ₳.
   // All named currencies — including USD — float against ₳ and must use the live rate.
   if (!liquidCurrencyCode) return amountLocal;
-  if (!Number.isFinite(fxRate) || fxRate <= 0) return amountLocal;
+  requireCurrencyRate(liquidCurrencyCode, fxRate);
   return amountLocal / fxRate;
 }
 
 /**
  * Look up the current FX rate for a corp's home currency.
- * Returns `1.0` (no conversion) when the corp is pre-forex (no
- * `liquidCurrencyCode`) or when no rate document exists.
+ * Anchor-denominated accounts need no conversion. Missing live quotes use authored era rates.
  *
  * Prefer the batch helper {@link loadFxRatesByCurrency} inside turn-level
  * loops; this per-corp lookup is convenient for one-off API routes.
@@ -230,21 +225,21 @@ export async function getCorpFxRate(db: Db, corp: CorpCapitalCurrencyInfo): Prom
   const code = resolveCorpLiquidCurrencyCode(corp);
   // Only pre-forex corps (no resolvable code) skip conversion. USD is forex-active.
   if (!code) return 1.0;
-  const doc = await db.collection<ExchangeRate>("exchangeRates").findOne({ currencyCode: code });
-  if (doc?.rate && doc.rate > 0) return doc.rate;
-  return (await eraFallbackRate(db, code)) ?? 1.0;
+  const docs = await exchangeRatesCollection(db).find({ currencyCode: code }).toArray();
+  if (docs.length) return requireCurrencyRate(code, authoritativeCurrencyRates(docs).get(code));
+  return requireCurrencyRate(code, await eraFallbackRate(db, code));
 }
 
 /**
  * FX rate (local per 1 ₳) for an explicit currency code — the country-currency
  * sibling of {@link getCorpFxRate}, for money moving into a GOVERNMENT account
  * rather than a corporation's. Same fallback chain: live rate, then the era
- * rate, then 1.0.
+ * rate; unavailable quotes refuse conversion.
  */
 export async function getCurrencyFxRate(db: Db, code: CurrencyCode): Promise<number> {
-  const doc = await db.collection<ExchangeRate>("exchangeRates").findOne({ currencyCode: code });
-  if (doc?.rate && doc.rate > 0) return doc.rate;
-  return (await eraFallbackRate(db, code)) ?? 1.0;
+  const docs = await exchangeRatesCollection(db).find({ currencyCode: code }).toArray();
+  if (docs.length) return requireCurrencyRate(code, authoritativeCurrencyRates(docs).get(code));
+  return requireCurrencyRate(code, await eraFallbackRate(db, code));
 }
 
 /**
@@ -261,9 +256,9 @@ export async function getSectorHostFxRate(
 ): Promise<number> {
   const code = resolveSectorHostCurrencyCode(sector, corp);
   if (!code) return 1.0;
-  const doc = await db.collection<ExchangeRate>("exchangeRates").findOne({ currencyCode: code });
-  if (doc?.rate && doc.rate > 0) return doc.rate;
-  return (await eraFallbackRate(db, code)) ?? 1.0;
+  const docs = await exchangeRatesCollection(db).find({ currencyCode: code }).toArray();
+  if (docs.length) return requireCurrencyRate(code, authoritativeCurrencyRates(docs).get(code));
+  return requireCurrencyRate(code, await eraFallbackRate(db, code));
 }
 
 /**
@@ -317,9 +312,10 @@ export function shareTradeAnchorValue(
  */
 async function presetFromDb(db: Db): Promise<string | undefined> {
   try {
-    const gs = await db
-      .collection<{ _id: string; preset?: string }>("gameState")
-      .findOne({ _id: "current" }, { projection: { preset: 1 } });
+    const gs = await gameStateCollection<{ _id: string; preset?: string }>(db).findOne(
+      { _id: "current" },
+      { projection: { preset: 1 } }
+    );
     return gs?.preset ?? DEFAULT_SEED_PRESET;
   } catch {
     return undefined;
@@ -331,37 +327,33 @@ async function eraFallbackRate(db: Db, code: CurrencyCode): Promise<number | und
 }
 
 export async function loadFxRatesByCurrency(db: Db): Promise<Map<CurrencyCode, number>> {
-  const now = Date.now();
-  if (fxRateCache && fxRateCache.expiresAt > now) {
-    return new Map(fxRateCache.rates);
+  const world = await gameStateCollection<{ _id: string; worldEpochId?: string }>(db).findOne(
+    { _id: "current" },
+    { projection: { worldEpochId: 1 } }
+  );
+  const epoch = world?.worldEpochId ?? "legacy";
+  let cache = fxRateCaches.get(db);
+  if (!cache || cache.epoch !== epoch) {
+    cache = { epoch };
+    fxRateCaches.set(db, cache);
   }
-
-  if (!fxRateCachePromise) {
-    fxRateCachePromise = db
-      .collection<ExchangeRate>("exchangeRates")
+  if (cache.entry && cache.entry.expiresAt > Date.now()) return new Map(cache.entry.rates);
+  const scope = cache;
+  if (!scope.pending) {
+    scope.pending = exchangeRatesCollection(db)
       .find({})
       .toArray()
       .then((docs) => {
-        // ⚠️ Deliberately NOT back-filled with authored era rates, though the
-        // valuation helpers below do exactly that. This map is shared with
-        // TRANSACTION paths — `cancelShareListingAndRefund` and friends — which
-        // treat a missing entry as "no live rate" and fail closed rather than
-        // move money at a substituted one. The authored rate is a turn-0 anchor;
-        // the live rate drifts every turn, so silently standing in for it would
-        // refund at a stale price. Absence has to stay detectable here.
-        const rates = buildFxRateMap(docs);
-        fxRateCache = {
-          expiresAt: Date.now() + FX_RATE_CACHE_TTL_MS,
-          rates,
-        };
+        // Settlement callers require live quotes; authored valuation rates stay separate.
+        const rates = authoritativeCurrencyRates(docs);
+        scope.entry = { rates, expiresAt: Date.now() + FX_RATE_CACHE_TTL_MS };
         return rates;
       })
       .finally(() => {
-        fxRateCachePromise = null;
+        scope.pending = undefined;
       });
   }
-
-  return new Map(await fxRateCachePromise);
+  return new Map(await scope.pending);
 }
 
 /**
@@ -384,9 +376,36 @@ export async function loadFxRatesByCurrency(db: Db): Promise<Map<CurrencyCode, n
  * Czechoslovak corp's 25,714,260 Kčs read as ₳25,714,260 instead of ₳952,380.
  */
 export async function loadValuationFxRates(db: Db): Promise<Map<CurrencyCode, number>> {
-  const rates = await loadFxRatesByCurrency(db);
-  const preset = await presetFromDb(db);
-  for (const code of Object.values(COUNTRY_CURRENCY_MAP) as CurrencyCode[]) {
+  return fillAuthoredEraRates(db, await loadFxRatesByCurrency(db));
+}
+
+/**
+ * {@link withAuthoredEraRates} on a COPY of a map the caller already holds
+ * (hoisted per turn, or frozen by a lease), with the world's preset read from
+ * the db. Live and caller-set rates win; the input is never mutated.
+ */
+export async function fillAuthoredEraRates(
+  db: Db,
+  rates: ReadonlyMap<CurrencyCode, number>
+): Promise<Map<CurrencyCode, number>> {
+  return withAuthoredEraRates(new Map(rates), await presetFromDb(db));
+}
+
+/**
+ * Fill every `COUNTRY_CURRENCY_MAP` currency with no live rate from the preset's
+ * authored table, in place; live rates win. This is the one sector FX rule:
+ * cross-border sectors are stored in the host's era-blind currency (FRF, ITL),
+ * which has no `exchangeRates` row, and the turn engine reads them at the
+ * authored rate, so every reader must too or it shows them 4.2x or 833x high.
+ */
+export function withAuthoredEraRates(
+  rates: Map<CurrencyCode, number>,
+  preset: string | undefined
+): Map<CurrencyCode, number> {
+  for (const code of new Set([
+    ...Object.values(COUNTRY_CURRENCY_MAP),
+    ...FOREX_ACTIVE_CURRENCIES,
+  ])) {
     if (rates.has(code)) continue;
     const era = eraRateForCurrency(code, preset);
     if (era !== undefined) rates.set(code, era);
@@ -406,6 +425,9 @@ export async function loadFxRatesRecord(db: Db): Promise<Partial<Record<Currency
 
 export function resetCorpFxRateCacheForTests(): void {
   if (process.env.NODE_ENV !== "test") return;
-  fxRateCache = null;
-  fxRateCachePromise = null;
+  fxRateCaches = new WeakMap();
+}
+
+export function invalidateCorpFxRateCache(db: Db): void {
+  fxRateCaches.delete(db);
 }

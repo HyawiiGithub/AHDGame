@@ -1,15 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "mongodb";
+import { resolveNationalizationAuction as resolveCurrentAuction } from "./privatizationAuction";
 import { ObjectId } from "mongodb";
-import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
+import { bulkOps, createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: vi.fn(async (db, work) => work(db)),
+}));
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  fenceEconomicTurn: vi.fn(async () => null),
+}));
 vi.mock("@/lib/mongodb", () => ({ getDb: vi.fn() }));
 vi.mock("@/lib/currency/featureFlag", () => ({ isForexEnabled: vi.fn().mockResolvedValue(false) }));
 vi.mock("@/lib/financialTxLog/atomicCashGuard", () => ({
   atomicallyDebitCharacterCash: vi.fn().mockResolvedValue({ ok: true, newBalance: 0 }),
-  refundCharacterCash: vi.fn().mockResolvedValue(undefined),
+  refundCharacterCash: vi.fn().mockResolvedValue(true),
   atomicallyDebitCorpLiquidCapital: vi.fn().mockResolvedValue({ ok: true, newBalance: 0 }),
-  refundCorpLiquidCapital: vi.fn().mockResolvedValue(undefined),
+  refundCorpLiquidCapital: vi.fn().mockResolvedValue(true),
 }));
 vi.mock("@/lib/corporations/cleanupShareMarketActivity", () => ({
   cleanupShareMarketActivityForCorporations: vi.fn().mockResolvedValue(undefined),
@@ -22,7 +30,7 @@ vi.mock("./nationalCorporation", () => ({
   isStateOwned: (c: { countryOwnerId?: string; ownershipState?: string }) =>
     !!c.countryOwnerId || c.ownershipState === "stateOwned",
 }));
-vi.mock("./treasury", () => ({ creditTreasuryProceeds: vi.fn().mockResolvedValue(0) }));
+vi.mock("./treasury", () => ({ creditTreasuryProceedsPaired: vi.fn().mockResolvedValue(0) }));
 vi.mock("@/lib/wireEvent", () => ({
   logWireEvent: vi.fn(),
   wireHeadlineCorpPrivatized: vi.fn().mockReturnValue("headline"),
@@ -57,6 +65,15 @@ function baseAuction(overrides: Record<string, unknown> = {}) {
     bids: [],
     ...overrides,
   };
+}
+
+async function resolveStoredAuction(
+  db: MockDb,
+  auction: ReturnType<typeof baseAuction>,
+  turn: number
+) {
+  db.collectionMocks.nationalizationAuctions.findOne.mockResolvedValue(auction);
+  return resolveCurrentAuction(db as unknown as Db, auction as never, turn);
 }
 
 describe("placeAuctionBid", () => {
@@ -410,6 +427,7 @@ describe("reabsorbSpunOutCorp", () => {
       countryId: "US",
       liquidCapital: 500,
     });
+    db.collectionMocks.corporateSectors.bulkWrite.mockResolvedValueOnce({ matchedCount: 2 });
     const { reabsorbSpunOutCorp } = await import("./privatizationAuction");
     await reabsorbSpunOutCorp(
       db as unknown as Db,
@@ -419,8 +437,10 @@ describe("reabsorbSpunOutCorp", () => {
     );
 
     // Both energy sectors routed back to the primary, absorbedAtTurn re-stamped.
-    const movedUpdates = db.collectionMocks.corporateSectors.updateOne.mock.calls.filter(
-      ([, update]) => update.$set?.corporationId?.toString() === primaryId.toString()
+    const movedUpdates = bulkOps(db.collectionMocks.corporateSectors.bulkWrite).filter(
+      ([, update]) =>
+        (update.$set as { corporationId?: ObjectId } | undefined)?.corporationId?.toString() ===
+        primaryId.toString()
     );
     expect(movedUpdates).toHaveLength(2);
     expect(movedUpdates.map(([filter]) => filter._id)).toEqual([firstSectorId, secondSectorId]);
@@ -432,9 +452,9 @@ describe("reabsorbSpunOutCorp", () => {
         })
       );
       expect(filter["constructionPropertyTransition.key"]).toBe(
-        `reabsorb:${shellId.toHexString()}:42:${filter._id.toHexString()}`
+        `reabsorb:${shellId.toHexString()}:42:${(filter._id as ObjectId).toHexString()}`
       );
-      expect(update.$set.absorbedAtTurn).toBe(42);
+      expect((update.$set as { absorbedAtTurn?: number }).absorbedAtTurn).toBe(42);
     }
     // Residual cash → primary.
     const corpUpd = db.collectionMocks.corporations.findOneAndUpdate.mock.calls.find(
@@ -495,19 +515,19 @@ describe("resolveNationalizationAuction", () => {
       homeState: "CA",
     });
 
-    const { resolveNationalizationAuction } = await import("./privatizationAuction");
-    const { creditTreasuryProceeds } = await import("./treasury");
+    const { creditTreasuryProceedsPaired } = await import("./treasury");
     const { refundCharacterCash } = await import("@/lib/financialTxLog/atomicCashGuard");
 
-    const result = await resolveNationalizationAuction(db as unknown as Db, auction as never, 50);
+    const result = await resolveStoredAuction(db, auction, 50);
 
     expect(result).toBe("sold");
-    expect(vi.mocked(creditTreasuryProceeds)).toHaveBeenCalledWith(
+    expect(vi.mocked(creditTreasuryProceedsPaired)).toHaveBeenCalledWith(
       db,
-      "US",
-      5000,
-      expect.any(Date),
-      expect.objectContaining({ flow: "privatization_auction_proceeds" })
+      expect.objectContaining({
+        countryId: "US",
+        amountLocal: 5000,
+        flow: "privatization_auction_proceeds",
+      })
     );
     // Loser refunded; winner not.
     expect(vi.mocked(refundCharacterCash)).toHaveBeenCalledWith(db, loserId, "USD", 3000, false);
@@ -585,8 +605,7 @@ describe("resolveNationalizationAuction", () => {
       return Promise.resolve(null);
     });
 
-    const { resolveNationalizationAuction } = await import("./privatizationAuction");
-    const result = await resolveNationalizationAuction(db as unknown as Db, auction as never, 50);
+    const result = await resolveStoredAuction(db, auction, 50);
 
     expect(result).toBe("sold");
     const upd = db.collectionMocks.corporations.updateOne.mock.calls.find(
@@ -616,10 +635,9 @@ describe("resolveNationalizationAuction", () => {
       project: vi.fn().mockReturnThis(),
     });
 
-    const { resolveNationalizationAuction } = await import("./privatizationAuction");
     const { refundCharacterCash } = await import("@/lib/financialTxLog/atomicCashGuard");
 
-    const result = await resolveNationalizationAuction(db as unknown as Db, auction as never, 60);
+    const result = await resolveStoredAuction(db, auction, 60);
 
     expect(result).toBe("passedIn");
     expect(vi.mocked(refundCharacterCash)).toHaveBeenCalledWith(db, loserId, "USD", 500, false);
@@ -649,6 +667,9 @@ describe("resolveNationalizationAuction", () => {
       sort: vi.fn().mockReturnThis(),
       project: vi.fn().mockReturnThis(),
     });
+    db.collectionMocks.nationalizationAuctions.findOne.mockImplementation(async (filter) =>
+      baseAuction({ _id: filter._id, bids: [] })
+    );
     // First claim throws → isolated; second resolves (no winner, no shell → passedIn).
     db.collectionMocks.nationalizationAuctions.updateOne
       .mockRejectedValueOnce(new Error("boom"))

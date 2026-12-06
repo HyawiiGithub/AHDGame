@@ -3,7 +3,7 @@ import { Suspense } from "react";
 import { RegionPageSkeleton, RegionTabsSkeleton } from "./RegionPageSkeleton";
 import { notFound } from "next/navigation";
 import { getDb } from "@/lib/mongodb";
-import type { State, PoliticalParty, GameState, GameConfig } from "@/lib/db/types";
+import type { State, GameState, GameConfig } from "@/lib/db/types";
 import type { StateDemographics } from "@/lib/db/types/demographics";
 import {
   canonicalRegionId,
@@ -15,11 +15,9 @@ import {
 } from "@/lib/constants/countries";
 import { UK_REGIONS, UK_NATIONS } from "@/lib/constants/uk";
 import { getAuthUserWithCharacter } from "@/lib/auth";
-import { isOnboardingChecklistEnabled } from "@/lib/onboarding/featureFlag";
 import { isOnboardingDismissed } from "@/lib/onboarding/checklist";
 import { OnboardingStepTracker } from "@/components/onboarding/OnboardingStepTracker";
 import { resolveOfficeAccess } from "@/lib/governorOffice/access";
-import { calculateStateLean } from "@/lib/utils/demographics";
 import { isRegionalConditionsOverviewEnabled } from "@/lib/states/conditions/featureFlag";
 import { formatPopulation, formatGDP } from "@/lib/utils/formatters";
 import { getCurrencyPrefix } from "@/lib/utils/budgetCalculations";
@@ -27,6 +25,8 @@ import { getRegionCensusData } from "@/lib/seeds/regionCensusData";
 import { regionUrl as buildRegionUrl, regionApprovalUrl, countryUrl } from "@/lib/urls";
 import { StatePageTabs } from "@/components/StatePageTabs";
 import { RegionHeader } from "@/components/state/RegionHeader";
+import { SenateAppointmentButton } from "@/components/governors/SenateAppointmentButton";
+import { getVacantUSSenateClasses } from "@/lib/governors/senateVacancy";
 import { getBucketProfileForRegion } from "@/lib/demographics/bucketProfile";
 import { loadProfileLegislativePriorities } from "@/lib/demographics/legislativePriorities/overrides";
 import { priorityWorldContext } from "@/lib/demographics/legislativePriorities/rules";
@@ -37,24 +37,32 @@ import UKRegionClient from "@/app/uk/region/[regionId]/UKRegionClient";
 import { getStateOverview } from "@/lib/states/overview/getStateOverview";
 import { getStateRegLedger } from "@/lib/states/overview/getStateRegLedger";
 import { isSameCountry } from "@/lib/api/sameCountry";
-import type { RegionPartyPosition } from "@/lib/demographics/preferredParty";
 import {
   toIsoStringOrNull,
   getRegionState,
   getUserData,
   getCurrentPartyNav,
   getRegionDemographics,
+  getElectorateProjectionParties,
   getRegionTurnout,
   getStatePartyBudgets,
   getRegionPartyOrg,
   getRegionGovernmentApproval,
   getRegionPlayers,
+  serializeRegionPlayers,
   getRegionNPPs,
   getRegionOfficials,
   serializePartyOrg,
 } from "./regionData";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
 import { getRegionOfficialBuckets } from "@/lib/legislature/chamberOfficeType";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { demographicDefaultsCollection } from "@/lib/db/repositories/demographicDefaults";
+import { loadCountryLeanScale } from "@/lib/regionLean/loadCountryLeanScale";
+import { regionLeanDisplay } from "@/lib/regionLean/scale";
 
 interface Props {
   params: Promise<{ code: string; id: string }>;
@@ -77,9 +85,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
   const stateId = id;
   const db = await getDb();
-  const state = await db
-    .collection<State>("states")
-    .findOne({ _id: stateId, countryId: countryId });
+  const state = await statesCollection(db).findOne({ _id: stateId, countryId: countryId });
   if (!state) return {};
   const config = getCountryConfig(countryId);
   return {
@@ -122,21 +128,17 @@ async function renderUKRegion(regionCode: string) {
     getRegionTurnout(stateId, "UK"),
     getStateOverview(db, { countryId: "UK", stateId }),
     // Independent of every other query — batch it instead of a trailing RTT (O2).
-    db
-      .collection<GameState>("gameState")
-      .findOne(
-        { _id: "current" },
-        { projection: { preset: 1, currentYear: 1, startingYear: 1, eraSystemEnabled: 1 } }
-      ),
-    db
-      .collection<StateDemographics>("demographicDefaults")
-      .findOne(
-        { _id: stateId },
-        { projection: { layer1PositionOverrides: 1, layer1TurnoutOverrides: 1 } }
-      ),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { preset: 1, currentYear: 1, startingYear: 1 } }
+    ),
+    demographicDefaultsCollection(db).findOne(
+      { _id: stateId },
+      { projection: { layer1PositionOverrides: 1, layer1TurnoutOverrides: 1 } }
+    ),
   ]);
 
-  const { demographics, categories } = demographicsData;
+  const { demographics } = demographicsData;
   const governmentApproval = approvalData?.approval ?? null;
   const approvalBase = approvalData?.baseApproval ?? null;
   const approvalModifiers = approvalData?.modifiers ?? [];
@@ -149,9 +151,7 @@ async function renderUKRegion(regionCode: string) {
           economicLean: state.cachedEconomicLean,
           socialLean: state.cachedSocialLean,
         }
-      : demographics
-        ? calculateStateLean(demographics, categories)
-        : null;
+      : null;
   const isZeroed = calculatedLeans?.economicLean === 0 && calculatedLeans?.socialLean === 0;
   if (!calculatedLeans || isZeroed) {
     calculatedLeans =
@@ -214,18 +214,7 @@ async function renderUKRegion(regionCode: string) {
     officeType: o.officeType,
   }));
 
-  const sortedPlayers = [...players].sort(
-    (a, b) => (b.politicalInfluence || 0) - (a.politicalInfluence || 0)
-  );
-  const serializedPlayers = sortedPlayers.map((p) => ({
-    ...p,
-    _id: p._id.toString(),
-    userId: p.userId.toString(),
-    // factionId is an ObjectId (or null) — must be stringified to avoid the
-    // "Only plain objects can be passed to Client Components" hydration error.
-    factionId: p.factionId ? p.factionId.toString() : null,
-    politicalInfluence: p.politicalInfluence || 0,
-  }));
+  const serializedPlayers = serializeRegionPlayers(players);
 
   const sortedNPPs = [...npps].sort(
     (a, b) => (b.politicalInfluence || 0) - (a.politicalInfluence || 0)
@@ -258,7 +247,10 @@ async function renderUKRegion(regionCode: string) {
     : null;
   // English non-London regions have no devolved executive — hide the chip.
   const showUKExecutive =
-    stateId === "SCO" || stateId === "WAL" || stateId === "NIR" || stateId === "LON";
+    countryHasFeature("scoUi", stateId) ||
+    countryHasFeature("walUi", stateId) ||
+    stateId === "NIR" ||
+    stateId === "LON";
 
   // Office-link visibility: holder OR authorized party officer of an NPP-held
   // First Minister's office (state Chair/Vice; national Chair/Vice when neither).
@@ -268,9 +260,10 @@ async function renderUKRegion(regionCode: string) {
 
   // Bug #0668: treat a viewer from another country as unaffiliated for this UK
   // region so cross-country party-id collisions don't surface party actions.
-  const gameConfig = await db
-    .collection<GameConfig>("gameConfig")
-    .findOne({ _id: "default" }, { projection: { regionalConditionsOverviewEnabled: 1 } });
+  const gameConfig = await gameConfigCollection(db).findOne(
+    { _id: "default" },
+    { projection: { regionalConditionsOverviewEnabled: 1 } }
+  );
   const regionalConditionsOverviewEnabled = await isRegionalConditionsOverviewEnabled(gameConfig);
 
   const viewerPartyIdForRegion = isSameCountry(userData?.character, { countryId: "UK" })
@@ -284,7 +277,6 @@ async function renderUKRegion(regionCode: string) {
         nation={nation}
         state={serializedState}
         demographics={serializedDemographics}
-        categories={categories}
         censusData={censusData}
         partyOrg={serializedPartyOrg}
         calculatedLeans={calculatedLeans}
@@ -350,21 +342,18 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
     getStateOverview(db, { countryId, stateId }),
     getStatePartyBudgets(db, countryId, stateId),
     getStateRegLedger(db, { countryId, stateId }),
-    db
-      .collection<GameState>("gameState")
-      .findOne(
-        { _id: "current" },
-        { projection: { preset: 1, currentYear: 1, startingYear: 1, eraSystemEnabled: 1 } }
-      ),
-    db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { regionalConditionsOverviewEnabled: 1 } }),
-    db
-      .collection<StateDemographics>("demographicDefaults")
-      .findOne(
-        { _id: stateId },
-        { projection: { layer1PositionOverrides: 1, layer1TurnoutOverrides: 1 } }
-      ),
+    gameStateCollection(db).findOne(
+      { _id: "current" },
+      { projection: { preset: 1, currentYear: 1, startingYear: 1 } }
+    ),
+    gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { regionalConditionsOverviewEnabled: 1 } }
+    ),
+    demographicDefaultsCollection(db).findOne(
+      { _id: stateId },
+      { projection: { layer1PositionOverrides: 1, layer1TurnoutOverrides: 1 } }
+    ),
   ]);
 
   const activePreset = gameStateDoc?.preset ?? DEFAULT_SEED_PRESET;
@@ -372,52 +361,31 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
 
   // The remaining reads below all depend only on data this batch already
   // returned, so they resolve together instead of as three separate round
-  // trips: viewer party, office access and the region's major parties.
-  const [regionalConditionsOverviewEnabled, currentParty, officeCanManage, regionPartyDocs] =
-    await Promise.all([
-      // Pure config check — no round trip, kept in the batch for ordering.
-      Promise.resolve(isRegionalConditionsOverviewEnabled(gameConfig)),
-      // Viewer's party — used by the RegionDropdown to surface a "My Party" link
-      // to this region's party-branch page when the viewer is in this country.
-      getCurrentPartyNav(userData?.character),
-      // Whether the viewer may reach the regional executive's Office page — the
-      // human holder, OR an authorized party officer of an NPP-held office (state
-      // Chair/Vice, or national Chair/Vice when the state party has neither).
-      // Drives the "Office →" link visibility.
-      userData?.character?._id
-        ? resolveOfficeAccess(db, countryId, state._id, userData.character._id).then(
-            (access) => access.canManage
-          )
-        : Promise.resolve(false),
-      // Region major parties (with positions) for the Demographics dossier's
-      // preferred-party derivation. `isDefault` parties are the country's built-in
-      // major parties and are the only records that reliably carry econ/social
-      // positions; the semantic `majorPartyIds` codes have no PoliticalParty field
-      // to match against, so we select by `isDefault` here.
-      db
-        .collection<PoliticalParty>("politicalParties")
-        .find({ countryId, isDefault: true })
-        .project<
-          Pick<
-            PoliticalParty,
-            | "sequentialId"
-            | "name"
-            | "abbreviation"
-            | "color"
-            | "economicPosition"
-            | "socialPosition"
-          >
-        >({
-          sequentialId: 1,
-          name: 1,
-          abbreviation: 1,
-          color: 1,
-          economicPosition: 1,
-          socialPosition: 1,
-        })
-        .sort({ sequentialId: 1 })
-        .toArray(),
-    ]);
+  // trips: viewer party, office access and the region's active parties.
+  const [
+    regionalConditionsOverviewEnabled,
+    currentParty,
+    officeCanManage,
+    regionParties,
+    leanScale,
+  ] = await Promise.all([
+    // Pure config check — no round trip, kept in the batch for ordering.
+    Promise.resolve(isRegionalConditionsOverviewEnabled(gameConfig)),
+    // Viewer's party — used by the RegionDropdown to surface a "My Party" link
+    // to this region's party-branch page when the viewer is in this country.
+    getCurrentPartyNav(userData?.character),
+    // Whether the viewer may reach the regional executive's Office page — the
+    // human holder, OR an authorized party officer of an NPP-held office (state
+    // Chair/Vice, or national Chair/Vice when the state party has neither).
+    // Drives the "Office →" link visibility.
+    userData?.character?._id
+      ? resolveOfficeAccess(db, countryId, state._id, userData.character._id).then(
+          (access) => access.canManage
+        )
+      : Promise.resolve(false),
+    getElectorateProjectionParties(db, countryId),
+    loadCountryLeanScale(db, countryId),
+  ]);
 
   // Per-bucket electorate profile for the Demographics tab. Derived from the
   // same granular units the vote engine uses, so the tab cannot disagree with
@@ -442,7 +410,7 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
   const governmentApproval = approvalData?.approval ?? null;
   const approvalBaseScore = approvalData?.baseApproval ?? null;
   const approvalModifiers = approvalData?.modifiers ?? [];
-  const { demographics, categories } = demographicsData;
+  const { demographics } = demographicsData;
 
   // Calculate state leans from demographics or fallback to legacy/cached values
   let calculatedLeans =
@@ -451,9 +419,7 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
           economicLean: state.cachedEconomicLean,
           socialLean: state.cachedSocialLean,
         }
-      : demographics
-        ? calculateStateLean(demographics, categories)
-        : null;
+      : null;
   const isZeroed = calculatedLeans?.economicLean === 0 && calculatedLeans?.socialLean === 0;
 
   if (!calculatedLeans || isZeroed) {
@@ -480,6 +446,13 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
   const regionalExecutiveOfficeKey = getRegionalExecutiveOfficeKey(countryId);
   const governor = officials.find((o) => o.officeType === regionalExecutiveOfficeKey) ?? null;
   const governorDisplayName = governor?.characterName;
+  const viewerCharacterId = userData?.character?._id;
+  const senateVacancies =
+    countryId === COUNTRY_CONFIGS.US.id &&
+    viewerCharacterId &&
+    governor?.characterId?.equals(viewerCharacterId)
+      ? await getVacantUSSenateClasses(db, stateId)
+      : [];
 
   const serializedGovernor = governor
     ? {
@@ -505,15 +478,10 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
   // unions both so seated deputies actually appear (ticket #1121).
   const countryConfig = getCountryConfig(countryId);
 
-  const regionParties: RegionPartyPosition[] = regionPartyDocs.map((p) => ({
-    partyId: String(p.sequentialId),
-    name: p.name,
-    abbreviation: p.abbreviation ?? String(p.sequentialId),
-    color: p.color ?? "#888888",
-    economicPosition: p.economicPosition ?? 0,
-    socialPosition: p.socialPosition ?? 0,
-  }));
-
+  // Party-lean label and centred tones for the header and demographics tab.
+  const leanDisplay = calculatedLeans
+    ? regionLeanDisplay(leanScale, calculatedLeans.economicLean, calculatedLeans.socialLean)
+    : null;
   const { senatorTypes, houseRepTypes, stateSenatorTypes } = getRegionOfficialBuckets(countryId);
 
   const serializeOfficial = (o: (typeof officials)[number]) => ({
@@ -533,18 +501,7 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
     governor: serializedGovernor,
   };
 
-  const sortedPlayers = [...players].sort(
-    (a, b) => (b.politicalInfluence || 0) - (a.politicalInfluence || 0)
-  );
-  const serializedPlayers = sortedPlayers.map((p) => ({
-    ...p,
-    _id: p._id.toString(),
-    userId: p.userId.toString(),
-    // factionId is an ObjectId (or null) — must be stringified to avoid the
-    // "Only plain objects can be passed to Client Components" hydration error.
-    factionId: p.factionId ? p.factionId.toString() : null,
-    politicalInfluence: p.politicalInfluence || 0,
-  }));
+  const serializedPlayers = serializeRegionPlayers(players);
 
   const serializedDemographics = demographics
     ? {
@@ -572,12 +529,11 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
 
   const regionUrl = buildRegionUrl(countryId, regionCode);
 
-  // Bug #0668: party sequentialIds collide across countries, so a foreign
-  // viewer's party id can map onto a same-id local party — surfacing the
-  // Contest panel / Quick Actions / budget cards for the wrong country. Treat
-  // the viewer as unaffiliated for this region when they belong to a different
-  // country. (`isSameCountry` resolves a missing country to "US", preserving
-  // legacy US characters.)
+  // Party sequentialIds collide across countries, so a foreign viewer's
+  // party id can map onto a same-id local party. Treat the viewer as
+  // unaffiliated for this region when they belong to a different country.
+  // (`isSameCountry` resolves a missing country to "US", preserving legacy
+  // US characters.)
   const viewerPartyIdForRegion = isSameCountry(userData?.character, { countryId })
     ? (userData?.character?.party ?? null)
     : null;
@@ -602,6 +558,7 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
             count: state.houseDistricts,
           }}
           leans={calculatedLeans}
+          leanDisplay={leanDisplay}
           approval={
             governmentApproval != null
               ? {
@@ -625,7 +582,9 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
           }
           motto={STATE_MOTTOS[state._id] ?? null}
           comprising={
-            countryId === "IE" ? (IE_REGION_CONSTITUENT_COUNCILS[state._id] ?? null) : null
+            countryHasFeature("ieUi", countryId)
+              ? (IE_REGION_CONSTITUENT_COUNCILS[state._id] ?? null)
+              : null
           }
           relocate={{
             userHomeState: userData?.character?.homeState,
@@ -633,6 +592,25 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
           }}
           currentParty={currentParty}
         />
+
+        {senateVacancies.length > 0 && (
+          <section
+            aria-labelledby="senate-vacancy-title"
+            className="mb-6 rounded-xl border border-card-border bg-card p-4"
+          >
+            <h2 id="senate-vacancy-title" className="mb-2 text-heading font-semibold">
+              US Senate vacancies
+            </h2>
+            <ul className="space-y-2">
+              {senateVacancies.map((senateClass) => (
+                <li key={senateClass} className="flex flex-wrap items-center justify-between gap-2">
+                  <span>Class {senateClass}</span>
+                  <SenateAppointmentButton state={stateId} senateClass={senateClass} />
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         {/* Tabbed Content */}
         <Suspense fallback={<RegionTabsSkeleton />}>
@@ -642,10 +620,10 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
             players={serializedPlayers}
             npps={serializedNPPs}
             demographics={serializedDemographics}
-            categories={categories}
             censusData={getRegionCensusData(countryId, state._id, activePreset)}
             calculatedLeans={calculatedLeans}
             regionParties={regionParties}
+            leanDisplay={leanDisplay}
             partyOrg={serializedPartyOrg}
             turnoutData={turnoutData}
             bucketProfile={bucketProfile}
@@ -668,9 +646,9 @@ async function renderGenericRegion(countryId: CountryId, regionCode: string) {
 // ── Page component ──
 
 /**
- * Whether to record the "scout-state" onboarding step for this viewer: flag
- * on, this is the viewer's own home region, checklist not dismissed, and the
- * step not yet stored.
+ * Whether to record the "scout-state" onboarding step for this viewer: this is
+ * the viewer's own home region, checklist not dismissed, and the step not yet
+ * stored.
  */
 async function shouldTrackScoutState(countryId: CountryId, regionCode: string): Promise<boolean> {
   try {
@@ -679,8 +657,7 @@ async function shouldTrackScoutState(countryId: CountryId, regionCode: string): 
     if (!character) return false;
     if (character.countryId !== countryId || character.homeState !== regionCode) return false;
     if (isOnboardingDismissed(character)) return false;
-    if (character.onboarding?.steps?.["scout-state"] !== undefined) return false;
-    return isOnboardingChecklistEnabled();
+    return character.onboarding?.steps?.["scout-state"] === undefined;
   } catch {
     return false;
   }

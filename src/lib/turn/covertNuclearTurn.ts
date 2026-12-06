@@ -1,3 +1,4 @@
+import { withSessionDb } from "@/lib/db/sessionDb";
 import type { Db } from "mongodb";
 import type { CountryId } from "@/lib/constants/countries";
 import { stepCovertProgram } from "@/lib/military/covertNuclear";
@@ -8,7 +9,6 @@ import {
   putCovertNuclearProgram,
 } from "@/lib/db/collections/covertNuclearPrograms";
 import {
-  creditAppropriation,
   debitAppropriation,
   getDefenseAppropriation,
   uncommittedFrom,
@@ -26,33 +26,26 @@ const NOTHING: CovertNuclearTurnResult = { spent: 0, discovered: false };
 
 /**
  * Per-turn: the covert programme's quiet grind, run right after the overt
- * stockpile accrual in the same defence loop, for COVERT_CAPABLE countries only.
+ * stockpile accrual, for COVERT_CAPABLE countries only.
  *
  * Money follows the nuclearProductionTurn pattern: size the turn against the
- * UNCOMMITTED appropriation, take the cash through the guarded
- * `debitAppropriation` so a concurrent spend loses cleanly, and refund on a
- * failed programme write. Covert funding deliberately IGNORES
- * `defenceProcurementPaused`: the programme is off the books by design.
- *
- * A country that never opened the programme (no doc, no funding, no stages) is
- * skipped without a write, so the collection only carries countries that acted.
+ * UNCOMMITTED appropriation, debit through the guarded `debitAppropriation` so
+ * a concurrent spend loses cleanly. The programme and debit commit together.
+ * Covert funding deliberately IGNORES `defenceProcurementPaused`: the programme
+ * is off the books by design.
  *
  * Discovery is a Soviet crackdown: a world tension spike, a public wire story
- * that names undeclared facilities but never the programme's actual stage, and
- * the approval hit above. The public learns there was SOMETHING, not what.
+ * naming undeclared facilities but never the programme's actual stage.
  */
-export async function applyCovertNuclearTurn(
+async function applyCovertNuclearTurnInTransaction(
   db: Db,
   countryId: CountryId,
-  turn: number,
-  gates: { coldWarEnabled?: boolean }
+  turn: number
 ): Promise<CovertNuclearTurnResult> {
-  if (gates.coldWarEnabled !== true) return NOTHING;
-
   // Never started: no doc, nothing funded, nothing built. Skip without a write
   // so the collection never grows a doc for a country that never opened it.
   const doc = await getCovertNuclearProgramsCollection(db).findOne({ _id: countryId });
-  if (!doc) return NOTHING;
+  if (!doc || (doc.lastProcessedTurn ?? -1) >= turn) return NOTHING;
   const state = { ...emptyCovertNuclearProgram(countryId), ...doc };
 
   const pot = await getDefenseAppropriation(db, countryId);
@@ -68,17 +61,12 @@ export async function applyCovertNuclearTurn(
     if (!paid) result = stepCovertProgram(state, 0, roll);
   }
 
-  try {
-    await putCovertNuclearProgram(db, {
-      ...state,
-      ...result.state,
-      _id: countryId,
-    });
-  } catch (error) {
-    // Refund a turn that never persisted - money must not vanish on a failed write.
-    if (result.spent > 0) await creditAppropriation(db, countryId, result.spent);
-    throw error;
-  }
+  await putCovertNuclearProgram(db, {
+    ...state,
+    ...result.state,
+    lastProcessedTurn: turn,
+    _id: countryId,
+  });
 
   if (result.discovered) {
     // Shared with the patron's intelligence service, which can reach the same
@@ -87,4 +75,13 @@ export async function applyCovertNuclearTurn(
   }
 
   return { spent: result.spent, discovered: result.discovered };
+}
+
+export async function applyCovertNuclearTurn(
+  db: Db,
+  ...args: Parameters<typeof applyCovertNuclearTurnInTransaction> extends [Db, ...infer Rest]
+    ? Rest
+    : never
+) {
+  return withSessionDb(db, (tx) => applyCovertNuclearTurnInTransaction(tx, ...args));
 }

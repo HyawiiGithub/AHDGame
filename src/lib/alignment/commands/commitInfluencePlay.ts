@@ -1,3 +1,4 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
 /**
  * Commit an influence play: a member spends its organization's pooled fund to
  * pull a nation toward that org's alignment pole.
@@ -14,21 +15,18 @@ import {
   type InternationalOrganizationId,
 } from "@/lib/constants/internationalOrganizations";
 import { getAlignmentPlaysCollection, getCountryAlignmentsCollection } from "@/lib/db/collections";
-import type { GameState } from "@/lib/db/types";
 import {
   disburseFromOrganizationFund,
   localToUsd,
   resolveOrgFundCurrencyCountry,
 } from "@/lib/internationalOrganizations/organizationFund";
 import { loadGdpUsdMillionsByEntity } from "@/lib/internationalOrganizations/entityGdp";
-import { isIntOrgAlignmentEnabled } from "../featureFlag";
 import { leadFor } from "../project";
 import { MIN_PLAY_POINTS, pointsForSpend } from "../influence";
 import { roundToShareGrid } from "../normalize";
 import { loadAlignmentTopology } from "../topology";
 
 export type CommitPlayFailure =
-  | "gate-off"
   | "no-channel"
   | "unknown-target"
   | "target-locked"
@@ -39,7 +37,7 @@ export type CommitPlayFailure =
 export type CommitPlayResult =
   { ok: true; amountUsd: number } | { ok: false; reason: CommitPlayFailure };
 
-export async function commitInfluencePlay(params: {
+async function commitInfluencePlayInTransaction(params: {
   db: Db;
   organizationId: InternationalOrganizationId;
   sponsorCountryId: CountryId;
@@ -49,11 +47,6 @@ export async function commitInfluencePlay(params: {
   year: number;
 }): Promise<CommitPlayResult> {
   const { db } = params;
-
-  const gs = await db
-    .collection<GameState>("gameState")
-    .findOne({ _id: "current" }, { projection: { intOrgAlignmentEnabled: 1 } });
-  if (!(await isIntOrgAlignmentEnabled(gs ?? {}))) return { ok: false, reason: "gate-off" };
 
   // An org can only carry influence through a channel this era defines. Most
   // orgs have none in most eras, and that is a refusal, not an error.
@@ -89,11 +82,11 @@ export async function commitInfluencePlay(params: {
   const amountUsd = localToUsd(fundCountry, amountLocal);
 
   // A spend too small to buy even one grid step (a hundredth of a point) would
-  // resolve to zero applied points and be refunded a turn later — a submission
-  // and a turn spent to move nothing, which reads as "the button does nothing".
-  // Refuse it up front, BEFORE any debit, so the panel can tell the player the
-  // minimum spend instead. Priced on the raw points the spend buys, matching the
-  // per-point cost the dossier quotes (ticket #1213).
+  // resolve to zero applied points and be refunded a turn later, wasting a
+  // submission and a turn for no movement, which reads as "the button does
+  // nothing". Refuse it up front, BEFORE any debit, so the panel can tell the
+  // player the minimum spend instead. Priced on the raw points the spend buys,
+  // matching the per-point cost the dossier quotes.
   if (roundToShareGrid(pointsForSpend(amountUsd, targetGdpUsd)) < MIN_PLAY_POINTS) {
     return { ok: false, reason: "below-min-points" };
   }
@@ -120,4 +113,10 @@ export async function commitInfluencePlay(params: {
   });
 
   return { ok: true, amountUsd };
+}
+
+export async function commitInfluencePlay(
+  params: Parameters<typeof commitInfluencePlayInTransaction>[0]
+): Promise<CommitPlayResult> {
+  return withAtomicResult(params.db, (db) => commitInfluencePlayInTransaction({ ...params, db }));
 }

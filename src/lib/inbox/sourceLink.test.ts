@@ -2,6 +2,29 @@ import { describe, it, expect } from "vitest";
 import { resolveSourceLink } from "./sourceLink";
 
 describe("resolveSourceLink", () => {
+  it("links a sector attack to the affected sector or its region economy", () => {
+    expect(
+      resolveSourceLink("corp_sector_attacked", { defenderCorporationId: "corp", sectorId: "site" })
+        ?.href
+    ).toBe("/corporation/corp/sector/site");
+    expect(
+      resolveSourceLink("corp_sector_attacked", { countryId: "US", stateId: "GA" })?.href
+    ).toBe("/country/us/region/GA?tab=economy");
+  });
+
+  it("links party election notices to their ballot pages", () => {
+    expect(
+      resolveSourceLink("leadership_election_opened", {
+        countryId: "US",
+        stateId: "GA",
+        partyId: "2",
+      })?.href
+    ).toBe("/country/us/region/GA/party/2");
+    expect(
+      resolveSourceLink("committee_election_opened", { countryId: "US", partyId: "2" })?.href
+    ).toBe("/country/us/parties/2");
+  });
+
   it("links new tender alerts to the specific opportunity", () => {
     expect(
       resolveSourceLink("government_contract_opened", {
@@ -29,17 +52,19 @@ describe("resolveSourceLink", () => {
       stateId: "CA",
       countryId: "US",
     });
-    expect(s?.href).toBe("/country/us/region/ca/legislature/bills/abc123");
+    expect(s?.href).toBe("/country/us/region/CA/legislature/bills/abc123");
     expect(s?.label).toBe("View bill");
   });
 
   it("falls back to US country for legacy state bill notifications without countryId", () => {
     const s = resolveSourceLink("system", { billId: "abc123", stateId: "TX" });
-    expect(s?.href).toBe("/country/us/region/tx/legislature/bills/abc123");
+    expect(s?.href).toBe("/country/us/region/TX/legislature/bills/abc123");
   });
 
   it("links an election notification", () => {
-    expect(resolveSourceLink("general_win", { electionId: "e1" })?.href).toBe("/elections/e1");
+    expect(resolveSourceLink("general_win", { electionId: "e1" })?.href).toBe(
+      "/campaign-manager?race=e1"
+    );
   });
 
   it("returns null when no resolvable metadata", () => {
@@ -50,7 +75,7 @@ describe("resolveSourceLink", () => {
   // ── Election ────────────────────────────────────────────────────────────
   it("election link has correct label", () => {
     const s = resolveSourceLink("primary_win", { electionId: "e2" });
-    expect(s?.href).toBe("/elections/e2");
+    expect(s?.href).toBe("/campaign-manager?race=e2");
     expect(s?.label).toBe("View election");
   });
 
@@ -161,17 +186,17 @@ describe("resolveSourceLink", () => {
   });
 
   // ── Feedback ─────────────────────────────────────────────────────────────
-  it("feedback_status_changed links to admin feedback tab", () => {
+  it("feedback_status_changed links to the admin suggestions tool", () => {
     const s = resolveSourceLink("feedback_status_changed", {
       issueNumber: 42,
     });
-    expect(s?.href).toBe("/admin?tab=feedback&issue=42");
+    expect(s?.href).toBe("/control/support/suggestions");
     expect(s?.label).toBe("View issue #42");
   });
 
-  it("new_feedback links to admin feedback tab", () => {
+  it("new_feedback links to the admin suggestions tool", () => {
     const s = resolveSourceLink("new_feedback", { issueNumber: 5 });
-    expect(s?.href).toBe("/admin?tab=feedback&issue=5");
+    expect(s?.href).toBe("/control/support/suggestions");
     expect(s?.label).toBe("View #5");
   });
 
@@ -180,7 +205,7 @@ describe("resolveSourceLink", () => {
     const s = resolveSourceLink("new_player_suggestion", {
       suggestionIssueNumber: 3,
     });
-    expect(s?.href).toBe("/admin?tab=support&sub=suggestions&issue=3");
+    expect(s?.href).toBe("/control/support/suggestions?issue=3");
     expect(s?.label).toBe("Review S#3");
   });
 

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ObjectId } from "mongodb";
-import type { Corporation, CorporateSector, UnownedSector } from "@/lib/db/types";
+import type { Corporation, CorporateSector } from "@/lib/db/types";
+import {
+  candidate,
+  candidatesByCountry,
+  uniformDemandSignals,
+} from "./__fixtures__/marketCandidates";
 import { computeBuildCost, CAPACITY_ANCHOR_YEAR } from "@/lib/constants/capacityEconomy";
 import { NEUTRAL_STAT } from "@/lib/stats/statsConstants";
 import { ceoArchetypeModifiers } from "../ceoArchetype";
@@ -26,7 +31,7 @@ interface FundedRun {
 function decide(demandThrottleFactor: number | null, plantUnits = 80, funded?: FundedRun) {
   const modifiers = ceoArchetypeModifiers("cautious");
   const quote = computeBuildCost({
-    sectorType: "retail",
+    sectorType: "agriculture",
     units: 1,
     strategyId: null,
     year: CAPACITY_ANCHOR_YEAR,
@@ -42,7 +47,7 @@ function decide(demandThrottleFactor: number | null, plantUnits = 80, funded?: F
   const floor = getNppCashFloorAnchor("2019-default", modifiers.cashFloorMult);
   const corp = {
     _id: new ObjectId(),
-    type: "retail",
+    type: "agriculture",
     countryId: "US",
     headquartersState: "NY",
     liquidCurrencyCode: "USD",
@@ -54,7 +59,7 @@ function decide(demandThrottleFactor: number | null, plantUnits = 80, funded?: F
   const sector = {
     _id: new ObjectId(),
     corporationId: corp._id,
-    sectorType: "retail",
+    sectorType: "agriculture",
     countryId: "US",
     stateId: "NY",
     revenue: 100000,
@@ -68,14 +73,7 @@ function decide(demandThrottleFactor: number | null, plantUnits = 80, funded?: F
     ...(demandThrottleFactor === null ? {} : { demandThrottleFactor }),
     ...(funded ? fundedFields(plantUnits, funded) : {}),
   } as unknown as CorporateSector;
-  const pool = {
-    _id: new ObjectId(),
-    countryId: "US",
-    stateId: "NY",
-    sectorType: "retail",
-    revenue: 100000,
-    headroomUnits: 1000,
-  } as UnownedSector;
+  const pool = candidate({ stateId: "NY", sectorType: "agriculture" });
   return makeNppCorpDecision(
     {
       corp,
@@ -87,7 +85,7 @@ function decide(demandThrottleFactor: number | null, plantUnits = 80, funded?: F
       strategyLoopEnabled: false,
       ...(funded ? { transitionFirstFundedTurn: 2, fundedWorldEpoch: EPOCH } : {}),
     },
-    new Map([["US", [pool]]]),
+    candidatesByCountry([pool]),
     new Set(),
     () => 2,
     {
@@ -97,7 +95,8 @@ function decide(demandThrottleFactor: number | null, plantUnits = 80, funded?: F
       preset: "2019-default",
       primeRateOf: () => 0,
       costOfLivingOf: () => null,
-    }
+    },
+    uniformDemandSignals(1000)
   );
 }
 

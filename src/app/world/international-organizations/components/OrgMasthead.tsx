@@ -5,7 +5,7 @@ import { usePathname } from "next/navigation";
 import { Badge } from "@/components/ui";
 import type { CountryId } from "@/lib/constants/countriesCore";
 import { ORGANIZATION_CATEGORY_META } from "@/lib/constants/orgCategory";
-import type { OrgSummary, OrgViewerInfo } from "../orgTypes";
+import { homeCountryOf, type OrgSummary, type OrgViewerInfo } from "../orgTypes";
 import { useCurrency } from "@/contexts/CurrencyContext";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { orgHref } from "../orgRouting";
@@ -14,19 +14,10 @@ import { Seal, MetricTile } from "./OrgPrimitives";
 import { formatFundAmount } from "./fundCurrency";
 
 function viewerCountry(viewer: OrgViewerInfo | null): CountryId | null {
-  return viewer?.foreignMinisterOf ?? viewer?.headOfGovernmentOf ?? null;
+  return homeCountryOf(viewer);
 }
 
-export function OrgMasthead({
-  org,
-  viewer,
-  alignmentEnabled = false,
-}: {
-  org: OrgSummary;
-  viewer: OrgViewerInfo | null;
-  /** Gates the Influence tab. Fail-closed: absent means off. */
-  alignmentEnabled?: boolean;
-}) {
+export function OrgMasthead({ org, viewer }: { org: OrgSummary; viewer: OrgViewerInfo | null }) {
   const { identity, def, derived } = org;
   const pathname = usePathname();
   const base = orgHref(org);
@@ -59,14 +50,12 @@ export function OrgMasthead({
     org.pendingMembershipProposals.length +
     org.pendingLeadershipElections.length;
 
-  // Influence appears only when bloc alignment is switched on — a world with the
-  // gate off must show no trace of the feature. Once on it shows for EVERY org,
-  // including those with no channel this era, which explain why rather than
-  // appearing and disappearing between eras.
+  // Influence shows for EVERY org, including those with no channel this era,
+  // which explain why rather than appearing and disappearing between eras.
   const subTabs: { seg: "overview" | "flagship" | "influence"; label: string }[] = [
     { seg: "overview", label: "Overview" },
     { seg: "flagship", label: ORGANIZATION_CATEGORY_META[def.category].flagshipLabel },
-    ...(alignmentEnabled ? [{ seg: "influence" as const, label: "Influence" }] : []),
+    { seg: "influence", label: "Influence" },
   ];
 
   return (
@@ -92,7 +81,7 @@ export function OrgMasthead({
               {identity.hq !== "—" && ` · HQ ${identity.hq}`}
               {identity.founded > 0 && ` · est. ${identity.founded}`}
             </div>
-            <h1 className="mt-1.5 text-2xl font-bold leading-tight tracking-tight text-foreground sm:text-[28px]">
+            <h1 className="mt-1.5 text-heading font-bold leading-tight tracking-tight text-foreground sm:text-display">
               {def.name}
             </h1>
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -110,7 +99,7 @@ export function OrgMasthead({
               </Badge>
               {yourMembership && (
                 <span
-                  className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                  className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-body-sm font-medium"
                   style={{
                     borderColor: "color-mix(in srgb, var(--org) 40%, transparent)",
                     color: "var(--org-soft)",
@@ -131,7 +120,7 @@ export function OrgMasthead({
               <Link
                 key={t.seg}
                 href={`${base}/${t.seg}`}
-                className={`whitespace-nowrap border-b-2 px-1 pb-3 pt-1 text-[13px] font-semibold transition-colors ${
+                className={`whitespace-nowrap border-b-2 px-1 pb-3 pt-1 text-body-sm font-semibold transition-colors ${
                   active ? "text-foreground" : "border-transparent text-muted hover:text-foreground"
                 }`}
                 style={active ? { borderColor: "var(--org)" } : undefined}
@@ -166,7 +155,7 @@ export function OrgMasthead({
       {/* acting chip */}
       {viewer && (you || agenda) && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-card-border bg-card px-4 py-2.5">
-          <span className="text-[12px] text-muted">
+          <span className="text-body-sm text-muted">
             Acting as{" "}
             {you ? (
               <>
@@ -182,7 +171,7 @@ export function OrgMasthead({
           <span className="flex flex-wrap items-center gap-1.5">
             {agenda && (
               <span
-                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold"
+                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-body-sm font-semibold"
                 style={{
                   borderColor: "color-mix(in srgb, var(--org) 40%, transparent)",
                   color: "var(--org-soft)",
@@ -194,7 +183,7 @@ export function OrgMasthead({
             )}
             {you && (
               <span
-                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold"
+                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-body-sm font-semibold"
                 style={{
                   borderColor: "color-mix(in srgb, var(--org) 40%, transparent)",
                   color: "var(--org-soft)",
@@ -212,22 +201,11 @@ export function OrgMasthead({
 }
 
 /**
- * What the fund takes in each year, and from whom.
- *
- * Dues and tribute are separate lines because they are separate bargains: the
- * voting members set the dues they pay, while members without a vote pay a fixed
- * tribute they have no say in. Showing only the dues understated an armed bloc's
- * real income badly — in 1953 NATO's tribute payers out-earn its voters — and
- * showed a total nobody was actually charged.
- *
- * These two follow the viewer's display-currency preference; the BALANCE beside
- * them deliberately does not. A balance is an account — you cannot spend dollars
- * out of the Warsaw Pact's fund, and the commit input has to be in the units the
- * API accepts — but an annual income figure is informational, and ₽2.26bn means
- * nothing to a player with no stake in the rouble.
- *
- * Orgs that levy no tribute (the UN, the Commonwealth, anything outside a 1953
- * world) keep the single-line form rather than carrying a permanent zero.
+ * Annual fund income: dues and tribute are separate lines because they are
+ * separate bargains (voting members set dues; tribute payers have no say),
+ * shown in the viewer's display currency. The BALANCE beside it stays in the
+ * fund's own currency because it is an account and the commit input must match
+ * the API. Orgs with no tribute (e.g. UN, Commonwealth) show a single line.
  */
 function fundIncomeSummary(
   fund: OrgSummary["fund"],
@@ -236,7 +214,7 @@ function fundIncomeSummary(
   const dues = `${format(fund.annualDuesLocal ?? 0)}/yr dues`;
   const tribute = fund.annualTributeLocal ?? 0;
   if (tribute <= 0) {
-    return `${dues} · ${(fund.duesRateAnnual * 100).toFixed(3)}%`;
+    return `${dues} · ${(fund.duesRateAnnual * 100).toFixed(3)}% of each member's GDP`;
   }
   return `${dues} · ${format(tribute)}/yr tribute`;
 }

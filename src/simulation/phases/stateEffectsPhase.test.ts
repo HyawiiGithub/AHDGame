@@ -1,14 +1,44 @@
-import { describe, expect, it, vi } from "vitest";
-import {
-  stateEffectsAndNationalAggregationPhase,
-  closingFinancialSnapshotsPhase,
-} from "@/simulation/phases/stateEffectsPhase";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { stateEffectsAndNationalAggregationPhase } from "@/simulation/phases/stateEffectsPhase";
+import { loadCountryTiers } from "@/lib/country/countryTier";
+import { processEraCheckpointsTurn } from "@/lib/turn/eraCheckpointTurn";
+import { hasPendingDemographicFlows, runDemographicFlows } from "@/lib/demographics/phase";
+import { RESET_V2_SEED_REVISION } from "@/lib/resetVersions/rules";
+
+vi.mock("@/lib/demographics/phase", () => ({
+  hasPendingDemographicFlows: vi.fn(async () => false),
+  runDemographicFlows: vi.fn(async () => ({ regionsProcessed: 0, circuitBreakerTrips: 0 })),
+}));
+
+vi.mock("@/lib/turn/eraCheckpointTurn", () => ({
+  processEraCheckpointsTurn: vi.fn(async () => ({ checkpointsActive: 0, statesUpdated: 0 })),
+}));
+
+// Regional phases gate on the country tier. The harness DB is empty, so the
+// tier read is stubbed: nothing is background unless a test says so.
+const backgroundCountries = new Set<string>();
+vi.mock("@/lib/country/countryTier", () => ({
+  loadCountryTiers: vi.fn(async () => ({
+    tierOf: (countryId: string) => (backgroundCountries.has(countryId) ? "background" : "npp"),
+    registeredIds: [],
+    fullSimulationIds: [],
+    backgroundIds: [...backgroundCountries],
+  })),
+}));
+
+beforeEach(() => {
+  backgroundCountries.clear();
+  vi.mocked(loadCountryTiers).mockClear();
+  vi.mocked(processEraCheckpointsTurn).mockClear();
+  vi.mocked(hasPendingDemographicFlows).mockResolvedValue(false);
+  vi.mocked(runDemographicFlows).mockClear();
+});
 
 /**
  * S4 (2026-07-16 core-sim audit): crisisTurn, ministerialOrders, and
  * policyEffects all write the same stateMetrics "<cat>.<metric>.value" paths
  * ($inc, $inc, and read-modify-write $set respectively). They must be strictly
- * serialized — crisisTurn → ministerialOrders → policyEffects — while the
+ * serialized - crisisTurn → ministerialOrders → policyEffects - while the
  * non-conflicting phases stay parallel.
  *
  * The runtime stub records start/end events per phase and resolves each phase
@@ -54,8 +84,185 @@ function makeHarness(newTurn = 1000) {
 }
 
 describe("stateEffectsAndNationalAggregation phase ordering", () => {
+  it("scopes off-cadence demographic flows to v2 countries", async () => {
+    const makeV2Harness = (turn: number, calendarTurn: number) => {
+      const harness = makeHarness(turn);
+      harness.context.gameState = {
+        ...harness.context.gameState,
+        worldEpochId: "world",
+        resetWorldId: "reset",
+        metricsSystemVersion: "v2",
+        resetVersionSeeds: {
+          metrics: {
+            worldId: "reset",
+            revision: RESET_V2_SEED_REVISION.metrics,
+            sourceTurn: 1,
+            completedAt: "complete",
+            verificationHash: "verified",
+          },
+        },
+      } as never;
+      return { ...harness, context: { ...harness.context, calendarTurn } };
+    };
+    for (const [turn, calendarTurn, expectedScope] of [
+      [1000, 1000, "v2"],
+      [1001, 1001, "all"],
+      [1000, 1, "all"],
+    ] as const) {
+      const harness = makeV2Harness(turn, calendarTurn);
+      await stateEffectsAndNationalAggregationPhase.execute(
+        harness.context as never,
+        harness.runtime as never
+      );
+      const flow = harness.runtime.runPhase.mock.calls.find(
+        ([name]) => name === "demographicFlows"
+      );
+      expect(flow).toBeDefined();
+      await flow![1]();
+      expect(runDemographicFlows).toHaveBeenLastCalledWith(
+        harness.context.db,
+        turn,
+        "world",
+        expect.any(Object),
+        expect.any(Number),
+        expectedScope
+      );
+    }
+    vi.mocked(hasPendingDemographicFlows).mockResolvedValue(true);
+    const pending = makeV2Harness(1000, 1000);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      pending.context as never,
+      pending.runtime as never
+    );
+    const flow = pending.runtime.runPhase.mock.calls.find(([name]) => name === "demographicFlows");
+    await flow![1]();
+    expect(runDemographicFlows).toHaveBeenLastCalledWith(
+      pending.context.db,
+      1000,
+      "world",
+      expect.any(Object),
+      expect.any(Number),
+      "all"
+    );
+  });
+  it("runs scaled macro work on slot zero and at year start", async () => {
+    const slot = makeHarness(1000);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      slot.context as never,
+      slot.runtime as never
+    );
+    expect(slot.events).toContain("start:fiscalBaseGrowth");
+    expect(slot.events).toContain("start:economicModel");
+
+    const yearStart = makeHarness(1001);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      { ...yearStart.context, calendarTurn: 1 } as never,
+      yearStart.runtime as never
+    );
+    expect(yearStart.events).toContain("start:fiscalBaseGrowth");
+    expect(yearStart.events).toContain("start:economicModel");
+
+    const skipped = makeHarness(1002);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      skipped.context as never,
+      skipped.runtime as never
+    );
+    expect(skipped.runtime.markPhaseSkipped).toHaveBeenCalledWith(
+      "fiscalBaseGrowth",
+      "conditional",
+      "Skipped by scaled cadence."
+    );
+  });
+  it("staggers state ownership concentration and allows an every-turn override", async () => {
+    const skipped = makeHarness(1000);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      skipped.context as never,
+      skipped.runtime as never
+    );
+    expect(skipped.events).not.toContain("start:stateOwnershipConcentration");
+    const due = makeHarness(1003);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      due.context as never,
+      due.runtime as never
+    );
+    expect(due.events).toContain("start:stateOwnershipConcentration");
+    vi.stubEnv("AHD_SOCI_EVERY_TURNS", "1");
+    const everyTurn = makeHarness(1000);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      everyTurn.context as never,
+      everyTurn.runtime as never
+    );
+    expect(everyTurn.events).toContain("start:stateOwnershipConcentration");
+    vi.unstubAllEnvs();
+  });
+
+  it("runs political metrics on its staggered turn", async () => {
+    const skipped = makeHarness(1001);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      skipped.context as never,
+      skipped.runtime as never
+    );
+    expect(skipped.events).not.toContain("start:politicalMetricsDynamics");
+    const due = makeHarness(1003);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      due.context as never,
+      due.runtime as never
+    );
+    expect(due.events).toContain("start:politicalMetricsDynamics");
+  });
+  it("spreads the four drift phases across distinct turns", async () => {
+    for (const [turn, due] of [
+      [1000, "independenceDesireDrift"],
+      [1001, "demographicFlows"],
+      [1002, "demographicEffects"],
+      [1003, "politicalMetricsDynamics"],
+    ] as const) {
+      const harness = makeHarness(turn);
+      await stateEffectsAndNationalAggregationPhase.execute(
+        harness.context as never,
+        harness.runtime as never
+      );
+      expect(harness.events).toContain(`start:${due}`);
+      for (const phase of [
+        "independenceDesireDrift",
+        "demographicEffects",
+        "politicalMetricsDynamics",
+      ]) {
+        if (phase === due) continue;
+        expect(harness.runtime.markPhaseSkipped).toHaveBeenCalledWith(
+          phase,
+          "conditional",
+          "cadence"
+        );
+      }
+    }
+  });
+  it("keeps era checkpoints on skipped demographic-effect turns", async () => {
+    const harness = makeHarness(1000);
+    await stateEffectsAndNationalAggregationPhase.execute(
+      harness.context as never,
+      harness.runtime as never
+    );
+    expect(harness.runtime.markPhaseSkipped).toHaveBeenCalledWith(
+      "demographicEffects",
+      "conditional",
+      "cadence"
+    );
+    expect(processEraCheckpointsTurn).toHaveBeenCalledWith(harness.context.db, 1000, "US");
+  });
+  it("runs drift every turn in a simulation sandbox", async () => {
+    const harness = makeHarness(1001);
+    const context = { ...harness.context, config: { simSandbox: true } };
+    await stateEffectsAndNationalAggregationPhase.execute(
+      context as never,
+      harness.runtime as never
+    );
+    expect(harness.events).toContain("start:independenceDesireDrift");
+    expect(harness.events).toContain("start:demographicEffects");
+    expect(harness.events).toContain("start:politicalMetricsDynamics");
+  });
   it("serializes the stateMetrics writers: crisisTurn → ministerialOrders → policyEffects", async () => {
-    const { events, runtime, context } = makeHarness();
+    const { events, runtime, context } = makeHarness(1000);
 
     await stateEffectsAndNationalAggregationPhase.execute(context as never, runtime as never);
 
@@ -75,6 +282,45 @@ describe("stateEffectsAndNationalAggregation phase ordering", () => {
     expect(idx("end:policyEffects")).toBeLessThan(idx("start:metricEngine"));
   });
 
+  it("skips RU regional budgets without running them when RU is background", async () => {
+    backgroundCountries.add("RU");
+    const { events, runtime, context } = makeHarness(1000);
+
+    await stateEffectsAndNationalAggregationPhase.execute(context as never, runtime as never);
+
+    expect(events).not.toContain("start:ruRegionalBudgetProcessing");
+    expect(runtime.markPhaseSkipped).toHaveBeenCalledWith(
+      "ruRegionalBudgetProcessing",
+      "conditional",
+      "skipped: RU is a background country"
+    );
+    // One shared tier read for every regional phase that turn.
+    expect(loadCountryTiers).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs RU regional budgets when RU is fully simulated and the phase is due", async () => {
+    const { events, runtime, context } = makeHarness(1000);
+
+    await stateEffectsAndNationalAggregationPhase.execute(context as never, runtime as never);
+
+    expect(events).toContain("start:ruRegionalBudgetProcessing");
+  });
+
+  it("does not read tiers for RU on a turn its regional budget is not due", async () => {
+    backgroundCountries.add("RU");
+    const { events, runtime, context } = makeHarness(1001);
+
+    await stateEffectsAndNationalAggregationPhase.execute(context as never, runtime as never);
+
+    expect(events).not.toContain("start:ruRegionalBudgetProcessing");
+    expect(runtime.markPhaseSkipped).toHaveBeenCalledWith(
+      "ruRegionalBudgetProcessing",
+      "conditional",
+      expect.stringContaining("regional budgets run every")
+    );
+    expect(loadCountryTiers).not.toHaveBeenCalled();
+  });
+
   it("waits for the due JP regional settlement before applying policy effects", async () => {
     const { events, runtime, context } = makeHarness(1001);
 
@@ -86,12 +332,12 @@ describe("stateEffectsAndNationalAggregation phase ordering", () => {
   });
 
   it("keeps non-conflicting phases parallel with the serialized writer chain", async () => {
-    const { events, runtime, context } = makeHarness();
+    const { events, runtime, context } = makeHarness(1002);
 
     await stateEffectsAndNationalAggregationPhase.execute(context as never, runtime as never);
 
     // demographicEffects (no stateMetrics writes) still starts in the same
-    // scheduling tick as crisisTurn — i.e. before crisisTurn has ended —
+    // scheduling tick as crisisTurn - i.e. before crisisTurn has ended -
     // proving the fix did not serialize the whole Promise.all.
     const demoStart = events.indexOf("start:demographicEffects");
     const crisisEnd = events.indexOf("end:crisisTurn");
@@ -100,7 +346,7 @@ describe("stateEffectsAndNationalAggregation phase ordering", () => {
   });
 
   // Issue #7: the Bretton Woods exit is built, tested and flagged on, but the
-  // turn never reaches it — no phase in this sequence invokes the mechanic, so
+  // turn never reaches it - no phase in this sequence invokes the mechanic, so
   // a flagged-on world can never suspend convertibility. The exit must run on
   // the real player-facing entry path: after inflationRecalc (which settles
   // the US inflation gap the gold-cover drain reads) and before forexTurn
@@ -131,7 +377,7 @@ describe("stateEffectsAndNationalAggregation phase ordering", () => {
     });
   });
 
-  it("keeps game-read snapshots in the lock and leaves pure reporting to after it", async () => {
+  it("leaves reporting snapshots to the post-lock phases", async () => {
     const { events, runtime, context } = makeHarness();
 
     await stateEffectsAndNationalAggregationPhase.execute(context as never, runtime as never);
@@ -142,22 +388,23 @@ describe("stateEffectsAndNationalAggregation phase ordering", () => {
       return i;
     };
 
-    // The context resolves before its consumers.
-    expect(idx("end:longHorizonContext")).toBeLessThan(idx("start:metricHistory"));
-    expect(idx("end:longHorizonContext")).toBeLessThan(idx("start:approvalSnapshot"));
-    for (const phase of ["metricHistory", "approvalSnapshot", "interestRateSnapshot"]) {
-      idx(`end:${phase}`);
-    }
-
-    await closingFinancialSnapshotsPhase.execute(context as never, runtime as never);
-    // Vital signs reads these two for the same turn, so they stay in the lock.
-    for (const phase of ["stockExchangeSnapshot", "wealthListSnapshot"]) {
-      expect(idx(`start:${phase}`)).toBeGreaterThan(idx("end:metricHistory"));
+    idx("end:longHorizonContext");
+    for (const phase of [
+      "approvalSnapshot",
+      "interestRateSnapshot",
+      "metricHistory",
+      "stockExchangeSnapshot",
+      "wealthListSnapshot",
+      "partyMemberCountReconcile",
+      "topSectorsRecompute",
+    ]) {
+      expect(events).not.toContain(`start:${phase}`);
     }
 
     // Pure reporting runs after the lock is released (postLockReportingPhases.ts).
     for (const phase of [
       "gameHealthSnapshot",
+      "resetMetricRefresh",
       "partyHistorySnapshot",
       "researchTelemetry",
       "portfolioSnapshot",
@@ -167,10 +414,6 @@ describe("stateEffectsAndNationalAggregation phase ordering", () => {
       expect(events).not.toContain(`start:${phase}`);
     }
 
-    // Result bookkeeping is unchanged when the snapshot phases return null.
-    expect(context.phaseResults).toMatchObject({
-      metricHistory: { snapshotsTaken: 0 },
-      approvalSnapshot: { countriesProcessed: 0 },
-    });
+    expect(context.phaseResults.approvalSnapshot).toBeUndefined();
   });
 });

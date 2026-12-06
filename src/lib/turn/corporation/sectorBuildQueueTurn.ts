@@ -20,9 +20,10 @@ import {
 } from "@/lib/constants/capacityEconomy";
 import { readCorpEconomicAnchor } from "@/lib/currency/corpEconomyFields";
 import {
-  costReleasedThisTurn,
+  costReleasedSince,
   queueUndeliveredCost,
-  unitsDeliveredThisTurn,
+  resolveBuildSettledTurn,
+  unitsDeliveredSince,
 } from "@/lib/corporations/buildDelivery";
 
 export interface BuildQueueTurnArgs {
@@ -35,6 +36,11 @@ export interface BuildQueueTurnArgs {
   sectorFxRate: number;
   eraUnitScale: number;
   preset?: string;
+  /**
+   * Last turn the corporation turn ran in this world (gameState stamp). Only
+   * read for a sector that carries no stamp of its own.
+   */
+  worldBuildsSettledTurn?: number | null;
 }
 
 export interface BuildQueueTurn {
@@ -42,6 +48,11 @@ export interface BuildQueueTurn {
   isFlipTurn: boolean;
   /** The stored queue, minus rows too malformed to deliver. */
   existingQueue: SectorBuildOrder[];
+  /**
+   * Last turn whose deliveries already landed. This turn delivers everything
+   * due after it, so turns the economy pause skipped are caught up.
+   */
+  buildsSettledTurn: number;
   /** Capacity converting into `capitalStock` this turn. */
   landedBuildUnits: number;
   /** The cash those landing orders consumed, leaving CIP this turn. */
@@ -56,6 +67,35 @@ export interface BuildQueueTurn {
   constructionInProgressAnchor: number;
   /** Standing build price per unit, also used by the paid-basis block. */
   capacityUnitPriceAnchor: number;
+}
+
+/** Funded settlement owns queue cash and writes; the sector pass needs landed capacity for its nameplate. */
+export function resolveFundedBuildQueueUnits(args: BuildQueueTurnArgs) {
+  const queue = Array.isArray(args.sector.buildQueue) ? args.sector.buildQueue : [];
+  const settledTurn = resolveBuildSettledTurn(
+    args.currentTurn,
+    args.sector.buildDeliverySettledTurn,
+    args.worldBuildsSettledTurn
+  );
+  let landedBuildUnits = 0;
+  for (const order of queue) {
+    if (
+      order != null &&
+      Number.isFinite(order.unitsOrdered) &&
+      order.unitsOrdered > 0 &&
+      order.onlineTurn != null
+    )
+      landedBuildUnits += unitsDeliveredSince(order, settledTurn, args.currentTurn);
+  }
+  return {
+    isFlipTurn: args.plantsEnabled && args.sector.plantsStartTurn == null,
+    existingQueue: [] as SectorBuildOrder[],
+    landedBuildUnits,
+    landedBuildCostAnchor: 0,
+    flipGrowthCreditOrder: null,
+    constructionInProgressAnchor: args.sector.constructionInProgressAnchor ?? 0,
+    capacityUnitPriceAnchor: 0,
+  };
 }
 
 export function resolveBuildQueueTurn(args: BuildQueueTurnArgs): BuildQueueTurn {
@@ -76,17 +116,26 @@ export function resolveBuildQueueTurn(args: BuildQueueTurnArgs): BuildQueueTurn 
           o != null && Number.isFinite(o.unitsOrdered) && o.unitsOrdered > 0 && o.onlineTurn != null
       )
     : [];
-  // A legacy order delivers its whole `unitsOrdered` the turn it comes due; a
-  // `smooth` order delivers only this turn's slice, so a large build ramps in
-  // instead of landing as one lump (see buildDelivery.ts). Both sum identically.
+  // A legacy order delivers all `unitsOrdered` when due; a `smooth` order delivers only slices since the last build step, so large builds ramp in (see buildDelivery.ts). Both sum identically. Normally one turn's slice; after an economy pause it is every skipped slice.
+  const buildsSettledTurn = resolveBuildSettledTurn(
+    currentTurn,
+    sector.buildDeliverySettledTurn,
+    args.worldBuildsSettledTurn
+  );
   const landedBuildUnits = plantsEnabled
-    ? existingQueue.reduce((sum, o) => sum + unitsDeliveredThisTurn(o, currentTurn), 0)
+    ? existingQueue.reduce(
+        (sum, o) => sum + unitsDeliveredSince(o, buildsSettledTurn, currentTurn),
+        0
+      )
     : 0;
   // P5: this cash leaves CIP this turn (the orders leave the queue), so it has
   // to arrive somewhere or the sector's paid basis silently drops to zero the
   // moment its plant comes online. It arrives in `capacityBookAnchor`.
   const landedBuildCostAnchor = plantsEnabled
-    ? existingQueue.reduce((sum, o) => sum + costReleasedThisTurn(o, currentTurn), 0)
+    ? existingQueue.reduce(
+        (sum, o) => sum + costReleasedSince(o, buildsSettledTurn, currentTurn),
+        0
+      )
     : 0;
   const outstandingOrders = plantsEnabled
     ? existingQueue.filter((o) => o.onlineTurn > currentTurn)
@@ -114,17 +163,14 @@ export function resolveBuildQueueTurn(args: BuildQueueTurnArgs): BuildQueueTurn 
     currentYear ?? CAPACITY_ANCHOR_YEAR,
     eraUnitScale,
     sector.strategyId ?? null,
-    sector.industryModel,
-    sector.mediaDiscriminator,
     args.preset
   );
-  // C10: the credit keys on the ACCRUED COST, not on the target slider.
-  // `currentGrowthCost` is what the sector is being billed THIS turn;
-  // `targetGrowthRate` is where the owner has pointed the slider NEXT. A player
-  // who winds the slider back to 0 still pays a decaying `currentGrowthRate`
-  // for several turns, so gating on the target confiscated exactly the spend of
-  // the players who had already stopped growing. If cost was charged, capacity
-  // is owed.
+  // The credit keys on the ACCRUED COST, not on the target slider.
+  // `currentGrowthCost` is what the sector is billed THIS turn;
+  // `targetGrowthRate` is where the slider points NEXT. A player who winds
+  // the slider to 0 still pays a decaying `currentGrowthRate` for several
+  // turns, so gating on target confiscated spend from players already stopping
+  // growth. If cost was charged, capacity is owed.
   const flipGrowthCreditOrder: SectorBuildOrder | null =
     isFlipTurn && growthCostAnchorForFlip > 0 && capacityUnitPriceAnchor > 0
       ? {
@@ -136,6 +182,7 @@ export function resolveBuildQueueTurn(args: BuildQueueTurnArgs): BuildQueueTurn 
           startTurn: currentTurn,
           onlineTurn: currentTurn + CAPACITY_BUILD_TURNS(sector.sectorType, true),
           smooth: true,
+          deliveryBaseFraction: 0,
         }
       : null;
   const nextBuildQueue: SectorBuildOrder[] = flipGrowthCreditOrder
@@ -151,6 +198,7 @@ export function resolveBuildQueueTurn(args: BuildQueueTurnArgs): BuildQueueTurn 
   return {
     isFlipTurn,
     existingQueue,
+    buildsSettledTurn,
     landedBuildUnits,
     landedBuildCostAnchor,
     outstandingOrders,

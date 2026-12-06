@@ -1,11 +1,11 @@
 import { rejectWhileTurnProcessing } from "./turnGuard";
 /**
- * Build capacity across many sectors in one request (suggestion 391).
+ * Build capacity across many sectors in one request.
  *
  * Every sector goes through `placeCapacityBuild`, the exact single-sector build
  * path behind POST /api/corporations/[id]/sectors/[sectorId]/build, one sector
  * at a time. Prices, dominance tolls, transfer fees, the cash debit, the
- * unowned-pool drawdown, the capex ledger leg and the economic action log are
+ * capex ledger leg and the economic action log are
  * therefore identical to a CEO clicking Build on each sector in turn. This file
  * only chooses the sectors, sizes each order and stops spending when the cash
  * runs out.
@@ -35,7 +35,13 @@ import {
   selectBulkBuildSectors,
   type BulkBuildQuoteRow,
 } from "@/lib/corporations/rules/bulkBuildCapacity";
+import {
+  operatingReserveSkipReason,
+  runAfterBuild,
+} from "@/lib/corporations/rules/operatingReserve";
 import { placeCapacityBuild } from "./buildCapacity";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -67,6 +73,8 @@ const bulkBuildCapacitySchema = z.object({
    * the confirmed figure.
    */
   maxTotalLocal: z.number().finite().positive().optional(),
+  /** The CEO confirmed building past the operating reserve (operatingReserve.ts). */
+  overrideOperatingReserve: z.boolean().optional(),
 });
 
 export type BulkBuildRowResult = {
@@ -123,14 +131,17 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
 
     const mode = await getMarketSystemMode();
     if (!isMarketSystemMode(mode) || !marketAtLeast(mode, "plants")) {
-      return errorResponse(400, "Capacity building is not enabled in this world");
+      return errorResponse(
+        400,
+        "Building is switched off in this world right now, so no capacity can be ordered."
+      );
     }
 
     const resolved = await resolveCorporation(db, id);
     if (!resolved.ok) return resolved.response;
     let corporation: Corporation = resolved.corporation;
 
-    const ceoCheck = requireCeo(corporation, auth.user.userId);
+    const ceoCheck = requireCeo(corporation, auth.user);
     if (ceoCheck) return ceoCheck;
     if (corporation.ceoType === "npp") {
       return errorResponse(
@@ -139,7 +150,7 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
       );
     }
 
-    const sectorsCol = db.collection<CorporateSector>("corporateSectors");
+    const sectorsCol = corporateSectorsCollection(db);
     const holdings = await sectorsCol
       .find(
         { corporationId: corporation._id },
@@ -183,8 +194,6 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
       const capacityUnits = sector.operatingCapacityUnits ?? sector.capitalStock ?? 0;
       const sizing = {
         sectorType: meta.sectorType,
-        industryModel: sector.industryModel,
-        mediaDiscriminator: sector.mediaDiscriminator,
         strategyId: sector.strategyId,
         capacityUnits,
       };
@@ -205,8 +214,14 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
     });
 
     // ─── preview: price every sector through the single-sector quote ─────────
+    const override = body.overrideOperatingReserve === true;
     if (body.mode === "preview") {
       const quotes: BulkBuildQuoteRow[] = [];
+      // The reserve is the company's, so every quote carries the same one.
+      let reserveLocal = 0;
+      let reserveTurns = 0;
+      let billsLocal = 0;
+      let revenueLocal = 0;
       for (const [i, { sector }] of ordered.entries()) {
         const row = rows[i];
         const reason = quoteBlockedReason(sector);
@@ -236,8 +251,18 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
             blockedReason: null,
           });
         }
+        const quotedReserve = quote.ok ? quote.body.operatingReserveLocal : undefined;
+        if (quote.ok && typeof quotedReserve === "number") {
+          reserveLocal = quotedReserve;
+          reserveTurns = Number(quote.body.reserveTurns) || 0;
+          billsLocal = Number(quote.body.runningBillsLocal) || 0;
+          revenueLocal = Number(quote.body.runRevenueLocal) || 0;
+        }
       }
-      const plan = planBulkBuild(quotes, corporation.liquidCapital);
+      const keep = override ? 0 : reserveLocal;
+      const plan = planBulkBuild(quotes, corporation.liquidCapital - keep);
+      // Rows the cash alone would cover are held back by the reserve, not the cash.
+      const cashOnly = keep > 0 ? planBulkBuild(quotes, corporation.liquidCapital) : plan;
       plan.rows.forEach((p, i) => {
         rows[i].costLocal = Math.round(p.costLocal);
         rows[i].status = p.status;
@@ -245,8 +270,17 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
           p.status === "blocked"
             ? p.blockedReason
             : p.status === "over_budget"
-              ? OVER_BUDGET_REASON
+              ? cashOnly.rows[i].status === "ready"
+                ? operatingReserveSkipReason(reserveTurns)
+                : OVER_BUDGET_REASON
               : null;
+      });
+      const cashAfterLocal = Math.round(plan.cashAfterLocal + keep);
+      const projected = runAfterBuild({
+        cash: corporation.liquidCapital,
+        cost: Math.ceil(plan.readyCostLocal),
+        billsPerTurn: billsLocal,
+        revenuePerTurn: revenueLocal,
       });
       return NextResponse.json({
         success: true,
@@ -256,7 +290,11 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
         readyCount: plan.readyCount,
         // Rounded UP: it becomes the confirmed spending cap, which identical prices must fit.
         readyCostLocal: Math.ceil(plan.readyCostLocal),
-        cashAfterLocal: Math.round(plan.cashAfterLocal),
+        cashAfterLocal,
+        ...(billsLocal > 0 ? { runCutPercent: projected.cutPercent } : {}),
+        operatingReserveLocal: reserveLocal,
+        reserveTurns,
+        reserveHeldBack: cashOnly.readyCount > plan.readyCount,
         maxSectors: BULK_BUILD_MAX_SECTORS,
         rows,
       });
@@ -267,7 +305,7 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
     let spentLocal = 0;
     let stopped = false;
     let builtCount = 0;
-    const corpsCol = db.collection<Corporation>("corporations");
+    const corpsCol = corporationsCollection(db);
     for (const [i, { sector }] of ordered.entries()) {
       const row = rows[i];
       if (stopped) {
@@ -300,6 +338,17 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
       }
       const quotedLocal = Number(quote.body.totalCostLocal) || 0;
       row.costLocal = Math.round(quotedLocal);
+      if (
+        !override &&
+        quote.body.belowOperatingReserve === true &&
+        quotedLocal <= corporation.liquidCapital &&
+        spentLocal + quotedLocal <= budget
+      ) {
+        stopped = true;
+        row.status = "skipped";
+        row.reason = operatingReserveSkipReason(Number(quote.body.reserveTurns) || 0);
+        continue;
+      }
       if (quotedLocal > corporation.liquidCapital || spentLocal + quotedLocal > budget) {
         stopped = true;
         row.status = "skipped";
@@ -315,6 +364,7 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
         sector,
         userId: auth.user.userId,
         units: row.units,
+        ...(override ? { overrideOperatingReserve: true } : {}),
       });
       if (placed.ok) {
         row.status = "built";
@@ -329,6 +379,10 @@ export async function bulkBuildCapacity(request: Request, { params }: RouteParam
       if (placed.code === "insufficient_cash") {
         stopped = true;
         row.reason = OVER_BUDGET_REASON;
+      }
+      if (placed.code === "operating_reserve") {
+        stopped = true;
+        row.reason = operatingReserveSkipReason(placed.reserve?.reserveTurns ?? 0);
       }
     }
 

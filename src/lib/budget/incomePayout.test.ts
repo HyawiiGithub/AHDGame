@@ -13,7 +13,8 @@ function clone<T>(value: T): T {
   return value;
 }
 const transaction = vi.hoisted(() => ({ begin: () => () => {} }));
-vi.mock("@/lib/db/runRequiredTransaction", () => ({
+vi.mock("@/lib/db/runRequiredTransaction", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/db/runRequiredTransaction")>()),
   runRequiredTransaction: async (body: (session: object) => unknown) => {
     const rollback = transaction.begin();
     try {
@@ -174,6 +175,36 @@ describe("source income settlement", () => {
     await expect(
       creditIncomeAfterTax(f.db, "coupon", 2, now, [{ ...credit, gross: 200 }])
     ).rejects.toThrow("Accepted income payout changed");
+  });
+  it("coalesces independent currency credits for one character", async () => {
+    const f = fixture();
+    f.memory.seed("exchangeRates", [{ _id: "JPY", currencyCode: "JPY", rate: 150 }]);
+    const collection = f.db.collection("characters");
+    const write = vi.spyOn(collection, "bulkWrite");
+    const credits = await creditIncomeAfterTax(f.db, "multi-currency-income", 2, now, [
+      {
+        characterId: f.characterId,
+        ownerCollection: "characters",
+        currency: "USD",
+        gross: 100,
+        income: 0,
+      },
+      {
+        characterId: f.characterId,
+        ownerCollection: "characters",
+        currency: "JPY",
+        gross: 150,
+        income: 0,
+      },
+    ]);
+    expect(write.mock.calls[0]?.[0]).toHaveLength(1);
+    expect(credits.map((credit) => credit.net)).toEqual([50, 150]);
+    expect(
+      (await collection.findOne({ _id: f.characterId }))?.currencyBalances.personal
+    ).toMatchObject({
+      USD: credits[0].net,
+      JPY: credits[1].net,
+    });
   });
   it("credits only net interest and keeps bank backing and liabilities consistent", async () => {
     const f = fixture();
@@ -454,6 +485,76 @@ describe("source income settlement", () => {
     expect(paid[0]).toMatchObject({ currentTax: 0, arrearsPaid: 0, net: 100 });
     expect(await f.db.collection("characters").findOne({ _id: f.characterId })).toMatchObject({
       cashOnHand: 100,
+    });
+  });
+});
+
+describe("historical payout currency recovery", () => {
+  it("uses witnessed earnings after their currency is absent and pays the source only once", async () => {
+    const f = fixture();
+    f.memory.seed("financialTxLog", [
+      {
+        _id: new ObjectId(),
+        subjectType: "character",
+        subjectId: f.characterId,
+        type: "corp_salary",
+        turn: 1,
+        amount: 125,
+        anchorAmount: 100,
+        currencyCode: "EUR",
+        meta: {},
+      },
+    ]);
+    const credits = [
+      {
+        characterId: f.characterId,
+        ownerCollection: f.ownerCollection,
+        currency: "USD" as const,
+        gross: 100,
+        income: 100,
+      },
+    ];
+    const first = await creditIncomeAfterTax(
+      f.db,
+      "corporation-currency-regression",
+      2,
+      now,
+      credits
+    );
+    const balance = f.memory.collection("characters").docs[0].currencyBalances;
+    const saved = JSON.stringify(balance);
+    expect(
+      await creditIncomeAfterTax(f.db, "corporation-currency-regression", 2, now, credits)
+    ).toEqual(first);
+    expect(JSON.stringify(f.memory.collection("characters").docs[0].currencyBalances)).toBe(saved);
+  });
+  it("fails closed without a witnessed anchor or an observed rate", async () => {
+    const f = fixture();
+    f.memory.seed("financialTxLog", [
+      {
+        _id: new ObjectId(),
+        subjectType: "character",
+        subjectId: f.characterId,
+        type: "corp_salary",
+        turn: 1,
+        amount: 125,
+        currencyCode: "EUR",
+        meta: {},
+      },
+    ]);
+    await expect(
+      creditIncomeAfterTax(f.db, "unknown-currency", 2, now, [
+        {
+          characterId: f.characterId,
+          ownerCollection: f.ownerCollection,
+          currency: "USD",
+          gross: 100,
+          income: 100,
+        },
+      ])
+    ).rejects.toThrow("Earnings exchange rate unavailable");
+    expect(f.memory.collection("characters").docs[0]).toMatchObject({
+      currencyBalances: { personal: { USD: 0 } },
     });
   });
 });

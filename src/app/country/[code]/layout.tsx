@@ -1,5 +1,8 @@
+import { Suspense } from "react";
+import { CountryCrisisNotice } from "@/components/crises/CountryCrisisNotice";
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
+import { headers } from "next/headers";
+import { notFound, redirect } from "next/navigation";
 import { COUNTRY_CONFIGS, getCountryDisplayName, type CountryId } from "@/lib/constants/countries";
 import { CountryFlag } from "@/components/CountryFlag";
 import { getCountryAccess } from "@/lib/countryAccess";
@@ -11,6 +14,11 @@ import { loadCountryWarNotice } from "@/lib/military/countryAtWar";
 import { WartimeBanner } from "./WartimeBanner";
 import { PeaceBanner } from "./PeaceBanner";
 import { loadCountryPeaceNotice } from "@/lib/military/countryPeaceNotice";
+import { getCountryTier } from "@/lib/country/countryTier";
+import { backgroundCountryRoute } from "@/lib/country/background/rules/backgroundCountryView";
+import { loadBackgroundCountryView } from "@/lib/country/background/loadBackgroundCountryView";
+import { STARTING_YEAR } from "@/lib/constants/calendar";
+import { BackgroundCountryOverview } from "./BackgroundCountryOverview";
 
 interface Props {
   params: Promise<{ code: string }>;
@@ -34,7 +42,7 @@ export default async function CountryLayout({ params, children }: Props) {
   if (!config) notFound();
 
   // Parallelize independent DB lookups
-  const [access, user, gameState, war] = await Promise.all([
+  const [access, user, gameState, war, tier] = await Promise.all([
     getCountryAccess(countryId),
     getAuthUserWithCharacter(),
     getGameState(),
@@ -42,6 +50,8 @@ export default async function CountryLayout({ params, children }: Props) {
     // Joined to the batch above rather than awaited after it, so the banner costs
     // no extra round trip on any country page.
     getDb().then((db) => loadCountryWarNotice(db, countryId)),
+    // Same reasoning: one small read, joined to the batch.
+    getDb().then((db) => getCountryTier(db, countryId)),
   ]);
 
   // NOT in the batch above, because it needs the viewer resolved: the peace strip is
@@ -76,6 +86,46 @@ export default async function CountryLayout({ params, children }: Props) {
   // are told a decision is waiting on them.
   const peacetime = peace ? <PeaceBanner notice={peace} countryName={name} /> : null;
 
+  // A background country has no regions, legislature, parties or politicians,
+  // so the full overview and its sub-pages have nothing to show. It gets one
+  // aggregate overview; every sub-page except the currency market redirects
+  // to it. Admins see the same page: there is nothing else.
+  if (tier === "background") {
+    const route = backgroundCountryRoute((await headers()).get("x-pathname"), countryId);
+    if (route.kind === "redirect") redirect(route.to);
+    if (route.kind === "subpage") {
+      return (
+        <>
+          {wartime}
+          {peacetime}
+          {children}
+        </>
+      );
+    }
+    const view = await getDb().then((db) => loadBackgroundCountryView(db, countryId));
+    return (
+      <>
+        {wartime}
+        {peacetime}
+        <BackgroundCountryOverview
+          view={view}
+          name={name}
+          startingYear={gameState?.startingYear ?? STARTING_YEAR}
+          clock={{
+            preIterationActive: gameState?.preIteration?.active,
+            preIterationTurns: gameState?.preIterationTurns,
+          }}
+        />
+      </>
+    );
+  }
+
+  const crisisNotice = (
+    <Suspense fallback={null}>
+      <CountryCrisisNotice countryId={countryId} className="mx-4 mt-3 xl:mx-auto xl:max-w-7xl" />
+    </Suspense>
+  );
+
   // Admins always see everything — just show a banner when the country is not
   // yet enabled for regular players.
   if (isAdmin) {
@@ -84,8 +134,9 @@ export default async function CountryLayout({ params, children }: Props) {
       <>
         {wartime}
         {peacetime}
+        {crisisNotice}
         {showAdminBanner && (
-          <div className="bg-warning/10 border-b border-warning/30 px-4 py-2 text-center text-sm text-warning">
+          <div className="bg-warning/10 border-b border-warning/30 px-4 py-2 text-center text-body text-warning">
             {access.econOnly
               ? "Econ-only nation — players can view every page here, but cannot act."
               : "This country is not registered. Only admins can see this."}
@@ -102,6 +153,7 @@ export default async function CountryLayout({ params, children }: Props) {
       <>
         {wartime}
         {peacetime}
+        {crisisNotice}
         {children}
       </>
     );
@@ -118,7 +170,8 @@ export default async function CountryLayout({ params, children }: Props) {
       <>
         {wartime}
         {peacetime}
-        <div className="bg-primary/10 border-b border-primary/20 px-4 py-2 text-center text-sm text-primary">
+        {crisisNotice}
+        <div className="bg-primary/10 border-b border-primary/20 px-4 py-2 text-center text-body text-primary">
           {name} is an econ-only nation. You can view every page here, but you cannot run for
           office, join a party, or vote.
         </div>
@@ -131,7 +184,7 @@ export default async function CountryLayout({ params, children }: Props) {
   return (
     <div className="flex min-h-[60vh] flex-col items-center justify-center gap-4 px-4 text-center">
       <CountryFlag country={countryId} width={60} height={40} />
-      <h1 className="text-2xl font-bold text-foreground">{name}</h1>
+      <h1 className="text-heading font-bold text-foreground">{name}</h1>
       <p className="max-w-md text-muted">
         This country is currently under development. Check back soon!
       </p>

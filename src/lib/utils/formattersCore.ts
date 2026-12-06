@@ -21,16 +21,17 @@ export type DisplayCurrencyPreference = "local" | "home" | "internal" | Currency
 /**
  * Convert an amount from internal units to a target currency.
  * Rates map: CurrencyCode → (local currency per 1 internal unit).
- * Returns the original amount if the rate is missing (graceful fallback).
+ * A missing or invalid rate cannot produce a local-currency amount.
  */
 export function convertFromInternal(
   amount: number,
   toCurrencyCode: CurrencyCode,
-  rates: Partial<Record<CurrencyCode, number>>
-): number {
-  const rate = rates[toCurrencyCode];
-  if (!rate) return amount;
-  return amount * rate;
+  rates: Partial<Record<CurrencyCode, number>> | undefined
+): number | null {
+  const rate = rates?.[toCurrencyCode];
+  if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) return null;
+  const converted = amount * rate;
+  return Number.isFinite(converted) ? converted : null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -115,6 +116,23 @@ export function formatSharePrice(price: number, symbol = "$"): string {
   const hasCents = Math.abs(rounded - Math.round(rounded)) >= 0.005;
   const formatted = hasCents ? rounded.toFixed(2) : String(Math.round(rounded));
   return `${symbol}${Number(formatted).toLocaleString("en-US")}`;
+}
+
+/**
+ * Format a per-share rate (liquidation payout, buyout offer) with at least four
+ * significant digits, so $0.7005 is not shown as $1. Two decimals minimum,
+ * trailing zeros trimmed back to two, capped at 8 decimals.
+ */
+export function formatSharePriceFine(price: number, symbol = "$"): string {
+  if (!Number.isFinite(price)) return `${symbol}—`;
+  if (price === 0) return `${symbol}0.00`;
+  const magnitude = Math.floor(Math.log10(Math.abs(price)));
+  const decimals = Math.min(8, Math.max(2, 3 - magnitude));
+  const fixed = Math.abs(price).toFixed(decimals);
+  const [whole = "0", frac = ""] = fixed.split(".");
+  const trimmed = frac.replace(/0+$/, "").padEnd(2, "0");
+  const sign = price < 0 ? "-" : "";
+  return `${sign}${symbol}${Number(whole).toLocaleString("en-US")}.${trimmed}`;
 }
 
 /**
@@ -224,7 +242,7 @@ export function formatCompactNumber(value: number): string {
  */
 /**
  * Signed gain or loss percentage for a holding: "+874.3%", "-12.5%",
- * "+110,067.2%". Callers used to print the raw float (ticket 1701).
+ * "+110,067.2%". Callers used to print the raw float.
  */
 export function formatSignedPercent(value: number): string {
   const sign = value >= 0 ? "+" : "-";
@@ -302,7 +320,7 @@ export function formatCurrencyCompactChip(amount: number, symbol = "$"): string 
 /**
  * Cost-of-revenue accounting wrapper. Expenses render in parentheses.
  * A negative amount is a credit (plants residual when wages exceed derived
- * operating cost) and must not render as `(-$X)` — that was ticket #1122.
+ * operating cost) and must not render as `(-$X)`, that was.
  */
 export function formatAccountingCost(
   amount: number,
@@ -364,16 +382,14 @@ export interface TimeRemaining {
 /**
  * Format time remaining until a deadline against the game clock.
  *
- * **Prefer `useGameClock().formatRemaining(deadline)` (client) or
- * `(await getGameClock()).formatRemaining(deadline)` (server) instead of
- * calling this directly** — those facades thread the game clock in for you
- * and ensure the UI is consistent with the game's resolution logic.
+ * Prefer `useGameClock().formatRemaining(deadline)` (client) or
+ * `(await getGameClock()).formatRemaining(deadline)` (server); those thread the
+ * game clock in for you and keep the UI consistent with deadline resolution.
  *
  * @param endTimeStr - ISO date string or Date for the deadline
  * @param pausedAt - If set (game paused), used as the reference instead of gameTimeRef
- * @param gameTimeRef - Required. The current game-clock "now" (lastTurnProcessed).
- *   Using a real-Date() fallback here is forbidden because it desyncs the UI
- *   countdown from the game's deadline resolution.
+ * @param gameTimeRef - Required game-clock "now" (lastTurnProcessed). A real
+ *   Date() fallback is forbidden because it desyncs the countdown.
  * @returns Object with formatted text and urgency level
  */
 export function formatTimeRemaining(
@@ -419,17 +435,10 @@ export function formatTimeRemaining(
 /**
  * Compute the LARP election year from an election's endTime.
  *
- * Uses currentTurn + lastTurnProcessed for an absolute (not relative) calculation
- * so elections with a past endTime are labelled correctly.
- *
- * Elections that end exactly on "Week 1" of a new year are displayed as
- * "Week 52" of the previous year — matching turnToLarpDate's special-case for
- * turn 48 and honouring the user preference that a race barely crossing a year
- * boundary keeps the prior year's label.
- *
- * @param endTime - ISO string or Date for the election's endTime
- * @param currentTurn - Current game turn (1-based)
- * @param lastTurnProcessed - Real-world timestamp of the last processed turn
+ * Uses currentTurn + lastTurnProcessed for an absolute calculation so elections
+ * with a past endTime are labelled correctly. Elections ending on "Week 1" of a
+ * new year display as "Week 52" of the previous year, matching turnToLarpDate's
+ * special-case for turn 48.
  */
 export function endTimeToGameYear(
   endTime: string | Date,
@@ -439,7 +448,7 @@ export function endTimeToGameYear(
   /**
    * Founding-phase clock. `currentTurn` is RAW, so without it an election year
    * reads a game year ahead of the status bar on a world that burned turns
-   * before its calendar started (#1208).
+   * before its calendar started.
    */
   clock?: CalendarClock
 ): number {
@@ -462,19 +471,16 @@ export function endTimeToGameYear(
 }
 
 /**
- * Format time until a deadline in compact hours format against the game clock.
+ * Format time until a deadline in compact hours against the game clock.
  *
- * **Prefer `useGameClock().formatCompact(deadline)` (client) or
- * `(await getGameClock()).formatCompact(deadline)` (server) instead of
- * calling this directly** — those facades thread the game clock in for you.
- *
- * For wall-clock countdowns (e.g. StatusBar's next-cron timer), use
- * `formatRealTimeCountdown` instead.
+ * Prefer `useGameClock().formatCompact(deadline)` (client) or
+ * `(await getGameClock()).formatCompact(deadline)` (server) over calling this
+ * directly. For wall-clock countdowns use `formatRealTimeCountdown` instead.
  *
  * @param endTime - ISO date string or Date for the deadline
  * @param pausedAt - If set (game paused), used as the reference instead of gameTimeRef
- * @param gameTimeRef - Required. The current game-clock "now" (lastTurnProcessed).
- *   Using a real-Date() fallback here is forbidden — see formatTimeRemaining.
+ * @param gameTimeRef - Required. The current game-clock "now" (lastTurnProcessed);
+ *   a real-Date() fallback is forbidden.
  * @returns Compact string like "45m", "2h 30m", "2d 0h", or "Ended"
  */
 export function formatTimeUntilCompact(
@@ -502,8 +508,7 @@ export function formatTimeUntilCompact(
  * count down to a wall-clock event (e.g. the StatusBar's next-cron countdown).
  *
  * For game-clock deadlines (election timers, vote windows, cooldowns, bond
- * maturity, etc.), use `useGameClock().formatCompact()` instead — see
- * docs/plans/archive/2026-05/2026-05-20-clock-mismatch-design.md.
+ * maturity, etc.), use `useGameClock().formatCompact()` instead.
  *
  * @returns "—" when no endTime, "Ended" when past, "Paused" when paused,
  *   otherwise a compact string like "45m", "2h 30m", "2d 0h".
@@ -616,7 +621,7 @@ export function turnToLarpParts(
  * Prefer this over calling {@link turnToLarpDate} directly. A world with a
  * founding phase burns `preIterationTurns` before its calendar starts, so a raw
  * turn is a game year ahead of the date the status bar shows, and passing one
- * straight to the formatter dates everything a year late (#1208). The status bar
+ * straight to the formatter dates everything a year late. The status bar
  * has always done this conversion; this is the same thing, named once.
  */
 export function rawTurnToLarpDate(
@@ -688,14 +693,16 @@ export function pastRealTimestampToLarpDate(
   pastTime?: string | Date | null,
   currentTurn?: number | null,
   lastTurnProcessed?: string | Date | null,
-  startingYear: number = STARTING_YEAR
+  startingYear: number = STARTING_YEAR,
+  /** `currentTurn` is raw; the clock shifts it onto the status bar's calendar. */
+  clock?: CalendarClock
 ): string {
   if (!pastTime || !currentTurn || !lastTurnProcessed) return "";
   const past = new Date(pastTime);
   const ref = new Date(lastTurnProcessed);
   const TURN_MS = 60 * 60 * 1000; // 1 hour per turn
   const turnsAgo = Math.max(0, Math.floor((ref.getTime() - past.getTime()) / TURN_MS));
-  return turnToLarpDate(Math.max(1, currentTurn - turnsAgo), startingYear);
+  return rawTurnToLarpDate(Math.max(1, currentTurn - turnsAgo), startingYear, clock);
 }
 
 /**
@@ -714,6 +721,8 @@ export function getTimerUrgencyStyle(urgency: TimeUrgency): string {
     case "ended":
       return "text-gray-400";
     default:
-      return "text-green-400";
+      // A deadline that is not close is plain text; green read as "good news"
+      // on every row whether it closed in 2 turns or 242.
+      return "text-foreground";
   }
 }

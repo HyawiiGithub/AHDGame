@@ -2,34 +2,28 @@ import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
 /**
  * First-plant founding: one facility quantum + era-scaled entry fee.
  *
- * Under plants, entering a market is a FIRST BUILD. The starter used to be
- * sized from DEFAULT_SECTOR_STARTING_REVENUE ($1M/day modern nameplate), which
- * in a 1953 world became ~thousands of facilities and priced new corps out of
- * every market. One facility (`plantSizeUnits`) is the honest "first plant".
+ * Entering a market is a first build, so use one facility (`plantSizeUnits`)
+ * rather than a revenue-derived facility count, which breaks era scaling.
+ * Era-specific fee calibrations keep entry costs in line with starting budgets.
  *
- * The entry fee (SECTOR_EXPANSION_BASE_COST) is a modern-calibrated ₳ constant;
- * corp treasuries deflate with the era, so the fee must too or even the permit
- * alone exceeds a baseline 1953 treasury.
- *
- * expandSector, expand-suggestions, and NPP founding MUST call these helpers so
- * the quote and the charge cannot drift.
+ * expandSector, expand-suggestions, and NPP founding MUST call these helpers
+ * so the quote and the charge cannot drift.
  */
 
-import { eraForPreset } from "@/lib/seeds/presetSelector";
+import { eraForPreset, type EraId } from "@/lib/seeds/presetSelector";
 import type { CorporationType } from "@/lib/constants/corporations";
 import { SECTOR_EXPANSION_BASE_COST } from "@/lib/constants/corporations";
 import { plantSizeUnits } from "@/lib/constants/facilityQuantum";
-import type { ManufacturingIndustryModel } from "@/lib/constants/corporations";
-import type { MediaDiscriminator } from "@/lib/constants/corporations";
 import { getEraNominalAmount } from "@/lib/constants/sectorSeedEra";
 
+const SECTOR_ENTRY_FEE_BY_ERA: Partial<Record<EraId, number>> = {
+  "1991": 2_500,
+  "2027": 5_000,
+};
+
 /** Capacity units ordered for a greenfield first plant (one facility). */
-export function foundingStarterUnits(
-  sectorType: CorporationType,
-  industryModel?: ManufacturingIndustryModel | null,
-  mediaDiscriminator?: MediaDiscriminator | null
-): number {
-  return plantSizeUnits(sectorType, industryModel, mediaDiscriminator);
+export function foundingStarterUnits(sectorType: CorporationType): number {
+  return plantSizeUnits(sectorType);
 }
 
 /**
@@ -42,11 +36,7 @@ export function sectorEntryFeeAnchor(preset: string | undefined, expansionDiscou
     Number.isFinite(expansionDiscount) && expansionDiscount > 0
       ? Math.min(1, expansionDiscount)
       : 0;
-  return Math.round(
-    getEraNominalAmount(
-      eraForPreset(preset ?? DEFAULT_SEED_PRESET) === "1991" ? 2_500 : SECTOR_EXPANSION_BASE_COST,
-      preset
-    ) *
-      (1 - disc)
-  );
+  const era = eraForPreset(preset ?? DEFAULT_SEED_PRESET);
+  const fee = SECTOR_ENTRY_FEE_BY_ERA[era] ?? SECTOR_EXPANSION_BASE_COST;
+  return Math.round(getEraNominalAmount(fee, preset) * (1 - disc));
 }

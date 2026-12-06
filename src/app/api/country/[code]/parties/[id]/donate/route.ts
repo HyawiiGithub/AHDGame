@@ -5,11 +5,15 @@ import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { parseJsonBody } from "@/lib/api/validate";
 import { partyDonateSchema } from "@/lib/api/schemas/settings";
 import { findPartyBySequentialId } from "@/lib/db/partyLookup";
-import type { PoliticalParty, Character } from "@/lib/db/types";
+import type { PoliticalParty } from "@/lib/db/types";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { isBannedParty } from "@/lib/turn/onePartyConstraints";
 import { getCountryState } from "@/lib/countryState";
 import { emitTreasuryTransaction } from "@/lib/treasury/emit";
+import { emitPartyCampaignFunds } from "@/lib/financialTxLog/partyCampaignFunds";
+import { COUNTRY_CURRENCY_MAP, getSeedCurrencyCode } from "@/lib/constants/currencies";
+import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
+import { getGameState } from "@/lib/gameState";
 import { checkRateLimit, rateLimitResponse } from "@/lib/api/rateLimit";
 import { requirePlayerTransfersEnabled } from "@/lib/api/requirePlayerTransfers";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
@@ -25,6 +29,8 @@ import {
   runMoneyFlowSteps,
   type MoneyFlowLegOutcome,
 } from "@/lib/db/nonAtomicMoneyFlow";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
 
 interface RouteParams {
   params: Promise<{ code: string; id: string }>;
@@ -78,7 +84,7 @@ export async function POST(request: Request, { params }: RouteParams) {
 
     // Check authorization: must be a member of this party
     const [character, forexEnabled] = await Promise.all([
-      db.collection<Character>("characters").findOne({ _id: authUser.character._id }),
+      charactersCollection(db).findOne({ _id: authUser.character._id }),
       isForexEnabled(),
     ]);
 
@@ -108,8 +114,8 @@ export async function POST(request: Request, { params }: RouteParams) {
     }
     const flowKey = headerKey ?? randomUUID();
     const fingerprint = `${authUser.character._id.toHexString()}:${party._id.toHexString()}:${amount}:${campaignFundsField}`;
-    const characters = db.collection<Character>("characters");
-    const parties = db.collection<PoliticalParty>("politicalParties");
+    const characters = charactersCollection(db);
+    const parties = politicalPartiesCollection(db);
     const receipts = await getMoneyFlowReceiptsCollection(db);
     const previousReceipt = headerKey ? await receipts.findOne({ _id: flowKey }) : null;
     if (previousReceipt && previousReceipt.fingerprint !== fingerprint) {
@@ -186,6 +192,19 @@ export async function POST(request: Request, { params }: RouteParams) {
           label: character.name,
         },
         now,
+      });
+      const gameState = await getGameState().catch(() => null);
+      await emitPartyCampaignFunds(db, {
+        characterId: authUser.character._id,
+        characterName: character.name,
+        amount: -amount,
+        currencyCode: gameState
+          ? getSeedCurrencyCode(countryId, gameState.preset ?? DEFAULT_SEED_PRESET)
+          : (COUNTRY_CURRENCY_MAP[countryId] ?? "USD"),
+        turn: gameState?.currentTurn ?? 0,
+        partyId: party._id.toString(),
+        partyName: party.name,
+        flow: "donation",
       });
     }
 

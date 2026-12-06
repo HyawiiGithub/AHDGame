@@ -7,12 +7,16 @@
  * start on the next turn. The config write is the one proven in rehearsal.
  *
  * The opening marker is the only proof this world is converted, so it is
- * checked before anything is written. Running it again on a switched world is a
+ * checked before anything is written. Prices go back to base first. Running it again on a switched world is a
  * no-op success, which is what makes a resumed apply safe.
  */
 import type { Db, Document, UpdateFilter } from "mongodb";
 import type { GameConfig } from "@/lib/db/types/gameConfig";
 import type { GameState } from "@/lib/db/types/gameState";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { normalizeOpeningPrices } from "@/lib/market/producerMarket/openingPriceApply";
 
 /** Funded rules a rebuilt economy starts with, keyed from its last legacy turn. */
 export function fundedSwitchGameConfigUpdate(currentTurn: number): UpdateFilter<GameConfig> {
@@ -26,6 +30,7 @@ export function fundedSwitchGameConfigUpdate(currentTurn: number): UpdateFilter<
       producerLowUseCostStage: 1,
       producerIdleRetireStage: 1,
       producerSpilloverStage: 1,
+      producerOwnSitesFirstStage: 1,
       producerStockCover: 1,
       producerClearingReferenceStage: 1,
       producerFundedBookStage: 1,
@@ -56,6 +61,8 @@ export interface ApplyFundedSwitchResult {
   worldEpoch: string;
   producerMarketLiveFromTurn: number;
   transitionStampsCleared: number;
+  /** Commodities whose prices or scarcity memory were put back at base. */
+  pricesReset: number;
 }
 
 function matches(config: Document | null, set: Record<string, unknown>): boolean {
@@ -71,12 +78,10 @@ export async function applyFundedSwitch(
   db: Db,
   options: ApplyFundedSwitchOptions
 ): Promise<ApplyFundedSwitchResult> {
-  const state = await db
-    .collection<GameState>("gameState")
-    .findOne(
-      { _id: "current" },
-      { projection: { worldEpochId: 1, currentTurn: 1, producerOpening: 1 } }
-    );
+  const state = await gameStateCollection(db).findOne(
+    { _id: "current" },
+    { projection: { worldEpochId: 1, currentTurn: 1, producerOpening: 1 } }
+  );
   if (!state || state.worldEpochId !== options.expectedWorldEpoch)
     throw new Error("The expected world is not the live world");
   const currentTurn = state.currentTurn;
@@ -94,18 +99,20 @@ export async function applyFundedSwitch(
       `The funded switch needs the producer opening at turn ${currentTurn}; it was applied at turn ${opening.turn}`
     );
 
+  // Same turn as the opening, so this cannot reset prices a funded turn has set.
+  const prices = await normalizeOpeningPrices(db, {
+    expectedWorldEpoch: options.expectedWorldEpoch,
+  });
+
   const update = fundedSwitchGameConfigUpdate(currentTurn);
   const set = (update.$set ?? {}) as unknown as Record<string, unknown>;
   const liveFromTurn = set.producerMarketLiveFromTurn as number;
-  const config = await db
-    .collection<{ _id: string } & Document>("gameConfig")
-    .findOne(
-      { _id: "default" },
-      { projection: Object.fromEntries(Object.keys(set).map((key) => [key, 1])) }
-    );
-  const transitionStamps = await db
-    .collection("corporateSectors")
-    .countDocuments(TRANSITION_STAMP_FILTER);
+  const config = await gameConfigCollection<{ _id: string } & Document>(db).findOne(
+    { _id: "default" },
+    { projection: Object.fromEntries(Object.keys(set).map((key) => [key, 1])) }
+  );
+  const transitionStamps =
+    await corporateSectorsCollection<Document>(db).countDocuments(TRANSITION_STAMP_FILTER);
   if (transitionStamps === 0 && matches(config, set))
     return {
       status: "alreadyApplied",
@@ -113,15 +120,14 @@ export async function applyFundedSwitch(
       worldEpoch: options.expectedWorldEpoch,
       producerMarketLiveFromTurn: liveFromTurn,
       transitionStampsCleared: 0,
+      pricesReset: prices.commoditiesChanged,
     };
 
   if (transitionStamps > 0)
-    await db.collection("corporateSectors").updateMany(TRANSITION_STAMP_FILTER, {
+    await corporateSectorsCollection<Document>(db).updateMany(TRANSITION_STAMP_FILTER, {
       $unset: { cutoverTransition: "", cutoverStruggling: "" },
     });
-  const written = await db
-    .collection<GameConfig>("gameConfig")
-    .updateOne({ _id: "default" }, update);
+  const written = await gameConfigCollection(db).updateOne({ _id: "default" }, update);
   if (written.matchedCount !== 1)
     throw new Error("The gameConfig document is missing; the funded switch was not written");
   return {
@@ -130,5 +136,6 @@ export async function applyFundedSwitch(
     worldEpoch: options.expectedWorldEpoch,
     producerMarketLiveFromTurn: liveFromTurn,
     transitionStampsCleared: transitionStamps,
+    pricesReset: prices.commoditiesChanged,
   };
 }

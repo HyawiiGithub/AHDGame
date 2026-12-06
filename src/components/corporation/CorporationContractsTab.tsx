@@ -1,4 +1,7 @@
 "use client";
+import { regionUrl } from "@/lib/urls";
+
+import { displayCanadianRegionCode } from "@/lib/countries/ca/regionCodes";
 
 import { ContractBoardLink } from "@/components/governmentContracts/ContractBoardLink";
 import Link from "next/link";
@@ -94,6 +97,29 @@ export default function CorporationContractsTab({
   });
 
   const resource = (c: ExtractionContractRow) => COMMODITY_LABELS[c.resource] ?? c.resource;
+  const resourceCell = (c: ExtractionContractRow) => (
+    <Td className="text-foreground">
+      {resource(c)}
+      {c.tenderId && (
+        <Link
+          className="mt-1 block text-body-sm text-primary"
+          href={`/country/${c.countryId.toLowerCase()}/government-contracts?tab=awarded&type=extraction&tender=${c.tenderId}`}
+        >
+          {t("awardRecord")}
+        </Link>
+      )}
+    </Td>
+  );
+  const stateCell = (c: ExtractionContractRow) => (
+    <Td className="text-muted">
+      <Link
+        href={`${regionUrl(c.countryId.toLowerCase(), c.stateId)}?tab=resources`}
+        className="text-primary"
+      >
+        {displayCanadianRegionCode(c.stateId)}
+      </Link>
+    </Td>
+  );
   // Share of the term already run, only when the contract says when it began
   // and how long it lasts; past expiry it reads full.
   const termUsed = (c: ExtractionContractRow) => {
@@ -107,26 +133,26 @@ export default function CorporationContractsTab({
   return (
     <div className="space-y-6">
       <DenseSection title={t("heading")}>
-        <p className="mb-3 text-sm text-muted">{t("intro")}</p>
+        <p className="mb-3 text-body text-muted">{t("intro")}</p>
         <ContractBoardLink
           countryId={countryId}
           type="extraction"
           corporationId={isCeo ? corpId : undefined}
         />
-        <p className="mt-3 text-xs text-muted">{t("allocationHint")}</p>
-        <p className="mt-2 text-xs text-muted">{t("royaltyHint")}</p>
+        <p className="mt-3 text-body-sm text-muted">{t("allocationHint")}</p>
+        <p className="mt-2 text-body-sm text-muted">{t("royaltyHint")}</p>
       </DenseSection>
       {error ? (
         <div role="alert" className="rounded-lg border border-error/30 p-4">
-          <p className="text-sm text-error">{error}</p>
+          <p className="text-body text-error">{error}</p>
           <SmallButton onClick={() => setRefreshKey((k) => k + 1)}>{t("retry")}</SmallButton>
         </div>
       ) : loading ? (
-        <p role="status" className="text-sm text-muted">
+        <p role="status" className="text-body text-muted">
           {t("loading")}
         </p>
       ) : contracts.length === 0 ? (
-        <p className="text-sm text-muted">{t("empty")}</p>
+        <p className="text-body text-muted">{t("empty")}</p>
       ) : null}
       {!error && !loading && offers.length > 0 && (
         <DenseSection title={t("pending")} meta={`${offers.length}`}>
@@ -153,25 +179,8 @@ export default function CorporationContractsTab({
               <tbody>
                 {offers.map((c) => (
                   <tr key={c._id}>
-                    <Td className="text-foreground">
-                      {resource(c)}
-                      {c.tenderId && (
-                        <Link
-                          className="mt-1 block text-xs text-primary"
-                          href={`/country/${c.countryId.toLowerCase()}/government-contracts?tab=awarded&type=extraction&tender=${c.tenderId}`}
-                        >
-                          {t("awardRecord")}
-                        </Link>
-                      )}
-                    </Td>
-                    <Td className="text-muted">
-                      <Link
-                        href={`/country/${c.countryId.toLowerCase()}/region/${c.stateId}?tab=resources`}
-                        className="text-primary"
-                      >
-                        {c.stateId}
-                      </Link>
-                    </Td>
+                    {resourceCell(c)}
+                    {stateCell(c)}
                     <Td align="right">{(c.share * 100).toFixed(1)}%</Td>
                     <Td align="right">
                       {c.signingFeeAnchor != null
@@ -234,25 +243,8 @@ export default function CorporationContractsTab({
                   const term = termUsed(c);
                   return (
                     <tr key={c._id}>
-                      <Td className="text-foreground">
-                        {resource(c)}
-                        {c.tenderId && (
-                          <Link
-                            className="mt-1 block text-xs text-primary"
-                            href={`/country/${c.countryId.toLowerCase()}/government-contracts?tab=awarded&type=extraction&tender=${c.tenderId}`}
-                          >
-                            {t("awardRecord")}
-                          </Link>
-                        )}
-                      </Td>
-                      <Td className="text-muted">
-                        <Link
-                          href={`/country/${c.countryId.toLowerCase()}/region/${c.stateId}?tab=resources`}
-                          className="text-primary"
-                        >
-                          {c.stateId}
-                        </Link>
-                      </Td>
+                      {resourceCell(c)}
+                      {stateCell(c)}
                       <Td align="right">{(c.share * 100).toFixed(1)}%</Td>
                       <Td align="right">{royalty(c)}</Td>
                       <Td align="right" className="text-muted">
@@ -265,7 +257,7 @@ export default function CorporationContractsTab({
                               pct={term.pct}
                               tone={term.used >= term.term ? "warning" : "info"}
                             />
-                            <span className="mt-0.5 block text-[10px] text-muted">
+                            <span className="mt-0.5 block text-body-sm text-muted">
                               {t("termUsed", { used: term.used, term: term.term })}
                             </span>
                           </span>
@@ -310,25 +302,8 @@ export default function CorporationContractsTab({
               <tbody>
                 {past.map((c) => (
                   <tr key={c._id}>
-                    <Td className="text-foreground">
-                      {resource(c)}
-                      {c.tenderId && (
-                        <Link
-                          className="mt-1 block text-xs text-primary"
-                          href={`/country/${c.countryId.toLowerCase()}/government-contracts?tab=awarded&type=extraction&tender=${c.tenderId}`}
-                        >
-                          {t("awardRecord")}
-                        </Link>
-                      )}
-                    </Td>
-                    <Td className="text-muted">
-                      <Link
-                        href={`/country/${c.countryId.toLowerCase()}/region/${c.stateId}?tab=resources`}
-                        className="text-primary"
-                      >
-                        {c.stateId}
-                      </Link>
-                    </Td>
+                    {resourceCell(c)}
+                    {stateCell(c)}
                     <Td align="right">{(c.share * 100).toFixed(1)}%</Td>
                     <Td align="right" numeric={false}>
                       <ContractStatusText status={effectiveContractStatus(c)} />

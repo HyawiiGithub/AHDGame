@@ -7,12 +7,10 @@
  * guard; this covers the buyer side, which nothing checked before.
  */
 import { SECTOR_DEMAND, type CommodityType } from "@/lib/constants/commodities";
-import type { MediaDiscriminator, OperatingSectorType } from "@/lib/constants/corporations";
-import {
-  getEffectiveStrategyRatesForOperatingModel,
-  getOperatingSectorType,
-} from "@/lib/constants/sectorStrategies";
+import type { OperatingSectorType } from "@/lib/constants/corporations";
+import { getEffectiveStrategyRates } from "@/lib/constants/sectorStrategies";
 import { isStateScopedCommodity } from "@/lib/market/rules/commodityMarketScope";
+import { applyPrecursorRecipePull } from "@/lib/market/producerMarket/consumerEconomyRules";
 
 export interface ReachSector {
   sectorType: string;
@@ -21,35 +19,32 @@ export interface ReachSector {
   strategyId?: string | null;
   transitionFromStrategyId?: string | null;
   transitionStartTurn?: number | null;
-  industryModel?: string | null;
-  mediaDiscriminator?: MediaDiscriminator | null;
 }
 
 /** True when an operating sector's recipe consumes the commodity. */
 export function sectorUsesCommodity(
   sector: ReachSector,
   commodity: CommodityType,
-  turn: number
+  turn: number,
+  consumerShare = 0
 ): boolean {
   if (sector.mothballed === true) return false;
-  const rates = getEffectiveStrategyRatesForOperatingModel(
+  const rates = getEffectiveStrategyRates(
     sector.sectorType,
     sector.strategyId ?? "standard",
     sector.transitionFromStrategyId,
     sector.transitionStartTurn,
-    turn,
-    sector.industryModel,
-    sector.mediaDiscriminator
+    turn
   );
-  const demand = rates.demand ?? {};
+  const baseDemand = rates.demand ?? {};
+  const demand =
+    consumerShare > 0
+      ? applyPrecursorRecipePull(sector.sectorType, baseDemand, consumerShare)
+      : baseDemand;
   if (Object.values(demand).some((rate) => (rate ?? 0) > 0)) {
     return (demand[commodity] ?? 0) > 0;
   }
-  const operatingType = getOperatingSectorType(
-    sector.sectorType,
-    sector.industryModel,
-    sector.mediaDiscriminator
-  );
+  const operatingType = sector.sectorType;
   return (SECTOR_DEMAND[operatingType as OperatingSectorType] ?? []).some(
     (entry) => entry.commodity === commodity && entry.rate > 0
   );
@@ -65,12 +60,13 @@ export interface BuyerCommodityUse {
 export function buyerCommodityUse(
   sectors: readonly ReachSector[],
   commodity: CommodityType,
-  turn: number
+  turn: number,
+  consumerShare = 0
 ): BuyerCommodityUse {
   const states = new Set<string>();
   let usesAnywhere = false;
   for (const sector of sectors) {
-    if (!sectorUsesCommodity(sector, commodity, turn)) continue;
+    if (!sectorUsesCommodity(sector, commodity, turn, consumerShare)) continue;
     usesAnywhere = true;
     if (sector.stateId) states.add(sector.stateId);
   }
@@ -106,7 +102,9 @@ export function supplyReachMessage(
 ): string {
   const who = args.readerIsBuyer ? "Your corporation has" : "The buyer has";
   if (problem.code === "buyerDoesNotUse") {
-    return `${who} no active plant that uses ${args.commodityLabel}, so this contract could never deliver.`;
+    return args.readerIsBuyer
+      ? `You could not receive ${args.commodityLabel} under this contract: none of your active plants use it. A buyer only receives goods its own plants consume, so producing it yourself does not count.`
+      : `The buyer has no active plant that uses ${args.commodityLabel}, so this contract could never deliver.`;
   }
   const where =
     problem.buyerStates.length > 0

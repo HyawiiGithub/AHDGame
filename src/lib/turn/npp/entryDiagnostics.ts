@@ -14,10 +14,8 @@ import type {
   NppMarketEntryFunnel,
   NppMarketEntryReason,
 } from "@/lib/db/types/marketFormation";
-import {
-  NPP_MARKET_ENTRY_FUNNEL_COLLECTION,
-  NPP_MARKET_ENTRY_FUNNEL_RETENTION_TURNS,
-} from "./entryFunnelSnapshot";
+import { NPP_MARKET_ENTRY_FUNNEL_RETENTION_TURNS } from "./entryFunnelSnapshot";
+import { nppMarketEntryFunnelsCollection } from "@/lib/db/repositories/nppMarketEntryFunnels";
 
 export type {
   NppMarketEntryDiagnostic,
@@ -32,13 +30,13 @@ export {
 } from "./entryFunnelSnapshot";
 
 /**
- * Counts of candidate pools excluded by each `findBestUnownedSector` filter,
+ * Counts of candidate buckets excluded by each `findBestMarketCandidate` filter,
  * so a null candidate still reports WHICH filter bound instead of collapsing
  * every miss into `no_enterable_market`.
  */
 export interface NppCandidateExclusions {
   occupiedExcluded: number;
-  emptyPoolExcluded: number;
+  noRoomExcluded: number;
   stateControlledExcluded: number;
   depositExcluded: number;
   saturatedExcluded: number;
@@ -48,7 +46,7 @@ export interface NppCandidateExclusions {
 export function blankNppCandidateExclusions(): NppCandidateExclusions {
   return {
     occupiedExcluded: 0,
-    emptyPoolExcluded: 0,
+    noRoomExcluded: 0,
     stateControlledExcluded: 0,
     depositExcluded: 0,
     saturatedExcluded: 0,
@@ -57,19 +55,12 @@ export function blankNppCandidateExclusions(): NppCandidateExclusions {
 }
 
 /**
- * One reproducible primary reason per NPP entry candidate, in the same
- * evaluation order as the founding gates (see FOUNDING_GATE_PRECEDENCE in
- * capacityDecisionTelemetry/rules, mirrored here for the entry funnel):
- * strategy, profitability, margin, candidacy, logistics, cohort, retail pause,
- * glut, per-turn cap, then the pre-pricing cash floor. Priced outcomes
- * (entered, founding cost, credit, facility size) overwrite this afterwards
- * via `resolveFoundingShortfallReason`.
- *
- * Frontier matching and corporation-type coverage are preferences with
- * country-pool fallbacks, never hard gates, so they are reported as the
- * `frontierFallback` / `openMarketTypeFallback` flags rather than reasons.
- * Planned-economy restriction arrives as the state-controlled filter on
- * nationalized buckets and reports as `state_controlled`.
+ * One reproducible primary reason per NPP entry candidate, in founding gate
+ * precedence order (mirrors FOUNDING_GATE_PRECEDENCE): strategy, profitability,
+ * margin, candidacy, logistics, cohort, retail pause, glut, per-turn cap, then
+ * the pre-pricing cash floor. Priced outcomes overwrite this later via
+ * `resolveFoundingShortfallReason`; frontier and type fallbacks are flags, not
+ * reasons.
  */
 export function initialNppMarketEntryReason(args: {
   strategyAllowsExpansion: boolean;
@@ -95,7 +86,7 @@ export function initialNppMarketEntryReason(args: {
     const exclusions = args.candidateExclusions;
     const otherExcluded =
       (exclusions?.occupiedExcluded ?? 0) +
-      (exclusions?.emptyPoolExcluded ?? 0) +
+      (exclusions?.noRoomExcluded ?? 0) +
       (exclusions?.depositExcluded ?? 0);
     if ((exclusions?.stateControlledExcluded ?? 0) > 0 && otherExcluded === 0) {
       return "state_controlled";
@@ -157,7 +148,6 @@ export function buildNppMarketEntryDiagnostic(args: {
   target?: {
     stateId: string;
     sectorType: CorporationType;
-    industryModel?: string | null;
   } | null;
   shortageScore?: number;
   frontierStates: ReadonlySet<string>;
@@ -200,8 +190,7 @@ export function buildNppMarketEntryDiagnostic(args: {
       !args.frontierStates.has(args.target.stateId),
     openMarketTypeFallback:
       args.target != null &&
-      (args.target.sectorType !== args.corporation.type ||
-        (args.target.industryModel ?? null) !== (args.corporation.industryModel ?? null)) &&
+      args.target.sectorType !== args.corporation.type &&
       args.target.sectorType !== args.corporation.secondaryType,
   };
 }
@@ -307,7 +296,7 @@ export async function persistNppMarketEntryFunnel(
 ): Promise<NppMarketEntryFunnel> {
   const turnDoc = summarizeNppMarketEntryFunnel({ turn, now, diagnostics });
   const currentDoc = { ...turnDoc, _id: "current" };
-  const collection = db.collection<NppMarketEntryFunnel>(NPP_MARKET_ENTRY_FUNNEL_COLLECTION);
+  const collection = nppMarketEntryFunnelsCollection<NppMarketEntryFunnel>(db);
   await collection.bulkWrite([
     { replaceOne: { filter: { _id: turnDoc._id }, replacement: turnDoc, upsert: true } },
     { replaceOne: { filter: { _id: "current" }, replacement: currentDoc, upsert: true } },

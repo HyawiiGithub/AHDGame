@@ -21,8 +21,6 @@ interface WorldOptions {
   contestedEnterprise?: boolean;
   /** States that already carry an owned extraction sector. */
   ownedExtractionStates?: string[];
-  /** States that already carry an unowned extraction market. */
-  unownedExtractionStates?: string[];
   commandEconomyEnabled?: boolean;
   /** The world's market tier. The three plants stamps only apply at "plants". */
   marketSystemMode?: string;
@@ -45,7 +43,6 @@ function productionIncidentDb(options: WorldOptions = {}): {
     withoutEnterprise = false,
     contestedEnterprise = false,
     ownedExtractionStates = ["SN", "BE"],
-    unownedExtractionStates = [],
     commandEconomyEnabled = true,
     marketSystemMode = "plants",
     failInsertsFor = [],
@@ -141,7 +138,6 @@ function productionIncidentDb(options: WorldOptions = {}): {
         ),
       distinct: async () => {
         if (name === "corporateSectors") return [...ownedNow];
-        if (name === "unownedSectors") return unownedExtractionStates;
         return [];
       },
       insertOne: async (doc: Record<string, unknown>) => {
@@ -179,14 +175,13 @@ describe(DEFECT_ID, () => {
     ]);
   });
 
-  it("leaves alone a state that already mines, owned or unowned", async () => {
-    const { db } = productionIncidentDb({ unownedExtractionStates: ["NW"] });
+  it("leaves alone a state that already mines", async () => {
+    const { db } = productionIncidentDb();
     const result = await defect.detect(db, ctx);
 
     const stateIds = (result.sample as { stateId: string }[]).map((s) => s.stateId);
-    expect(stateIds).not.toContain("NW");
     expect(stateIds).not.toContain("SN");
-    expect(result.affected).toBe(2);
+    expect(result.affected).toBe(3);
   });
 
   it("names the states and the owning enterprise in the summary the token binds to", async () => {
@@ -276,40 +271,6 @@ describe(DEFECT_ID, () => {
         (seeded.capitalStock as number) * CAPITAL_SEED_HEADROOM,
         6
       );
-    }
-  });
-
-  it("applies none of the three plants stamps on a world below the plants tier", async () => {
-    // They are answers to questions that only exist under plants, and each is
-    // actively wrong below it: `sectorTurn` takes a stored `capitalStock`
-    // verbatim in capital mode, so the headroom would make these plants ~10%
-    // LARGER than their siblings rather than equal, and a `plantsStartTurn` on a
-    // non-plants world makes the row skip the migration every sibling takes when
-    // the world is later flipped. `expandSector` gates the same fields the same
-    // way.
-    const { db, inserted } = productionIncidentDb({ marketSystemMode: "capital" });
-    const plan = await defect.plan(db, ctx);
-    await defect.apply(db, plan, ctx);
-
-    expect(inserted).toHaveLength(3);
-    const seedEntry = generateCountryOwnedSeedData(
-      inserted.map((d) => ({
-        id: d.stateId as string,
-        population: 5_000_000,
-        gdp: 20_000_000_000,
-        countryId: "DD" as const,
-      })),
-      "1953-default",
-      true
-    ).find((e) => e.corporation.soe && e.corporation.assignedSectorTypes?.[0] === "extraction");
-
-    for (const doc of inserted) {
-      expect(doc.capacityBookAnchor).toBeUndefined();
-      expect(doc.plantsStartTurn).toBeUndefined();
-      // The seed path's own figure, un-headroomed: what a capital-tier world
-      // gives every other sector.
-      const seeded = seedEntry!.sectors.find((sec) => sec.stateId === doc.stateId)!;
-      expect(doc.capitalStock).toBe(seeded.capitalStock);
     }
   });
 

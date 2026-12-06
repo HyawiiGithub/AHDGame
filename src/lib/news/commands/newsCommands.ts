@@ -1,3 +1,8 @@
+import { emitTxStrict } from "@/lib/financialTxLog/emit";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { getGameStatePresetOrDefault } from "@/lib/db/collections/gameState";
+import { withSessionDb, afterCommit, unboundDb } from "@/lib/db/sessionDb";
+import { fenceEconomicTurn } from "@/lib/api/withAtomicEconomicCommand";
 import { ApiError, badRequest, forbidden, notFound } from "@/lib/api/errors";
 import { createNotification } from "@/lib/notifications";
 import { sendNewsEvent, DISCORD_COLORS, type DiscordEmbed } from "@/lib/discordWebhooks";
@@ -5,20 +10,19 @@ import { getSiteUrl } from "@/lib/siteMetadata";
 import { containsSlur } from "@/lib/moderation";
 import { fetchBordersByUserIds } from "@/lib/db/patreonBorders";
 import { isForexEnabled } from "@/lib/currency/featureFlag";
-import { getHomeCurrency, getTotalPersonalWealth } from "@/lib/currency/characterFunds";
+import { getHomeCurrency, getPersonalBalance } from "@/lib/currency/characterFunds";
 import { isTrustedNewsImageUrl } from "@/lib/news/trustedImageUrl";
 import { ObjectId, type Db } from "mongodb";
-import type {
-  Character,
-  NewsFeedType,
-  NewsPost,
-  NewsReaction,
-  PoliticalParty,
-  User,
-  UserSubscription,
-} from "@/lib/db/types";
+import type { Character, NewsFeedType, NewsPost, NewsReaction } from "@/lib/db/types";
 import type { NewsPostView, NewsReplyView } from "@/lib/news/dto/newsView";
 import { serializeNewsPost, serializeNewsReply } from "@/lib/news/dto/newsView";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { usersCollection } from "@/lib/db/repositories/users";
+import { newsPostsCollection } from "@/lib/db/repositories/newsPosts";
+import type { Document } from "mongodb";
+import { newsReactionsCollection } from "@/lib/db/repositories/newsReactions";
+import { userSubscriptionsCollection } from "@/lib/db/repositories/userSubscriptions";
 
 interface CreateNewsPostInput {
   userId: string;
@@ -48,18 +52,43 @@ interface ReactToNewsPostInput {
   reaction: "agree" | "disagree";
 }
 
+async function activeNewsCharacter(db: Db, userId: string) {
+  const id = new ObjectId(userId);
+  const user = await usersCollection(db).findOne(
+    { _id: id },
+    { projection: { activeCharacterId: 1, activeCharacterType: 1 } }
+  );
+  if (user?.activeCharacterType === "imperial") return null;
+  return charactersCollection(db).findOne({
+    userId: id,
+    ...(user?.activeCharacterId ? { _id: user.activeCharacterId } : {}),
+  });
+}
+
 export async function createNewsPost(
   db: Db,
-  { userId, title, content, feedType, imageUrl: imageUrlRaw }: CreateNewsPostInput
+  input: CreateNewsPostInput
 ): Promise<{ post: NewsPostView }> {
-  const character = await db
-    .collection<Character>("characters")
-    .findOne({ userId: new ObjectId(userId) });
+  const submittedAt = new Date();
+  return withSessionDb(db, async (db) => {
+    const refused = await fenceEconomicTurn(db);
+    if (refused) throw new ApiError(refused.status, refused.error);
+    return createNewsPostInTransaction(db, input, submittedAt);
+  });
+}
+
+async function createNewsPostInTransaction(
+  db: Db,
+  { userId, title, content, feedType, imageUrl: imageUrlRaw }: CreateNewsPostInput,
+  submittedAt: Date
+): Promise<{ post: NewsPostView }> {
+  const character = await activeNewsCharacter(db, userId);
   if (!character) {
     throw forbidden("Character required to post");
   }
 
   const forexEnabled = await isForexEnabled();
+  const homeCurrency = getHomeCurrency(character, await getGameStatePresetOrDefault(db));
 
   if (imageUrlRaw !== undefined && imageUrlRaw !== "" && !isTrustedNewsImageUrl(imageUrlRaw)) {
     throw badRequest("Invalid or untrusted image URL. Upload an image using the post composer.");
@@ -73,21 +102,27 @@ export async function createNewsPost(
 
   const actionCostAd = 5;
   const personalCashAd = 100_000;
-  const cooldownMs = feedType === "advertisement" ? 30 * 60 * 1000 : 12 * 60 * 60 * 1000;
+  const cooldownMs = feedType === "advertisement" ? 30 * 60 * 1000 : 6 * 60 * 60 * 1000;
 
   if (feedType === "advertisement") {
     if (character.actions < actionCostAd) {
       throw badRequest(`You need at least ${actionCostAd} actions to place a sponsored post.`);
     }
-    const personal = getTotalPersonalWealth(character, forexEnabled);
+    const personal = getPersonalBalance(character, homeCurrency, forexEnabled);
     if (personal < personalCashAd) {
       throw badRequest(
-        `You need at least $${personalCashAd.toLocaleString()} personal cash to place a sponsored post. Available: $${personal.toLocaleString()}.`
+        `You need at least ${personalCashAd.toLocaleString()} ${homeCurrency} personal cash to place a sponsored post. Available: ${personal.toLocaleString()} ${homeCurrency}.`
       );
     }
   }
 
-  const lastSameKind = await db.collection<NewsPost>("newsPosts").findOne(
+  const locked = await charactersCollection(db).updateOne(
+    { _id: character._id },
+    { $inc: { newsPublicationRevision: 1 } }
+  );
+  if (locked.matchedCount !== 1) throw forbidden("Character required to post");
+
+  const lastSameKind = await newsPostsCollection(db).findOne(
     {
       authorId: character._id,
       parentId: { $exists: false },
@@ -99,7 +134,7 @@ export async function createNewsPost(
     { sort: { createdAt: -1 } }
   );
   if (lastSameKind) {
-    const elapsed = Date.now() - lastSameKind.createdAt.getTime();
+    const elapsed = submittedAt.getTime() - lastSameKind.createdAt.getTime();
     if (elapsed < cooldownMs) {
       const remainingMs = cooldownMs - elapsed;
       const remainingMinutes = Math.ceil(remainingMs / 60000);
@@ -117,7 +152,7 @@ export async function createNewsPost(
     }
   }
 
-  const now = new Date();
+  const now = submittedAt;
   const post: Omit<NewsPost, "_id"> = {
     authorId: character._id,
     authorName: character.name,
@@ -134,9 +169,8 @@ export async function createNewsPost(
   };
 
   if (feedType === "advertisement") {
-    const homeCurrency = getHomeCurrency(character);
     const balanceField = forexEnabled ? `currencyBalances.personal.${homeCurrency}` : "cashOnHand";
-    const spendResult = await db.collection<Character>("characters").updateOne(
+    const spendResult = await charactersCollection(db).updateOne(
       {
         _id: character._id,
         actions: { $gte: actionCostAd },
@@ -156,26 +190,35 @@ export async function createNewsPost(
         "Your available actions or personal funds changed. Please try again."
       );
     }
-
-    try {
-      const result = await db.collection("newsPosts").insertOne(post);
-      return finishNewsPost(db, userId, character, post, result.insertedId, now);
-    } catch (error) {
-      await db.collection<Character>("characters").updateOne(
-        { _id: character._id },
-        {
-          $inc: {
-            actions: actionCostAd,
-            [balanceField]: personalCashAd,
-          },
-          $set: { updatedAt: new Date() },
-        }
-      );
-      throw error;
-    }
   }
 
-  const result = await db.collection("newsPosts").insertOne(post);
+  const result = await newsPostsCollection<Document>(db).insertOne(post);
+  if (feedType === "advertisement") {
+    const turn =
+      (
+        await gameStateCollection(db).findOne(
+          { _id: "current" },
+          { projection: { currentTurn: 1 } }
+        )
+      )?.currentTurn ?? 0;
+    await emitTxStrict(db, {
+      type: "sponsored_post_payment",
+      subjectType: "character",
+      subjectId: character._id,
+      subjectName: character.name,
+      amount: -personalCashAd,
+      currencyCode: homeCurrency,
+      turn,
+      createdAt: now,
+      counterpartyType: "system",
+      counterpartyName: "Sponsored news placement",
+      meta: {
+        wallet: "personal",
+        newsPostId: result.insertedId.toHexString(),
+        actionsSpent: actionCostAd,
+      },
+    });
+  }
   return finishNewsPost(db, userId, character, post, result.insertedId, now);
 }
 
@@ -187,15 +230,13 @@ export async function editNewsPost(
     throw badRequest("Invalid post ID");
   }
 
-  const character = await db
-    .collection<Character>("characters")
-    .findOne({ userId: new ObjectId(userId) });
+  const character = await activeNewsCharacter(db, userId);
   if (!character) {
     throw forbidden("Character required to edit a post");
   }
 
   const postOid = new ObjectId(postId);
-  const post = await db.collection<NewsPost>("newsPosts").findOne({ _id: postOid });
+  const post = await newsPostsCollection(db).findOne({ _id: postOid });
   if (!post) {
     throw notFound("Post not found");
   }
@@ -239,7 +280,7 @@ export async function editNewsPost(
   if (Object.keys(unset).length > 0) {
     update.$unset = unset;
   }
-  await db.collection<NewsPost>("newsPosts").updateOne({ _id: postOid }, update);
+  await newsPostsCollection(db).updateOne({ _id: postOid }, update);
 
   // Rebuild the view the same way finishNewsPost does — reuse the border fetch.
   const updatedPost: NewsPost = { ...post, content, editedAt: now, updatedAt: now };
@@ -284,14 +325,12 @@ export async function createNewsReply(
   }
 
   const postOid = new ObjectId(postId);
-  const parentPost = await db.collection<NewsPost>("newsPosts").findOne({ _id: postOid });
+  const parentPost = await newsPostsCollection(db).findOne({ _id: postOid });
   if (!parentPost) {
     throw notFound("Post not found");
   }
 
-  const character = await db
-    .collection<Character>("characters")
-    .findOne({ userId: new ObjectId(userId) });
+  const character = await activeNewsCharacter(db, userId);
   if (!character) {
     throw forbidden("Character required to reply");
   }
@@ -311,8 +350,8 @@ export async function createNewsReply(
     updatedAt: now,
   };
 
-  const result = await db.collection("newsPosts").insertOne(reply);
-  await db.collection("newsPosts").updateOne({ _id: postOid }, { $inc: { replyCount: 1 } });
+  const result = await newsPostsCollection<Document>(db).insertOne(reply);
+  await newsPostsCollection<Document>(db).updateOne({ _id: postOid }, { $inc: { replyCount: 1 } });
 
   try {
     const { checkNewsReplyAchievements } = await import("@/lib/achievements/triggers");
@@ -343,14 +382,12 @@ export async function reactToNewsPost(
 
   const postOid = new ObjectId(postId);
   const userOid = new ObjectId(userId);
-  const post = await db.collection<NewsPost>("newsPosts").findOne({ _id: postOid });
+  const post = await newsPostsCollection(db).findOne({ _id: postOid });
   if (!post) {
     throw notFound("Post not found");
   }
 
-  const existing = await db
-    .collection<NewsReaction>("newsReactions")
-    .findOne({ postId: postOid, userId: userOid });
+  const existing = await newsReactionsCollection(db).findOne({ postId: postOid, userId: userOid });
 
   let agreeChange = 0;
   let disagreeChange = 0;
@@ -358,7 +395,7 @@ export async function reactToNewsPost(
 
   if (existing) {
     if (existing.reaction === reaction) {
-      await db.collection("newsReactions").deleteOne({ _id: existing._id });
+      await newsReactionsCollection<Document>(db).deleteOne({ _id: existing._id });
       if (reaction === "agree") {
         agreeChange = -1;
       } else {
@@ -366,7 +403,10 @@ export async function reactToNewsPost(
       }
       userReaction = null;
     } else {
-      await db.collection("newsReactions").updateOne({ _id: existing._id }, { $set: { reaction } });
+      await newsReactionsCollection<Document>(db).updateOne(
+        { _id: existing._id },
+        { $set: { reaction } }
+      );
       if (reaction === "agree") {
         agreeChange = 1;
         disagreeChange = -1;
@@ -383,7 +423,7 @@ export async function reactToNewsPost(
       reaction,
       createdAt: new Date(),
     };
-    await db.collection("newsReactions").insertOne(newReaction);
+    await newsReactionsCollection<Document>(db).insertOne(newReaction);
     if (reaction === "agree") {
       agreeChange = 1;
     } else {
@@ -399,9 +439,9 @@ export async function reactToNewsPost(
   if (disagreeChange !== 0) {
     update["reactions.disagree"] = disagreeChange;
   }
-  await db.collection("newsPosts").updateOne({ _id: postOid }, { $inc: update });
+  await newsPostsCollection<Document>(db).updateOne({ _id: postOid }, { $inc: update });
 
-  const updatedPost = await db.collection<NewsPost>("newsPosts").findOne({ _id: postOid });
+  const updatedPost = await newsPostsCollection(db).findOne({ _id: postOid });
   return {
     reactions: updatedPost?.reactions ?? { agree: 0, disagree: 0 },
     userReaction,
@@ -416,16 +456,18 @@ async function finishNewsPost(
   resultId: ObjectId,
   now: Date
 ): Promise<{ post: NewsPostView }> {
-  try {
-    const { checkNewsPostAchievements } = await import("@/lib/achievements/triggers");
-    await checkNewsPostAchievements(new ObjectId(userId), character._id);
-  } catch (error) {
-    console.error("Achievement check failed:", error);
-  }
-
-  void autoReactFromDiscordLinkedUser(db, userId, resultId, now);
-  void sendNewsDiscordWebhook(db, character, post, resultId, now);
-  void notifySubscribers(db, character, post.content, resultId);
+  await afterCommit(db, async () => {
+    const externalDb = unboundDb(db);
+    try {
+      const { checkNewsPostAchievements } = await import("@/lib/achievements/triggers");
+      await checkNewsPostAchievements(new ObjectId(userId), character._id);
+    } catch (error) {
+      console.error("Achievement check failed:", error);
+    }
+    void autoReactFromDiscordLinkedUser(externalDb, userId, resultId, now);
+    void sendNewsDiscordWebhook(externalDb, character, post, resultId, now);
+    void notifySubscribers(externalDb, character, post.content, resultId);
+  });
 
   const postBorderMap = await fetchBordersByUserIds(db, [new ObjectId(userId)]);
   const postBorder = postBorderMap.get(userId);
@@ -452,30 +494,30 @@ async function autoReactFromDiscordLinkedUser(
   now: Date
 ): Promise<void> {
   try {
-    const userDoc = await db
-      .collection<User>("users")
-      .findOne({ _id: new ObjectId(userId) }, { projection: { discordId: 1 } });
+    const userDoc = await usersCollection(db).findOne(
+      { _id: new ObjectId(userId) },
+      { projection: { discordId: 1 } }
+    );
     if (!userDoc?.discordId) {
       return;
     }
 
     const reactingUserId = new ObjectId(userId);
-    const alreadyReacted = await db
-      .collection<NewsReaction>("newsReactions")
-      .findOne({ postId, userId: reactingUserId });
+    const alreadyReacted = await newsReactionsCollection(db).findOne({
+      postId,
+      userId: reactingUserId,
+    });
     if (alreadyReacted) {
       return;
     }
 
-    await db.collection<NewsReaction>("newsReactions").insertOne({
+    await newsReactionsCollection(db).insertOne({
       postId,
       userId: reactingUserId,
       reaction: "agree",
       createdAt: now,
     } as NewsReaction);
-    await db
-      .collection<NewsPost>("newsPosts")
-      .updateOne({ _id: postId }, { $inc: { "reactions.agree": 1 } });
+    await newsPostsCollection(db).updateOne({ _id: postId }, { $inc: { "reactions.agree": 1 } });
   } catch {
     // non-fatal
   }
@@ -492,12 +534,10 @@ async function sendNewsDiscordWebhook(
     let partyName: string | undefined;
     const partyId = character.party ? parseInt(String(character.party), 10) : Number.NaN;
     if (!Number.isNaN(partyId)) {
-      const partyDoc = await db
-        .collection<PoliticalParty>("politicalParties")
-        .findOne(
-          { sequentialId: partyId, countryId: character.countryId } as Record<string, unknown>,
-          { projection: { name: 1 } }
-        );
+      const partyDoc = await politicalPartiesCollection(db).findOne(
+        { sequentialId: partyId, countryId: character.countryId } as Record<string, unknown>,
+        { projection: { name: 1 } }
+      );
       partyName = partyDoc?.name ?? String(character.party);
     }
 
@@ -546,9 +586,10 @@ async function sendNewsDiscordWebhook(
 
     const discordMsgId = await sendNewsEvent(embed);
     if (discordMsgId) {
-      await db
-        .collection("newsPosts")
-        .updateOne({ _id: resultId }, { $set: { discordMessageId: discordMsgId } });
+      await newsPostsCollection<Document>(db).updateOne(
+        { _id: resultId },
+        { $set: { discordMessageId: discordMsgId } }
+      );
     }
   } catch {
     // non-fatal
@@ -562,8 +603,7 @@ async function notifySubscribers(
   postId: ObjectId
 ): Promise<void> {
   try {
-    const subscriptions = await db
-      .collection<UserSubscription>("userSubscriptions")
+    const subscriptions = await userSubscriptionsCollection(db)
       .find({ subscribedToCharacterId: character._id })
       .toArray();
     if (subscriptions.length === 0) {

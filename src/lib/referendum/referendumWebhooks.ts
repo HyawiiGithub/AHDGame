@@ -18,22 +18,46 @@ import {
 } from "@/lib/discordWebhooks";
 import type { Referendum, ReferendumKind } from "@/lib/db/types/referendum";
 import type { CountryId } from "@/lib/constants/countries";
+import { sovereigntyRegion } from "./rules/sovereigntyRegions";
 
 const REGION_NAMES: Record<string, string> = {
   SCO: "Scotland",
   WAL: "Wales",
   NIR: "Northern Ireland",
+  CA_QC: "Quebec",
+  TX: "Texas",
+  CA_AB: "Alberta",
+  NE_BLOC: "New England",
 };
 
 /** Celebratory green for a completed reunification. */
 const REUNIFICATION_COLOR = 0x169b62;
 /** Celebratory accent for a newly-independent nation (saltire blue / Welsh red). */
-const INDEPENDENCE_COLORS: Record<string, number> = { SCO: 0x005eb8, WAL: 0xc8102e };
+const INDEPENDENCE_COLORS: Record<string, number> = {
+  SCO: 0x005eb8,
+  WAL: 0xc8102e,
+  CA_QC: 0x003da5,
+  CA_AB: 0x00a3e0,
+};
 const INDEPENDENCE_COLOR_FALLBACK = 0x1b9e77;
 const FOOTER = { text: "A House Divided" } as const;
 
 function regionName(regionId: string): string {
   return REGION_NAMES[regionId.toUpperCase()] ?? regionId;
+}
+
+/** The parent government and country an independence region leaves. */
+function parentOf(regionId: string): { national: string; parent: string; body: string } {
+  const entry = sovereigntyRegion(regionId);
+  return {
+    national: entry?.nationalGovernmentName ?? "Westminster",
+    parent: entry?.parentName ?? "the United Kingdom",
+    body: entry?.consentBodyName ?? "the House of Commons",
+  };
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function noun(kind: ReferendumKind): string {
@@ -51,12 +75,14 @@ function Noun(kind: ReferendumKind): string {
 export function buildReferendumRequestedEmbed(args: {
   region: string;
   kind: ReferendumKind;
+  executiveTitle?: string;
+  decisionMaker?: string;
 }): DiscordEmbed {
   return {
     title: `${args.region}: ${Noun(args.kind)} Referendum Requested`,
     description:
-      `The First Minister of ${args.region} has formally petitioned for a ${noun(args.kind)} ` +
-      `referendum. It now awaits the Prime Minister's decision to grant or decline.`,
+      `The ${args.executiveTitle ?? "First Minister"} of ${args.region} has formally petitioned for a ${noun(args.kind)} ` +
+      `referendum. It now awaits the ${args.decisionMaker ?? "Prime Minister"}'s decision to grant or decline.`,
     color: DISCORD_COLORS.electionOpen,
     footer: FOOTER,
   };
@@ -66,12 +92,14 @@ export function buildReferendumDecisionEmbed(args: {
   region: string;
   kind: ReferendumKind;
   action: "grant" | "decline";
+  decisionMaker?: string;
 }): DiscordEmbed {
+  const decisionMaker = args.decisionMaker ?? "Prime Minister";
   if (args.action === "grant") {
     return {
       title: `${args.region}: Referendum Granted`,
       description:
-        `The Prime Minister has **granted** ${args.region}'s ${noun(args.kind)} referendum. ` +
+        `The ${decisionMaker} has **granted** ${args.region}'s ${noun(args.kind)} referendum. ` +
         `A public campaign now opens ahead of the ballot.`,
       color: DISCORD_COLORS.billEnacted,
       footer: FOOTER,
@@ -79,7 +107,7 @@ export function buildReferendumDecisionEmbed(args: {
   }
   return {
     title: `${args.region}: Referendum Declined`,
-    description: `The Prime Minister has **declined** ${args.region}'s ${noun(args.kind)} referendum.`,
+    description: `The ${decisionMaker} has **declined** ${args.region}'s ${noun(args.kind)} referendum.`,
     color: DISCORD_COLORS.govCollapsed,
     footer: FOOTER,
   };
@@ -91,6 +119,7 @@ export function buildReferendumVoteResultEmbed(args: {
   passed: boolean;
   finalYesShare: number;
   dailConsentRequired?: boolean;
+  national?: string;
 }): DiscordEmbed {
   const yes = Math.round(args.finalYesShare);
   if (args.kind === "peace_agreement") {
@@ -115,7 +144,7 @@ export function buildReferendumVoteResultEmbed(args: {
         ? args.dailConsentRequired === false
           ? ` Westminster must now consent for the union to take effect.`
           : ` Westminster and the Dáil must now both consent for the union to take effect.`
-        : ` Westminster must now consent for independence to take effect.`;
+        : ` ${args.national ?? "Westminster"} must now consent for independence to take effect.`;
     return {
       title,
       description: `${args.region} has voted **Yes** in its ${noun(args.kind)} referendum (${yes}% Yes).${tail}`,
@@ -191,20 +220,24 @@ export function buildReunificationCompleteEmbed(args: { region: string }): Disco
 export function buildIndependenceConsentBillEmbed(args: {
   region: string;
   passed: boolean;
+  national?: string;
+  body?: string;
 }): DiscordEmbed {
+  const national = args.national ?? "Westminster";
+  const body = capitalize(args.body ?? "the House of Commons");
   return args.passed
     ? {
-        title: `Westminster Consents: ${args.region} (Independence) Bill Passes`,
+        title: `${national} Consents: ${args.region} (Independence) Bill Passes`,
         description:
-          `The House of Commons has **passed** the bill to release ${args.region} as an ` +
+          `${body} has **passed** the bill to release ${args.region} as an ` +
           `independent sovereign country. Independence will now take effect.`,
         color: DISCORD_COLORS.billEnacted,
         footer: FOOTER,
       }
     : {
-        title: `Westminster Rejects the ${args.region} (Independence) Bill`,
+        title: `${national} Rejects the ${args.region} (Independence) Bill`,
         description:
-          `The House of Commons has **rejected** the bill to release ${args.region}. ` +
+          `${body} has **rejected** the bill to release ${args.region}. ` +
           `Independence cannot proceed.`,
         color: DISCORD_COLORS.billVetoed,
         footer: FOOTER,
@@ -214,11 +247,12 @@ export function buildIndependenceConsentBillEmbed(args: {
 export function buildSecessionCompleteEmbed(args: {
   region: string;
   regionId: string;
+  parent?: string;
 }): DiscordEmbed {
   return {
     title: `${args.region} Becomes Independent`,
     description:
-      `It is done — ${args.region} has formally left the United Kingdom to become a sovereign ` +
+      `It is done: ${args.region} has formally left ${args.parent ?? "the United Kingdom"} to become a sovereign ` +
       `nation, with its own parliament and government.`,
     color: INDEPENDENCE_COLORS[args.regionId.toUpperCase()] ?? INDEPENDENCE_COLOR_FALLBACK,
     footer: FOOTER,
@@ -244,7 +278,12 @@ async function announceToProcessCountries(ref: Referendum, embed: DiscordEmbed):
 export async function announceReferendumRequested(ref: Referendum): Promise<void> {
   await announceToProcessCountries(
     ref,
-    buildReferendumRequestedEmbed({ region: regionName(ref.regionId), kind: ref.kind })
+    buildReferendumRequestedEmbed({
+      region: regionName(ref.regionId),
+      kind: ref.kind,
+      executiveTitle: sovereigntyRegion(ref.regionId)?.executiveTitle,
+      decisionMaker: sovereigntyRegion(ref.regionId)?.decisionMakerTitle,
+    })
   );
 }
 
@@ -254,7 +293,12 @@ export async function announceReferendumDecision(
 ): Promise<void> {
   await announceToProcessCountries(
     ref,
-    buildReferendumDecisionEmbed({ region: regionName(ref.regionId), kind: ref.kind, action })
+    buildReferendumDecisionEmbed({
+      region: regionName(ref.regionId),
+      kind: ref.kind,
+      action,
+      decisionMaker: sovereigntyRegion(ref.regionId)?.decisionMakerTitle,
+    })
   );
 }
 
@@ -270,6 +314,7 @@ export async function announceReferendumVoteResult(
       passed: args.passed,
       finalYesShare: args.finalYesShare,
       dailConsentRequired: args.dailConsentRequired,
+      national: parentOf(ref.regionId).national,
     })
   );
 }
@@ -285,7 +330,12 @@ export async function announceConsentBillResolved(
   // "release as a sovereign country" wording; reunification uses the NI bills.
   const embed =
     ref.kind === "independence"
-      ? buildIndependenceConsentBillEmbed({ region: regionName(ref.regionId), passed })
+      ? buildIndependenceConsentBillEmbed({
+          region: regionName(ref.regionId),
+          passed,
+          national: parentOf(ref.regionId).national,
+          body: parentOf(ref.regionId).body,
+        })
       : buildConsentBillEmbed({ chamber, passed });
   await sendCountryGameEvent(targetCountry, embed);
 }
@@ -301,7 +351,14 @@ export async function announceSecessionComplete(ref: Referendum): Promise<void> 
   // Cross-post to the releasing country (UK) and the new nation's own Game
   // Events webhook (if it has one) — mirroring the reunification cross-post.
   await sendMultiCountryGameEvent(
-    [ref.countryId, ref.regionId as CountryId],
-    buildSecessionCompleteEmbed({ region: regionName(ref.regionId), regionId: ref.regionId })
+    [
+      ref.countryId,
+      (sovereigntyRegion(ref.regionId)?.successorCountryId ?? ref.regionId) as CountryId,
+    ],
+    buildSecessionCompleteEmbed({
+      region: regionName(ref.regionId),
+      regionId: ref.regionId,
+      parent: parentOf(ref.regionId).parent,
+    })
   );
 }

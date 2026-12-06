@@ -2,7 +2,6 @@
 import { ObjectId, type Db, type Filter } from "mongodb";
 import type { AuthUserWithCharacter } from "@/lib/auth";
 import { managementAuthority } from "./authority";
-import type { Corporation } from "@/lib/db/types";
 import { ensureFederalBudget } from "@/lib/turn/ensureFederalBudget";
 import { getGameState } from "@/lib/gameState";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
@@ -20,6 +19,7 @@ import { tenders } from "./persistence";
 import { contractCurrencyQuotes, contractCapacityQuotes } from "./presentation";
 import { viewerTenderIds } from "./viewerOpportunities";
 import type { GovernmentTender, TenderTab, ContractType, TenderView } from "./types";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 export function boardFilter(
   countryId: string,
@@ -70,8 +70,7 @@ export async function tenderView(
       : {};
   const ownedCorporationIds = new Set<string>();
   if (user && ObjectId.isValid(user.userId)) {
-    const owned = await db
-      .collection("corporations")
+    const owned = await corporationsCollection(db)
       .find(
         { userId: new ObjectId(user.userId), ceoVacant: { $ne: true } },
         { projection: { _id: 1 } }
@@ -87,8 +86,7 @@ export async function tenderView(
       .filter((b) => !b.withdrawn)
       .map((b) => new ObjectId(b.corporationId));
     const corporations = ids.length
-      ? await db
-          .collection<Corporation>("corporations")
+      ? await corporationsCollection(db)
           .find(
             { _id: { $in: ids } },
             { projection: { userId: 1, shareholders: 1, totalShares: 1 } }
@@ -206,6 +204,21 @@ export async function listGovernmentTenders(
       .limit(CONTRACTS_PAGE_SIZE)
       .toArray(),
   ]);
+  const awardedCorpIds = [
+    ...new Set(
+      rows
+        .filter((r) => r.status === "awarded" && r.winningCorporationId)
+        .map((r) => r.winningCorporationId as string)
+    ),
+  ];
+  const corpNameById = new Map<string, string>();
+  if (awardedCorpIds.length > 0) {
+    const corps = await corporationsCollection(db)
+      .find({ _id: { $in: awardedCorpIds.map((id) => new ObjectId(id)) } })
+      .project({ _id: 1, name: 1 })
+      .toArray();
+    for (const c of corps) corpNameById.set(c._id.toString(), c.name ?? "Unknown");
+  }
   const capacity = await contractCapacityQuotes(db, countryId, rows);
   const currencyQuote = rows.some((r) => r.terms.type === "extraction")
     ? (
@@ -223,6 +236,9 @@ export async function listGovernmentTenders(
     totalPages: Math.max(1, Math.ceil(total / CONTRACTS_PAGE_SIZE)),
     tenders: rows.map(({ publishedBy: _publisher, updatedAt: _updated, ...t }) => ({
       ...t,
+      ...(t.status === "awarded" && t.winningCorporationId
+        ? { winningCorporationName: corpNameById.get(t.winningCorporationId) ?? "Unknown" }
+        : {}),
       ...(t.terms.type === "extraction"
         ? { currencyQuote, capacityQuote: capacity.get(t._id) ?? null }
         : {}),

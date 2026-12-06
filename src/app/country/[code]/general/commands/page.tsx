@@ -37,7 +37,7 @@ export default async function CommandingGeneralPage({
   if (!COUNTRY_CONFIGS[countryId]) notFound();
 
   const gameState = await getGameState();
-  if (!gameState?.conflictsEnabled) notFound();
+  if (!gameState) notFound();
 
   const authUser = await getAuthUserWithCharacter();
   const characterId = authUser?.character?._id ? String(authUser.character._id) : null;
@@ -62,8 +62,8 @@ export default async function CommandingGeneralPage({
     return (
       <div className="mx-auto max-w-2xl p-6">
         <div className="rounded-xl border border-card-border bg-card p-6">
-          <h1 className="mb-2 text-lg font-semibold text-foreground">Commanding general</h1>
-          <p className="text-[13px] text-muted">
+          <h1 className="mb-2 text-heading font-semibold text-foreground">Commanding general</h1>
+          <p className="text-body-sm text-muted">
             You do not lead a command in {countryName}. The Secretary of Defense appoints a
             commanding general for each theater command.
           </p>

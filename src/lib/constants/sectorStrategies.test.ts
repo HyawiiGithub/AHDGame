@@ -7,7 +7,7 @@ import {
   getMediaOperatingModelStrategies,
   getSectorStrategies,
   getStrategy,
-  getStrategyForOperatingModel,
+  STRATEGY_TRANSITION_TURNS,
   SECTOR_STRATEGIES,
 } from "./sectorStrategies";
 import { COMMODITY_TYPES } from "./commodities";
@@ -80,24 +80,11 @@ describe("unknown persisted sector types", () => {
     const standard = SECTOR_STRATEGIES.media.find((s) => s.id === "standard");
     expect(getStrategy("media", "removed_strategy")).toBe(standard);
     // Several catalogs prepend future recipes, so index 0 can be a locked
-    // recipe. The fallback must never be positional (#4244).
+    // recipe. The fallback must never be positional.
     expect(SECTOR_STRATEGIES.media[0]?.id).not.toBe("standard");
   });
 
-  it("resolves the obsolete media strategy reproduction to an eligible fallback", () => {
-    const strategy = getStrategyForOperatingModel(
-      "media",
-      "legacy_broadcast",
-      undefined,
-      "entertainment",
-      "1991-default"
-    );
-    expect(strategy.id).toBe("standard");
-    expect(strategy.minDecade).toBeUndefined();
-    expect(strategy.requiresTechUnlock).toBeUndefined();
-  });
-
-  it.each(["media", "media_entertainment", "manufacturing", "extraction", "financial"])(
+  it.each(["media", "manufacturing", "extraction", "financial"])(
     "keeps a valid explicit strategy unchanged in %s",
     (sectorType) => {
       for (const strategy of SECTOR_STRATEGIES[sectorType as keyof typeof SECTOR_STRATEGIES]) {
@@ -107,13 +94,85 @@ describe("unknown persisted sector types", () => {
   );
 });
 
+describe("2027 focused mining recipes", () => {
+  it.each(["oil_gas", "natural_gas_drilling", "rare_earth_mining"])(
+    "uses less industrial chemicals for %s in 2027",
+    (id) => {
+      const original = getStrategy("extraction", id, "1991-default");
+      const current = getStrategy("extraction", id, "2027-default");
+      expect(original.demand.chemicals).toBe(0.15);
+      expect(current.demand.chemicals).toBe(0.12);
+      expect(current.supply).toEqual(original.supply);
+    }
+  );
+
+  it("blends the chemical requirement during a switch from diversified mining", () => {
+    const result = getEffectiveStrategyRates(
+      "extraction",
+      "natural_gas_drilling",
+      "standard",
+      100,
+      100 + STRATEGY_TRANSITION_TURNS / 2,
+      "2027-default"
+    );
+    expect(result.isTransitioning).toBe(true);
+    expect(result.demand.chemicals).toBeCloseTo(0.1);
+    expect(getStrategy("extraction", "standard", "2027-default").demand.chemicals).toBe(0.08);
+  });
+});
+
+describe("2027 diversified and fuel mining inputs", () => {
+  it.each(["standard", "oil_gas", "natural_gas_drilling"])(
+    "uses the 2027 material requirements for %s",
+    (id) => {
+      const baseline = SECTOR_STRATEGIES.extraction.find((strategy) => strategy.id === id)!;
+      const expected = { ...baseline.demand };
+      for (const commodity of ["energy", "steel", "vehicles"] as const) {
+        const amount = expected[commodity];
+        if (amount != null) expected[commodity] = amount * 0.85;
+      }
+      if (id === "standard") {
+        for (const commodity of ["energy", "vehicles", "freight"] as const) {
+          expected[commodity] = expected[commodity]! * 0.65;
+        }
+      } else {
+        expected.chemicals = 0.12;
+      }
+
+      const current = getStrategy("extraction", id, "2027-default");
+      expect(current.demand).toEqual(expected);
+      expect(current.supply).toEqual(baseline.supply);
+      expect(getStrategy("extraction", id, "1973-default").demand).toEqual(baseline.demand);
+    }
+  );
+
+  it("blends diversified freight requirements while a gas site retools", () => {
+    const result = getEffectiveStrategyRates(
+      "extraction",
+      "standard",
+      "natural_gas_drilling",
+      100,
+      100 + STRATEGY_TRANSITION_TURNS / 2,
+      "2027-default"
+    );
+    expect(result.isTransitioning).toBe(true);
+    expect(result.demand.freight).toBeCloseTo(0.0325, 4);
+  });
+
+  it("keeps rare-earth electricity and equipment use at the existing rates", () => {
+    const baseline = getStrategy("extraction", "rare_earth_mining", "1973-default");
+    expect(getStrategy("extraction", "rare_earth_mining", "2027-default").demand).toEqual({
+      ...baseline.demand,
+      chemicals: 0.12,
+    });
+  });
+});
+
 describe("media operating model strategies", () => {
   it.each([
     ["media", "newspaper", 0.5],
     ["media", "cable_tv", 0.5],
     ["media", "streaming_platform", 0.5],
-    ["media_entertainment", "film_studio", 0.6],
-    ["media_entertainment", "streaming_platform", 0.6],
   ])("resolves active virtual strategy %s:%s through legacy readers", (sectorType, id, budget) => {
     const strategy = getStrategy(sectorType, id);
     expect(strategy.mediaOperatingModelId).toBe(id);
@@ -148,7 +207,7 @@ describe("media operating model strategies", () => {
     });
   });
 
-  it("uses the catalog's named existing input strategy for every lane recipe", () => {
+  it("uses the catalog's named existing input strategy for every recipe", () => {
     for (const model of MEDIA_OPERATING_MODELS) {
       for (const sectorType of model.sectorTypes) {
         const recipe = model.recipes[sectorType]!;
@@ -165,16 +224,12 @@ describe("media operating model strategies", () => {
   });
 });
 
-describe("persisted media and entertainment sectors", () => {
+describe("persisted media sectors", () => {
   it("resolves their existing strategies while the product rollout is withdrawn", () => {
     expect(() =>
       getEffectiveStrategyRates("media", "legacy_broadcast", null, null, 1065)
     ).not.toThrow();
-    expect(() =>
-      getEffectiveStrategyRates("media_entertainment", "live_service", null, null, 1065)
-    ).not.toThrow();
     expect(SECTOR_STRATEGIES.media).toBeDefined();
-    expect(SECTOR_STRATEGIES.media_entertainment).toBeDefined();
   });
 });
 
@@ -288,4 +343,39 @@ describe("logistics freight-only strategy", () => {
   it("resolves through getStrategy in a 1991 world", () => {
     expect(getStrategy("logistics", "freight_only", "1991-default")).toEqual(freightOnly);
   });
+});
+
+describe("building materials manufacturing", () => {
+  it.each([false, true])(
+    "retools vehicle output into building materials (advertising: %s)",
+    (advertisingInput) => {
+      const strategy = getSectorStrategies("manufacturing").find(
+        (item) => item.id === "building_materials"
+      );
+      expect(strategy?.supply).toEqual({ building_materials: 0.5 });
+      const ratesAt = (elapsed: number) =>
+        getEffectiveStrategyRates(
+          "manufacturing",
+          "building_materials",
+          "vehicle_assembly",
+          100,
+          100 + elapsed,
+          "2027-default",
+          undefined,
+          { advertisingInput }
+        );
+
+      expect(ratesAt(STRATEGY_TRANSITION_TURNS / 2).supply).toEqual({
+        vehicles: 0.25,
+        building_materials: 0.25,
+      });
+      const finished = ratesAt(STRATEGY_TRANSITION_TURNS);
+      expect(finished.supply).toEqual({ building_materials: 0.5 });
+      expect(finished.isTransitioning).toBe(false);
+      expect(finished.demand.advertising).toBe(advertisingInput ? 0.07 : undefined);
+      expect(Object.values(finished.demand).reduce((total, rate) => total + rate, 0)).toBeCloseTo(
+        0.4
+      );
+    }
+  );
 });

@@ -11,6 +11,7 @@ const schema = z.object({
   actor: z.enum(["seat", "personal"]),
   /** Catalogue key. Bounded so a junk body never reaches the command. */
   playId: z.string().min(1).max(64),
+  requestId: z.string().min(1).max(100).optional(),
   /**
    * Personal plays only. A seat play's direction is its country's live bloc and
    * is derived server-side; anything sent here for one is ignored, never
@@ -30,14 +31,12 @@ const schema = z.object({
 // Errors: 400, 401, 403, 404, 409, 413, 429
 //
 // No 402: a play is never refused for want of money. `treasuryBalance` is the
-// signed national cash position, separate from the bond-ledger `debt.principal`
-// (refs #1975), so spending past zero digs a cash hole, which
-// `spendFromTreasury` models rather than blocks.
+// signed national cash position, separate from the bond-ledger `debt.principal`,
+// so spending past zero digs a cash hole, which `spendFromTreasury` models.
 //
 // `requireHumanSessionWithCharacter` rather than `requireAuthWithCharacter`:
 // this route spends a NATIONAL TREASURY, so it needs the same-origin assertion
-// (a plain cookie guard would let a cross-origin POST commit plays) and the
-// bot-token rejection that the comparable `/api/actions/execute` uses.
+// and the bot-token rejection.
 export async function POST(request: Request) {
   try {
     const auth = await requireHumanSessionWithCharacter(request);
@@ -66,6 +65,7 @@ export async function POST(request: Request) {
       characterId: auth.user.character._id,
       actor: parsed.data.actor,
       playId: parsed.data.playId,
+      requestId: parsed.data.requestId,
       direction: parsed.data.direction,
       payment: parsed.data.payment,
     });

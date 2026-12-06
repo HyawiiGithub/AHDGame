@@ -20,11 +20,10 @@ export interface PoliticalCabinetContributionDoc {
   /** Per-region extras. Absent on pre-#1129 snapshots — treat as {}. */
   regional?: Record<string, Record<string, number>>;
   /**
-   * The same contribution split by producing channel (ticket #1129), which is
-   * what the dynamics step caps and accumulates against. `contribution` and
-   * `regional` above stay the SUM so every other reader is unaffected.
-   * Absent on snapshots written before the split: the consumer then treats the
-   * whole snapshot as one channel for that turn, and the next turn writes it.
+   * The same contribution split by producing channel, which the dynamics step
+   * caps and accumulates against. `contribution` and `regional` above stay the
+   * SUM so every other reader is unaffected. Absent on old snapshots: the
+   * consumer treats the whole snapshot as one channel for that turn.
    */
   sources?: Record<
     string,
@@ -47,6 +46,10 @@ export interface PoliticalCabinetContributionSnapshot {
 
 export const COLLECTION = "politicalCabinetContribution";
 
+export function getPoliticalCabinetContributionCollection(db: Db) {
+  return db.collection<PoliticalCabinetContributionDoc>(COLLECTION);
+}
+
 /** Latest per-country cabinet contribution snapshot; empty maps when none stored. */
 export async function getPoliticalCabinetContribution(
   db: Db,
@@ -55,6 +58,27 @@ export async function getPoliticalCabinetContribution(
   const doc = await db
     .collection<PoliticalCabinetContributionDoc>(COLLECTION)
     .findOne({ _id: countryId });
+  return cabinetContributionSnapshot(doc);
+}
+
+export async function loadPoliticalCabinetContributions(
+  db: Db,
+  countryIds: string[]
+): Promise<Map<string, PoliticalCabinetContributionSnapshot>> {
+  if (countryIds.length === 0) return new Map();
+  const docs = await db
+    .collection<PoliticalCabinetContributionDoc>(COLLECTION)
+    .find(
+      { _id: { $in: countryIds } },
+      { projection: { contribution: 1, regional: 1, sources: 1 } }
+    )
+    .toArray();
+  return new Map(docs.map((doc) => [doc._id, cabinetContributionSnapshot(doc)]));
+}
+
+function cabinetContributionSnapshot(
+  doc: PoliticalCabinetContributionDoc | null
+): PoliticalCabinetContributionSnapshot {
   return {
     contribution: doc?.contribution ?? {},
     regional: doc?.regional ?? {},

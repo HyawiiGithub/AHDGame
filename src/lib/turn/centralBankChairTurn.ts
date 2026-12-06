@@ -1,21 +1,12 @@
+import { withTurnValueSettlement } from "./withTurnValueSettlement";
 /**
- * Central Bank Chair Turn Processing
+ * Central Bank Chair Turn Processing.
  *
- * Each turn:
- * 1. Compute chair infamy from inflation & GDP growth
- *    - High inflation → infamy up, low inflation → infamy down
- *    - Low growth → infamy up, high growth → infamy down
- *    - Natural 5% decay per turn (same as character infamy)
- *    - Positive effects (infamy reduction) are dampened at higher scrutiny:
- *      multiplier = max(0.1, 1 - chairInfamy/150)
- *    - Clamped to 0-100
+ * Chair infamy from inflation and GDP growth: inflation far from target or low growth raises it, inflation near target or high growth lowers it, with natural 5% decay per turn (same as character infamy). Positive effects are dampened at higher scrutiny: multiplier = max(0.1, 1 - chairInfamy/150). Clamped 0-100.
  *
- * 2. Apply chair bonuses with infamy penalty
- *    - Base: +0.5 national influence per turn
- *    - If chairInfamy > 25: halve to +0.25 NPI, debit 1.5 actions
- *      (actionRefresh grants chairActionBonus = 3; net becomes 1.5)
+ * Chair bonus: +0.5 national influence per turn base; if chairInfamy > 25, halve to +0.25 NPI and debit 1.5 actions (actionRefresh grants chairActionBonus = 3, net 1.5).
  *
- * Runs after inflation recalc so inflation/GDP values are current.
+ * Runs after inflation recalc so inflation and GDP values are current.
  */
 
 import { aggregateEuroPolicyIndicators, euroPolicyBankId } from "@/lib/currency/euro/rules";
@@ -25,13 +16,9 @@ import { syncEuroMonetaryPolicy } from "@/lib/currency/euro/service";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import type { CentralBank } from "@/lib/db/types/centralBank";
-import type { FederalBudget } from "@/lib/db/types/budget";
-import type { GameState } from "@/lib/db/types/gameState";
-import type { GameConfig } from "@/lib/db/types/gameConfig";
-import type { StateMetrics } from "@/lib/db/types/stateMetrics";
+
 import type { State } from "@/lib/db/types/state";
 import { nationalOutputGap } from "@/lib/metricEngine/outputTrend";
-import type { Character } from "@/lib/db/types";
 import { getNationalDocId } from "@/lib/constants/nationalScope";
 import { COUNTRY_CONFIGS, type CountryId } from "@/lib/constants/countries";
 import { getNationalBudgetId } from "@/lib/bonds/sovereign";
@@ -48,14 +35,19 @@ import {
   resolveRecoveryDelta,
   stanceIsCorrect,
 } from "@/lib/centralBank/credibility";
-import { INFAMY_PENALTY_THRESHOLD, scrutinyReliefDampener } from "@/lib/centralBank/scrutinyRules";
+import { INFAMY_PENALTY_THRESHOLD, computeScrutinyDelta } from "@/lib/centralBank/scrutinyRules";
+export { computeScrutinyDelta } from "@/lib/centralBank/scrutinyRules";
+import { getFederalBudgetCollection } from "@/lib/db/collections/federalBudget";
+import { getStatesCollection } from "@/lib/db/collections/states";
+import { getGameStateCollection } from "@/lib/db/collections/gameState";
+import { getCharactersCollection } from "@/lib/db/collections/characters";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { macroMetricsCollection } from "@/lib/db/repositories/macroMetrics";
+import { runInLanes } from "@/lib/turn/settlementLanes";
 
-/** Fallback target inflation rate — deviations drive infamy */
-const TARGET_INFLATION = 2.0;
 /** Target GDP growth — deviations drive infamy */
 const TARGET_GROWTH = 2.0;
-/** How much each 1% deviation from targets moves infamy per turn */
-const INFAMY_COEFFICIENT = 0.5;
 /** Natural decay rate per turn (5%, same as character infamy) */
 const INFAMY_DECAY = 0.95;
 
@@ -66,29 +58,6 @@ const MAX_SCRUTINY_DIAGNOSTICS = 5;
 
 function finiteOr(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-/**
- * Compute the per-turn scrutiny delta (before decay).
- * Exported so the client can mirror this calculation for display.
- */
-export function computeScrutinyDelta(
-  inflationRate: number,
-  gdpGrowth: number,
-  currentInfamy: number,
-  targetInflation = TARGET_INFLATION
-): number {
-  const inflationDelta = (inflationRate - targetInflation) * INFAMY_COEFFICIENT;
-  const growthDelta = (TARGET_GROWTH - gdpGrowth) * INFAMY_COEFFICIENT;
-  let totalDelta = inflationDelta + growthDelta;
-
-  // Dampen positive effects (negative delta = infamy reduction) at high scrutiny
-  if (totalDelta < 0) {
-    const dampener = scrutinyReliefDampener(currentInfamy);
-    totalDelta *= dampener;
-  }
-
-  return totalDelta;
 }
 
 export interface CentralBankChairTurnResult {
@@ -112,8 +81,13 @@ export async function processCentralBankChairTurn(
   db: Db,
   currentTurn: number
 ): Promise<CentralBankChairTurnResult> {
-  const banks = await db
-    .collection<CentralBank>("centralBanks")
+  return withTurnValueSettlement(db, "central-bank-chair", currentTurn, (db) =>
+    applyChairTurn(db, currentTurn)
+  );
+}
+
+async function applyChairTurn(db: Db, currentTurn: number): Promise<CentralBankChairTurnResult> {
+  const banks = await centralBanksCollection(db)
     .find({})
     .project<
       Pick<
@@ -182,81 +156,68 @@ export async function processCentralBankChairTurn(
     if (nationalDocId) nationalDocIdSet.add(nationalDocId);
   }
 
-  // Batch-fetch budgets and metrics
-  const budgets =
-    budgetIdSet.size > 0
-      ? await db
-          .collection<FederalBudget>("federalBudget")
-          .find(
-            { _id: { $in: Array.from(budgetIdSet) } },
-            { projection: { "economicFactors.inflationRate": 1, gdp: 1 } }
-          )
-          .toArray()
-      : [];
-  const budgetById = new Map(budgets.map((b) => [b._id.toString(), b]));
-
-  const nationalMetricsDocs =
-    nationalDocIdSet.size > 0
-      ? await db
-          .collection<StateMetrics>("macroMetrics")
-          .find(
-            { _id: { $in: Array.from(nationalDocIdSet) } },
-            { projection: { "economic.gdpGrowth.value": 1, "economic.unemploymentRate.value": 1 } }
-          )
-          .toArray()
-      : [];
-  const metricsById = new Map(nationalMetricsDocs.map((m) => [m._id.toString(), m]));
-
-  // Measured output gap per country for AI-run chairs' credibility check: they
-  // follow the activity rule (nppChairAutoRate), so their stance is judged
-  // against it. One read for every country with an AI chair.
   const nppCountries = banks
     .filter((b) => b.chairMode === "npp" && COUNTRY_CONFIGS[b.countryId as CountryId])
     .map((b) => b.countryId as CountryId);
-  const gapRegions =
-    nppCountries.length > 0
-      ? ((await db
-          .collection<State>("states")
+  const [budgets, nationalMetricsDocs, gapRegions, gameState, chairGameConfig] = await Promise.all([
+    budgetIdSet.size > 0
+      ? getFederalBudgetCollection(db).then((collection) =>
+          collection
+            .find(
+              { _id: { $in: [...budgetIdSet] } },
+              { projection: { "economicFactors.inflationRate": 1, gdp: 1 } }
+            )
+            .toArray()
+        )
+      : Promise.resolve([]),
+    nationalDocIdSet.size > 0
+      ? macroMetricsCollection(db)
           .find(
-            { countryId: { $in: nppCountries } },
-            {
-              projection: {
-                countryId: 1,
-                gdp: 1,
-                outputGap: 1,
-                outputTrendGrowth: 1,
-                realOutputStartTurn: 1,
-              },
-            }
+            { _id: { $in: [...nationalDocIdSet] } },
+            { projection: { "economic.gdpGrowth.value": 1, "economic.unemploymentRate.value": 1 } }
           )
-          ?.toArray()) ?? [])
-      : [];
+          .toArray()
+      : Promise.resolve([]),
+    nppCountries.length > 0
+      ? getStatesCollection(db).then((collection) =>
+          collection
+            .find(
+              { countryId: { $in: nppCountries } },
+              {
+                projection: {
+                  countryId: 1,
+                  gdp: 1,
+                  outputGap: 1,
+                  outputTrendGrowth: 1,
+                  realOutputStartTurn: 1,
+                },
+              }
+            )
+            .toArray()
+        )
+      : Promise.resolve([]),
+    getGameStateCollection(db).then((collection) =>
+      collection.findOne(
+        { _id: "current" },
+        { projection: { currentYear: 1, startingYear: 1, preset: 1, euroMonetaryUnion: 1 } }
+      )
+    ),
+    gameConfigCollection(db).findOne(
+      { _id: "default" },
+      { projection: { commandEconomyEnabled: 1 } }
+    ),
+  ]);
+  const budgetById = new Map(budgets.map((b) => [b._id.toString(), b]));
+  const metricsById = new Map(nationalMetricsDocs.map((m) => [m._id.toString(), m]));
   const regionsByCountry = new Map<string, State[]>();
-  for (const r of gapRegions) {
-    const list = regionsByCountry.get(r.countryId) ?? [];
-    list.push(r);
-    regionsByCountry.set(r.countryId, list);
+  for (const region of gapRegions) {
+    const list = regionsByCountry.get(region.countryId) ?? [];
+    list.push(region);
+    regionsByCountry.set(region.countryId, list);
   }
-
-  // World era: chair scrutiny and the NPP auto-rate rule must judge inflation
-  // against the era-authored target, not the modern/1979 constants. Keyed on
-  // the CURRENT in-game year so the target graduates as the world advances;
-  // absent → modern anchors (fail-safe).
-  const gameState = await db
-    .collection<GameState>("gameState")
-    .findOne(
-      { _id: "current" },
-      { projection: { currentYear: 1, startingYear: 1, preset: 1, euroMonetaryUnion: 1 } }
-    );
   const currentYear = gameState?.currentYear;
-  // Era START year, resolved once for the whole sweep rather than per bank:
-  // `isBankGovernmentControlledLive` would cost one uncached gameState read per
-  // bank, and this loop runs over every central bank in the world each turn.
   const startingYear =
     gameState?.startingYear ?? getStartingYearForPreset(gameState?.preset ?? DEFAULT_SEED_PRESET);
-  const chairGameConfig = await db
-    .collection<GameConfig>("gameConfig")
-    .findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } });
   const commandEconomyEnabled = chairGameConfig?.commandEconomyEnabled === true;
 
   const union = gameState?.euroMonetaryUnion;
@@ -296,6 +257,7 @@ export async function processCentralBankChairTurn(
       update: { $inc: Record<string, number> };
     };
   }> = [];
+  const nppEvaluations: Array<() => Promise<void>> = [];
 
   for (const bank of banks) {
     const countryId = bank.countryId as CountryId;
@@ -420,17 +382,19 @@ export async function processCentralBankChairTurn(
       if (bank.fomcBoard && bank.fomcBoard.length > 0 && boardCanCarryMotions(bank.fomcBoard)) {
         continue;
       }
-      await processNppChairAutoRate(
-        db,
-        bank,
-        countryId,
-        currentTurn,
-        currentYear,
-        commandEconomyEnabled,
-        startingYear,
-        area
-      );
-      await processNppCurrencyDefence(db, bank, countryId, currentTurn, startingYear, area);
+      nppEvaluations.push(async () => {
+        await processNppChairAutoRate(
+          db,
+          bank,
+          countryId,
+          currentTurn,
+          currentYear,
+          commandEconomyEnabled,
+          startingYear,
+          area
+        );
+        await processNppCurrencyDefence(db, bank, countryId, currentTurn, startingYear, area);
+      });
       continue;
     }
 
@@ -452,15 +416,15 @@ export async function processCentralBankChairTurn(
     });
   }
 
+  await runInLanes(nppEvaluations, 8, (evaluate) => evaluate());
+
   if (bankBulkOps.length > 0) {
-    const bankWriteResult = await db
-      .collection<CentralBank>("centralBanks")
-      .bulkWrite(bankBulkOps as never);
+    const bankWriteResult = await centralBanksCollection(db).bulkWrite(bankBulkOps as never);
     bankWritesMatched = bankWriteResult.matchedCount ?? 0;
     bankWritesModified = bankWriteResult.modifiedCount ?? 0;
   }
   if (charBulkOps.length > 0) {
-    await db.collection<Character>("characters").bulkWrite(charBulkOps as never);
+    await (await getCharactersCollection(db)).bulkWrite(charBulkOps as never);
   }
 
   if (union) await syncEuroMonetaryPolicy(db, union);

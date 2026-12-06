@@ -1,13 +1,14 @@
 import type { Db } from "mongodb";
 import type { CommodityPrice } from "@/lib/db/types";
-import type { Corporation, CorporateSector, UnownedSector } from "@/lib/db/types";
+import type { Corporation, CorporateSector } from "@/lib/db/types";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import type { GameState } from "@/lib/db/types";
 import type { TurnReferenceData } from "@/lib/corporations/turnReferenceData";
 import type { CommodityType } from "@/lib/constants/commodities";
 import { buildMarketShareBySectorId } from "@/lib/corporations/marketShare";
-import { resolvePresetIdFromGameState } from "@/lib/world/countryReadinessContract";
 import { buildNationalCommodityBalances } from "@/lib/commodity-map";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 export interface MarketViewContext {
   marketShareBySectorId: Map<string, number>;
@@ -32,7 +33,7 @@ export interface MarketViewInputs {
 }
 
 /**
- * Market-share + commodity-balance context for the corporation detail view (#587).
+ * Market-share + commodity-balance context for the corporation detail view.
  *
  * Builds the per-sector market-share lookup for this corp's buckets (so the
  * dominance margin penalty the turn loop charges on growth-cost math also
@@ -92,8 +93,6 @@ export async function loadMarketViewContext(
   const corpBuckets = sectors.map((s) => ({
     stateId: s.stateId,
     sectorType: s.sectorType,
-    industryModel: s.industryModel ?? null,
-    mediaDiscriminator: s.mediaDiscriminator ?? null,
   }));
   const bucketFilter =
     corpBuckets.length > 0
@@ -101,24 +100,18 @@ export async function loadMarketViewContext(
           $or: corpBuckets.map((b) => ({
             stateId: b.stateId,
             sectorType: b.sectorType,
-            industryModel: b.industryModel,
-            mediaDiscriminator: b.mediaDiscriminator,
           })),
         }
       : null;
 
-  const [siblingSectors, unownedSectors] = bucketFilter
-    ? await Promise.all([
-        db.collection<CorporateSector>("corporateSectors").find(bucketFilter).toArray(),
-        db.collection<UnownedSector>("unownedSectors").find(bucketFilter).toArray(),
-      ])
-    : [[] as CorporateSector[], [] as UnownedSector[]];
+  const siblingSectors = bucketFilter
+    ? await corporateSectorsCollection(db).find(bucketFilter).toArray()
+    : ([] as CorporateSector[]);
 
   const siblingCorpIds = [...new Set(siblingSectors.map((s) => s.corporationId.toString()))];
   const siblingCorps =
     siblingCorpIds.length > 0
-      ? await db
-          .collection<Corporation>("corporations")
+      ? await corporationsCollection(db)
           .find({ _id: { $in: siblingSectors.map((s) => s.corporationId) } })
           .project<Pick<Corporation, "_id" | "liquidCurrencyCode" | "countryId">>({
             _id: 1,
@@ -146,11 +139,7 @@ export async function loadMarketViewContext(
     sectors: siblingSectors.length > 0 ? siblingSectors : sectors,
     corpById,
     stateById,
-    unownedSectors,
     exchangeRatesByCurrency: fxByCurrency,
-    // Era-correct GDP→₳ normalization for the GDP-derived market fallback
-    // (refs #3778). `gameState` is already projected with `preset` above.
-    preset: resolvePresetIdFromGameState(gameState),
   });
 
   const globalPriceRatioByCommodity = new Map<CommodityType, number>();

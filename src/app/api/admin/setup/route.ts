@@ -1,26 +1,26 @@
 /**
  * POST /api/admin/setup
  *
- * One-shot idempotent setup route that ensures every collection the app
- * needs at runtime is populated. Safe to call repeatedly - each step
- * skips work that has already been done.
+ * Initial setup for an uninitialized database. Existing worlds use the
+ * guarded reset workflow or explicit targeted seeders.
  */
 
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/api/requireAdmin";
-import { handleRouteError } from "@/lib/api/errors";
+import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { getDb } from "@/lib/mongodb";
 import { initializeGameState } from "@/lib/turnSystem";
 import { parseJsonBody } from "@/lib/api/validate";
-import { ZOD_COUNTRY_ENUM } from "@/lib/constants/countries";
-import type { GameState } from "@/lib/db/types";
+import { INITIAL_SETUP_SCOPES } from "@/lib/admin/rules/setupScopes";
 
 // Individual CountryId values or "all" (every active country).
 // "both" is accepted for backward compatibility but treated as "all".
-const setupSchema = z.object({
-  scope: z.union([z.enum(ZOD_COUNTRY_ENUM), z.enum(["all", "both"])]).optional(),
-});
+const setupSchema = z
+  .object({
+    scope: z.enum([...INITIAL_SETUP_SCOPES, "both"]).optional(),
+  })
+  .strict();
 
 import {
   seedStates,
@@ -38,7 +38,6 @@ import {
   seedJpBudgets,
   seedSeats,
   seedPartyBudgets,
-  seedUnownedSectors,
   seedStateSectorSpecializations,
   seedIndexes,
   seedCountyMapData,
@@ -52,6 +51,18 @@ import {
   removeLegacyJPCeremonialIdentity,
 } from "@/lib/admin/seed";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import type { Document } from "mongodb";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { electionsCollection } from "@/lib/db/repositories/elections";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { stateDemographicsCollection } from "@/lib/db/repositories/stateDemographics";
+import { seatsCollection } from "@/lib/db/repositories/seats";
+import { partyBudgetCollection } from "@/lib/db/repositories/partyBudget";
+import { policiesCollection } from "@/lib/db/repositories/policies";
 
 export async function GET() {
   try {
@@ -72,20 +83,18 @@ export async function GET() {
       demographicsCount,
       seatsCount,
       partyBudgetCount,
-      unownedSectorCount,
     ] = await Promise.all([
-      db.collection("states").countDocuments({ countryId: "US" }),
-      db.collection("states").countDocuments({ countryId: "UK" }),
-      db.collection("policies").countDocuments(),
-      db.collection<{ _id: string }>("gameConfig").findOne({ _id: "default" }),
-      db.collection<GameState>("gameState").findOne({ _id: "current" }),
-      db.collection("electedOfficials").countDocuments(),
-      db.collection("elections").countDocuments(),
-      db.collection("politicalParties").countDocuments(),
-      db.collection("stateDemographics").countDocuments(),
-      db.collection("seats").countDocuments(),
-      db.collection("partyBudget").countDocuments(),
-      db.collection("unownedSectors").countDocuments(),
+      statesCollection<Document>(db).countDocuments({ countryId: "US" }),
+      statesCollection<Document>(db).countDocuments({ countryId: "UK" }),
+      policiesCollection<Document>(db).countDocuments(),
+      gameConfigCollection<{ _id: string }>(db).findOne({ _id: "default" }),
+      gameStateCollection(db).findOne({ _id: "current" }),
+      electedOfficialsCollection<Document>(db).countDocuments(),
+      electionsCollection<Document>(db).countDocuments(),
+      politicalPartiesCollection<Document>(db).countDocuments(),
+      stateDemographicsCollection<Document>(db).countDocuments(),
+      seatsCollection<Document>(db).countDocuments(),
+      partyBudgetCollection<Document>(db).countDocuments(),
     ]);
 
     const checks = {
@@ -98,7 +107,6 @@ export async function GET() {
       demographics: demographicsCount > 0,
       seats: seatsCount > 0,
       partyBudgets: partyBudgetCount > 0,
-      unownedSectors: unownedSectorCount > 0,
       electedOfficials: officialsCount > 0,
       elections: electionsCount > 0,
     };
@@ -124,7 +132,6 @@ export async function GET() {
         demographics: demographicsCount,
         seats: seatsCount,
         partyBudgets: partyBudgetCount,
-        unownedSectors: unownedSectorCount,
       },
     });
   } catch (error) {
@@ -138,7 +145,8 @@ export async function POST(request: Request) {
     if (!auth.ok) return auth.response;
 
     const parsed = await parseJsonBody(request, setupSchema);
-    const body = parsed.success ? parsed.data : {};
+    if (!parsed.success) return errorResponse(parsed.status, parsed.error);
+    const body = parsed.data;
     const scope: string = body.scope ?? "US";
     // "both" is legacy — treat as "all"
     const seedAll = scope === "all" || scope === "both";
@@ -149,19 +157,25 @@ export async function POST(request: Request) {
     // wrote 2019 policy catalogues, budgets and sector weights into whatever era
     // the world actually is — latent state corruption that only shows up later
     // as anachronistic content. Read it once and thread it everywhere.
-    const gsPreset = await db
-      .collection<{ _id: string; preset?: string }>("gameState")
-      .findOne({ _id: "current" }, { projection: { preset: 1 } });
-    const preset = gsPreset?.preset ?? DEFAULT_SEED_PRESET;
+    const gsPreset = await gameStateCollection<{ _id: string; preset?: string }>(db).findOne(
+      { _id: "current" },
+      { projection: { preset: 1 } }
+    );
+    if (gsPreset)
+      return errorResponse(
+        409,
+        "This world is already initialized. Use targeted seeders or the world reset workflow."
+      );
+    const preset = DEFAULT_SEED_PRESET;
     const logs: string[] = [];
     const log = (msg: string) => logs.push(msg);
 
     log("=== Step 1: Seeding reference and runtime data ===");
 
-    if (scope === "US" || seedAll) {
+    if (countryHasFeature("usApi", scope) || seedAll) {
       await seedStates(db, false, log, preset);
       await seedPolicies(db, false, log);
-      await seedDemographics(db, false, log);
+      await seedDemographics(db, false, log, preset);
       await seedGameConfig(db, false, log);
       await seedParties(db, log);
       await seedStatePartyOrg(db, log, preset);
@@ -172,10 +186,9 @@ export async function POST(request: Request) {
       await seedBudgets(db, false, log, preset);
       await seedSeats(db, false, log, preset);
       await seedPartyBudgets(db, false, log);
-      await seedUnownedSectors(db, log, 1, preset);
     }
 
-    if (scope === "UK" || seedAll) {
+    if (countryHasFeature("ukApi", scope) || seedAll) {
       const {
         seedUKRegions,
         seedUKParties,
@@ -197,11 +210,10 @@ export async function POST(request: Request) {
       await seedUkBudgets(db, false, log, preset);
       await seedSeats(db, false, log, preset);
       await seedPartyBudgets(db, false, log);
-      await seedUnownedSectors(db, log, 1, preset);
       await seedUKElections(log);
     }
 
-    if (scope === "JP" || seedAll) {
+    if (countryHasFeature("jpApi", scope) || seedAll) {
       await seedJPRegions(db, false, log, preset);
       await seedJPParties(db, log);
       await seedJPDemographics(db, false, log, preset);
@@ -213,12 +225,11 @@ export async function POST(request: Request) {
       await seedJpBudgets(db, false, log, preset);
       await seedSeats(db, false, log, preset);
       await seedPartyBudgets(db, false, log);
-      await seedUnownedSectors(db, log, 1, preset);
     }
 
     await seedStateSectorSpecializations(db, false, log);
 
-    if (scope === "US" || seedAll) {
+    if (countryHasFeature("usApi", scope) || seedAll) {
       await seedCountyMapData(log);
     }
 
@@ -231,7 +242,7 @@ export async function POST(request: Request) {
     );
 
     log("=== Step 3: Checking elected officials ===");
-    const officialsCount = await db.collection("electedOfficials").countDocuments();
+    const officialsCount = await electedOfficialsCollection<Document>(db).countDocuments();
 
     if (officialsCount === 0) {
       log("No officials found - initializing default vacant-world officials");

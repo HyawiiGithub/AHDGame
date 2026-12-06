@@ -1,10 +1,14 @@
 import type { AnyBulkWriteOperation, Db } from "mongodb";
 import type { StateResourceCapacity } from "@/lib/db/types/stateResourceCapacity";
 import type { CountryId } from "@/lib/constants/countries";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 import {
   getStateResourceCapacity,
   lookupStateResourceCapacity,
 } from "@/lib/seeds/reference/stateResourceCapacity";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { stateResourceCapacityCollection } from "@/lib/db/repositories/stateResourceCapacity";
+import type { Document } from "mongodb";
 
 /**
  * Seed the `stateResourceCapacity` collection.
@@ -28,14 +32,12 @@ export async function seedStateResourceCapacity(
   preset: string
 ) {
   if (reset) {
-    await db
-      .collection("stateResourceCapacity")
+    await stateResourceCapacityCollection<Document>(db)
       .drop()
       .catch(() => {});
   }
 
-  const states = await db
-    .collection<{ _id: string; countryId: CountryId }>("states")
+  const states = await statesCollection<{ _id: string; countryId: CountryId }>(db)
     .find({}, { projection: { _id: 1, countryId: 1 } })
     .toArray();
 
@@ -49,17 +51,22 @@ export async function seedStateResourceCapacity(
   let emptyDefault = 0;
 
   const capacityMap = getStateResourceCapacity(preset);
+  const republicCapacity =
+    preset === "1953-default" || preset === "1979-default"
+      ? new Map(
+          (await import("@/lib/countries/ru/data/coldWarRepublicPresets"))
+            .buildColdWarRepublicPreset(preset)
+            .map(({ id, resources }) => [id, resources])
+        )
+      : new Map();
   const ops: AnyBulkWriteOperation<StateResourceCapacity>[] = [];
 
-  // Indexes before the upserts, not after: the writes below filter on
-  // `stateId`, and building the index afterwards makes each one a collection
-  // scan. Round-trip latency used to hide that; the batched write does not.
-  await db
-    .collection("stateResourceCapacity")
+  // Create indexes before the upserts: the writes filter on `stateId`,
+  // and building the index after would make each upsert a collection scan.
+  await stateResourceCapacityCollection<Document>(db)
     .createIndex({ stateId: 1 }, { unique: true })
     .catch(() => {});
-  await db
-    .collection("stateResourceCapacity")
+  await stateResourceCapacityCollection<Document>(db)
     .createIndex({ countryId: 1 })
     .catch(() => {});
 
@@ -70,7 +77,12 @@ export async function seedStateResourceCapacity(
     // live owner's key and falls back to a previous owner's (reunification
     // rescopes the region, not the geology); the doc keeps the live owner.
     const entry = lookupStateResourceCapacity(capacityMap, state.countryId, state._id);
-    const resources = entry?.resources ?? {};
+    const resources =
+      (countryHasFeature("ruAdmin", state.countryId)
+        ? republicCapacity.get(state._id)
+        : undefined) ??
+      entry?.resources ??
+      {};
     const countryId: CountryId = state.countryId;
 
     ops.push({
@@ -93,9 +105,7 @@ export async function seedStateResourceCapacity(
   }
 
   if (ops.length > 0) {
-    await db
-      .collection<StateResourceCapacity>("stateResourceCapacity")
-      .bulkWrite(ops, { ordered: true });
+    await stateResourceCapacityCollection(db).bulkWrite(ops, { ordered: true });
   }
 
   log(

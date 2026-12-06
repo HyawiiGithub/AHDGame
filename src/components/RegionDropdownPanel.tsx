@@ -11,6 +11,7 @@ import {
   legislatureUrl,
   countryUrl,
 } from "@/lib/urls";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 export interface RegionDropdownPanelProps {
   regionId: string;
@@ -37,7 +38,7 @@ export function RegionDropdownPanel({
   // UK devolved-body section only renders when both nationId and the region
   // belong to the UK. JP/DE Länder/prefectures don't share this concept.
   const devolvedBody =
-    regionCountryId === "UK" && nationId
+    countryHasFeature("ukUi", regionCountryId) && nationId
       ? UK_NATIONS.find((n) => n.id === nationId)?.devolvedBody
       : undefined;
   // Show the "My Party" regional-branch link when the viewer's party is in
@@ -54,7 +55,7 @@ export function RegionDropdownPanel({
         <Link
           href={regionPartyUrl(regionCountryId, regionId, currentParty.id)}
           onClick={() => onClose()}
-          className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+          className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
         >
           <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path
@@ -71,7 +72,7 @@ export function RegionDropdownPanel({
       <Link
         href={regionUrl(regionCountryId, regionId)}
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -88,7 +89,7 @@ export function RegionDropdownPanel({
         <Link
           href={regionLegislatureUrl(regionCountryId, nationId)}
           onClick={() => onClose()}
-          className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+          className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
         >
           <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path
@@ -104,7 +105,7 @@ export function RegionDropdownPanel({
       <Link
         href={legislatureUrl(regionCountryId)}
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -120,7 +121,7 @@ export function RegionDropdownPanel({
       <Link
         href={countryUrl(regionCountryId)}
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60 border-t border-card-border"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60 border-t border-card-border"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -135,7 +136,7 @@ export function RegionDropdownPanel({
       <Link
         href="/world"
         onClick={() => onClose()}
-        className="flex items-center gap-2 px-4 py-2.5 text-sm text-foreground transition-colors hover:bg-background/60"
+        className="flex items-center gap-2 px-4 py-2.5 text-body text-foreground transition-colors hover:bg-background/60"
       >
         <svg className="h-4 w-4 text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path

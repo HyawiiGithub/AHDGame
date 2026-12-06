@@ -129,6 +129,7 @@ describe("runtime lifecycle category determines reset selection", () => {
     "wikiPages",
     "wikiTemplates",
     "wikiReports",
+    "wikiRevisions",
     "manualOfficeHistory",
     "officeHistoryArchive",
     "politicianOverrides",
@@ -142,6 +143,7 @@ describe("runtime lifecycle category determines reset selection", () => {
     "userSubscriptions",
     // Identity and moderation evidence
     "identityObservations",
+    "providerLinkHistory",
     "altLinks",
     "altClusters",
     "suspiciousCharacters",
@@ -150,8 +152,6 @@ describe("runtime lifecycle category determines reset selection", () => {
     "playerMailReports",
     "playerContentReports",
     // Site analytics and staff tooling
-    "siteTrafficPageviews",
-    "codeQualitySnapshots",
     "apiAccessLog",
   ])("keeps cross-game collection %s out of the reset sweep", (name) => {
     expect(getCollectionCategory(name)).toBe("preserved");

@@ -1,6 +1,6 @@
 /**
  * Real-mongod proof that leaving plants are 75% picked up by NPP operators and
- * 25% returned to the unowned pool.
+ * 25% removed with the leaving row (no pool is credited).
  *
  * Opt-in only: runs when `AHD_TEST_REAL_MONGO=1` (see realMongoFixture).
  */
@@ -28,7 +28,7 @@ vi.mock("@/lib/npp/generator", () => ({
   }),
 }));
 
-const { disposeLeavingSectors, NPP_PICKUP_SHARE } = await import("./nppPickup");
+const { disposeLeavingSectors, creditNppPickup, NPP_PICKUP_SHARE } = await import("./nppPickup");
 
 const owner = { _id: new ObjectId() };
 
@@ -44,8 +44,6 @@ function plantSector(
     countryId: "US",
     stateId,
     sectorType: "logistics",
-    industryModel: null,
-    mediaDiscriminator: null,
     revenue: 1000,
     profitMargin: 10,
     workers: 100,
@@ -103,7 +101,17 @@ describe.runIf(REAL_MONGO_ENABLED)("NPP pickup against isolated mongod", () => {
   let db: Db;
 
   beforeAll(async () => {
-    fixture = await startIsolatedMongod("ahd-npp-pickup-");
+    fixture = await startIsolatedMongod("ahd-npp-pickup-", { replicaSet: "pickup" });
+    const host = new URL(fixture.uri).host;
+    await fixture.client
+      .db("admin")
+      .command({ replSetInitiate: { _id: "pickup", members: [{ _id: 0, host }] } });
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      if ((await fixture.client.db("admin").command({ hello: 1 })).isWritablePrimary) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect((await fixture.client.db("admin").command({ hello: 1 })).isWritablePrimary).toBe(true);
     db = fixture.db;
     fixtureDb = db;
   }, 120_000);
@@ -145,9 +153,8 @@ describe.runIf(REAL_MONGO_ENABLED)("NPP pickup against isolated mongod", () => {
     expect(s3?.buildQueue).toEqual([]);
     expect(s3?.corporationId.equals(nppB)).toBe(true);
 
-    // The pool got the 25% kept share, plus the queued 500 at S3.
-    const pools = await db.collection("unownedSectors").find({}).toArray();
-    expect(pools.map((p) => p.stateId).sort()).toEqual(["S1", "S3"]);
+    // Nothing writes a market pool: capacity that is not picked up just stops.
+    expect(await db.collection("unownedSectors").countDocuments({})).toBe(0);
   });
 
   it("keeps transferred sales available to the next production run", async () => {
@@ -275,7 +282,7 @@ describe.runIf(REAL_MONGO_ENABLED)("NPP pickup against isolated mongod", () => {
     const { aRow } = await seed(db);
     const leaving = plantSector(owner._id, "S1", 2000);
     const key = `npp-pickup:${leaving._id.toHexString()}`;
-    // State after a crash between the credit and the pool restore: the row
+    // State after a crash between the credit and the row delete: the row
     // carries its pickup marker and the receiver already holds the receipt.
     const marked = {
       ...leaving,
@@ -323,7 +330,7 @@ describe.runIf(REAL_MONGO_ENABLED)("NPP pickup against isolated mongod", () => {
     expect(spawned?.ceoType).toBe("npp");
   });
 
-  it("returns everything to the pool for unbuilt sectors", async () => {
+  it("deletes unbuilt sectors without a receiver", async () => {
     await seed(db);
     const leaving = plantSector(owner._id, "S3", 0, {
       buildQueue: [
@@ -334,5 +341,43 @@ describe.runIf(REAL_MONGO_ENABLED)("NPP pickup against isolated mongod", () => {
     const result = await disposeLeavingSectors(db, owner, [leaving], new Date());
     expect(result.recipientIds).toHaveLength(0);
     expect(await db.collection("corporateSectors").countDocuments({ _id: leaving._id })).toBe(0);
+  });
+  it("preserves two concurrent capacity credits to the same receiver and replays each receipt", async () => {
+    const { aRow } = await seed(db);
+    const donor = plantSector(owner._id, "S1", 1000);
+    const first = {
+      key: "pickup-a",
+      receiverCorporationId: aRow.corporationId,
+      receiverSectorId: aRow._id,
+      merge: true,
+    };
+    const second = { ...first, key: "pickup-b" };
+    const carve = (capitalStock: number) => ({
+      ...donor,
+      capitalStock,
+      operatingCapacityUnits: capitalStock,
+      capacityBookAnchor: capitalStock * 10,
+      mothballed: false,
+      plantsStartTurn: null,
+      legacyRevenueShadow: null,
+      plantCount: 0,
+      plantUnitRemainder: capitalStock,
+      buildQueue: [],
+    });
+    const before = aRow.capitalStock!;
+    await Promise.all([
+      creditNppPickup(db, donor, first, "US", carve(10), new Date(), 0.01),
+      creditNppPickup(db, donor, second, "US", carve(20), new Date(), 0.02),
+    ]);
+    const after = await db
+      .collection<CorporateSector>("corporateSectors")
+      .findOne({ _id: aRow._id });
+    expect(after?.capitalStock).toBe(before + 30);
+    expect(after?.nppPickupReceipts).toEqual(expect.arrayContaining([first.key, second.key]));
+    expect(await creditNppPickup(db, donor, first, "US", carve(10), new Date(), 0.01)).toBe(0);
+    expect(
+      (await db.collection<CorporateSector>("corporateSectors").findOne({ _id: aRow._id }))
+        ?.capitalStock
+    ).toBe(before + 30);
   });
 });

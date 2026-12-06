@@ -1,7 +1,29 @@
+// Collection-spy route fixtures isolate admission and session transport.
+vi.mock("@/lib/api/withAtomicEconomicCommand", () => ({
+  withAtomicEconomicCommand: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  fenceEconomicTurn: async () => null,
+}));
+vi.mock("@/lib/turn/withTurnValueSettlement", async (original) => ({
+  ...(await original<typeof import("@/lib/turn/withTurnValueSettlement")>()),
+  withTurnValueSettlement: (
+    db: unknown,
+    _phase: string,
+    _turn: number,
+    work: (db: unknown) => unknown
+  ) => work(db),
+}));
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  boundSession: () => undefined,
+  withSessionDb: async (
+    db: import("mongodb").Db,
+    work: (tx: import("mongodb").Db) => Promise<unknown>
+  ) => work(db),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ObjectId } from "mongodb";
 import type { Db } from "mongodb";
-import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
+import { createAsyncIterableCursor, createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import {
   CAPACITY_ANCHOR_YEAR,
   CAPACITY_BUILD_CANCEL_REFUND,
@@ -64,6 +86,7 @@ vi.mock("@/lib/currency/marketMaker", () => ({
 }));
 vi.mock("@/lib/corporations/marketShare", () => ({
   fetchSectorMarketSharePercent: vi.fn().mockResolvedValue(0),
+  fetchAttackerDefenderShares: vi.fn().mockResolvedValue({ attackerSharePercent: 0 }),
   fetchCorporationNationalSectorSharePercent: vi.fn().mockResolvedValue(0),
   // Crowded, so these cases price at the undiscounted dominance toll and the
   // hand-computed expectations below are unaffected by the density scaling.
@@ -155,12 +178,6 @@ function sectorSet(): Record<string, unknown> {
   return (call?.[1] as { $set: Record<string, unknown> }).$set;
 }
 
-/** The pipeline stages the command sent to the unowned pool. */
-function poolPipeline(): Array<{ $set: Record<string, unknown> }> {
-  const call = db.collectionMocks.unownedSectors.updateOne.mock.calls[0];
-  return call?.[1] as Array<{ $set: Record<string, unknown> }>;
-}
-
 describe("buildCapacity — build", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -170,7 +187,52 @@ describe("buildCapacity — build", () => {
     db.collection("characters");
     db.collection("gameState");
     db.collection("gameConfig");
-    db.collection("unownedSectors");
+  });
+
+  it("quotes a separate site in the alternate strategy's facility units without writes", async () => {
+    await wireMocks(sectorDoc({ sectorType: "technology", strategyId: "standard" }));
+    const response = await POST(
+      request({
+        action: "build",
+        units: 80,
+        preview: true,
+        newSite: {
+          strategyId: "hardware",
+          requestId: "a92c8fb1-0b79-4aaa-bf04-9caa73ad8f08",
+        },
+      }),
+      { params }
+    );
+    expect(await response.json()).toMatchObject({
+      success: true,
+      preview: true,
+      units: 80,
+      totalCostAnchor: expect.any(Number),
+    });
+    expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
+    expect(db.collectionMocks.corporateSectors.insertOne).not.toHaveBeenCalled();
+    expect(db.collectionMocks.corporateSectors.updateOne).not.toHaveBeenCalled();
+  });
+
+  it("rejects a new site when its strategy is the same as the existing site's", async () => {
+    await wireMocks(sectorDoc({ sectorType: "technology", strategyId: "standard" }));
+    const response = await POST(
+      request({
+        action: "build",
+        units: 80,
+        preview: true,
+        newSite: {
+          strategyId: "standard",
+          requestId: "a92c8fb1-0b79-4aaa-bf04-9caa73ad8f08",
+        },
+      }),
+      { params }
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: "Choose a different strategy to open a separate site.",
+    });
+    expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
   });
 
   it("routes an explicitly consented term loan to the funded build shell without a cash-only debit", async () => {
@@ -201,9 +263,7 @@ describe("buildCapacity — build", () => {
         termTurns: 48,
         maximumRatePercent: 5,
         order: expect.objectContaining({ unitsOrdered: 1000 }),
-        buildContext: expect.objectContaining({
-          bucket: expect.objectContaining({ industryModel: undefined }),
-        }),
+        buildContext: { destinationCurrency: expect.any(String) },
       })
     );
     expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
@@ -243,7 +303,7 @@ describe("buildCapacity — build", () => {
       expect(db.collectionMocks.corporateSectors.updateOne).not.toHaveBeenCalled();
     }
   );
-  it("refunds a cash build when a reservation wins after the quote was loaded", async () => {
+  it("aborts a cash build when a reservation wins after the quote was loaded", async () => {
     await wireMocks(sectorDoc());
     db.collectionMocks.corporateSectors.updateOne.mockResolvedValueOnce({
       matchedCount: 0,
@@ -259,9 +319,9 @@ describe("buildCapacity — build", () => {
       "constructionFinancing.status": { $nin: ["awaiting_approval", "funding"] },
     });
     const writes = db.collectionMocks.corporations.updateOne.mock.calls;
-    expect(writes).toHaveLength(2);
-    expect(writes[0][1].$inc.liquidCapital + writes[1][1].$inc.liquidCapital).toBe(0);
-    expect(db.collectionMocks.unownedSectors.updateOne).not.toHaveBeenCalled();
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1].$inc.liquidCapital).toBeLessThan(0);
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
   });
   it("withdraws only the borrower's exact noncash request, including recovery while new finance is disabled", async () => {
     const bankId = new ObjectId();
@@ -334,29 +394,16 @@ describe("buildCapacity — build", () => {
     expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
   });
 
-  // ─── unowned-pool drawdown (#1145) ──────────────────────────────────────
+  // ─── no market pool ─────────────────────────────────────────────
   //
-  // Building on an EXISTING plant used to leave the pool untouched, so every
-  // post-founding unit counted as owned while its demand stayed claimable. The
-  // pie read "unowned" on a market that was already built out.
+  // Building is limited by cash and the goods market, never by a stored
+  // market size, so an order neither reads nor writes any pool document.
 
-  it("draws the ordered units down from the unowned pool", async () => {
+  it("queues an order without touching any market pool", async () => {
     await wireMocks(sectorDoc());
-    await buildCapacity(request({ action: "build", units: 1_000 }), { params });
-
-    const call = db.collectionMocks.unownedSectors.updateOne.mock.calls[0];
-    expect(call[0]).toEqual({
-      stateId: "US-CA",
-      sectorType: "manufacturing",
-      industryModel: null,
-      mediaDiscriminator: null,
-    });
-    expect(call[2]).toEqual({ upsert: true });
-    // Negative delta, clamped so a pool smaller than the order cannot go under.
-    expect(JSON.stringify(poolPipeline()[0].$set.headroomUnits)).toContain("-1000");
-    expect(JSON.stringify(poolPipeline()[0].$set.headroomUnits)).toContain("$max");
-    // `revenue` is restated FROM the post-draw units in its own stage.
-    expect(JSON.stringify(poolPipeline()[1].$set.revenue)).toContain("$headroomUnits");
+    const res = await buildCapacity(request({ action: "build", units: 1_000 }), { params });
+    expect(res.status).toBe(201);
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
   });
 
   it("pauses new Retail capacity during the demand unwind", async () => {
@@ -373,34 +420,6 @@ describe("buildCapacity — build", () => {
     expect(body.error).toContain("144 turns remaining");
     expect(db.collectionMocks.corporateSectors.updateOne).not.toHaveBeenCalled();
     expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
-  });
-
-  it("does not touch the pool when the order never queues", async () => {
-    // The queue write is the commit point. If it loses its CAS the money is
-    // handed back, so the market claim must not stand either.
-    await wireMocks(sectorDoc());
-    db.collectionMocks.corporateSectors.updateOne.mockResolvedValue({
-      matchedCount: 0,
-      modifiedCount: 0,
-    });
-    const res = await buildCapacity(request({ action: "build", units: 1_000 }), { params });
-    expect(res.status).toBe(409);
-    expect(db.collectionMocks.unownedSectors.updateOne).not.toHaveBeenCalled();
-  });
-
-  it("previews without drawing the pool down", async () => {
-    await wireMocks(sectorDoc());
-    await buildCapacity(request({ action: "build", units: 500, preview: true }), { params });
-    expect(db.collectionMocks.unownedSectors.updateOne).not.toHaveBeenCalled();
-  });
-
-  it("still queues the order when the pool write fails", async () => {
-    // Post-commit and best-effort: the cash and the queue write have landed, so
-    // a pool failure must not 500 the caller into re-ordering.
-    await wireMocks(sectorDoc());
-    db.collectionMocks.unownedSectors.updateOne.mockRejectedValue(new Error("pool down"));
-    const res = await buildCapacity(request({ action: "build", units: 1_000 }), { params });
-    expect(res.status).toBe(201);
   });
 
   it("queues an order and charges computeBuildCost while leaving CIP to the turn", async () => {
@@ -425,6 +444,7 @@ describe("buildCapacity — build", () => {
     const queue = set.buildQueue as Array<Record<string, number>>;
     expect(queue.length).toBe(1);
     expect(queue[0].unitsOrdered).toBe(1_000);
+    expect(queue[0].deliveryBaseFraction).toBe(0);
     expect(queue[0].costPaidAnchor).toBeCloseTo(expected.totalAnchor, 6);
     expect(set).not.toHaveProperty("constructionInProgressAnchor");
 
@@ -530,6 +550,143 @@ describe("buildCapacity — build", () => {
     );
   });
 
+  describe("operating reserve (suggestion 409)", () => {
+    // Plants that ran 40M a turn last turn: a 3-turn reserve of 120M is more
+    // than the corp's 100M, so any cash build breaks it.
+    const wireReceipts = (turn = CURRENT_TURN - 1) =>
+      db.collectionMocks.corporateSectors.find.mockReturnValue(
+        createAsyncIterableCursor([
+          {
+            _id: SECTOR_ID,
+            producerSettlement: {
+              turn,
+              labourPaid: 20_000_000,
+              otherOperatingPaid: 5_000_000,
+              purchases: 15_000_000,
+            },
+          },
+        ])
+      );
+
+    it("refuses a cash build that leaves less than three turns of running bills", async () => {
+      await wireMocks(sectorDoc());
+      wireReceipts();
+      const res = await buildCapacity(request({ action: "build", units: 1_000 }), { params });
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.code).toBe("OPERATING_RESERVE_SHORT");
+      expect(body.reserveTurns).toBe(3);
+      expect(body.operatingReserveLocal).toBe(120_000_000);
+      expect(body.maxAffordableLocal).toBe(0);
+      expect(String(body.error)).toContain("$120,000,000 your plants need to run for 3 turns");
+      expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
+      expect(db.collectionMocks.corporateSectors.updateOne).not.toHaveBeenCalled();
+    });
+
+    it("builds past the reserve when the CEO confirms the override", async () => {
+      await wireMocks(sectorDoc());
+      wireReceipts();
+      const res = await buildCapacity(
+        request({ action: "build", units: 1_000, overrideOperatingReserve: true }),
+        { params }
+      );
+      expect(res.status).toBe(201);
+      expect(db.collectionMocks.corporations.updateOne).toHaveBeenCalled();
+    });
+
+    const financing = (principal: number) => ({
+      bankId: new ObjectId().toHexString(),
+      requestId: "build-quote",
+      principal,
+      termTurns: 48,
+      maximumCostLocal: 1e12,
+      maximumRatePercent: 5,
+      pledgeConsent: true,
+    });
+
+    it("holds a financed build to the reserve for the part the lender does not fund (ticket 1785)", async () => {
+      await wireMocks(sectorDoc());
+      wireReceipts();
+      vi.mocked(loadBankingPolicy).mockResolvedValue(BANKING_POLICY_ALL_ON);
+      // A bond that covers a sliver of the cost leaves the rest on the running cash.
+      const res = await buildCapacity(
+        request({ action: "build", units: 1_000, financing: financing(1_000) }),
+        { params }
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as Record<string, unknown>).code).toBe("OPERATING_RESERVE_SHORT");
+      expect(requestConstructionFinance).not.toHaveBeenCalled();
+    });
+
+    it("lets a financed build through when the lender funds all of it", async () => {
+      await wireMocks(sectorDoc());
+      wireReceipts();
+      vi.mocked(loadBankingPolicy).mockResolvedValue(BANKING_POLICY_ALL_ON);
+      vi.mocked(requestConstructionFinance).mockResolvedValue({
+        ok: true,
+        pending: true,
+        loanId: "loan",
+        claimId: "claim",
+      });
+      const res = await buildCapacity(
+        request({ action: "build", units: 1_000, financing: financing(1e12) }),
+        { params }
+      );
+      expect(res.status).toBe(200);
+      expect(requestConstructionFinance).toHaveBeenCalled();
+    });
+
+    it("quotes the bills and sales behind the next-run warning", async () => {
+      await wireMocks(sectorDoc());
+      db.collectionMocks.corporateSectors.find.mockReturnValue(
+        createAsyncIterableCursor([
+          {
+            _id: SECTOR_ID,
+            producerSettlement: {
+              turn: CURRENT_TURN - 1,
+              labourPaid: 20_000_000,
+              purchases: 10_000_000,
+              revenue: 25_000_000,
+              internalSupplyIncome: 5_000_000,
+            },
+          },
+        ])
+      );
+      const res = await buildCapacity(request({ action: "build", units: 1_000, preview: true }), {
+        params,
+      });
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.runningBillsLocal).toBe(30_000_000);
+      expect(body.runRevenueLocal).toBe(30_000_000);
+    });
+
+    it("quotes the reserve on a preview", async () => {
+      await wireMocks(sectorDoc());
+      wireReceipts();
+      const res = await buildCapacity(request({ action: "build", units: 1_000, preview: true }), {
+        params,
+      });
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.belowOperatingReserve).toBe(true);
+      expect(body.operatingReserveLocal).toBe(120_000_000);
+    });
+
+    it("keeps no reserve on stale receipts or when the config turns it off", async () => {
+      await wireMocks(sectorDoc());
+      wireReceipts(CURRENT_TURN - 10);
+      expect(
+        (await buildCapacity(request({ action: "build", units: 1_000 }), { params })).status
+      ).toBe(201);
+      vi.clearAllMocks();
+      await wireMocks(sectorDoc());
+      wireReceipts();
+      db.collectionMocks.gameConfig.findOne.mockResolvedValue({ capacityBuildReserveTurns: 0 });
+      expect(
+        (await buildCapacity(request({ action: "build", units: 1_000 }), { params })).status
+      ).toBe(201);
+    });
+  });
+
   it("rejects an owner build while an NPP operates the corporation", async () => {
     await wireMocks(sectorDoc());
     const { resolveCorporation } = await import("@/lib/api/corporations/resolveQuery");
@@ -579,41 +736,22 @@ describe("buildCapacity — cancel", () => {
     db.collection("corporateSectors");
     db.collection("characters");
     db.collection("gameState");
-    db.collection("unownedSectors");
   });
 
   const outstanding = {
     unitsOrdered: 1_000,
     costPaidAnchor: 400_000,
-    startTurn: 990,
+    startTurn: CURRENT_TURN,
     onlineTurn: CURRENT_TURN + 50,
   };
 
-  it("returns the cancelled units to the unowned pool", async () => {
+  it("cancelling an order never touches any market pool", async () => {
     await wireMocks(
       sectorDoc({ buildQueue: [outstanding], constructionInProgressAnchor: 400_000 })
     );
-    await buildCapacity(request({ action: "cancel", orderIndex: 0 }), { params });
-
-    // A legacy (non-smooth) order has delivered nothing, so the whole claim
-    // comes back: a positive delta, not the build's negative one.
-    const headroom = JSON.stringify(poolPipeline()[0].$set.headroomUnits);
-    expect(headroom).toContain("1000");
-    expect(headroom).not.toContain("-1000");
-  });
-
-  it("returns only the UNDELIVERED units of a half-built smooth order", async () => {
-    // Delivered capacity stays in `capitalStock` and keeps counting against
-    // market share, so returning the full order would resurrect headroom the
-    // corp is still occupying.
-    await wireMocks(
-      sectorDoc({
-        buildQueue: [{ ...outstanding, startTurn: CURRENT_TURN - 50, smooth: true }],
-        constructionInProgressAnchor: 400_000,
-      })
-    );
-    await buildCapacity(request({ action: "cancel", orderIndex: 0 }), { params });
-    expect(JSON.stringify(poolPipeline()[0].$set.headroomUnits)).toContain("500");
+    const res = await buildCapacity(request({ action: "cancel", orderIndex: 0 }), { params });
+    expect(res.status).toBe(200);
+    expect(db.collectionMocks.unownedSectors).toBeUndefined();
   });
 
   it("removes the order and refunds the documented share — never all of it", async () => {
@@ -677,7 +815,11 @@ describe("buildCapacity — cancel", () => {
     await wireMocks(sectorDoc({ buildQueue: [{ ...outstanding, costPaidAnchor: 0 }] }));
     const res = await buildCapacity(request({ action: "cancel", orderIndex: 0 }), { params });
     expect(res.status).toBe(200);
-    expect(db.collectionMocks.corporations.updateOne).not.toHaveBeenCalled();
+    expect(
+      db.collectionMocks.corporations.updateOne.mock.calls.every(
+        (call) => call[1].$inc.liquidCapital === 0
+      )
+    ).toBe(true);
   });
 });
 
@@ -707,74 +849,28 @@ describe("buildCapacity — mothball / reactivate", () => {
     expect(sectorSet().mothballed).toBe(false);
   });
 
+  it("owner reactivate clears the loss counters and records the restart turn", async () => {
+    await wireMocks(sectorDoc({ mothballed: true }));
+    await buildCapacity(request({ action: "reactivate" }), { params });
+    expect(sectorSet()).toMatchObject({
+      mothballed: false,
+      pnlLossTurns: 0,
+      producerZeroSalesTurns: 0,
+      manualReactivatedTurn: CURRENT_TURN,
+    });
+  });
+
+  it("owner mothball does not write a restart marker", async () => {
+    await wireMocks(sectorDoc());
+    await buildCapacity(request({ action: "mothball" }), { params });
+    expect(sectorSet()).not.toHaveProperty("manualReactivatedTurn");
+    expect(sectorSet()).not.toHaveProperty("pnlLossTurns");
+  });
+
   it("rejects a no-op toggle", async () => {
     await wireMocks(sectorDoc({ mothballed: true }));
     const res = await buildCapacity(request({ action: "mothball" }), { params });
     expect(res.status).toBe(400);
-  });
-});
-
-// ─── unowned-pool country attribution (#1271) ─────────────────────────────
-//
-// The pool row is keyed by state and sector, but it CARRIES a countryId that
-// every reader filters on. A sector with no stored countryId resolved it from
-// the corporation and then fell through to a literal "US", so a US-domiciled
-// corp building in a foreign state minted a pool row filed under the United
-// States: unreachable to the country the capacity is physically in, and counted
-// as American headroom by the sector browser and the commodity supply math.
-describe("buildCapacity — unowned pool country attribution", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    db = createMockDb();
-    db.collection("corporations");
-    db.collection("corporateSectors");
-    db.collection("characters");
-    db.collection("gameState");
-    db.collection("gameConfig");
-    db.collection("unownedSectors");
-    db.collection("states");
-  });
-
-  it("files the pool row under the country the STATE is in, not the corp's", async () => {
-    await wireMocks(sectorDoc({ countryId: undefined, stateId: "UKR_WES" }));
-    db.collectionMocks.states.findOne.mockResolvedValue({ _id: "UKR_WES", countryId: "UKR" });
-
-    await buildCapacity(request({ action: "build", units: 100 }), { params });
-
-    expect(JSON.stringify(poolPipeline()[0].$set.countryId)).toContain("UKR");
-    expect(JSON.stringify(poolPipeline()[0].$set.countryId)).not.toContain('"US"');
-  });
-
-  it("prefers the state even over a countryId already stored on the sector", async () => {
-    // The precedence `getSectorOperatingCountryId` sets for the rest of the
-    // codebase. A stored country left stale by a region changing hands is the
-    // case that helper exists for, so taking it first would reintroduce this
-    // bug in its other form. Fails on the old order, which read the sector's
-    // value first and never looked at the state.
-    await wireMocks(sectorDoc({ countryId: "US", stateId: "UKR_WES" }));
-    db.collectionMocks.states.findOne.mockResolvedValue({ _id: "UKR_WES", countryId: "UKR" });
-
-    await buildCapacity(request({ action: "build", units: 100 }), { params });
-
-    expect(JSON.stringify(poolPipeline()[0].$set.countryId)).toContain("UKR");
-    expect(JSON.stringify(poolPipeline()[0].$set.countryId)).not.toContain('"US"');
-  });
-
-  it("never invents the United States when nothing at all resolves", async () => {
-    // EVERY source cleared: no state row, no sector country, no corporation
-    // country. That is the only shape that reached the old chain's `?? "US"`
-    // literal, so it is the only shape that can prove the literal is gone.
-    const { resolveCorporation } = await import("@/lib/api/corporations/resolveQuery");
-    await wireMocks(sectorDoc({ countryId: undefined, stateId: "PL_MAZ" }));
-    vi.mocked(resolveCorporation).mockResolvedValue({
-      ok: true,
-      corporation: { ...corporation, countryId: undefined },
-    } as never);
-    db.collectionMocks.states.findOne.mockResolvedValue(null);
-
-    await buildCapacity(request({ action: "build", units: 100 }), { params });
-
-    expect(JSON.stringify(poolPipeline()[0].$set.countryId)).not.toContain('"US"');
   });
 });
 
@@ -788,7 +884,6 @@ describe("capacity recovery route", () => {
       "characters",
       "gameState",
       "gameConfig",
-      "unownedSectors",
       "states",
     ])
       db.collection(name);

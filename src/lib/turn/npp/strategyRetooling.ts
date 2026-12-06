@@ -1,15 +1,12 @@
 import type { ObjectId } from "mongodb";
 import type { Corporation, CorporateSector } from "@/lib/db/types";
 import type { CorporationType, OperatingSectorType } from "@/lib/constants/corporations";
-import {
-  getOperatingSectorType,
-  SECTOR_STRATEGIES,
-  STRATEGY_COOLDOWN_TURNS,
-} from "@/lib/constants/sectorStrategies";
+import { SECTOR_STRATEGIES, STRATEGY_COOLDOWN_TURNS } from "@/lib/constants/sectorStrategies";
 import { getStrategyAvailability } from "@/lib/constants/techTree/strategyAvailability";
+import type { TechDiffusionSnapshot } from "@/lib/constants/techTree/diffusion";
 import { retoolRescaleFields } from "@/lib/corporations/retoolRescale";
 import type { CommodityPriceRatioFn } from "@/lib/turn/npp/marketSignals";
-import { isObsoleteNppParentStrategy } from "./rules/obsoleteStrategyRepair";
+import { sunsetRepairTarget } from "./rules/obsoleteStrategyRepair";
 import { strategyPriceScore } from "./rules/foundingRecipe";
 import { isParentDirectedStrategyProtected } from "./rules/parentDirectedStrategy";
 
@@ -36,6 +33,16 @@ interface StrategyRetoolContext {
   now: Date;
   currentYear: number;
   techTreesEnabled: boolean;
+  /**
+   * World frontier research per lane, read once per turn. Absent keeps every
+   * breakthrough method closed.
+   */
+  sectorResearchByLane?: ReadonlyMap<string, number>;
+  /**
+   * Readiness by country and method operators in worlds with technology
+   * diffusion. NPPs adopt at their country's lag; absent keeps the calendar.
+   */
+  techDiffusion?: TechDiffusionSnapshot;
   plantsEnabled: boolean;
   priceRatioOf: CommodityPriceRatioFn;
 }
@@ -66,32 +73,47 @@ export function chooseNppStrategyRetool(ctx: StrategyRetoolContext): StrategyRet
     // A controlling parent's CEO chose this strategy; the AI leaves it alone.
     if (isParentDirectedStrategyProtected(sector, ctx.turn)) continue;
 
-    const operatingType = getOperatingSectorType(
-      sector.sectorType,
-      sector.industryModel,
-      sector.mediaDiscriminator
-    );
+    const operatingType = sector.sectorType;
     const strategies = SECTOR_STRATEGIES[operatingType as OperatingSectorType];
     if (!strategies || strategies.length < 2) continue;
     const countryId = sector.countryId ?? ctx.corp.countryId;
+    const world = {
+      sectorResearch: ctx.sectorResearchByLane?.get(operatingType),
+      laneResearch: ctx.sectorResearchByLane,
+      diffusion: ctx.techDiffusion
+        ? {
+            snapshot: ctx.techDiffusion,
+            countryId,
+            adopter: ctx.corp.ceoType === "npp" ? ("npp" as const) : ("player" as const),
+          }
+        : undefined,
+    };
     const currentId = sector.strategyId ?? "standard";
     const current = strategies.find((strategy) => strategy.id === currentId);
-    if (!current) {
-      if (
-        !best?.corrective &&
-        isObsoleteNppParentStrategy(ctx.corp.ceoType, operatingType, currentId)
-      ) {
-        const standard = strategies.find((strategy) => strategy.id === "standard");
-        if (
-          standard &&
-          !getStrategyAvailability(ctx.corp, standard, ctx.currentYear, ctx.techTreesEnabled).locked
-        ) {
-          // Keep the obsolete source id throughout the normal blend. Replacing
-          // its fallback immediately would change paid capacity's unit basis.
-          best = { sector, toStrategyId: standard.id, advantage: 0, corrective: true };
+    if (!current) continue;
+    // A retired method converts to its best open successor, ahead of any
+    // price-seeking retool.
+    if (ctx.techTreesEnabled) {
+      const successor = sunsetRepairTarget(
+        current,
+        strategies,
+        ctx.currentYear,
+        (candidate) =>
+          !getStrategyAvailability(
+            ctx.corp,
+            candidate,
+            ctx.currentYear,
+            ctx.techTreesEnabled,
+            world
+          ).locked,
+        (candidate) => strategyPriceScore(candidate, countryId, ctx.priceRatioOf)
+      );
+      if (successor) {
+        if (!best?.corrective) {
+          best = { sector, toStrategyId: successor.id, advantage: 0, corrective: true };
         }
+        continue;
       }
-      continue;
     }
     if (best?.corrective) continue;
     const currentScore = strategyPriceScore(current, countryId, ctx.priceRatioOf);
@@ -104,7 +126,8 @@ export function chooseNppStrategyRetool(ctx: StrategyRetoolContext): StrategyRet
         ctx.corp,
         candidate,
         ctx.currentYear,
-        ctx.techTreesEnabled
+        ctx.techTreesEnabled,
+        world
       );
       if (availability.locked) continue;
       const score = strategyPriceScore(candidate, countryId, ctx.priceRatioOf);
@@ -131,8 +154,6 @@ export function chooseNppStrategyRetool(ctx: StrategyRetoolContext): StrategyRet
       transitionCooldownUntilTurn: ctx.turn + STRATEGY_COOLDOWN_TURNS,
       ...retoolRescaleFields({
         sectorType: best.sector.sectorType as CorporationType,
-        industryModel: best.sector.industryModel,
-        mediaDiscriminator: best.sector.mediaDiscriminator,
         fromStrategyId,
         toStrategyId: best.toStrategyId,
         plantsEnabled: ctx.plantsEnabled,

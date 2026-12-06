@@ -3,7 +3,6 @@
 import Link from "next/link";
 import React, { useState, useEffect, useCallback } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useToast } from "@/contexts/ToastContext";
 import { useSignedIn } from "@/contexts/AuthDataContext";
 import { resolveElectionYear } from "@/lib/utils/formatters";
 import { useGameTurnStatus } from "@/hooks/useGameEvents";
@@ -15,9 +14,7 @@ import { ElectionScheduleCard } from "./ElectionScheduleCard";
 import { PrimaryPhaseNote } from "./PrimaryPhaseNote";
 import dynamic from "next/dynamic";
 // Mutually exclusive phase bodies: an election is upcoming, in a primary, or in
-// its general phase, and the country pickers only exist for their own country.
-// They are loaded on demand so a presidential race in the US never downloads
-// the Hungarian constituency picker.
+// its general phase. They are loaded on demand.
 const PhaseFallback = () => (
   <div className="h-64 animate-pulse rounded-lg bg-muted" aria-hidden="true" />
 );
@@ -26,20 +23,14 @@ const UpcomingElectionView = dynamic(
   () => import("./UpcomingElectionView").then((m) => m.UpcomingElectionView),
   { loading: PhaseFallback }
 );
+import { RunningMateInvitationPanel } from "./RunningMateInvitationPanel";
+
 const GeneralPhaseView = dynamic(
   () => import("./GeneralPhaseView").then((m) => m.GeneralPhaseView),
   { loading: PhaseFallback }
 );
 const PrimaryPhaseView = dynamic(
   () => import("./PrimaryPhaseView").then((m) => m.PrimaryPhaseView),
-  { loading: PhaseFallback }
-);
-const BgFoundingConstituencyPicker = dynamic(
-  () => import("./BgFoundingConstituencyPicker").then((m) => m.BgFoundingConstituencyPicker),
-  { loading: PhaseFallback }
-);
-const Hu1991ConstituencyPicker = dynamic(
-  () => import("./Hu1991ConstituencyPicker").then((m) => m.Hu1991ConstituencyPicker),
   { loading: PhaseFallback }
 );
 import { PrimaryMapPills } from "./PrimaryMapPills";
@@ -52,12 +43,14 @@ import type { ElectionResultsResponse } from "@/lib/elections/liveResults/types"
 import { BLEND } from "@/components/blend/tokens";
 import { useNightWatch } from "../night/useNightBroadcast";
 import { isNightWindow } from "../night/nightModel";
-import { buildWithdrawalConfirmMessage } from "@/lib/elections/withdrawalWarning";
 import { captureProductEvent } from "@/lib/analytics/capture";
 import { getStoredConsent } from "@/components/CookieConsent";
-import { huDistrictIds } from "@/lib/countries/hu/rules/constituencies2014";
-import { apiErrorText } from "@/lib/errors/catalog";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog";
+import { closedFilingLine } from "@/components/elections/raceEntry/entryCard";
+import { useRaceEntry } from "@/components/elections/raceEntry/useRaceEntry";
+import { RaceModeProvider } from "../blend/raceMode/RaceModeContext";
+import { useRaceMode } from "../blend/raceMode/useRaceMode";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 
 // The stage screens are mutually exclusive: a race is concluded, in its general
 // phase, in its primary, or in the final-night broadcast, and exactly one of
@@ -105,7 +98,6 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   const router = useRouter();
   const searchParams = useSearchParams();
   const cycle = searchParams.get("cycle");
-  const { showToast } = useToast();
   const { confirm: confirmDialog, dialog: confirmDialogNode } = useConfirmDialog();
 
   const [election, setElection] = useState<ElectionDetail | null>(initialElection);
@@ -115,9 +107,10 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   const [resultsFailedId, setResultsFailedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(initialElection === null);
   const [error, setError] = useState("");
-  const [actionLoading, setActionLoading] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
-  const fallbackCountry = searchParams.get("country")?.toUpperCase() === "UK" ? "uk" : "us";
+  const fallbackCountry = countryHasFeature("ukUi", searchParams.get("country")?.toUpperCase())
+    ? "uk"
+    : "us";
 
   // Preset-aware cycle anchor (1991 vs 2019 starting-year). Read here so the
   // hook fires unconditionally on every render — it MUST sit above the
@@ -206,7 +199,7 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   const wireWanted =
     signedIn &&
     election?.electionType === "president" &&
-    election.countryId !== "RU" &&
+    !countryHasFeature("ruUi", election.countryId) &&
     presidentialResultsLive(election);
   const fetchWire = React.useCallback(
     async (signal?: AbortSignal) => {
@@ -344,150 +337,25 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
     };
   }, [fetchElection, fetchWire]);
 
-  const [huDistrictId, setHuDistrictId] = useState("");
-  const handleEnter = async () => {
-    if (!election) return;
-    let constituencyId: string | undefined;
-    let japanShugiinListOrder: number | undefined;
-    const japanMixed = election.japanShugiinRules?.ruleVersion === "mixed-1994-v1";
-    if (
-      election.countryId === "HU" &&
-      election.electionType === "nationalAssembly" &&
-      election.hungarianModernAssembly?.ruleVersion === "mixed-2011-v1"
-    ) {
-      const districts = huDistrictIds(election.state);
-      const answer = window.prompt(`Choose your constituency number (1-${districts.length}).`);
-      if (answer === null) return;
-      const number = Number(answer.trim());
-      if (!Number.isInteger(number) || number < 1 || number > districts.length) {
-        showToast("Choose a valid constituency number in this region.", "error");
-        return;
-      }
-      constituencyId = districts[number - 1];
-    }
-    if (japanMixed) {
-      // Only the 1994 Shugiin flow reads the statutory constituency table
-      // (~72 KB). Loading it here keeps it out of every other election page.
-      const { JP_SHUGIIN_1994_CONSTITUENCIES } =
-        await import("@/lib/countries/jp/data/jpShugiinConstituencies1994");
-      const districts = JP_SHUGIIN_1994_CONSTITUENCIES.filter(
-        (district) => district.regionId === election.state
-      );
-      const districtAnswer = window.prompt(
-        `Choose a constituency number (1-${districts.length}; blank for party-list only). See the statutory map on this page.`
-      );
-      if (districtAnswer === null) return;
-      if (districtAnswer.trim()) {
-        const number = Number(districtAnswer.trim());
-        if (!Number.isInteger(number) || number < 1 || number > districts.length) {
-          showToast("Choose a valid Shugiin constituency number.", "error");
-          return;
-        }
-        constituencyId = districts[number - 1].id;
-      }
-      const listAnswer = window.prompt("Party-list position (1-300; blank for constituency only).");
-      if (listAnswer === null) return;
-      if (listAnswer.trim()) {
-        const rank = Number(listAnswer.trim());
-        if (!Number.isInteger(rank) || rank < 1 || rank > 300) {
-          showToast("Choose a valid party-list position.", "error");
-          return;
-        }
-        japanShugiinListOrder = rank;
-      }
-      if (!constituencyId && japanShugiinListOrder == null) {
-        showToast("Choose a constituency, a party-list position, or both.", "error");
-        return;
-      }
-    }
-    if (
-      !(await confirmDialog({
-        title: "Enter this race?",
-        message: "This will register your character as a candidate.",
-        confirmLabel: "Enter race",
-      }))
-    )
-      return;
-    setActionLoading(true);
-    try {
-      const res = await fetch(`/api/elections/${id}/enter`, {
-        method: "POST",
-        ...(japanMixed
-          ? {
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                ...(constituencyId ? { constituencyId } : {}),
-                ...(japanShugiinListOrder != null ? { japanShugiinListOrder } : {}),
-              }),
-            }
-          : constituencyId
-            ? {
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ constituencyId }),
-              }
-            : (election.hungarianAssemblyRound?.round === 1 ||
-                  election.bulgarianFoundingRound?.round === 1 ||
-                  Boolean(election.bulgarianFoundingRound?.newNominationDistrictIds?.length)) &&
-                huDistrictId
-              ? {
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ constituencyId: huDistrictId }),
-                }
-              : {}),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        showToast(data.message ?? "Entered race", "success");
-        void import("@/lib/analytics/capture")
-          .then(({ captureProductEvent }) => captureProductEvent("election_entered"))
-          .catch(() => {});
-        await fetchElection();
-      } else {
-        showToast(apiErrorText(data, "Failed to enter race"), "error");
-      }
-    } catch {
-      showToast("Network error — please try again", "error");
-    } finally {
-      setActionLoading(false);
-    }
-  };
+  const raceEntry = useRaceEntry(election, {
+    confirm: confirmDialog,
+    onDone: fetchElection,
+  });
+  const handleEnter = raceEntry.enter;
+  const handleWithdraw = raceEntry.withdraw;
+  const actionLoading = raceEntry.busy;
 
-  const handleWithdraw = async () => {
-    if (!election) return;
-    // Phase decides the consequence wording: general-phase withdrawals
-    // destroy accumulated votes; primary withdrawals do not.
-    const phase: "primary" | "general" | "unknown" = election.inPrimary
-      ? "primary"
-      : election.isEnded
-        ? "unknown"
-        : "general";
-    if (
-      !(await confirmDialog({
-        title: "Confirm withdrawal",
-        message: buildWithdrawalConfirmMessage(phase),
-        confirmLabel: "Withdraw",
-        destructive: true,
-      }))
-    )
-      return;
-    setActionLoading(true);
-    try {
-      const res = await fetch(`/api/elections/${id}/withdraw`, {
-        method: "POST",
-      });
-      const data = await res.json();
-      if (res.ok) {
-        showToast(data.message ?? "Withdrawn from race", "success");
-        await fetchElection();
-      } else {
-        showToast(apiErrorText(data, "Failed to withdraw"), "error");
-      }
-    } catch {
-      showToast("Network error — please try again", "error");
-    } finally {
-      setActionLoading(false);
-    }
-  };
+  // Race / Campaign mode: only the Blend presidential screens have a campaign
+  // to switch to (not Russia, down-ballot races, or a race that has not opened).
+  const raceMode = useRaceMode({
+    enabled:
+      election?.electionType === "president" &&
+      !countryHasFeature("ruUi", election.countryId) &&
+      !election.isUpcoming,
+    myCampaignId: election?.myCampaignId,
+    countryId: election?.countryId,
+  });
+  const campaignMode = raceMode.state.mode === "campaign" && raceMode.state.campaignId !== null;
 
   if (loading) return <ElectionDetailSkeleton />;
 
@@ -514,10 +382,8 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   const localIsEnded = election.isEnded;
 
   const amInRace = election.allCandidates.some((c) => c.isYou);
-  // Entry is only open during the primary phase for all candidates.
-  const entryPhaseOpen = localInPrimary;
-  const canEnter = entryPhaseOpen && !amInRace && !localIsEnded && election.myCharId !== null;
-  const canWithdraw = amInRace && !localIsEnded;
+  // Entry is only open during the primary phase (shared rules, raceEntry/entryRules).
+  const { canEnter, canWithdraw } = raceEntry;
 
   // Election year = the year the general election takes place (voting year).
   // Prefers the baked `electionYear` on the doc (set at spawn under the active
@@ -548,31 +414,17 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   // the old page header below the stage, which the desktop no longer renders.
   // `?state=OH` opens that state on the stage (the old per-state page
   // redirects here). Only a plain state code is honoured.
-  const stateParam = searchParams.get("state")?.toUpperCase() ?? null;
+  // In Campaign mode the old campaign deep link (`?tab=field&region=OH`) opens
+  // that state on the map too, since the map is the way into a state's actions.
+  const stateParam =
+    searchParams.get("state")?.toUpperCase() ??
+    (raceMode.slots.mapAbove ? (searchParams.get("region")?.toUpperCase() ?? null) : null);
   const focusStateParam = stateParam && /^[A-Z]{2}$/.test(stateParam) ? stateParam : null;
 
   const stageRailTop = (
     <div>
       <ElectionNavigation election={election} showLiveLink={presidentialResultsLive(election)} />
-      {canEnter &&
-        (election.bulgarianFoundingRound?.round === 1 ||
-          Boolean(election.bulgarianFoundingRound?.newNominationDistrictIds?.length)) && (
-          <BgFoundingConstituencyPicker
-            allowedDistrictIds={election.bulgarianFoundingRound?.newNominationDistrictIds}
-            regionId={election.state}
-            value={huDistrictId}
-            onChange={setHuDistrictId}
-          />
-        )}
-      {canEnter && election.hungarianAssemblyRound?.round === 1 && (
-        <Hu1991ConstituencyPicker
-          allowedDistrictIds={election.hungarianAssemblyRound?.vacancyDistrictIds}
-          regionId={election.state}
-          value={huDistrictId}
-          onChange={setHuDistrictId}
-        />
-      )}
-      <p className="mb-1 text-xs text-muted">
+      <p className="mb-1 text-body-sm text-muted">
         <Link href="/wiki/reference-offices" className="text-primary hover:underline">
           What the presidency can do
         </Link>
@@ -586,14 +438,18 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
 
   // The reader's own action on the race sits in a strip under the masthead,
   // above the map, so it is not buried under the map on a phone.
-  const stageActions =
+  // A pending running-mate invitation for the reader.
+  const invitationPanel = (
+    <RunningMateInvitationPanel election={election} electionId={id} onAnswered={fetchElection} />
+  );
+  const entryActions =
     election.myCharId && !localIsEnded && (canEnter || canWithdraw) ? (
       <div className="flex gap-2">
         {canEnter && (
           <button
             onClick={handleEnter}
             disabled={actionLoading}
-            className="flex-1 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-primary/90 disabled:opacity-50"
+            className="flex-1 rounded-lg bg-primary px-4 py-2 text-body font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:bg-card-border disabled:text-muted disabled:hover:bg-card-border"
           >
             {actionLoading ? "…" : "Enter race"}
           </button>
@@ -602,12 +458,31 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
           <button
             onClick={handleWithdraw}
             disabled={actionLoading}
-            className="flex-1 rounded-lg border border-error/50 bg-error/10 px-4 py-2 text-sm font-semibold text-error transition-colors hover:bg-error/20 disabled:opacity-50"
+            className="flex-1 rounded-lg border border-error/50 bg-error/10 px-4 py-2 text-body font-semibold text-error transition-colors hover:bg-error/20 disabled:opacity-50"
           >
             {actionLoading ? "…" : "Withdraw"}
           </button>
         )}
       </div>
+    ) : election.myCharId &&
+      !localIsEnded &&
+      !localIsUpcoming &&
+      raceEntry.entryBlock === "nominationsUnavailable" ? (
+      <p className="text-body-sm text-muted">
+        {closedFilingLine(election.primaryEndTurn)} Open races in your home region are listed under
+        your country&apos;s elections.
+      </p>
+    ) : null;
+  const hasInvitation =
+    !!election.myCharId &&
+    !localIsEnded &&
+    election.allCandidates.some((c) => c.pendingRunningMateCharacterId === election.myCharId);
+  const stageActions =
+    hasInvitation || entryActions ? (
+      <>
+        {hasInvitation ? invitationPanel : null}
+        {entryActions}
+      </>
     ) : null;
 
   // Below the stage only what the stage does not already show: the race
@@ -616,7 +491,10 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   // current phase, and the admin tools for admins. The old "Also on this race" block (the old header, a second map,
   // the schedule, a second results table) repeated the stage and is gone.
   const showRaceDetail =
-    election.electionType === "president" && election.countryId !== "RU" && !localIsUpcoming;
+    election.electionType === "president" &&
+    !countryHasFeature("ruUi", election.countryId) &&
+    !localIsUpcoming &&
+    !campaignMode;
   const desktopTail =
     showRaceDetail || election.isAdmin ? (
       <div className="mx-auto max-w-7xl px-4 pb-10 sm:px-6 lg:px-8">
@@ -679,19 +557,21 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   }
   if (election.electionType === "president" && localIsEnded && currentResults) {
     return (
-      <div className="min-h-screen" style={{ background: BLEND.page, color: BLEND.ink }}>
-        {confirmDialogNode}
-        <ResultsBlendView
-          data={currentResults}
-          route="concluded"
-          election={election}
-          stageTitle={presidentialTitle(electionYear)}
-          stageNav={stageRailTop}
-          initialFocus={focusStateParam}
-        />
+      <RaceModeProvider value={raceMode.slots}>
+        <div className="min-h-screen" style={{ background: BLEND.page, color: BLEND.ink }}>
+          {confirmDialogNode}
+          <ResultsBlendView
+            data={currentResults}
+            route="concluded"
+            election={election}
+            stageTitle={presidentialTitle(electionYear)}
+            stageNav={stageRailTop}
+            initialFocus={focusStateParam}
+          />
 
-        {desktopTail}
-      </div>
+          {desktopTail}
+        </div>
+      </RaceModeProvider>
     );
   }
 
@@ -699,32 +579,34 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   // EV bar, a state tile board and persuasion drivers. Down-ballot races have
   // no college, so they keep the existing view.
   if (
-    election.countryId !== "RU" &&
+    !countryHasFeature("ruUi", election.countryId) &&
     election.electionType === "president" &&
     isGeneralPhase &&
     !localIsEnded &&
     !localIsUpcoming
   ) {
     return (
-      <div className="min-h-screen" style={{ background: BLEND.page, color: BLEND.ink }}>
-        {confirmDialogNode}
-        <GeneralBlendView
-          election={election}
-          electionId={id}
-          wire={wire}
-          onRefresh={fetchElection}
-          stageTitle={presidentialTitle(electionYear)}
-          stageNav={stageRailTop}
-          stageActions={stageActions}
-          initialFocus={focusStateParam}
-        />
+      <RaceModeProvider value={raceMode.slots}>
+        <div className="min-h-screen" style={{ background: BLEND.page, color: BLEND.ink }}>
+          {confirmDialogNode}
+          <GeneralBlendView
+            election={election}
+            electionId={id}
+            wire={wire}
+            onRefresh={fetchElection}
+            stageTitle={presidentialTitle(electionYear)}
+            stageNav={stageRailTop}
+            stageActions={stageActions}
+            initialFocus={focusStateParam}
+          />
 
-        {/* Everything the hero above does not already say. The college bar, the
+          {/* Everything the hero above does not already say. The college bar, the
             per-ticket tally and the deadline strip all appear up there, so the
             blocks below are asked to leave them out rather than print the same
             standing twice on one page. */}
-        {desktopTail}
-      </div>
+          {desktopTail}
+        </div>
+      </RaceModeProvider>
     );
   }
 
@@ -732,25 +614,41 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
   // across party fields. Down-ballot races have no delegate model, so they keep
   // the existing view.
   if (
-    election.countryId !== "RU" &&
+    !countryHasFeature("ruUi", election.countryId) &&
     election.electionType === "president" &&
     localInPrimary &&
     !localIsUpcoming
   ) {
     return (
+      <RaceModeProvider value={raceMode.slots}>
+        <div className="min-h-screen" style={{ background: BLEND.page, color: BLEND.ink }}>
+          {confirmDialogNode}
+          <PrimaryBlendView
+            election={election}
+            wire={wire}
+            onRefresh={fetchElection}
+            stageTitle={presidentialTitle(electionYear)}
+            stageNav={stageRailTop}
+            stageActions={stageActions}
+            initialFocus={focusStateParam}
+          />
+
+          {desktopTail}
+        </div>
+      </RaceModeProvider>
+    );
+  }
+
+  // A race the Blend screens do not cover (its results failed to load) still
+  // opens a campaign named in the link, rather than dropping it.
+  if (campaignMode && raceMode.slots.campaign) {
+    return (
       <div className="min-h-screen" style={{ background: BLEND.page, color: BLEND.ink }}>
         {confirmDialogNode}
-        <PrimaryBlendView
-          election={election}
-          wire={wire}
-          onRefresh={fetchElection}
-          stageTitle={presidentialTitle(electionYear)}
-          stageNav={stageRailTop}
-          stageActions={stageActions}
-          initialFocus={focusStateParam}
-        />
-
-        {desktopTail}
+        {raceMode.slots.switcher ? (
+          <div className="px-4 py-3 sm:px-6">{raceMode.slots.switcher}</div>
+        ) : null}
+        {raceMode.slots.campaign}
       </div>
     );
   }
@@ -761,24 +659,6 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
         <ElectionNavigation election={election} />
         {confirmDialogNode}
 
-        {canEnter &&
-          (election.bulgarianFoundingRound?.round === 1 ||
-            Boolean(election.bulgarianFoundingRound?.newNominationDistrictIds?.length)) && (
-            <BgFoundingConstituencyPicker
-              allowedDistrictIds={election.bulgarianFoundingRound?.newNominationDistrictIds}
-              regionId={election.state}
-              value={huDistrictId}
-              onChange={setHuDistrictId}
-            />
-          )}
-        {canEnter && election.hungarianAssemblyRound?.round === 1 && (
-          <Hu1991ConstituencyPicker
-            allowedDistrictIds={election.hungarianAssemblyRound?.vacancyDistrictIds}
-            regionId={election.state}
-            value={huDistrictId}
-            onChange={setHuDistrictId}
-          />
-        )}
         <ElectionHeader
           election={election}
           electionYear={electionYear}
@@ -826,6 +706,7 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
           </aside>
 
           <div className="min-w-0 lg:col-start-1 lg:row-start-1">
+            {invitationPanel}
             <PrimaryPhaseNote
               election={election}
               localInPrimary={localInPrimary}
@@ -873,7 +754,7 @@ export function ElectionDetailClient({ id, initialElection }: ElectionDetailClie
                 renders the stage, which carries presence on its own map, so
                 this only reaches the upcoming page (you invest between
                 cycles). */}
-            {election.countryId === "US" &&
+            {countryHasFeature("usUi", election.countryId) &&
               election.electionType === "president" &&
               !!election.myCharId && (
                 <section id="state-org" className="mt-6 scroll-mt-6">

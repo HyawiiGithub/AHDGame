@@ -1,3 +1,11 @@
+vi.mock("@/lib/elections/playerEndorsements", () => ({
+  withdrawPlayerEndorsementsOnPartyChange: vi.fn().mockResolvedValue(0),
+}));
+vi.mock("@/lib/db/sessionDb", () => ({
+  withSessionDb: (db: unknown, work: (db: unknown) => unknown) => work(db),
+  afterCommit: (_db: unknown, work: () => unknown) => work(),
+  boundSession: () => undefined,
+}));
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
@@ -47,8 +55,8 @@ vi.mock("@/lib/utils/electionCandidacy", () => ({
 
 // ratifyCharter opens the party's first national leadership elections via the
 // shared create-missing path; stub it so these unit tests stay db-stub only.
-vi.mock("@/lib/nationalPartyElections", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/nationalPartyElections")>()),
+vi.mock("@/lib/elections/party/nationalPartyElections", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/elections/party/nationalPartyElections")>()),
   createMissingNationalElections: vi.fn().mockResolvedValue(3),
 }));
 
@@ -344,7 +352,7 @@ describe("ratifyCharter", () => {
     await ratifyCharter(charter._id, db);
 
     expect(transferIndependentCandidaciesToParty).toHaveBeenCalledTimes(2);
-    expect(withdrawFromMismatchedPrimaries).toHaveBeenCalledWith(founderChars[1]!._id, "77");
+    expect(withdrawFromMismatchedPrimaries).toHaveBeenCalledWith(founderChars[1]!._id, "77", db);
   });
 
   it("updates seated founders' party affiliation without changing their seat records", async () => {
@@ -439,7 +447,8 @@ describe("ratifyCharter", () => {
   });
 
   it("opens cycle-aligned national elections immediately after ratification", async () => {
-    const { createMissingNationalElections } = await import("@/lib/nationalPartyElections");
+    const { createMissingNationalElections } =
+      await import("@/lib/elections/party/nationalPartyElections");
     const charter = makeCharter();
     const founderChars = charter.foundersCharacterIds.map((cid) => ({
       _id: cid,
@@ -459,7 +468,8 @@ describe("ratifyCharter", () => {
       100, // charterCurrentTurn from the gameState stub
       undefined, // default duration
       expect.any(Date),
-      charter.countryId
+      charter.countryId,
+      db
     );
   });
 

@@ -15,7 +15,7 @@ The stats are set at [character creation](/wiki/create-a-character) and scale ac
 | Favorability | 50 | 0 to 100 | +1 to 3 per ad, drifts down above 60 |
 | Infamy | 0 | 0 to 100 | +2 per Attack, decays 5% per turn |
 | Donor Base level | 1 | no enforced cap, tuned for 0 to 75 | +1 per Build Donor Network |
-| Campaign Funds | ₳250,000 | none | Fundraise, per-turn income, spending |
+| Campaign Funds | ₳250,000 at 2019 prices (about ₳345,000 in a 2027 world) | none | Fundraise, per-turn income, spending |
 | Cash on Hand | ₳1,000,000, ₳2,500,000 or ₳5,000,000 | none | by wealth background, dividends, coupons |
 | Actions | 25 | cap 200 to 250 | +4 base per turn plus bonuses |
 
@@ -49,7 +49,7 @@ national-influence-gain-from-pi
 | 75 | +1.25 |
 | 100 | +2.0 |
 
-The position bonus uses only your single highest tier: national head of government or executive head of state +2.5; Vice President, deputy head of government, presiding officers, majority leaders and national party chair +2.0; confirmed cabinet, governor, Supreme Court justice, central bank chair, minority leaders, party vice chair or treasurer +1.5; national legislator or ceremonial head of state +1.0; acting cabinet +0.75; state legislator or state party chair +0.5; a long-serving CEO of a large listed corporation +0.3 or +0.15. Leading an international organisation adds +1.0 on top. The full table is in the [Elections Player Guide](/wiki/elections-player-guide), which is also where NPI drives presidential races.
+The position bonus uses only your single highest tier: national head of government or executive head of state +2.5; Vice President, deputy head of government, presiding officers and majority leaders +2.0; confirmed cabinet, governor, Supreme Court justice, central bank chair and minority leaders +1.5; national legislator or ceremonial head of state +1.0; acting cabinet +0.75; state legislator +0.5; national party chair up to +0.2, scaled by party organization; a long-serving CEO of a large listed corporation +0.2 or +0.05. Leading an international organisation adds +1.0 on top. The full table is in the [Elections Player Guide](/wiki/elections-player-guide), which is also where NPI drives presidential races.
 
 **Where NPI settles.** Decay is proportional, so NPI settles at 100 times your per-turn gain. At PI 30 (a PI term of +0.1), a head of government settles near 260, a national legislator near 110, a state legislator near 60 and someone with no office near 10. After you leave office, NPI loses half the gap to its new level in about 69 turns.
 
@@ -77,7 +77,7 @@ donor-base-costs
 
 ## Party Influence
 
-Party Influence applies only to party members and has no fixed cap. Each turn it decays 4% and gains up to 3 scaled by how close your positions are to the party platform, plus a flat bonus for leadership roles (party chair +5, vice chair or treasurer +2, state party or caucus chair +2, committee member, state vice chair or caucus vice chair +1), minus an Infamy penalty of up to 4. Leaving and rejoining resets it to 0. It sets your share of the party's bonus action pool each turn (3 actions per member, at most 6 for you), scaled by the same closeness. You can see it in your profile's Political standing section.
+Party Influence applies only to party members and has no fixed cap. Each turn it decays 4% and gains up to 3 scaled by how close your positions are to the party platform, plus a flat bonus for leadership roles (party chair +5, vice chair or treasurer +2, state party or caucus chair +2, committee member, state vice chair or caucus vice chair +1; caucus roles count only while the caucus has at least 5 active members), minus an Infamy penalty of up to 4. Leaving and rejoining resets it to 0. It sets your share of the party's bonus action pool each turn (3 actions per member, at most 6 for you), scaled by the same closeness. You can see it in your profile's Political standing section.
 
 ## What each action costs
 
@@ -94,7 +94,7 @@ All costs below are for a new character at a state with average GDP per person. 
 | Quick Poll | 2 | ₳25,000 | topline plus best and worst 5 groups |
 | Full Demographic Poll | 6 | ₳75,000 | complete breakdown |
 | Personal Campaign Donation | 2 | converts Cash on Hand | 50% lands in Campaign Funds, 50% is lost |
-| Post news | 0 | none | free article, 12-hour cooldown |
+| Post news | 0 | none | free article, 6-hour cooldown |
 | Sponsored news post | 5 | ₳100,000 of personal cash | paid placement, 30-minute cooldown |
 | Rest | 0 | none | does nothing and does not count as activity |
 

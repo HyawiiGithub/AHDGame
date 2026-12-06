@@ -1,7 +1,6 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { SubNavLayout } from "./SubNavLayout";
 
 const CentralBankAdminPanel = dynamic(
   () =>
@@ -115,13 +114,6 @@ const InflationAdminPanel = dynamic(
     })),
   { ssr: false }
 );
-const SectorSeedAdminPanel = dynamic(
-  () =>
-    import("@/components/admin/economy/SectorSeedAdminPanel").then((m) => ({
-      default: m.SectorSeedAdminPanel,
-    })),
-  { ssr: false }
-);
 
 const CommandEconomyAdminPanel = dynamic(
   () =>
@@ -131,7 +123,16 @@ const CommandEconomyAdminPanel = dynamic(
   { ssr: false }
 );
 
+const ElectricityNetworkAdminPanel = dynamic(
+  () =>
+    import("@/components/admin/economy/ElectricityNetworkAdminPanel").then((m) => ({
+      default: m.ElectricityNetworkAdminPanel,
+    })),
+  { ssr: false }
+);
+
 export type EconomySubTab =
+  | "electricity-network"
   | "central-banks"
   | "inflation"
   | "stock-market"
@@ -147,17 +148,15 @@ export type EconomySubTab =
   | "npp-economy"
   | "index-funds"
   | "financial-ledger"
-  | "sector-seed"
   | "command-economy";
 
 interface AdminEconomyTabProps {
   activeSub: EconomySubTab;
-  onSubChange: (sub: EconomySubTab) => void;
 }
 
-export function AdminEconomyTab({ activeSub, onSubChange }: AdminEconomyTabProps) {
+export function AdminEconomyTab({ activeSub }: AdminEconomyTabProps) {
   return (
-    <SubNavLayout tab="economy" active={activeSub} onChange={onSubChange}>
+    <>
       <div className="space-y-6">
         {activeSub === "central-banks" && <CentralBankAdminPanel />}
         {activeSub === "inflation" && <InflationAdminPanel />}
@@ -168,6 +167,7 @@ export function AdminEconomyTab({ activeSub, onSubChange }: AdminEconomyTabProps
         {activeSub === "labour" && <LabourAdminPanel />}
         {activeSub === "market" && <MarketAdminPanel />}
         {activeSub === "bonds" && <BondsAdminPanel />}
+        {activeSub === "electricity-network" && <ElectricityNetworkAdminPanel />}
         {activeSub === "commodities" && <CommoditiesAdminPanel />}
         {activeSub === "resource-capacity" && <ResourceCapacityAdminPanel />}
         {activeSub === "extraction" && <ExtractionAdminPanel />}
@@ -180,8 +180,7 @@ export function AdminEconomyTab({ activeSub, onSubChange }: AdminEconomyTabProps
         )}
         {activeSub === "index-funds" && <IndexFundsAdminPanel />}
         {activeSub === "financial-ledger" && <FinancialLedgerAdminPanel />}
-        {activeSub === "sector-seed" && <SectorSeedAdminPanel />}
       </div>
-    </SubNavLayout>
+    </>
   );
 }

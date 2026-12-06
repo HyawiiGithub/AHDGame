@@ -9,6 +9,7 @@ import { notificationPreferenceActionSchema } from "@/lib/api/schemas/notificati
 import type { User } from "@/lib/db/types";
 import type { NotificationType, NotificationSnoozedEntry } from "@/lib/db/types/notifications";
 import { ObjectId } from "mongodb";
+import { usersCollection } from "@/lib/db/repositories/users";
 
 // GET /api/notifications/preferences — Returns the authenticated user's notification mute and snooze preferences, expiring stale snoozes
 // Auth: requireBasicAuth
@@ -21,7 +22,7 @@ export const GET = withNoStore(async () => {
 
     const db = await getDb();
     const userId = new ObjectId(user.userId);
-    const dbUser = await db.collection<User>("users").findOne({ _id: userId });
+    const dbUser = await usersCollection(db).findOne({ _id: userId });
     if (!dbUser) return errorResponse(404, "User not found");
 
     const prefs = dbUser.notificationPreferences ?? {};
@@ -31,15 +32,14 @@ export const GET = withNoStore(async () => {
     const activeSnoozed = (prefs.snoozedTypes ?? []).filter((s) => new Date(s.until) > now);
 
     if (activeSnoozed.length !== (prefs.snoozedTypes ?? []).length) {
-      await db
-        .collection<User>("users")
-        .updateOne(
-          { _id: userId },
-          { $set: { "notificationPreferences.snoozedTypes": activeSnoozed } }
-        );
+      await usersCollection(db).updateOne(
+        { _id: userId },
+        { $set: { "notificationPreferences.snoozedTypes": activeSnoozed } }
+      );
     }
 
     return NextResponse.json({
+      mutePageAlerts: prefs.mutePageAlerts ?? false,
       muteMail: prefs.muteMail ?? false,
       mutedTypes: prefs.mutedTypes ?? [],
       snoozedTypes: activeSnoozed.map((s) => ({
@@ -71,20 +71,21 @@ export async function PUT(request: Request) {
 
     const db = await getDb();
     const userId = new ObjectId(user.userId);
-    const dbUser = await db.collection<User>("users").findOne({ _id: userId });
+    const dbUser = await usersCollection(db).findOne({ _id: userId });
     if (!dbUser) return errorResponse(404, "User not found");
 
     const prefs = dbUser.notificationPreferences ?? {};
-    if (parsed.data.action === "mail") {
-      await db
-        .collection<User>("users")
-        .updateOne(
-          { _id: userId },
-          { $set: { "notificationPreferences.muteMail": parsed.data.muted } }
-        );
+    if (parsed.data.action === "mail" || parsed.data.action === "pageAlerts") {
+      const field = parsed.data.action === "mail" ? "muteMail" : "mutePageAlerts";
+      await usersCollection(db).updateOne(
+        { _id: userId },
+        { $set: { [`notificationPreferences.${field}`]: parsed.data.muted } }
+      );
       return NextResponse.json({
         success: true,
-        muteMail: parsed.data.muted,
+        muteMail: prefs.muteMail ?? false,
+        mutePageAlerts: prefs.mutePageAlerts ?? false,
+        [field]: parsed.data.muted,
         mutedTypes: prefs.mutedTypes ?? [],
         snoozedTypes: prefs.snoozedTypes ?? [],
       });
@@ -110,7 +111,7 @@ export async function PUT(request: Request) {
       snoozedTypes = snoozedTypes.filter((s) => s.type !== type);
     }
 
-    await db.collection<User>("users").updateOne(
+    await usersCollection(db).updateOne(
       { _id: userId },
       {
         $set: {
@@ -122,6 +123,7 @@ export async function PUT(request: Request) {
 
     return NextResponse.json({
       success: true,
+      mutePageAlerts: prefs.mutePageAlerts ?? false,
       muteMail: prefs.muteMail ?? false,
       mutedTypes,
       snoozedTypes,

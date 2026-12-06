@@ -1,49 +1,61 @@
+import { loadTurnLengthMinutes } from "@/lib/financialTxLog/expiresAt";
+import { supplyCashLegs } from "./rules/supplyCashLegs";
+import {
+  isRepeatZeroDelivery,
+  prepareSupplyCashPlan,
+  pendingSupplyCashPlans,
+  replaySupplyPlan,
+  loadSupplyPlanParts,
+  type SupplyCashPlanManifest,
+  type SupplyPlanPart,
+} from "./supplyAgreementPlan";
+import { representedCashDelta } from "@/lib/banking/rules/representedCashDelta";
 /**
  * Bilateral supply-agreement settlement (supplyAgreementsEnabled).
  *
- * The clearing pre-pass already sells each supplier's contracted units at MARKET
- * price into the anonymous demand pool (the money-conserving baseline — those
- * units clear and land in `liquidCapital` via the normal revenue→income path).
- * A supply agreement additionally locks the price at `market × (1 + premium)`.
- * We settle that lock as a **contract-for-difference**: a discrete cash transfer
- * of the premium delta between buyer and supplier, layered on top of the market
- * baseline. This conserves total corp cash exactly (equal-and-opposite ₳ legs)
- * and never touches the fragile revenue/margin/tax/share-price legs.
+ * The clearing pre-pass sells each supplier's contracted units at MARKET price
+ * into the anonymous demand pool. A supply agreement locks the price at
+ * market * (1 + premium); we settle the lock as a contract-for-difference, a
+ * discrete cash transfer of the premium delta between buyer and supplier layered
+ * on the market baseline. Equal-and-opposite legs conserve total corp cash
+ * exactly and never touch revenue, margin, tax, or share price. The base sale is
+ * taxed as ordinary revenue; this side-payment is not taxed again.
  *
  * Per settled agreement:
- *   qty        = the supplier's contracted units that actually cleared, split
+ *   qty        = on a funded turn, what the funded market delivered from the
+ *                supplier to the buyer (rules/contractFundedDeliveries.ts);
+ *                otherwise the supplier's contracted units that cleared, split
  *                across its agreements for that commodity pro-rata by volumeCap
- *   unitPriceₐ = COMMODITY_BASE_PRICES[commodity] × priceRealizationFactor(laggedRatio)
- *                ÷ TURNS_PER_DAY  (₳ per daily-basis unit, per turn)
- *   premiumₐ   = qty × unitPriceₐ × pricePremium
- *   supplier `liquidCapital` += premiumₐ (→ its currency); buyer -= premiumₐ.
+ *   unitPrice  = COMMODITY_BASE_PRICES[commodity] * priceRealizationFactor(laggedRatio)
+ *                / TURNS_PER_DAY  (per daily-basis unit, per turn)
+ *   premium    = qty * unitPrice * pricePremium
  *
- * A positive premium ⇒ the buyer pays the supplier above market (guaranteed
- * supply at a locked, higher price); a negative premium ⇒ the supplier subsidises
- * the buyer (a discount). The base commodity sale is already taxed as ordinary
- * corp revenue; this side-payment is not taxed again.
+ * A positive premium means the buyer pays above market; negative means a discount.
  *
- * SHORTFALL (plants tier). A contract is a promise about physical goods, so a
- * supplier that PRODUCED less than it contracted owes the buyer damages:
+ * FIXED AND INDEXED AGREEMENTS (priceMode set) settle a difference payment
+ * against M, the per-unit price the supplier's units realised on the funded
+ * market that turn (realisedSupplierPrices, keyed supplier then scope key),
+ * else the commodity's published price, recorded as marketPriceSource:
+ *   fixed:   transfer = qty * (P - M), the seller nets P per unit delivered
+ *   indexed: transfer = qty * M * p, contract price M * (1 + p)
+ * qty and the per-turn conversion are the same as above. Damages are valued
+ * at the contract price. Agreements without a priceMode take the branch above.
  *
- *   shortfallUnits = contracted − produced   (pro-rated across the supplier's
- *                                             agreements for that commodity)
- *   penaltyₐ       = shortfallUnits × unitPriceₐ × CONTRACT_SHORTFALL_PENALTY
- *   supplier `liquidCapital` −= penaltyₐ; buyer += penaltyₐ.
+ * SHORTFALL: a supplier that PRODUCED less than it contracted owes damages,
+ * pro-rated across its agreements for that commodity:
+ *   penalty = shortfallUnits * unitPrice * CONTRACT_SHORTFALL_PENALTY
  *
- * The test is deliberately PRODUCTION, not delivery: units the supplier made
- * but could not move because the market did not want them are a demand problem,
- * not a breach, and the supplier already eats that loss as unsold inventory.
- * Same cash-conserving, equal-and-opposite shape as the premium leg above, and
- * the same `corp_supply_agreement` tx type, so nothing downstream needs to
- * learn a new ledger row.
+ * The test is PRODUCTION, not delivery: units made but not bought are a demand
+ * problem, not a breach. Same tx type (corp_supply_agreement) as the premium leg.
  */
 
 import { substepMarker } from "@/lib/observability/phaseSubsteps";
+import { logger } from "@/lib/observability/logger";
 import { ObjectId, type Db, type AnyBulkWriteOperation } from "mongodb";
 import type { Corporation } from "@/lib/db/types";
 import type { CommodityType } from "@/lib/constants/commodities";
 import { COMMODITY_BASE_PRICES } from "@/lib/constants/commodities";
+import { contractUnitSettlement } from "@/lib/corporations/supplyExchange/rules/contractPricing";
 import { safeUnitScale } from "@/lib/constants/capacityEconomy";
 import { TURNS_PER_DAY } from "@/lib/constants/turnTime";
 import { priceRealizationFactor } from "@/lib/market/priceRealization";
@@ -56,11 +68,10 @@ import type { CorporationLookups } from "./types";
 import type { TxThresholds } from "@/lib/db/types/financialTxLog";
 import { emitTxBulk } from "@/lib/financialTxLog/emit";
 import { getNppCashFloorAnchor } from "@/lib/turn/npp/nppCashReserve";
-import { partitionedBulkWrite } from "./partitionedBulkWrite";
+import { fundedContractDeliveries, type FundedPairFlows } from "./rules/contractFundedDeliveries";
 import {
   resolveCorpLiquidCurrencyCode,
   fxRateForCorpFromMap,
-  anchorToCorpCapital,
   corpCapitalToAnchor,
 } from "@/lib/currency/corporationCapital";
 import {
@@ -78,6 +89,8 @@ import {
   type SupplyAgreementSettlements,
   type ByCorpScope,
 } from "./settleSupplyAgreementsAllocation";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { supplyAgreementsCollection } from "@/lib/db/repositories/supplyAgreements";
 export {
   addCorpToCorpSettlement,
   allocateDeliveriesToBuyers,
@@ -110,7 +123,7 @@ export {
 } from "@/lib/corporations/groups/rules/inputDemand";
 
 /**
- * Pure settlement computation — no I/O. Given the active agreements, the units
+ * Pure settlement computation - no I/O. Given the active agreements, the units
  * that actually cleared per (supplier, commodity), lagged price ratios, and each
  * corp's currency/fx, returns the per-corp liquidCapital deltas and the ledger
  * rows. Cash conserves in ₳ by construction (equal-and-opposite legs).
@@ -145,44 +158,53 @@ export function computeSupplyAgreementSettlements(args: {
    */
   producedByCorpCommodity?: ByCorpScope;
   /**
-   * Ticket #1147: what each supplier COULD have produced, given only the
-   * constraints it does not control (input throughput, capital utilization, the
-   * demand throttle, strike, disaster, nationalization transition, extraction
-   * hard-min). The operator's own levers, the production-policy slider and
-   * mothballing, are deliberately excluded, so choosing to cut output keeps
-   * owing damages on the full contracted volume.
+   * What each supplier COULD have produced, given only the constraints it does
+   * not control (input throughput, capital utilization, the demand throttle,
+   * strike, disaster, nationalization transition, extraction hard-min). The
+   * operator's own levers, the production-policy slider and mothballing, are
+   * deliberately excluded, so choosing to cut output keeps owing damages on
+   * the full contracted volume.
    *
    * The damages leg clamps the contracted obligation to this ceiling. Without
-   * it, `volumeCap` is validated at signing against NAMEPLATE capacity while
-   * the sink measures ACTUAL production, and every leg in between bills the
-   * supplier 50% of a gap it was never physically able to close. That is what
-   * drained a live logistics corp's entire balance every turn: legal at
-   * signing, unreachable in practice, penalized forever.
+   * it, `volumeCap` is validated at signing against nameplate capacity while
+   * the sink measures actual production, and every leg in between bills the
+   * supplier 50% of a gap it was never physically able to close.
    *
-   * A MISSING (supplier, commodity) entry means "no ceiling known" and leaves
-   * the obligation unclamped, i.e. the pre-fix behaviour. That is the state on
-   * the first turn after deploy, before any sector has persisted the field.
-   * It is NOT read as a zero ceiling, which would forgive every contract in
-   * the world for one turn.
+   * A missing (supplier, commodity) entry means no ceiling known and leaves
+   * the obligation unclamped. It is not read as a zero ceiling, which would
+   * forgive every contract in the world for one turn.
    */
   achievableByCorpCommodity?: AchievableByCorpCommodity;
   /**
-   * Plants gate, required whenever `producedByCorpCommodity` is supplied.
+   * Plants gate: required whenever `producedByCorpCommodity` is supplied.
    *
    * The production sink is filled from each sector's measured `producedUnits`,
-   * scaled through `plantsSupplyScaledUnits`. That field only exists under
-   * plants; below plants the only comparable figure is the revenue nameplate
-   * after the lagged-supply normalization, which is not production at all and
-   * would assess damages off a bookkeeping figure. Today the only caller gates
-   * the sink on plants, but that gate lives far from here, so this function
-   * refuses the sink itself rather than trusting a distant condition.
+   * which only exists under plants. Below plants the only comparable figure is
+   * the revenue nameplate; assessing damages off it would use a bookkeeping
+   * figure, not production. Refuse the sink here rather than trust a distant
+   * caller gate.
    *
-   * It is deliberately NOT fed from clearing's offered `s.units`: extraction is
-   * excluded from the plants offer and stays on the nameplate there, so routing
-   * the sink through clearing would hand this guard a nameplate for the world's
-   * dominant commodity supplier while still passing the plants check.
+   * Do not feed this from clearing's offered `s.units`: extraction is excluded
+   * from the plants offer and stays on the nameplate, so that path would still
+   * pass the plants check while handing the guard a nameplate.
    */
   plantsEnabled?: boolean;
+  /**
+   * Settled funded sales between contract pairs this turn. Present only when
+   * the funded market ran: the premium is then priced on what the pair really
+   * traded, capped at each contract's volume. Absent, the premium is priced on
+   * the clearing pass's contracted units as before. Shortfall damages never
+   * read this.
+   */
+  fundedPairFlows?: FundedPairFlows;
+  /**
+   * Supplier corpId, then scope key, to the per-unit price that supplier's
+   * units realised on the funded market this turn (money cleared over units
+   * sold, see realisedSupplierPrices). Fixed and indexed agreements settle
+   * against it; absent or missing for a lane, they fall back to the
+   * commodity's published price and record that on the settlement.
+   */
+  realisedSupplierPrices?: ReadonlyMap<string, ReadonlyMap<string, number>>;
   turn: number;
   now: Date;
 }): SupplyAgreementSettlements {
@@ -201,7 +223,7 @@ export function computeSupplyAgreementSettlements(args: {
       : undefined;
   if (args.producedByCorpCommodity && args.plantsEnabled !== true) {
     throw new Error(
-      "computeSupplyAgreementSettlements: producedByCorpCommodity requires plantsEnabled — " +
+      "computeSupplyAgreementSettlements: producedByCorpCommodity requires plantsEnabled - " +
         "outside plants those units are the post-normalization revenue nameplate, not production."
     );
   }
@@ -211,12 +233,23 @@ export function computeSupplyAgreementSettlements(args: {
     );
   }
 
-  // Total contracted volume per (supplier, commodity), so a supplier's actually-
-  // cleared units divide across its agreements pro-rata by their caps.
   const capByGroup = new Map<string, number>();
-  for (const a of agreements) {
-    const key = `${a.supplierCorpId}:${scopeOf(a)}`;
-    capByGroup.set(key, (capByGroup.get(key) ?? 0) + a.volumeCap);
+  const obligationBySupplierCommodity = args.buyerDemandByCorpCommodity
+    ? new Map<string, Map<string, number>>()
+    : undefined;
+  for (const agreement of agreements) {
+    const scope = scopeOf(agreement);
+    const supplier = agreement.supplierCorpId;
+    const key = `${supplier}:${scope}`;
+    capByGroup.set(key, (capByGroup.get(key) ?? 0) + agreement.volumeCap);
+    if (obligationBySupplierCommodity) {
+      let byScope = obligationBySupplierCommodity.get(supplier);
+      if (!byScope) {
+        byScope = new Map();
+        obligationBySupplierCommodity.set(supplier, byScope);
+      }
+      byScope.set(scope, (byScope.get(scope) ?? 0) + Math.max(0, agreement.volumeCap));
+    }
   }
 
   const deltaByCorp = new Map<string, number>();
@@ -226,6 +259,13 @@ export function computeSupplyAgreementSettlements(args: {
   const settledPremiums: SettledPremium[] = [];
   const deliveries: SupplyAgreementDelivery[] = [];
   const damages: SupplyAgreementDamages[] = [];
+  const fundedDeliveries = args.fundedPairFlows
+    ? fundedContractDeliveries({
+        agreements,
+        flows: args.fundedPairFlows,
+        turnsPerDay: TURNS_PER_DAY,
+      })
+    : null;
   const buyerAllocations = args.buyerDemandByCorpCommodity
     ? allocateDeliveriesToBuyers({
         agreements,
@@ -233,21 +273,14 @@ export function computeSupplyAgreementSettlements(args: {
         buyerDemandByCorpCommodity: args.buyerDemandByCorpCommodity,
       })
     : null;
-  const obligationBySupplierCommodity = new Map<string, Map<string, number>>();
-  for (const agreement of agreements) {
-    const byKey =
-      obligationBySupplierCommodity.get(agreement.supplierCorpId) ?? new Map<string, number>();
-    const key = scopeOf(agreement);
-    byKey.set(key, (byKey.get(key) ?? 0) + Math.max(0, agreement.volumeCap));
-    obligationBySupplierCommodity.set(agreement.supplierCorpId, byKey);
-  }
-  const obligationAllocations = args.buyerDemandByCorpCommodity
-    ? allocateDeliveriesToBuyers({
-        agreements,
-        contractSettlementByCorp: obligationBySupplierCommodity,
-        buyerDemandByCorpCommodity: args.buyerDemandByCorpCommodity,
-      })
-    : null;
+  const obligationAllocations =
+    args.buyerDemandByCorpCommodity && obligationBySupplierCommodity
+      ? allocateDeliveriesToBuyers({
+          agreements,
+          contractSettlementByCorp: obligationBySupplierCommodity,
+          buyerDemandByCorpCommodity: args.buyerDemandByCorpCommodity,
+        })
+      : null;
   type DamageAllocation = {
     achievableUnits?: number;
     creditedProductionUnits: number;
@@ -310,12 +343,15 @@ export function computeSupplyAgreementSettlements(args: {
   for (let agreementIndex = 0; agreementIndex < agreements.length; agreementIndex++) {
     const a = agreements[agreementIndex]!;
     if (a.volumeCap <= 0) continue;
-    const filled = contractSettlementByCorp.get(a.supplierCorpId)?.get(scopeOf(a)) ?? 0;
-    const totalCap = capByGroup.get(`${a.supplierCorpId}:${scopeOf(a)}`) ?? 0;
+    const scope = scopeOf(a);
+    const filled = contractSettlementByCorp.get(a.supplierCorpId)?.get(scope) ?? 0;
+    const totalCap = capByGroup.get(`${a.supplierCorpId}:${scope}`) ?? 0;
     if (totalCap <= 0) continue;
     const capShare = a.volumeCap / totalCap;
 
-    const qty = buyerAllocations?.get(agreementIndex) ?? filled * capShare;
+    const qty = fundedDeliveries
+      ? (fundedDeliveries.get(agreementIndex) ?? 0)
+      : (buyerAllocations?.get(agreementIndex) ?? filled * capShare);
     // Held so the shortfall computed below can be written back onto it. The
     // record is pushed here, before any of the `continue` gates, because a
     // delivery happened whether or not the settlement wires cash.
@@ -328,12 +364,15 @@ export function computeSupplyAgreementSettlements(args: {
         commodity: a.commodity,
         contractedUnits: a.volumeCap,
         deliveredUnits: qty,
+        previousMarketUnitPrice: a.lastMarketUnitPrice,
+        previousContractUnitPrice: a.lastContractUnitPrice,
+        ...(fundedDeliveries ? { deliveryBasis: "funded" as const } : {}),
         turn,
         ...(args.buyerDemandByCorpCommodity
           ? {
               buyerConsumptionUnits: Math.max(
                 0,
-                args.buyerDemandByCorpCommodity.get(a.buyerCorpId)?.get(scopeOf(a)) ?? 0
+                args.buyerDemandByCorpCommodity.get(a.buyerCorpId)?.get(scope) ?? 0
               ),
             }
           : {}),
@@ -370,7 +409,37 @@ export function computeSupplyAgreementSettlements(args: {
       (((COMMODITY_BASE_PRICES[a.commodity] ?? 0) / safeUnitScale(args.eraUnitScale)) *
         priceRealizationFactor(priceRatioByCommodity.get(a.commodity))) /
       TURNS_PER_DAY;
-    const premiumAnchor = filled > 0 ? qty * unitPriceAnchor * a.pricePremium : 0;
+    const priced = fundedDeliveries ? qty > 0 : filled > 0;
+    // Fixed and indexed agreements settle a difference against the market price
+    // the supplier's units realised this turn, not a premium on the billed input
+    // price. Legacy agreements take the original branch untouched.
+    const newMode = a.priceMode === "fixed" || a.priceMode === "indexed" ? a.priceMode : undefined;
+    let marketUnitPrice: number | undefined;
+    let marketPriceSource: "realised" | "published" | undefined;
+    let contractUnitPrice: number | undefined;
+    let damagesUnitPriceAnchor = unitPriceAnchor;
+    let premiumAnchor = priced ? qty * unitPriceAnchor * a.pricePremium : 0;
+    if (newMode) {
+      const realised = args.realisedSupplierPrices?.get(a.supplierCorpId)?.get(scope);
+      if (typeof realised === "number" && Number.isFinite(realised) && realised > 0) {
+        marketUnitPrice = realised;
+        marketPriceSource = "realised";
+      } else {
+        marketUnitPrice =
+          (COMMODITY_BASE_PRICES[a.commodity] ?? 0) * (priceRatioByCommodity.get(a.commodity) ?? 1);
+        marketPriceSource = "published";
+      }
+      const unit = contractUnitSettlement({
+        priceMode: newMode,
+        fixedUnitPrice: a.fixedUnitPrice,
+        pricePremium: a.pricePremium,
+        marketUnitPrice,
+      });
+      contractUnitPrice = unit.contractUnitPrice;
+      const perTurnScale = 1 / (TURNS_PER_DAY * safeUnitScale(args.eraUnitScale));
+      damagesUnitPriceAnchor = Math.max(0, unit.contractUnitPrice) * perTurnScale;
+      premiumAnchor = priced ? qty * unit.transferPerUnit * perTurnScale : 0;
+    }
 
     // C5: record the priced position before any of the damages, solvency or
     // rounding gates below can drop this agreement from the settlement. The tax
@@ -386,22 +455,19 @@ export function computeSupplyAgreementSettlements(args: {
     }
 
     // Shortfall damages: the supplier under-PRODUCED against its contracted
-    // volume. The sink as a whole is undefined outside plants ⇒ no penalty.
+    // volume. No sink entry means no penalty.
     //
     // A MISSING entry inside a supplied sink is ZERO produced, never "unknown".
     // Clearing only records sellers with units > 0, so a corp that mothballed
-    // its plants (or made exactly 0 of the contracted commodity) has no entry.
-    // Reading that as "no data ⇒ no damages" made mothballing strictly cheaper
-    // than under-producing: make 1 unit and pay near-full damages, make 0 and
-    // pay nothing. The whole contracted volume is the shortfall instead.
+    // its plants has no entry. Reading that as no damages made mothballing
+    // cheaper than under-producing, so the whole contracted volume is the
+    // shortfall instead.
     //
-    // `shortfallEligible === false` grandfathers a contract out of the damages
-    // leg entirely: its `volumeCap` was never validated against anything the
-    // plants could physically make, so a penalty on it would be arbitrary.
-    // Compute damages once for the supplier's whole commodity book, then split
-    // that one gap across eligible agreements. Delivery remains a max-flow
-    // problem, but production is a supplier-level fact. Mixing max-flow output
-    // with a pro-rata ceiling charged 50 units on a real 20-unit group gap.
+    // `shortfallEligible === false` grandfathers a contract out of damages: its
+    // `volumeCap` was never validated against plant capacity. Compute damages
+    // once per supplier commodity book, then split the gap across eligible
+    // agreements: production is a supplier-level fact, delivery is max-flow.
+    // Mixing max-flow output with a pro-rata ceiling overcharged real gaps.
     const damage = damageByAgreement.get(agreementIndex);
     const shortfallUnits = damage?.shortfallUnits ?? 0;
     // Tell the supplier what happened. Written even when the shortfall is zero
@@ -413,20 +479,28 @@ export function computeSupplyAgreementSettlements(args: {
       }
       if (damage) deliveryRecord.creditedProductionUnits = damage.creditedProductionUnits;
     }
-    // C6 — DAMAGES ARE CAPPED AT A FRACTION OF THE CONTRACT'S OWN NOTIONAL.
+    // C6 - DAMAGES ARE CAPPED AT A FRACTION OF THE CONTRACT'S OWN NOTIONAL.
     // Uncapped, this line is an unbounded wire between two consenting corps:
     // the pair that signs the contract also sets `volumeCap`, so two colluding
     // players could move any amount of cash, in either direction, every turn,
     // by contracting for a volume neither plant could ever make. The notional
     // is this contract's own `volumeCap × unit price` for the period, so the
     // ceiling scales with the deal actually struck and nothing else.
-    const notionalAnchor = Math.max(0, a.volumeCap) * unitPriceAnchor;
-    const uncappedPenaltyAnchor = shortfallUnits * unitPriceAnchor * CONTRACT_SHORTFALL_PENALTY;
+    const notionalAnchor = Math.max(0, a.volumeCap) * damagesUnitPriceAnchor;
+    const uncappedPenaltyAnchor =
+      shortfallUnits * damagesUnitPriceAnchor * CONTRACT_SHORTFALL_PENALTY;
     const penaltyAnchor = Math.min(
       uncappedPenaltyAnchor,
       notionalAnchor * CONTRACT_DAMAGES_CAP_FRACTION
     );
-    if (deliveryRecord) deliveryRecord.penaltyAnchor = penaltyAnchor;
+    if (deliveryRecord) {
+      deliveryRecord.penaltyAnchor = penaltyAnchor;
+      if (newMode) {
+        deliveryRecord.marketUnitPrice = marketUnitPrice;
+        deliveryRecord.marketPriceSource = marketPriceSource;
+        deliveryRecord.contractUnitPrice = contractUnitPrice;
+      }
+    }
 
     // Supplier's net position: it is credited the premium and debited damages.
     const rawNetAnchor = premiumAnchor - penaltyAnchor;
@@ -436,7 +510,7 @@ export function computeSupplyAgreementSettlements(args: {
     const buyer = corpInfo(a.buyerCorpId);
     if (!supplier || !buyer) continue;
 
-    // C6 — SOLVENCY FLOOR. Whichever side is NET PAYING pays what it has and no
+    // C6 - SOLVENCY FLOOR. Whichever side is NET PAYING pays what it has and no
     // more; the unpaid remainder is logged, not wired. `paidByCorp` tracks the
     // running spend inside this settlement so a corp with ten contracts cannot
     // pay its whole balance ten times over.
@@ -487,9 +561,9 @@ export function computeSupplyAgreementSettlements(args: {
       }
     }
 
-    // Ticket #1147: report assessed damages even when the premium nets them
-    // away on this agreement — the CEO still owes capacity against a signed
-    // volume and the next turn will charge it again.
+    // Report assessed damages even when the premium nets them away: the CEO
+    // still owes capacity against a signed volume and the next turn charges it
+    // again.
     if (shortfallUnits > 0 && penaltyAnchor >= MIN_SETTLE_ANCHOR) {
       damages.push({
         agreementId: a.agreementId,
@@ -504,8 +578,11 @@ export function computeSupplyAgreementSettlements(args: {
       });
     }
 
-    const supplierLocal = Math.round(anchorToCorpCapital(netAnchor, supplier.ccy, supplier.fxRate));
-    const buyerLocal = Math.round(anchorToCorpCapital(netAnchor, buyer.ccy, buyer.fxRate));
+    const { supplierLocal, buyerLocal } = supplyCashLegs(
+      netAnchor,
+      { currencyCode: supplier.ccy, rate: supplier.fxRate },
+      { currencyCode: buyer.ccy, rate: buyer.fxRate }
+    );
     if (!Number.isFinite(supplierLocal) || !Number.isFinite(buyerLocal)) continue;
     if (supplierLocal === 0 && buyerLocal === 0) continue;
     if (deliveryRecord) {
@@ -526,21 +603,27 @@ export function computeSupplyAgreementSettlements(args: {
     const meta = {
       ...(a.agreementId ? { agreementId: a.agreementId } : {}),
       commodity: a.commodity,
-      unitsSettled: Math.round(qty),
+      unitsSettled: qty,
       pricePremium: a.pricePremium,
-      premiumAnchor: Math.round(premiumAnchor),
+      premiumAnchor,
+      ...(newMode
+        ? {
+            priceMode: newMode,
+            marketUnitPrice: marketUnitPrice ?? 0,
+            marketPriceSource,
+            contractUnitPrice: contractUnitPrice ?? 0,
+          }
+        : {}),
       ...(shortfallUnits > 0
         ? {
-            shortfallUnits: Math.round(shortfallUnits),
-            shortfallPenaltyAnchor: Math.round(penaltyAnchor),
+            shortfallUnits,
+            shortfallPenaltyAnchor: penaltyAnchor,
             ...(uncappedPenaltyAnchor > penaltyAnchor
-              ? { damagesCappedFromAnchor: Math.round(uncappedPenaltyAnchor) }
+              ? { damagesCappedFromAnchor: uncappedPenaltyAnchor }
               : {}),
           }
         : {}),
-      ...(unpaidAnchor >= MIN_SETTLE_ANCHOR
-        ? { unpaidDamagesAnchor: Math.round(unpaidAnchor) }
-        : {}),
+      ...(unpaidAnchor >= MIN_SETTLE_ANCHOR ? { unpaidDamagesAnchor: unpaidAnchor } : {}),
     };
     if (supplier.ccy) {
       txEntries.push({
@@ -598,17 +681,24 @@ export async function settleSupplyAgreements(args: {
   producedByCorpCommodity?: ByCorpScope;
   /** Plants tier: supplier corpId -> commodity -> involuntary-constraint ceiling (#1147). */
   achievableByCorpCommodity?: AchievableByCorpCommodity;
-  /** Required alongside `producedByCorpCommodity` — see the guard in the pure fn. */
+  /** Required alongside `producedByCorpCommodity` - see the guard in the pure fn. */
   plantsEnabled?: boolean;
+  /** Funded turns only: settled sales between contract pairs. */
+  fundedPairFlows?: FundedPairFlows;
+  /** Funded turns only: per-unit price each supplier's units realised. */
+  realisedSupplierPrices?: ReadonlyMap<string, ReadonlyMap<string, number>>;
   turn: number;
   now: Date;
   thresholds: TxThresholds;
+  pendingProjectionsResumed?: boolean;
+  defer?: (label: string, fn: () => Promise<void>) => void;
 }): Promise<{
   settledCount: number;
   totalPremiumAnchor: number;
   settledPremiums: SettledPremium[];
   deliveries: SupplyAgreementDelivery[];
   damages: SupplyAgreementDamages[];
+  manifest?: SupplyCashPlanManifest;
 }> {
   const step = substepMarker();
   const { db, lookups, agreements, contractSettlementByCorp, priceRatioByCommodity, turn, now } =
@@ -622,103 +712,244 @@ export async function settleSupplyAgreements(args: {
       damages: [],
     };
 
-  // Income, dividends and other corporation-turn writes have already landed in
-  // MongoDB, while `lookups.corpById` is the pre-turn snapshot. The solvency
-  // floor must use the balance that actually exists at settlement time. Using
-  // the stale lookup made damages depend on whether the player spent yesterday's
-  // cash, exactly the behavior reported in ticket #1147.
-  const participantIds = [
-    ...new Set(
-      agreements.flatMap((agreement) => [agreement.supplierCorpId, agreement.buyerCorpId])
-    ),
-  ].filter(ObjectId.isValid);
-  const freshCapitalByCorpId = new Map<string, number>();
-  if (participantIds.length > 0) {
-    const currentBalances = await db
-      .collection<Pick<Corporation, "_id" | "liquidCapital">>("corporations")
-      .find(
-        { _id: { $in: participantIds.map((id) => new ObjectId(id)) } },
-        { projection: { liquidCapital: 1 } }
-      )
-      .toArray();
-    for (const current of currentBalances) {
-      freshCapitalByCorpId.set(current._id.toString(), current.liquidCapital ?? 0);
+  if (!args.pendingProjectionsResumed)
+    await resumePendingSupplyProjections(db, args.thresholds, now);
+  const prepare = async (db: Db) => {
+    // The solvency floor uses the cash after other corporation-turn writes.
+    const participantIds = new Set<string>();
+    for (const agreement of agreements) {
+      participantIds.add(agreement.supplierCorpId);
+      participantIds.add(agreement.buyerCorpId);
+    }
+    const ids = [...participantIds].filter(ObjectId.isValid).map((id) => new ObjectId(id));
+    type FreshCorporation = Pick<Corporation, "_id"> &
+      Partial<
+        Pick<
+          Corporation,
+          "liquidCapital" | "liquidCurrencyCode" | "countryId" | "ceoType" | "ceoId"
+        >
+      >;
+    const freshCorporationsById = new Map<string, FreshCorporation>();
+    if (ids.length > 0) {
+      const currentBalances = await corporationsCollection<FreshCorporation>(db)
+        .find(
+          { _id: { $in: ids } },
+          {
+            projection: {
+              liquidCapital: 1,
+              liquidCurrencyCode: 1,
+              countryId: 1,
+              ceoType: 1,
+              ceoId: 1,
+            },
+          }
+        )
+        .toArray();
+      for (const current of currentBalances) {
+        freshCorporationsById.set(current._id.toString(), current);
+      }
+    }
+
+    step.mark("settle.balances");
+
+    const infoByCorpId = new Map<string, SettleCorpInfo>();
+    const premiumReserveAnchor = getNppCashFloorAnchor(
+      args.plantsEnabled ? lookups.preset : undefined
+    );
+    const {
+      deltaByCorp,
+      txEntries,
+      settledCount,
+      totalPremiumAnchor,
+      settledPremiums,
+      deliveries,
+      damages,
+    } = computeSupplyAgreementSettlements({
+      agreements,
+      contractSettlementByCorp,
+      buyerDemandByCorpCommodity: args.buyerDemandByCorpCommodity,
+      priceRatioByCommodity,
+      eraUnitScale: lookups.eraUnitScale,
+      producedByCorpCommodity: args.producedByCorpCommodity,
+      achievableByCorpCommodity: args.achievableByCorpCommodity,
+      plantsEnabled: args.plantsEnabled,
+      fundedPairFlows: args.fundedPairFlows,
+      realisedSupplierPrices: args.realisedSupplierPrices,
+      corpInfo: (corpId) => {
+        const cached = infoByCorpId.get(corpId);
+        if (cached) return cached;
+        const current = freshCorporationsById.get(corpId);
+        const prior = lookups.corpById.get(corpId);
+        if (!current || !prior) return undefined;
+        const corp = {
+          name: prior.name,
+          liquidCurrencyCode: prior.liquidCurrencyCode,
+          countryId: prior.countryId,
+          ceoType: prior.ceoType,
+          ceoId: prior.ceoId,
+          ...current,
+        };
+        const ccy = resolveCorpLiquidCurrencyCode(corp);
+        const fxRate = fxRateForCorpFromMap(corp, lookups.exchangeRatesByCurrency);
+        const info = {
+          _id: corp._id,
+          name: corp.name,
+          ccy,
+          fxRate,
+          liquidCapitalAnchor: corpCapitalToAnchor(current.liquidCapital ?? 0, ccy, fxRate),
+          ...(corp.ceoType === "npp" && corp.ceoId ? { premiumReserveAnchor } : {}),
+        };
+        infoByCorpId.set(corpId, info);
+        return info;
+      },
+      turn,
+      now,
+    });
+
+    step.mark("settle.compute");
+
+    const cashClosings: Array<{ corporationId: string; balance: number }> = [];
+    if (deltaByCorp.size > 0) {
+      const ops: AnyBulkWriteOperation<Corporation>[] = [];
+      for (const [corpId, delta] of deltaByCorp) {
+        if (delta === 0) continue;
+        const corp = freshCorporationsById.get(corpId);
+        if (!corp) continue;
+        ops.push({
+          updateOne: {
+            filter: {
+              _id: corp._id,
+              liquidCapital: corp.liquidCapital,
+              ...representedCashDelta("liquidCapital", delta),
+            },
+            update: { $inc: { liquidCapital: delta }, $set: { updatedAt: now } },
+          },
+        });
+        const balance = (corp.liquidCapital ?? 0) + delta;
+        if (!Number.isFinite(balance) || balance < 0)
+          throw new Error("Supply settlement cash is invalid");
+        cashClosings.push({ corporationId: corpId, balance });
+      }
+      if (ops.length > 0) {
+        const saved = await corporationsCollection(db).bulkWrite(ops, { ordered: false });
+        if (saved.matchedCount !== ops.length)
+          throw new Error("Supply settlement cash changed before publication");
+      }
+    }
+
+    return {
+      deltaByCorp,
+      txEntries,
+      settledCount,
+      totalPremiumAnchor,
+      settledPremiums,
+      deliveries,
+      damages,
+      cashClosings,
+    };
+  };
+  let freshParts: SupplyPlanPart[] | undefined;
+  const manifest = await prepareSupplyCashPlan(db, turn, now, prepare, (parts) => {
+    freshParts = parts;
+  });
+  step.mark("settle.corpWrites");
+  const publish = supplyProjectionPublisher(
+    db,
+    args.thresholds,
+    now,
+    lookups.exchangeRatesByCurrency
+  );
+  let parts: SupplyPlanPart[];
+  if (args.defer) {
+    parts = freshParts ?? (await loadSupplyPlanParts(db, manifest));
+    args.defer("supplyAgreementProjections", async () => {
+      await replaySupplyPlan(db, manifest, publish, parts);
+    });
+  } else {
+    parts = await replaySupplyPlan(db, manifest, publish, freshParts);
+  }
+  if (manifest.cashClosings.length) {
+    if (freshParts) {
+      for (const row of manifest.cashClosings) {
+        const corp = lookups.corpById.get(row.corporationId);
+        if (corp) corp.liquidCapital = row.balance;
+      }
+    } else {
+      const current = await corporationsCollection(db)
+        .find(
+          { _id: { $in: manifest.cashClosings.map((row) => new ObjectId(row.corporationId)) } },
+          { projection: { liquidCapital: 1 } }
+        )
+        .toArray();
+      for (const row of current) {
+        const corp = lookups.corpById.get(row._id.toString());
+        if (corp) corp.liquidCapital = row.liquidCapital;
+      }
     }
   }
-
-  step.mark("settle.balances");
-
-  const {
-    deltaByCorp,
-    txEntries,
-    settledCount,
-    totalPremiumAnchor,
+  const settledPremiums = parts.flatMap((part) => part.settledPremiums);
+  const deliveries = parts.flatMap((part) => part.deliveries);
+  const damages = parts.flatMap((part) => part.damages);
+  await notifySupplyAgreementDamages({ db, damages, agreements, lookups, turn });
+  step.mark("settle.damageNotifications");
+  return {
+    settledCount: manifest.settledCount,
+    totalPremiumAnchor: manifest.totalPremiumAnchor,
     settledPremiums,
     deliveries,
     damages,
-  } = computeSupplyAgreementSettlements({
-    agreements,
-    contractSettlementByCorp,
-    buyerDemandByCorpCommodity: args.buyerDemandByCorpCommodity,
-    priceRatioByCommodity,
-    eraUnitScale: lookups.eraUnitScale,
-    producedByCorpCommodity: args.producedByCorpCommodity,
-    achievableByCorpCommodity: args.achievableByCorpCommodity,
-    plantsEnabled: args.plantsEnabled,
-    corpInfo: (corpId) => {
-      const corp = lookups.corpById.get(corpId);
-      if (!corp) return undefined;
-      return {
-        _id: corp._id,
-        name: corp.name,
-        ccy: resolveCorpLiquidCurrencyCode(corp),
-        fxRate: fxRateForCorpFromMap(corp, lookups.exchangeRatesByCurrency),
-        // C6 solvency floor: the payer's own balance, in ₳.
-        liquidCapitalAnchor: corpCapitalToAnchor(
-          freshCapitalByCorpId.get(corpId) ?? corp.liquidCapital ?? 0,
-          resolveCorpLiquidCurrencyCode(corp),
-          fxRateForCorpFromMap(corp, lookups.exchangeRatesByCurrency)
-        ),
-        ...(corp.ceoType === "npp" && corp.ceoId
-          ? {
-              premiumReserveAnchor: getNppCashFloorAnchor(
-                args.plantsEnabled ? lookups.preset : undefined
-              ),
-            }
-          : {}),
-      };
-    },
-    turn,
-    now,
-  });
+    manifest,
+  };
+}
 
-  step.mark("settle.compute");
+export async function resumePendingSupplyProjections(
+  db: Db,
+  thresholds: TxThresholds,
+  now: Date
+): Promise<void> {
+  const pending = await pendingSupplyCashPlans(db);
+  const publish = supplyProjectionPublisher(db, thresholds, now);
+  for (const manifest of pending) await replaySupplyPlan(db, manifest, publish);
+}
 
-  if (deltaByCorp.size > 0) {
-    const ops: AnyBulkWriteOperation<Corporation>[] = [];
-    for (const [corpId, delta] of deltaByCorp) {
-      if (delta === 0) continue;
-      const corp = lookups.corpById.get(corpId);
-      if (!corp) continue;
-      ops.push({
-        updateOne: {
-          filter: { _id: corp._id },
-          update: { $inc: { liquidCapital: delta }, $set: { updatedAt: now } },
-        },
-      });
-      // Keep the in-memory snapshot consistent for any later same-turn reader.
-      corp.liquidCapital = (freshCapitalByCorpId.get(corpId) ?? corp.liquidCapital ?? 0) + delta;
-    }
-    if (ops.length > 0) await db.collection<Corporation>("corporations").bulkWrite(ops);
-  }
-  step.mark("settle.corpWrites");
+function supplyProjectionPublisher(
+  db: Db,
+  thresholds: TxThresholds,
+  now: Date,
+  ratesByCurrency?: ReadonlyMap<string, number>
+) {
+  let turnLength: Promise<number> | undefined;
+  return (transactionDb: Db, part: SupplyPlanPart) =>
+    publishSupplyProjectionPart(
+      transactionDb,
+      part,
+      thresholds,
+      now,
+      () => (turnLength ??= loadTurnLengthMinutes(db)),
+      ratesByCurrency
+    );
+}
+
+async function publishSupplyProjectionPart(
+  db: Db,
+  part: SupplyPlanPart,
+  thresholds: TxThresholds,
+  now: Date,
+  turnLength: () => Promise<number>,
+  ratesByCurrency?: ReadonlyMap<string, number>
+): Promise<void> {
+  const { deliveries, txEntries } = part;
   if (deliveries.length > 0) {
     const deliveryOps: AnyBulkWriteOperation<SupplyAgreement>[] = [];
     for (const delivery of deliveries) {
       if (!ObjectId.isValid(delivery.agreementId)) continue;
+      // Skip repeat-zero delivery projections when nothing moved on either the
+      // current or prior turn, avoiding thousands of no-op writes per turn.
+      if (isRepeatZeroDelivery(delivery)) continue;
       const setFields = {
         lastDeliveryTurn: delivery.turn,
         lastDeliveredUnits: delivery.deliveredUnits,
+        ...(delivery.deliveryBasis ? { lastDeliveryBasis: delivery.deliveryBasis } : {}),
         ...(delivery.buyerConsumptionUnits !== undefined
           ? { lastBuyerConsumptionUnits: delivery.buyerConsumptionUnits }
           : {}),
@@ -731,22 +962,29 @@ export async function settleSupplyAgreements(args: {
         ...(delivery.previousBuyerConsumptionUnits !== undefined
           ? { previousBuyerConsumptionUnits: delivery.previousBuyerConsumptionUnits }
           : {}),
-        lastShortfallUnits: Math.round(delivery.shortfallUnits ?? 0),
-        lastShortfallPenaltyAnchor: Math.round(delivery.penaltyAnchor ?? 0),
+        lastShortfallUnits: delivery.shortfallUnits ?? 0,
+        lastShortfallPenaltyAnchor: delivery.penaltyAnchor ?? 0,
         lastSupplierCashDelta: delivery.supplierCashDeltaLocal ?? 0,
         lastBuyerCashDelta: delivery.buyerCashDeltaLocal ?? 0,
-        lastUnpaidSettlementAnchor: Math.round(delivery.unpaidSettlementAnchor ?? 0),
+        lastUnpaidSettlementAnchor: delivery.unpaidSettlementAnchor ?? 0,
         ...(delivery.achievableUnits !== undefined
-          ? { lastAchievableUnits: Math.round(delivery.achievableUnits) }
+          ? { lastAchievableUnits: delivery.achievableUnits }
           : {}),
         ...(delivery.creditedProductionUnits !== undefined
-          ? { lastCreditedProductionUnits: Math.round(delivery.creditedProductionUnits) }
+          ? { lastCreditedProductionUnits: delivery.creditedProductionUnits }
           : {}),
         ...(delivery.supplierCurrencyCode
           ? { lastSupplierCashCurrency: delivery.supplierCurrencyCode }
           : {}),
         ...(delivery.buyerCurrencyCode
           ? { lastBuyerCashCurrency: delivery.buyerCurrencyCode }
+          : {}),
+        ...(delivery.marketUnitPrice !== undefined
+          ? {
+              lastMarketUnitPrice: delivery.marketUnitPrice,
+              lastMarketPriceSource: delivery.marketPriceSource,
+              lastContractUnitPrice: delivery.contractUnitPrice,
+            }
           : {}),
         updatedAt: now,
       };
@@ -768,7 +1006,13 @@ export async function settleSupplyAgreements(args: {
       };
       deliveryOps.push({
         updateOne: {
-          filter: { _id: new ObjectId(delivery.agreementId) },
+          filter: {
+            _id: new ObjectId(delivery.agreementId),
+            $or: [
+              { lastDeliveryTurn: { $exists: false } },
+              { lastDeliveryTurn: { $lte: delivery.turn } },
+            ],
+          },
           update: {
             $set: setFields,
             ...(Object.keys(unsetFields).length > 0 ? { $unset: unsetFields } : {}),
@@ -776,39 +1020,35 @@ export async function settleSupplyAgreements(args: {
         },
       });
     }
-    // One op per live agreement (~27k on a mature world), each keyed by its
-    // own `_id`, so the batches can be applied side by side.
-    await partitionedBulkWrite(db.collection<SupplyAgreement>("supplyAgreements"), deliveryOps);
+    // Each op in a projection chunk updates a distinct agreement `_id`, so
+    // unordered bulkWrite avoids serializing 1,024 updates inside the tx.
+    if (deliveryOps.length > 0) {
+      await supplyAgreementsCollection(db).bulkWrite(deliveryOps, { ordered: false });
+    }
   }
-  step.mark("settle.deliveryWrites");
-  if (txEntries.length > 0) await emitTxBulk(db, txEntries, args.thresholds);
-  step.mark("settle.ledger");
-  await notifySupplyAgreementDamages({ db, damages, agreements, lookups, turn });
-  step.mark("settle.notify");
-
-  return { settledCount, totalPremiumAnchor, settledPremiums, deliveries, damages };
+  if (txEntries.length > 0)
+    await emitTxBulk(db, txEntries, thresholds, {
+      turnLengthMinutes: await turnLength(),
+      ratesByCurrency,
+    });
 }
 
 /**
  * Turns between damages notices for the SAME agreement.
  *
- * Damages are a LEVEL condition, not an edge: a contract whose volume cap sits
- * above what the plants can achieve is charged every single turn until the
- * owner resizes it. Notifying on every charge would put the same line in the
- * inbox daily, per agreement, forever — the `extraction_capacity_bound`
- * precedent this follows only fires on sectors that NEWLY bind. A cooldown
- * keeps the first charge loud and the reminder periodic.
+ * Damages are a level condition, not an edge: a contract whose volume cap sits
+ * above what the plants can achieve is charged every turn until the owner
+ * resizes it. Notifying on every charge would put the same line in the inbox
+ * daily, per agreement, forever. The `extraction_capacity_bound` precedent only
+ * fires on sectors that NEWLY bind, so a cooldown keeps the first charge loud
+ * and the reminder periodic.
  */
 const DAMAGES_NOTICE_COOLDOWN_TURNS = 12;
 
-/**
- * Ticket #1147: tell a player-owned supplier's owner when its contract charged
- * shortfall damages. The penalty leg settles silently while the income
- * statement still shows a healthy per-turn profit — the reporting player's
- * cash sat flat for days with no signal anywhere that a signed volume cap was
- * eating the entire profit every turn. NPP/state corps (no real user) are
- * skipped; best-effort like every other notification in the turn pipeline.
- */
+/* Notify a player-owned supplier when its contract charged shortfall damages.
+ * The penalty settles silently and profit stays healthy, so without this the
+ * owner sees flat cash with no signal. NPP/state corps are skipped.
+ * Best-effort like other turn notifications. */
 async function notifySupplyAgreementDamages(args: {
   db: Db;
   damages: readonly SupplyAgreementDamages[];
@@ -874,7 +1114,7 @@ async function notifySupplyAgreementDamages(args: {
     const { createNotifications } = await import("@/lib/notifications");
     await createNotifications(notifications);
   } catch (err) {
-    console.error("[settleSupplyAgreements] damage notifications failed:", err);
+    logger.error("settleSupplyAgreements", "Damage notifications failed", err);
     return;
   }
   // Stamp the cooldown only after the notices actually went out, so a failed
@@ -882,13 +1122,11 @@ async function notifySupplyAgreementDamages(args: {
   const stampIds = notifiedAgreementIds.filter((id) => ObjectId.isValid(id));
   if (stampIds.length === 0) return;
   try {
-    await args.db
-      .collection<SupplyAgreement>("supplyAgreements")
-      .updateMany(
-        { _id: { $in: stampIds.map((id) => new ObjectId(id)) } },
-        { $set: { lastDamagesNoticeTurn: args.turn } }
-      );
+    await supplyAgreementsCollection(args.db).updateMany(
+      { _id: { $in: stampIds.map((id) => new ObjectId(id)) } },
+      { $set: { lastDamagesNoticeTurn: args.turn } }
+    );
   } catch (err) {
-    console.error("[settleSupplyAgreements] damage notice cooldown stamp failed:", err);
+    logger.error("settleSupplyAgreements", "Damage notice cooldown stamp failed", err);
   }
 }

@@ -10,15 +10,9 @@ import type { NppPlantsContext } from "@/lib/turn/npp/corpDecisionTypes";
 export function buildNppNationalShareResolver(
   sectors: CorporateSector[]
 ): NonNullable<NppPlantsContext["nationalShareOf"]> {
-  const shares = buildCorporationNationalRevenueShareByMarket(sectors);
-  return (corporationId, countryId, sectorType, industryModel, mediaDiscriminator) =>
+  const shares = buildCorporationNationalRevenueShareByMarket(sectors, new Map());
+  return (corporationId, countryId, sectorType) =>
     shares.get(
-      corporationNationalSectorShareKey(
-        corporationId,
-        countryId as CountryId,
-        sectorType,
-        industryModel,
-        mediaDiscriminator
-      )
+      corporationNationalSectorShareKey(corporationId, countryId as CountryId, sectorType)
     ) ?? 0;
 }

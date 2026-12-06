@@ -2,33 +2,33 @@
   "sectors": 420,
   "sectorOps": 420,
   "corpOps": 60,
-  "totalRevenueGenerated": 6460696.071294791,
-  "totalIncomeGenerated": 874276.0799549461,
+  "totalRevenueGenerated": 6460696.071294792,
+  "totalIncomeGenerated": 1622455.7820524913,
   "sectorsProcessed": 420,
-  "sha256": "4c18f295ef18d6953224fe70f5bccef6f4dfdce543f8e7df47d856517b799aa5",
+  "sha256": "dde497a099178cd70eb8460e60511209d690bb58805d370021ca33f1bfbb241b",
   "shadow": {
     "plants": 420,
     "skipped": 0,
-    "prices": 16,
+    "prices": 15,
     "nextPrices": 27,
-    "householdSpend": 1249055.8805675055,
-    "publicSpend": 43750,
+    "householdSpend": 786302.1594509245,
+    "publicSpend": 245.91150074225337,
     "accounts": 70,
     "carriedPlants": 420,
     "payables": 0,
-    "sha256": "28a2435bef8f85bfb68d40cfc3bd58fdfa551e59371e1899f4e9d5646abb74ef"
+    "sha256": "3063839afebab58702aabd32d10752cf9683093391e597abd1f3b3ed7ef57470"
   },
   "clearing": {
-    "sectorsWithClearing": 420,
-    "internalSupplyTrades": 138,
+    "sectorsWithClearing": 382,
+    "internalSupplyTrades": 26,
     "internalSupplyReceipts": 420,
-    "internalInputAvailability": 383,
-    "discountCostSectors": 42,
+    "internalInputAvailability": 345,
+    "discountCostSectors": 13,
     "advertisingSellers": 0,
     "contractTargets": 0,
-    "brandLoyaltyUpdates": 60,
+    "brandLoyaltyUpdates": 58,
     "invariantBreaches": 0,
-    "sha256": "0774b32a30b7fa71b1423fc863acf082cbdb4ff7c1bb6f8d24f337cf419b51b8"
+    "sha256": "6d730d03f01386ec9b9794759a90f104d0ab465faa0bbca8a15480bfd1521dc8"
   },
   "lookups": {
     "corporations": 60,
@@ -36,6 +36,18 @@
     "sectorPresenceKeys": 0,
     "marketShareBySectorId": 420,
     "nationalDominanceShareBySectorId": 420,
-    "sha256": "cb7e0e5986fc30a0ff8b51c6d3105f9136c8a56c76f99e96a6f653091d169f29"
+    "sha256": "1ed1562bc7f6c91f74f5f688d473294d1b896d7646fa062d1ee2cef288023b67"
+  },
+  "historicalShadow": {
+    "plants": 420,
+    "skipped": 0,
+    "prices": 15,
+    "nextPrices": 27,
+    "householdSpend": 786302.1594509247,
+    "publicSpend": 245.91150074221352,
+    "accounts": 70,
+    "carriedPlants": 420,
+    "payables": 0,
+    "sha256": "bfcb3f427934c7f8a5878bf710179e0a40257e7818798d3f5eb675703e6bb5b0"
   }
 }

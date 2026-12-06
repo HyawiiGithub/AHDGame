@@ -7,6 +7,7 @@ export interface NavLinkRef {
   username: string;
   isAdmin?: boolean;
   isModerator?: boolean;
+  isJuniorDev?: boolean;
   singleplayer?: boolean;
   patreonTier?: string | null;
   isPatronActive?: boolean;
@@ -35,9 +36,9 @@ export interface CharacterProfile {
 }
 
 export type OpenKey =
-  "world" | "country" | "nation" | "state" | "help" | "staff" | "user" | "gear" | null;
+  "world" | "country" | "nation" | "state" | "help" | "staff" | "user" | "gear" | "campaign" | null;
 
-export type MobileSubKey = "state" | "nation" | "world" | "help" | "staff" | "country";
+export type MobileSubKey = "state" | "nation" | "world" | "help" | "staff" | "country" | "campaign";
 
 /**
  * Top-level tab descriptor for the experimental navbar (desktop tabs and the

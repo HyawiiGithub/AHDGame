@@ -1,9 +1,11 @@
 "use client";
 
+import { supportsNoStartingParties } from "@/lib/admin/startingPartiesPresets";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { ResetSeedReadiness } from "@/lib/admin/resetAndBootstrapGameWorld";
 import { apiErrorText } from "@/lib/errors/catalog";
+import { PILL_SHAPE, pillClass } from "@/components/ui/selectedState";
 
 const MIN_RESET_YEAR = 1953;
 const MAX_RESET_YEAR = 2027;
@@ -19,9 +21,8 @@ interface ResetPreset {
 }
 
 /**
- * Start year embedded at the front of every preset name ("2019 Start Date — …").
- * Used to order the selector chronologically. Names without a leading year sort
- * last.
+ * Start year embedded at the front of preset names, used to order the
+ * selector chronologically. Names without a leading year sort last.
  */
 function presetStartYear(preset: ResetPreset): number {
   const match = preset.name.match(/\b(\d{4})\b/);
@@ -34,6 +35,7 @@ function presetStartYear(preset: ResetPreset): number {
  * for presets that don't follow the convention.
  */
 function presetVariant(preset: ResetPreset): string {
+  if (preset.id === "2027-default") return "Default Parties";
   const idx = preset.name.indexOf(" - ");
   return idx >= 0 ? preset.name.slice(idx + 3).trim() : preset.name;
 }
@@ -162,9 +164,12 @@ export function GameResetControls() {
   const [resetStage, setResetStage] = useState("");
   const [presets, setPresets] = useState<ResetPreset[]>([]);
   const [selectedPreset, setSelectedPreset] = useState("2019-default");
-  const [startingParties, setStartingParties] = useState<"default" | "none">("default");
+  const [startingParties, setStartingParties] = useState<"default" | "none" | "no-npps">("default");
   const [startYear, setStartYear] = useState(2019);
   const [startWeek, setStartWeek] = useState(1);
+  // In-progress text in the year/week fields; null shows the committed date.
+  const [yearDraft, setYearDraft] = useState<string | null>(null);
+  const [weekDraft, setWeekDraft] = useState<string | null>(null);
   const [currentIteration, setCurrentIteration] = useState<{
     type: IterationType;
     number: number;
@@ -200,7 +205,8 @@ export function GameResetControls() {
   }, []);
 
   const handleReset = async (type: ResetType) => {
-    const noStartingParties = selectedPreset === "1991-default" && startingParties === "none";
+    const noStartingParties =
+      supportsNoStartingParties(selectedPreset) && startingParties === "none";
     const config =
       noStartingParties && type === "resetAndBootstrap"
         ? {
@@ -212,16 +218,25 @@ export function GameResetControls() {
             ],
             successPrefix: "Reset + no parties bootstrap completed",
           }
-        : RESET_CONFIG[type];
+        : startingParties === "no-npps" && type === "resetAndBootstrap"
+          ? {
+              ...RESET_CONFIG[type],
+              title: "Reset + no NPPs",
+              warningLines: [
+                ...RESET_CONFIG[type].warningLines.slice(0, 2),
+                "Player countries retain default parties but start without political NPPs or occupied offices. Economic actors and background governments remain.",
+              ],
+            }
+          : RESET_CONFIG[type];
     const presetName = noStartingParties
-      ? "1991 Start Date - No starting parties"
+      ? `${presets.find((p) => p.id === selectedPreset)?.name ?? selectedPreset} - No starting parties`
       : (presets.find((p) => p.id === selectedPreset)?.name ?? selectedPreset);
     const firstConfirm = [
       `${config.title}`,
       "",
       ...config.warningLines.map((line) => `- ${line}`),
       "",
-      `Starting conditions: ${presetName}`,
+      `Starting conditions: ${presetName}${startingParties === "no-npps" ? " (No political NPPs in player countries)" : ""}`,
       `Reset date: ${startYear}, week ${startWeek}`,
       "",
       "Continue to typed confirmation?",
@@ -257,7 +272,7 @@ export function GameResetControls() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...config.body,
-          ...(selectedPreset === "1991-default" ? { startingParties } : {}),
+          ...(supportsNoStartingParties(selectedPreset) ? { startingParties } : {}),
           iteration,
           startDate: { year: startYear, week: startWeek },
         }),
@@ -317,7 +332,9 @@ export function GameResetControls() {
             } else if (event.type === "error") {
               setMessage(`Error: ${event.message ?? "Reset failed"}`);
             }
-          } catch {}
+          } catch {
+            // A partial or malformed event line; wait for the next full event.
+          }
         }
       }
     } catch {
@@ -339,23 +356,33 @@ export function GameResetControls() {
   // Year + condition button grids, both derived from the preset names so new
   // presets appear automatically. A condition is only clickable when a preset
   // exists for the selected year with that variant suffix.
-  const variants = [...new Set(sortedPresets.map(presetVariant))];
+  const variants = [...new Set([...sortedPresets.map(presetVariant), "No NPPs", "No Parties"])];
   const selectedYear = selectedPresetData ? presetStartYear(selectedPresetData) : null;
-  const noStartingParties = selectedPreset === "1991-default" && startingParties === "none";
+  const noStartingParties = supportsNoStartingParties(selectedPreset) && startingParties === "none";
+  const noStartingNpps = selectedPreset === "2027-default" && startingParties === "no-npps";
   const selectedVariant = noStartingParties
     ? "No Parties"
-    : selectedPresetData
-      ? presetVariant(selectedPresetData)
-      : null;
+    : noStartingNpps
+      ? "No NPPs"
+      : selectedPresetData
+        ? presetVariant(selectedPresetData)
+        : null;
   const findPreset = (year: number, variant: string) =>
-    year === 1991 && variant === "No Parties"
-      ? sortedPresets.find((p) => p.id === "1991-default")
-      : sortedPresets.find((p) => presetStartYear(p) === year && presetVariant(p) === variant);
+    year === 2027 && variant === "No NPPs"
+      ? sortedPresets.find((p) => p.id === "2027-default")
+      : variant === "No Parties" &&
+          sortedPresets.some((p) => presetStartYear(p) === year && supportsNoStartingParties(p.id))
+        ? sortedPresets.find((p) => presetStartYear(p) === year && supportsNoStartingParties(p.id))
+        : sortedPresets.find((p) => presetStartYear(p) === year && presetVariant(p) === variant);
 
   const selectConditions = (preset: ResetPreset, variant: string | null) => {
     setSelectedPreset(preset.id);
     setStartingParties(
-      preset.id === "1991-default" && variant === "No Parties" ? "none" : "default"
+      supportsNoStartingParties(preset.id) && variant === "No Parties"
+        ? "none"
+        : preset.id === "2027-default" && variant === "No NPPs"
+          ? "no-npps"
+          : "default"
     );
   };
 
@@ -402,19 +429,63 @@ export function GameResetControls() {
     if (next) selectConditions(next, sameVariant ? selectedVariant : presetVariant(next));
   };
 
+  // Typed year/week commit through the same path as the slider, so the base
+  // world and metric blend follow. A partial entry ("19") stays in the draft
+  // until it is a valid date; blur drops the draft back to the committed value.
+  const setDate = (year: number, week: number) =>
+    setDateFromIndex((year - MIN_RESET_YEAR) * WEEKS_PER_YEAR + (week - 1));
+
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-card-border bg-card p-5 sm:p-6">
-        <label className="mb-2 block text-sm font-medium">Starting conditions</label>
+        <label className="mb-2 block text-body font-medium">Starting conditions</label>
 
         <div className="mb-3 flex items-end justify-between gap-4">
           <div>
             <p className="text-body-sm font-medium text-muted">Reset date</p>
-            <p className="mt-1 text-2xl font-semibold tabular-nums">
-              {startYear} <span className="text-base text-muted">Week {startWeek}</span>
-            </p>
+            <div className="mt-1 flex items-baseline gap-2">
+              <input
+                type="number"
+                inputMode="numeric"
+                min={MIN_RESET_YEAR}
+                max={MAX_RESET_YEAR}
+                value={yearDraft ?? String(startYear)}
+                onChange={(event) => {
+                  setYearDraft(event.target.value);
+                  const year = Number(event.target.value);
+                  if (Number.isInteger(year) && year >= MIN_RESET_YEAR && year <= MAX_RESET_YEAR) {
+                    setDate(year, startWeek);
+                  }
+                }}
+                onBlur={() => setYearDraft(null)}
+                disabled={loading !== null}
+                aria-label="Reset year"
+                className="w-[6ch] [appearance:textfield] rounded-md border border-transparent bg-transparent px-1 text-heading font-semibold tabular-nums hover:border-card-border focus:border-primary focus:outline-none disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+              />
+              <label className="flex items-baseline gap-1 text-body-lg text-muted">
+                Week
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={WEEKS_PER_YEAR}
+                  value={weekDraft ?? String(startWeek)}
+                  onChange={(event) => {
+                    setWeekDraft(event.target.value);
+                    const week = Number(event.target.value);
+                    if (Number.isInteger(week) && week >= 1 && week <= WEEKS_PER_YEAR) {
+                      setDate(startYear, week);
+                    }
+                  }}
+                  onBlur={() => setWeekDraft(null)}
+                  disabled={loading !== null}
+                  aria-label="Reset week"
+                  className="w-[4.5ch] [appearance:textfield] rounded-md border border-transparent bg-transparent px-1 tabular-nums text-foreground hover:border-card-border focus:border-primary focus:outline-none disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                />
+              </label>
+            </div>
           </div>
-          <p className="text-right text-xs text-muted">
+          <p className="text-right text-body-sm text-muted">
             Base world: <span className="font-medium text-foreground">{selectedYear}</span>
             <br />
             {lowerEra === upperEra
@@ -471,7 +542,7 @@ export function GameResetControls() {
                   type="button"
                   onClick={() => pickYear(year)}
                   disabled={loading !== null}
-                  className={`rounded px-1.5 py-1 text-[11px] font-semibold tabular-nums transition-colors ${
+                  className={`rounded px-1.5 py-1 text-body-sm font-semibold tabular-nums transition-colors ${
                     selectedYear === year
                       ? "bg-primary/15 text-primary"
                       : "text-muted hover:text-foreground"
@@ -500,12 +571,8 @@ export function GameResetControls() {
                     ? undefined
                     : `Not available for a ${selectedYear ?? "…"} start — no such preset`
                 }
-                className={`rounded-lg border px-4 py-2 text-sm font-medium transition-colors ${
-                  active
-                    ? "border-primary/60 bg-primary/15 text-primary"
-                    : target
-                      ? "border-card-border text-muted hover:border-foreground/30 hover:text-foreground"
-                      : "cursor-not-allowed border-card-border/60 text-muted/40"
+                className={`px-4 py-2 text-body ${
+                  target ? pillClass(active) : `${PILL_SHAPE} cursor-not-allowed text-muted/40`
                 } ${loading !== null ? "opacity-50" : ""}`}
               >
                 {variant}
@@ -515,10 +582,12 @@ export function GameResetControls() {
         </div>
 
         {selectedPresetData && (
-          <p className="mt-3 text-xs text-muted">
+          <p className="mt-3 text-body-sm text-muted">
             {noStartingParties
-              ? "1991 world data with no starting parties in player countries. Their political offices start vacant for player-created parties and elections. Background countries keep their modeled parties and governments."
-              : selectedPresetData.description}
+              ? `${selectedYear} world data with no starting parties in player countries. Their political offices start vacant for player-created parties and elections. Background countries keep their modeled parties and governments.`
+              : noStartingNpps
+                ? "Default parties remain, with no political NPPs or occupied political offices in player countries. Economic actors and background governments are preserved."
+                : selectedPresetData.description}
           </p>
         )}
       </div>
@@ -526,23 +595,23 @@ export function GameResetControls() {
       {/* ── Iteration Selector ──────────────────────────────────────── */}
       <div className="rounded-xl border border-card-border bg-card p-5 sm:p-6">
         <div className="mb-3 flex items-center gap-3">
-          <span className="text-sm font-medium">Current iteration:</span>
+          <span className="text-body font-medium">Current iteration:</span>
           {currentIteration ? (
-            <span className="rounded-md bg-primary/20 px-2.5 py-1 text-sm font-semibold text-primary">
+            <span className="rounded-md bg-primary/20 px-2.5 py-1 text-body font-semibold text-primary">
               {currentIteration.type} {currentIteration.number}
             </span>
           ) : (
-            <span className="text-sm text-muted italic">Not set</span>
+            <span className="text-body text-muted italic">Not set</span>
           )}
         </div>
 
-        <label className="mb-2 block text-sm font-medium">New Iteration (applied on reset)</label>
+        <label className="mb-2 block text-body font-medium">New Iteration (applied on reset)</label>
         <div className="flex items-center gap-3">
           <select
             value={iterationType}
             onChange={(e) => setIterationType(e.target.value as IterationType)}
             disabled={loading !== null}
-            className="rounded-lg border border-card-border bg-background px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            className="rounded-lg border border-card-border bg-background px-3 py-2 text-body focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
           >
             <option value="Alpha">Alpha</option>
             <option value="Beta">Beta</option>
@@ -554,10 +623,10 @@ export function GameResetControls() {
             value={iterationNumber}
             onChange={(e) => setIterationNumber(e.target.value)}
             disabled={loading !== null}
-            className="w-20 rounded-lg border border-card-border bg-background px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            className="w-20 rounded-lg border border-card-border bg-background px-3 py-2 text-body focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
             placeholder="#"
           />
-          <span className="text-xs text-muted">
+          <span className="text-body-sm text-muted">
             → {iterationType} {iterationNumber || "?"}
           </span>
           <button
@@ -583,7 +652,7 @@ export function GameResetControls() {
                 setMessage("Network error setting iteration");
               }
             }}
-            className="rounded-md border border-primary/50 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary hover:bg-primary/20 transition-colors disabled:opacity-50"
+            className="rounded-md border border-primary/50 bg-primary/10 px-3 py-1.5 text-body-sm font-medium text-primary hover:bg-primary/20 transition-colors disabled:opacity-50"
           >
             Set now
           </button>
@@ -592,7 +661,7 @@ export function GameResetControls() {
 
       {loading && (
         <div className="rounded-xl border border-card-border bg-card p-5 space-y-3">
-          <div className="flex items-center justify-between text-sm">
+          <div className="flex items-center justify-between text-body">
             <span className="font-medium text-foreground">{RESET_CONFIG[loading].title}</span>
             <span className="text-muted tabular-nums">{resetProgress}%</span>
           </div>
@@ -602,13 +671,13 @@ export function GameResetControls() {
               style={{ width: `${resetProgress}%` }}
             />
           </div>
-          <p className="text-xs text-muted truncate">{resetStage}</p>
+          <p className="text-body-sm text-muted truncate">{resetStage}</p>
         </div>
       )}
 
       {message && (
         <div
-          className={`whitespace-pre-line rounded-lg border p-3 text-sm ${
+          className={`whitespace-pre-line rounded-lg border p-3 text-body ${
             isError
               ? "border-red-500/30 bg-red-500/10 text-red-400"
               : "border-green-500/30 bg-green-500/10 text-green-400"
@@ -620,8 +689,8 @@ export function GameResetControls() {
 
       {logs.length > 0 && (
         <div className="rounded-xl border border-card-border bg-card p-5 sm:p-6">
-          <p className="mb-2 text-sm font-medium">Bootstrap logs</p>
-          <ul className="space-y-1 text-xs font-mono text-muted">
+          <p className="mb-2 text-body font-medium">Bootstrap logs</p>
+          <ul className="space-y-1 text-body-sm font-mono text-muted">
             {logs.map((line, index) => (
               <li key={index}>{line}</li>
             ))}
@@ -630,18 +699,18 @@ export function GameResetControls() {
       )}
 
       <div className="rounded-xl border border-card-border bg-card p-5 sm:p-6">
-        <p className="text-sm font-semibold">Reset modes</p>
+        <p className="text-body font-semibold">Reset modes</p>
         <div className="mt-3 grid gap-3 md:grid-cols-2">
           <div className="rounded-lg border border-yellow-500/20 bg-yellow-500/5 p-3">
-            <p className="text-sm font-medium text-yellow-200">Reset only</p>
-            <p className="mt-1 text-xs leading-relaxed text-muted">
+            <p className="text-body font-medium text-yellow-200">Reset only</p>
+            <p className="mt-1 text-body-sm leading-relaxed text-muted">
               Use this when you only want to clear live gameplay state and restore the selected
               preset. It does not rebuild the full world bootstrap collections.
             </p>
           </div>
           <div className="rounded-lg border border-red-500/20 bg-red-500/5 p-3">
-            <p className="text-sm font-medium text-red-200">Reset + bootstrap</p>
-            <p className="mt-1 text-xs leading-relaxed text-muted">
+            <p className="text-body font-medium text-red-200">Reset + bootstrap</p>
+            <p className="mt-1 text-body-sm leading-relaxed text-muted">
               Use this when the game world itself needs to be rebuilt after reset. Historical mode
               restores occupied offices; vacant mode leaves offices open for fresh play.
             </p>
@@ -653,12 +722,12 @@ export function GameResetControls() {
         <div className="flex items-start justify-between gap-4">
           <div>
             <p className="font-medium">{RESET_CONFIG.reset.title}</p>
-            <p className="mt-1 text-sm text-muted">{RESET_CONFIG.reset.description}</p>
+            <p className="mt-1 text-body text-muted">{RESET_CONFIG.reset.description}</p>
           </div>
           <button
             onClick={() => handleReset("reset")}
             disabled={loading !== null}
-            className="min-h-[44px] shrink-0 rounded-lg border border-yellow-500/50 bg-yellow-500/10 px-4 py-2 text-sm font-medium text-yellow-300 transition-colors hover:bg-yellow-500/20 disabled:opacity-50"
+            className="min-h-[44px] shrink-0 rounded-lg border border-yellow-500/50 bg-yellow-500/10 px-4 py-2 text-body font-medium text-yellow-300 transition-colors hover:bg-yellow-500/20 disabled:opacity-50"
           >
             {loading === "reset" ? "Running..." : "Reset only"}
           </button>
@@ -669,24 +738,32 @@ export function GameResetControls() {
         <div className="flex items-start justify-between gap-4">
           <div>
             <p className="font-medium">
-              {noStartingParties ? "Reset + no parties" : RESET_CONFIG.resetAndBootstrap.title}
-            </p>
-            <p className="mt-1 text-sm text-muted">
               {noStartingParties
-                ? "Rebuilds the 1991 world with vacant political offices and no starting parties in player countries."
-                : RESET_CONFIG.resetAndBootstrap.description}
+                ? "Reset + no parties"
+                : noStartingNpps
+                  ? "Reset + no NPPs"
+                  : RESET_CONFIG.resetAndBootstrap.title}
+            </p>
+            <p className="mt-1 text-body text-muted">
+              {noStartingParties
+                ? `Rebuilds the ${selectedYear} world with vacant political offices and no starting parties in player countries.`
+                : noStartingNpps
+                  ? "Rebuilds the 2027 world with default parties and vacant political offices in player countries."
+                  : RESET_CONFIG.resetAndBootstrap.description}
             </p>
           </div>
           <button
             onClick={() => handleReset("resetAndBootstrap")}
             disabled={loading !== null}
-            className="min-h-[44px] shrink-0 rounded-lg border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-50"
+            className="min-h-[44px] shrink-0 rounded-lg border border-red-500/50 bg-red-500/10 px-4 py-2 text-body font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-50"
           >
             {loading === "resetAndBootstrap"
               ? "Running..."
               : noStartingParties
                 ? "Reset + no parties"
-                : "Reset + historical"}
+                : noStartingNpps
+                  ? "Reset + no NPPs"
+                  : "Reset + historical"}
           </button>
         </div>
       </div>
@@ -695,14 +772,14 @@ export function GameResetControls() {
         <div className="flex items-start justify-between gap-4">
           <div>
             <p className="font-medium">{RESET_CONFIG.resetAndBootstrapVacant.title}</p>
-            <p className="mt-1 text-sm text-muted">
+            <p className="mt-1 text-body text-muted">
               {RESET_CONFIG.resetAndBootstrapVacant.description}
             </p>
           </div>
           <button
             onClick={() => handleReset("resetAndBootstrapVacant")}
             disabled={loading !== null}
-            className="min-h-[44px] shrink-0 rounded-lg border border-orange-500/50 bg-orange-500/10 px-4 py-2 text-sm font-medium text-orange-300 transition-colors hover:bg-orange-500/20 disabled:opacity-50"
+            className="min-h-[44px] shrink-0 rounded-lg border border-orange-500/50 bg-orange-500/10 px-4 py-2 text-body font-medium text-orange-300 transition-colors hover:bg-orange-500/20 disabled:opacity-50"
           >
             {loading === "resetAndBootstrapVacant" ? "Running..." : "Reset + vacant"}
           </button>
@@ -712,8 +789,8 @@ export function GameResetControls() {
       <hr className="border-card-border" />
 
       <div className="rounded-xl border border-red-500/50 bg-red-500/10 p-5 sm:p-6">
-        <p className="mb-2 text-sm font-semibold text-red-400">Extreme danger</p>
-        <ul className="mb-4 space-y-1 text-sm text-red-300/80">
+        <p className="mb-2 text-body font-semibold text-red-400">Extreme danger</p>
+        <ul className="mb-4 space-y-1 text-body text-red-300/80">
           <li>• Deletes all player accounts (admin, moderator, and banned accounts kept)</li>
           <li>• Deletes all characters permanently (including admin characters)</li>
           <li>• Clears all game data, logs, and elections</li>
@@ -722,7 +799,7 @@ export function GameResetControls() {
         <button
           onClick={() => handleReset("fullReset")}
           disabled={loading !== null}
-          className="min-h-[44px] rounded-lg bg-red-700 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-600 disabled:opacity-50"
+          className="min-h-[44px] rounded-lg bg-red-700 px-4 py-2 text-body font-medium text-white transition-colors hover:bg-red-600 disabled:opacity-50"
         >
           {loading === "fullReset" ? "Deleting..." : "Delete all data"}
         </button>

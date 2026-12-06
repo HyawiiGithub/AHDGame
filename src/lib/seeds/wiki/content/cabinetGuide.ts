@@ -1,7 +1,5 @@
-import {
-  MINISTERIAL_ACTION_ACCRUAL_TURNS,
-  MINISTERIAL_ACTION_CAP,
-} from "@/lib/constants/cabinetMechanicsTypes";
+import { MINISTERIAL_ACTION_CAP } from "@/lib/constants/cabinetMechanicsTypes";
+import { MINISTERIAL_ACTION_RESET_HINT } from "@/lib/cabinet/ministerialActionHint";
 import { OFFICE_POOL_TOP_UP_AP_COST } from "@/lib/actions/officePoolTopUpRules";
 
 /**
@@ -12,12 +10,12 @@ import { OFFICE_POOL_TOP_UP_AP_COST } from "@/lib/actions/officePoolTopUpRules";
  */
 export const cabinetGuideContent = `# Cabinet Guide
 
-A minister in this game is not a title. Every cabinet seat in A House Divided is a real executive office with its own dashboard, metrics, and levers. This page is the live reference for every country's cabinet: pick a country tab below to see each post in succession order, the metrics it influences, and every action it can take.
+A minister in this game is not a title. Every cabinet seat in A House Divided is a real executive office with its own dashboard, metrics, and levers. This page is the live reference for every country's cabinet: pick a country tab below to see each post in succession order, the metrics it influences, and the levers and buildings it has.
 
 ## Who appoints the ministers
 
 - **Presidential systems (US, NG):** the President nominates and the Senate confirms. See [Cabinet](/wiki/cabinet) and the [Confirmation Process](/wiki/confirmation-process).
-- **Parliamentary systems (UK, DE, JP, IE):** the head of government appoints ministers directly after [Government Formation](/wiki/government-formation), with no confirmation vote. The whole cabinet resets when the government changes. One-party states (China, the Soviet Union, East Germany) also appoint ministers directly, by the Premier, the Chairman of the Council of Ministers or the General Secretary. Scotland and Wales are latent countries; they are not live player cabinets.
+- **Parliamentary systems (UK, DE, JP, IE):** the head of government appoints ministers directly after [Government Formation](/wiki/government-formation), with no confirmation vote. The whole cabinet resets when the government changes. One-party states (China, the Soviet Union, East Germany) also appoint ministers directly, by the Premier, the Chairman of the Council of Ministers or the General Secretary. Scotland and Wales have their own live cabinets, which mirror the Westminster portfolios with local titles.
 
 ## The levers a seat can pull
 
@@ -31,9 +29,9 @@ Each seat combines some of the following levers, all detailed per post in the re
 - **Bond profiles:** finance seats set the maturity split of sovereign debt issuance.
 - **Buildings:** most seats can build persistent assets in regions: portfolio estates (schools, hospitals, embassies, and more), power plants on the energy seat, or multi-turn infrastructure projects on the transport seat. See [Cabinet Projects & Buildings](/wiki/cabinet-projects).
 
-Active mechanics spend **ministerial actions** (cabinet actions in presidential systems). You regain 1 action every ${MINISTERIAL_ACTION_ACCRUAL_TURNS} turns, up to ${MINISTERIAL_ACTION_CAP}, and once per turn you can spend ${OFFICE_POOL_TOP_UP_AP_COST} AP to buy 1 more.
+Active mechanics spend **ministerial actions** (cabinet actions in presidential systems). ${MINISTERIAL_ACTION_RESET_HINT} Once per turn you can spend ${OFFICE_POOL_TOP_UP_AP_COST} main actions to buy 1 more, up to the cap. A UK player with two ministries shares one pool between both.
 
-Here is how the first 12 turns in a seat go: you start with ${MINISTERIAL_ACTION_CAP} actions. You spend 2 on emergencies on day one, leaving 2. After ${MINISTERIAL_ACTION_ACCRUAL_TURNS * 2} turns you have ${MINISTERIAL_ACTION_CAP} again. Tier settings and fund changes cost no actions (a changed setting is locked for 24 turns), so save actions for emergencies and builds.
+Say you start with ${MINISTERIAL_ACTION_CAP} actions and spend 2 on emergencies. You have 2 left until you spend more, buy a top-up, or the next daily reset refills your pool. Tier settings and fund changes cost no actions (a changed setting is locked for 24 turns), so save actions for emergencies and builds.
 
 Seats with no associated laws, such as the White House Chief of Staff, have no allocations tab because they have no department budget.
 

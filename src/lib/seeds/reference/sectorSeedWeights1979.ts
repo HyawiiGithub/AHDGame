@@ -104,10 +104,8 @@ export const COUNTRY_SECTOR_WEIGHTS_1979: Record<string, SectorWeightMap> = {
     retail: 2,
     real_estate: 0,
     financial: 0,
-    manufacturing_vehicles: 0,
     technology: 0,
-    media: 0,
-    media_entertainment: 1,
+    media: 1,
   },
   // DD: GDR Kombinat system — chemical (Leuna), machinery, textiles, brown coal
   // (lignite). Honecker hard-line communist. No financial market, no real estate.
@@ -116,11 +114,9 @@ export const COUNTRY_SECTOR_WEIGHTS_1979: Record<string, SectorWeightMap> = {
   // ───────────────────────────────────────────────────────────────────────────
   //  WARSAW-PACT SATELLITES — 1979
   //
-  //  These eight were previously ABSENT from this map entirely. On a miss
-  //  `getCountrySectorWeights1979` returns an even 1/N across all 17 sectors,
-  //  so a 1979 Poland got a perfectly flat economy — no Silesian coal, no
-  //  shipyards, and technology/media/financial weighted the same as heavy
-  //  manufacturing. The 1953 bundle has all eight; only 1979 was missing them.
+  //  All eight must be present: on a miss `getCountrySectorWeights1979` returns
+  //  an even 1/N across all 17 sectors, a flat economy with no Silesian coal or
+  //  shipyards and technology/media/financial weighted like heavy manufacturing.
   //
   //  Common shape vs 1953: agriculture roughly halved by two decades of
   //  collectivisation and industrial migration, manufacturing and chemicals up,
@@ -164,7 +160,7 @@ export const COUNTRY_SECTOR_WEIGHTS_1979: Record<string, SectorWeightMap> = {
   UKR: UKR_ECONOMY.sectorWeights.byEra["1979"],
 
   BY: {
-    manufacturing: 30,
+    manufacturing: 31,
     chemical_industries: 12, // Polatsk/Mazyr refining; Salihorsk potash
     agriculture: 14,
     energy: 7,
@@ -174,10 +170,8 @@ export const COUNTRY_SECTOR_WEIGHTS_1979: Record<string, SectorWeightMap> = {
     logistics: 5, // the western transit corridor
     healthcare: 4,
     retail: 2,
-    manufacturing_vehicles: 1,
     telecommunications: 1,
     media: 1,
-    media_entertainment: 0,
     financial: 0,
     real_estate: 0,
     technology: 0,

@@ -1,12 +1,21 @@
-import { useCountdown } from "@/hooks/useCountdown";
+import { useDeadlineLabel } from "./useDeadlineLabel";
 
-export function DeadlineCountdown({ deadline }: { deadline: string }) {
-  const remaining = useCountdown(deadline);
+export function DeadlineCountdown({
+  deadline,
+  deadlineTurn,
+  kind,
+}: {
+  deadline: string | null;
+  deadlineTurn?: number | null;
+  kind?: "vote" | "presidentialAction";
+}) {
+  const { text, expired, pending, turnLabel } = useDeadlineLabel(deadline, deadlineTurn, kind);
   return (
     <span
-      className={`text-xs tabular-nums font-mono ${remaining === "Expired" ? "text-red-400" : "text-purple-300"}`}
+      className={`text-body-sm tabular-nums font-mono ${expired ? "text-red-400" : pending ? "text-muted" : "text-purple-300"}`}
+      title={turnLabel}
     >
-      ⏱ {remaining}
+      ⏱ {text}
     </span>
   );
 }

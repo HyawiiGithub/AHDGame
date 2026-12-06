@@ -2,7 +2,10 @@
 
 import { apiErrorText } from "@/lib/errors/catalog";
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { missionNeedsTarget } from "@/lib/navair/missions";
+import type { SupplyAdvice as Advice } from "@/lib/navair/rules/supply";
+import { SupplyAdvice } from "./SupplyAdvice";
 
 /** A problem with a formation that the commander can actually do something about. */
 export interface FormationWarning {
@@ -67,6 +70,20 @@ export interface StationOption {
   name: string;
   /** False for regions this formation cannot operate from, e.g. dry land for a fleet. */
   allowed: boolean;
+  port?: number;
+  /**
+   * Why a fleet cannot be stationed here. "land" is a region typed as dry land, which can
+   * still have a port rating; "no-port" is a region with no port at all.
+   */
+  blockedReason?: "land" | "no-port";
+}
+
+/** The suffix shown on a Station option a fleet cannot be ordered to. */
+export function stationBlockedLabel(s: StationOption): string {
+  if (s.allowed) return "";
+  return s.blockedReason === "no-port"
+    ? " (landlocked, no port)"
+    : " (land region, fleets cannot be stationed here)";
 }
 
 /**
@@ -82,7 +99,6 @@ export interface StationOption {
  * is not blockading, and close air support flown into a contested sky loses the wing.
  */
 export function NavairCommandClient({
-  conflictsEnabled,
   countryCode,
   positionId,
   formations,
@@ -90,8 +106,9 @@ export function NavairCommandClient({
   airMissions,
   stations,
   summary,
+  supplyPreviews = {},
 }: {
-  conflictsEnabled: boolean;
+  supplyPreviews?: Record<string, Record<string, Advice>>;
   countryCode: string;
   positionId: string;
   summary: ForceSummary;
@@ -100,6 +117,7 @@ export function NavairCommandClient({
   airMissions: MissionOption[];
   stations: StationOption[];
 }) {
+  const router = useRouter();
   const [rows, setRows] = useState(formations);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -145,6 +163,7 @@ export function NavairCommandClient({
         )
       );
       setSaved(id);
+      router.refresh();
       return true;
     } catch {
       setError("Could not reach the ministry. The order was not sent.");
@@ -157,16 +176,7 @@ export function NavairCommandClient({
   if (!rows.length) {
     return (
       <div className="space-y-3">
-        {!conflictsEnabled && (
-          <p
-            role="status"
-            className="rounded border border-amber-900 bg-amber-950/30 p-3 text-sm text-amber-200"
-          >
-            Conflicts is disabled. Current naval and air state is visible, but mission and station
-            orders are unavailable.
-          </p>
-        )}
-        <p className="text-sm text-neutral-400">
+        <p className="text-body text-neutral-400">
           This country has no naval or air formations to command.
         </p>
       </div>
@@ -181,26 +191,23 @@ export function NavairCommandClient({
 
   return (
     <div className="space-y-6">
-      {!conflictsEnabled && (
-        <p
-          role="status"
-          className="rounded border border-amber-900 bg-amber-950/30 p-3 text-sm text-amber-200"
-        >
-          Conflicts is disabled. Current naval and air state is visible, but mission and station
-          orders are unavailable.
-        </p>
-      )}
       {error && (
-        <p role="alert" className="rounded border border-red-800 bg-red-950/40 p-3 text-sm">
+        <p role="alert" className="rounded border border-red-800 bg-red-950/40 p-3 text-body">
           {error}
         </p>
       )}
 
+      <p className="text-body-sm text-neutral-500">
+        This page lists the {rows.length} naval and air formations only. The defence office counts
+        every unit, including land, marine and space units, so its unit total and average readiness
+        are wider than this list.
+      </p>
+
       {/* What this force is achieving, before any of the detail. A list of objects with
           dropdowns does not tell a commander what problem they are solving; this does. */}
       <section className="rounded border border-neutral-800 p-4">
-        <h2 className="text-sm text-neutral-400">Where you stand</h2>
-        <ul className="mt-2 space-y-1 text-sm text-neutral-200">
+        <h2 className="text-body text-neutral-400">Where you stand</h2>
+        <ul className="mt-2 space-y-1 text-body text-neutral-200">
           <li>
             {summary.holding.length > 0 ? (
               <>
@@ -240,14 +247,14 @@ export function NavairCommandClient({
           {summary.starving > 0 && (
             <li className="text-red-400">
               {summary.starving} formation{summary.starving === 1 ? " is" : "s are"} out of supply.
-              A fleet far from home in unfriendly waters cannot resupply, and an unsupplied
-              formation fights at a fraction of its strength. Move them closer to home.
+              Low supply reduces combat strength. Compare resupply locations below to find home or
+              agreed bases with enough capacity, or add Airlift support.
             </li>
           )}
         </ul>
       </section>
 
-      <p className="text-sm text-neutral-400">
+      <p className="text-body text-neutral-400">
         Orders are standing: a formation keeps its posture until you change it. Changes take effect
         at the next turn. Anything marked <span className="text-neutral-300">Auto</span> was posted
         by the staff and will keep being repositioned until you give it an order.
@@ -255,7 +262,7 @@ export function NavairCommandClient({
 
       {[...byStation.entries()].map(([stationName, group]) => (
         <section key={stationName}>
-          <h2 className="text-sm text-neutral-400">{stationName}</h2>
+          <h2 className="text-body text-neutral-400">{stationName}</h2>
           <ul className="mt-2 space-y-3">
             {group.map((f) => {
               const options = f.domain === "naval" ? navalMissions : airMissions;
@@ -264,8 +271,8 @@ export function NavairCommandClient({
               return (
                 <li key={f.id} className="rounded border border-neutral-800 p-3">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <span className="text-sm text-neutral-100">{f.name}</span>
-                    <span className="text-xs text-neutral-500">
+                    <span className="text-body text-neutral-100">{f.name}</span>
+                    <span className="text-body-sm text-neutral-500">
                       {f.type}
                       {f.auto && (
                         <span className="ml-2 rounded border border-neutral-700 px-1 text-neutral-400">
@@ -275,7 +282,7 @@ export function NavairCommandClient({
                     </span>
                   </div>
 
-                  <p className="mt-1 text-xs text-neutral-500 tabular-nums">
+                  <p className="mt-1 text-body-sm text-neutral-500 tabular-nums">
                     Condition {Math.round(f.integrity)}% · Readiness {Math.round(f.readiness)}% ·{" "}
                     <span className={f.supply <= 25 ? "text-red-400" : undefined}>
                       Supply {Math.round(f.supply)}%
@@ -283,7 +290,7 @@ export function NavairCommandClient({
                   </p>
 
                   {f.warnings.length > 0 && (
-                    <ul className="mt-1 space-y-0.5 text-xs">
+                    <ul className="mt-1 space-y-0.5 text-body-sm">
                       {f.warnings.map((w) => (
                         <li
                           key={w.text}
@@ -296,7 +303,7 @@ export function NavairCommandClient({
                   )}
 
                   <p
-                    className={`mt-1 text-xs ${
+                    className={`mt-1 text-body-sm ${
                       f.repair.mending ? "text-emerald-400" : "text-neutral-500"
                     }`}
                   >
@@ -304,12 +311,12 @@ export function NavairCommandClient({
                   </p>
 
                   <div className="mt-3 flex flex-wrap gap-3">
-                    <label className="text-xs text-neutral-400">
+                    <label className="text-body-sm text-neutral-400">
                       Orders
                       <select
                         className="ml-2 rounded border border-neutral-700 bg-neutral-900 p-1 text-neutral-100"
                         value={selectedMission ?? ""}
-                        disabled={!conflictsEnabled || busy === f.id}
+                        disabled={busy === f.id}
                         onChange={(e) => {
                           const mission = e.target.value;
                           if (missionNeedsTarget(mission)) {
@@ -336,12 +343,12 @@ export function NavairCommandClient({
                     </label>
 
                     {selectedMission && missionNeedsTarget(selectedMission) && (
-                      <label className="text-xs text-neutral-400">
+                      <label className="text-body-sm text-neutral-400">
                         Target
                         <select
                           className="ml-2 rounded border border-neutral-700 bg-neutral-900 p-1 text-neutral-100"
                           value={strikeDrafts[f.id] ? "" : (f.missionTarget ?? "")}
-                          disabled={!conflictsEnabled || busy === f.id}
+                          disabled={busy === f.id}
                           onChange={async (e) => {
                             const missionTarget = e.target.value;
                             if (!missionTarget) return;
@@ -368,12 +375,12 @@ export function NavairCommandClient({
                       </label>
                     )}
 
-                    <label className="text-xs text-neutral-400">
+                    <label className="text-body-sm text-neutral-400">
                       Station
                       <select
                         className="ml-2 rounded border border-neutral-700 bg-neutral-900 p-1 text-neutral-100"
                         value={f.station ?? ""}
-                        disabled={!conflictsEnabled || busy === f.id}
+                        disabled={busy === f.id}
                         onChange={(e) => send(f.id, { station: e.target.value })}
                       >
                         {stations.map((s) => (
@@ -385,21 +392,35 @@ export function NavairCommandClient({
                             disabled={f.domain === "naval" && !s.allowed}
                           >
                             {s.name}
-                            {f.domain === "naval" && !s.allowed ? " (no port)" : ""}
+                            {f.domain === "naval" ? stationBlockedLabel(s) : ""}
+                            {f.domain === "naval" && s.allowed && s.port !== undefined
+                              ? ` (port rating ${s.port})`
+                              : ""}
                           </option>
                         ))}
                       </select>
                     </label>
                   </div>
 
-                  {current && <p className="mt-2 text-xs text-neutral-400">{current.desc}</p>}
+                  <SupplyAdvice
+                    naval={f.domain === "naval"}
+                    advice={supplyPreviews[f.id]?.[f.station ?? ""]}
+                    options={stations.flatMap((s) => {
+                      const advice = supplyPreviews[f.id]?.[s.id];
+                      return advice
+                        ? [{ name: s.name, advice, allowed: f.domain === "air" || s.allowed }]
+                        : [];
+                    })}
+                  />
+
+                  {current && <p className="mt-2 text-body-sm text-neutral-400">{current.desc}</p>}
                   {strikeDrafts[f.id] && (
-                    <p className="mt-1 text-xs text-amber-400">
+                    <p className="mt-1 text-body-sm text-amber-400">
                       Select a target region to send this strike order.
                     </p>
                   )}
                   {saved === f.id && (
-                    <p className="mt-1 text-xs text-emerald-400">
+                    <p className="mt-1 text-body-sm text-emerald-400">
                       Order sent. Effective next turn.
                     </p>
                   )}

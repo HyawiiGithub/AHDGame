@@ -15,6 +15,7 @@ export function MonetaryFlagship({
   debtPrincipal,
   sovereignBondsOutstanding,
   sovereignBondProfile,
+  sovereignBondMaturities,
   onUpdate,
 }: {
   countryCode: string;
@@ -26,6 +27,7 @@ export function MonetaryFlagship({
   debtPrincipal: number;
   sovereignBondsOutstanding: number;
   sovereignBondProfile: Record<number, number> | null;
+  sovereignBondMaturities?: number[];
   onUpdate: () => void;
 }) {
   const [tab, setTab] = useState<"dossier" | "debtfx">("dossier");
@@ -36,7 +38,7 @@ export function MonetaryFlagship({
           <button
             key={id}
             onClick={() => setTab(id)}
-            className={`rounded-md px-3 py-1.5 text-[12px] font-semibold ${
+            className={`rounded-md px-3 py-1.5 text-body-sm font-semibold ${
               tab === id
                 ? "bg-[color-mix(in_srgb,var(--gov)_20%,transparent)] text-gov-soft"
                 : "text-muted hover:text-foreground"
@@ -64,6 +66,7 @@ export function MonetaryFlagship({
           positionId={positionId}
           canAct={canAct}
           sovereignBondProfile={sovereignBondProfile}
+          sovereignBondMaturities={sovereignBondMaturities}
           debtPrincipal={debtPrincipal}
           sovereignBondsOutstanding={sovereignBondsOutstanding}
           onUpdate={onUpdate}

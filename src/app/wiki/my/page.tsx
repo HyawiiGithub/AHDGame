@@ -6,8 +6,11 @@ import { getDb } from "@/lib/mongodb";
 import { wikiPublicPageMetadata } from "@/lib/siteMetadata";
 import { corporationWikiSlug, partyWikiSlug, playerWikiSlug } from "@/lib/wiki/playerPages";
 import { WIKI_CREATE_COOLDOWN_HOURS } from "@/lib/wiki/createCooldown";
-import type { Corporation, PoliticalParty, WikiPage } from "@/lib/db/types";
+import type { PoliticalParty, WikiPage } from "@/lib/db/types";
 import { ClaimButton } from "./ClaimButton";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { wikiPagesCollection } from "@/lib/db/repositories/wikiPages";
 
 export const metadata: Metadata = wikiPublicPageMetadata({
   title: "My wiki pages | A House Divided",
@@ -21,8 +24,8 @@ export default async function MyWikiPage() {
   if (!user) redirect("/login?returnUrl=/wiki/my");
   if (!user.character) {
     return (
-      <div className="mx-auto max-w-3xl px-4 py-12">
-        <h1 className="mb-3 text-2xl font-bold text-foreground">My wiki pages</h1>
+      <div className="mx-auto max-w-[860px] px-4 py-7 sm:px-8">
+        <h1 className="mb-3 text-heading font-bold text-foreground">My wiki pages</h1>
         <p className="text-muted">
           You need an active character to create player-authored wiki pages.{" "}
           <Link href="/create-character" className="text-primary hover:underline">
@@ -38,11 +41,11 @@ export default async function MyWikiPage() {
   const db = await getDb();
 
   const [corp, party] = await Promise.all([
-    db.collection<Corporation>("corporations").findOne({
+    corporationsCollection(db).findOne({
       ceoId: character._id,
       userId: character.userId,
     }),
-    db.collection<PoliticalParty>("politicalParties").findOne({
+    politicalPartiesCollection(db).findOne({
       $or: [
         { chairId: character._id },
         { viceChairId: character._id },
@@ -57,7 +60,7 @@ export default async function MyWikiPage() {
     corp && typeof corp.sequentialId === "number" ? corporationWikiSlug(corp.sequentialId) : null;
   const partySlug = party ? partyWikiSlug(party.countryId, party.sequentialId) : null;
 
-  const wikiPages = db.collection<WikiPage>("wikiPages");
+  const wikiPages = wikiPagesCollection(db);
   const [playerPage, corpPage, partyPage] = await Promise.all([
     playerSlug ? wikiPages.findOne({ slug: playerSlug }) : Promise.resolve(null),
     corpSlug ? wikiPages.findOne({ slug: corpSlug }) : Promise.resolve(null),
@@ -65,13 +68,17 @@ export default async function MyWikiPage() {
   ]);
 
   return (
-    <div className="mx-auto max-w-5xl px-4 py-10">
+    <div className="mx-auto max-w-[860px] px-4 py-7 sm:px-8">
       <div className="mb-8">
-        <p className="section-label mb-2">Player-authored pages</p>
-        <h1 className="mb-2 text-3xl font-bold tracking-tight text-foreground">My wiki pages</h1>
+        <p className="text-body-sm font-semibold uppercase tracking-[0.06em] text-muted mb-2">
+          Player-authored pages
+        </p>
+        <h1 className="mb-2 text-display font-extrabold leading-[1.15] tracking-[-0.03em] text-foreground">
+          My wiki pages
+        </h1>
         <p className="max-w-2xl text-muted">
           Claim dedicated wiki pages for your politician, your corporation, the party you lead, or a
-          historical event. Use the in-app editor — full markdown, inline image uploads, wiki
+          historical event. Use the in-app editor, full markdown, inline image uploads, wiki
           cross-links, and tables.
         </p>
       </div>
@@ -112,9 +119,9 @@ export default async function MyWikiPage() {
 
 function LimitationsBlock() {
   return (
-    <div className="mt-10 rounded-xl border border-card-border bg-card/40 p-6">
-      <h2 className="mb-2 text-sm font-semibold text-muted">Rules &amp; limitations</h2>
-      <ul className="list-disc space-y-1 pl-5 text-sm text-muted">
+    <div className="mt-10 ">
+      <h2 className="mb-2 text-body font-semibold text-muted">Rules &amp; limitations</h2>
+      <ul className="list-disc space-y-1 pl-5 text-body text-muted">
         <li>
           <strong>Moderator review.</strong> Every new page starts in &ldquo;pending review.&rdquo;
           Edits to a live page return it to review. You&rsquo;ll be notified by bell when a
@@ -130,7 +137,7 @@ function LimitationsBlock() {
         </li>
         <li>
           <strong>Images.</strong> PNG / JPEG / WebP / GIF up to 8 MB via the toolbar button.
-          External image URLs must be <code>http(s)</code> — <code>javascript:</code> and other
+          External image URLs must be <code>http(s)</code>, <code>javascript:</code> and other
           schemes are blocked.
         </li>
         <li>
@@ -149,17 +156,19 @@ function LimitationsBlock() {
 
 function EventCard() {
   return (
-    <div className="flex flex-col rounded-xl border border-card-border bg-card p-6">
-      <p className="section-label mb-1">Historical event</p>
-      <h2 className="mb-4 text-xl font-bold text-foreground">Document a moment in history</h2>
-      <p className="mb-4 text-sm text-muted">
-        Market crashes, landmark elections, major scandals — anyone can draft an event page. Because
+    <div className="flex flex-col ">
+      <p className="text-body-sm font-semibold uppercase tracking-[0.06em] text-muted mb-1">
+        Historical event
+      </p>
+      <h2 className="mb-4 text-heading font-bold text-foreground">Document a moment in history</h2>
+      <p className="mb-4 text-body text-muted">
+        Market crashes, landmark elections, major scandals, anyone can draft an event page. Because
         the slug is your choice, use the general &ldquo;new article&rdquo; flow.
       </p>
       <div className="mt-auto">
         <Link
           href="/wiki/new?category=events"
-          className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+          className="rounded-md bg-primary px-4 py-2 text-body font-medium text-primary-foreground hover:bg-primary/90"
         >
           New event page
         </Link>
@@ -181,15 +190,17 @@ interface PageCardProps {
 function PageCard({ kind, title, subtitle, page, slug, disabled, disabledMessage }: PageCardProps) {
   const status = page?.status;
   return (
-    <div className="flex flex-col rounded-xl border border-card-border bg-card p-6">
-      <p className="section-label mb-1">{subtitle}</p>
-      <h2 className="mb-4 text-xl font-bold text-foreground">{title}</h2>
+    <div className="flex flex-col ">
+      <p className="text-body-sm font-semibold uppercase tracking-[0.06em] text-muted mb-1">
+        {subtitle}
+      </p>
+      <h2 className="mb-4 text-heading font-bold text-foreground">{title}</h2>
 
       {disabled ? (
-        <p className="text-sm text-muted">{disabledMessage}</p>
+        <p className="text-body text-muted">{disabledMessage}</p>
       ) : page && slug ? (
         <>
-          <p className="mb-4 text-sm text-muted">
+          <p className="mb-4 text-body text-muted">
             Status:{" "}
             <span className="font-medium text-foreground">
               {status === "published"
@@ -206,14 +217,14 @@ function PageCard({ kind, title, subtitle, page, slug, disabled, disabledMessage
           <div className="mt-auto flex flex-wrap gap-2">
             <Link
               href={`/wiki/${slug}/edit`}
-              className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+              className="rounded-md bg-primary px-4 py-2 text-body font-medium text-primary-foreground hover:bg-primary/90"
             >
               Edit page
             </Link>
             {status === "published" && (
               <Link
                 href={`/wiki/${slug}`}
-                className="rounded-md border border-card-border px-4 py-2 text-sm font-medium text-foreground hover:bg-muted"
+                className="rounded-md border border-card-border px-4 py-2 text-body font-medium text-foreground hover:bg-muted"
               >
                 View live
               </Link>
@@ -222,7 +233,7 @@ function PageCard({ kind, title, subtitle, page, slug, disabled, disabledMessage
         </>
       ) : (
         <>
-          <p className="mb-4 text-sm text-muted">
+          <p className="mb-4 text-body text-muted">
             You haven&apos;t claimed this page yet. Claiming creates a starter draft and opens the
             editor.
           </p>

@@ -76,16 +76,20 @@ describe("issue #2009 - the pair matrix is complete and registry-derived", () =>
     const ids = extractionIds();
     expect(ids.length).toBeGreaterThanOrEqual(2);
     const pairs = extractionPairs();
-    // Ordered pairs without replacement: n * (n - 1). Six strategies today,
-    // so thirty pairs; a future strategy expands this automatically.
+    // Ordered pairs without replacement: n * (n - 1). The registry grows by itself, so this
+    // count only pins the total.
     expect(pairs.length).toBe(ids.length * (ids.length - 1));
-    expect(pairs.length).toBe(30);
+    expect(pairs.length).toBe(90);
     expect([...ids].sort()).toEqual(
       [
+        "autonomous_deep_mining",
         "coal_mining",
+        "hydraulic_fracturing",
         "iron_mining",
+        "natural_gas_drilling",
         "oil_gas",
         "rare_earth_mining",
+        "space_resources",
         "standard",
         "timber_logging",
       ].sort()

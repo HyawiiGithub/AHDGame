@@ -21,6 +21,8 @@ import {
   toNations,
   type MarketedWorld,
 } from "./marketedWorld";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
 
 /**
  * Five minutes. The root layout asks on every request, so this must not be a
@@ -34,15 +36,11 @@ let inflight: Promise<MarketedWorld> | null = null;
 
 async function loadMarketedWorld(db: Db): Promise<MarketedWorld> {
   const [config, gs] = await Promise.all([
-    db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { seedYear: 1 } }),
-    db
-      .collection<GameState>("gameState")
-      .findOne({ _id: "current" }, { projection: { startingYear: 1 } }),
+    gameConfigCollection(db).findOne({ _id: "default" }, { projection: { seedYear: 1 } }),
+    gameStateCollection(db).findOne({ _id: "current" }, { projection: { startingYear: 1 } }),
   ]);
 
-  const seedYear = config?.seedYear ?? gs?.startingYear ?? DEFAULT_SEED_YEAR;
+  const seedYear = gs?.startingYear ?? config?.seedYear ?? DEFAULT_SEED_YEAR;
   const eraId = toEraId(seedYear);
   const presetId = `${eraId}-default`;
   const roster = eraRoster(eraId);
@@ -70,6 +68,11 @@ async function loadMarketedWorld(db: Db): Promise<MarketedWorld> {
       presetId
     ),
     registeredCountryCount: REGISTERED_COUNTRY_COUNT,
+    presentCountryCount: roster.presentCount,
+    simulatedNpp: toNations(
+      roster.npp.filter((id) => !playableSet.has(id)),
+      presetId
+    ),
   };
 }
 

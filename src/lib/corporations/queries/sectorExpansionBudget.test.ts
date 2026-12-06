@@ -54,6 +54,12 @@ beforeEach(async () => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
   db = createMockDb();
+  db.collection("exchangeRates").find.mockReturnValue({
+    toArray: async () => [
+      { currencyCode: "USD", rate: 1 },
+      { currencyCode: "JPY", rate: 100 },
+    ],
+  });
   const { getDb } = await import("@/lib/mongodb");
   vi.mocked(getDb).mockResolvedValue(db as unknown as Db);
   const { getAuthUser } = await import("@/lib/auth");
@@ -129,7 +135,10 @@ describe("sector expansion budget payload", () => {
   });
   it("reserves technology-amplified idle capacity and quotes new builds in plant units", async () => {
     const tech = await import("@/lib/constants/techTree");
-    const effects = tech.getSectorTechEffects({ type: "media" }, "media");
+    const effects = tech.getSectorTechEffects({ type: "media" }, "media", {
+      startingYear: 1940,
+      mode: "baseline",
+    });
     vi.spyOn(tech, "getSectorTechEffects").mockReturnValue({
       ...effects,
       outputRateMult: { advertising: 2 },
@@ -149,7 +158,7 @@ describe("sector expansion budget payload", () => {
         ...sector,
         _id: new ObjectId(),
         stateId: "NY",
-        corporationId: new ObjectId(),
+        corporationId,
         producedUnits: 100,
         buildQueue: [],
       },
@@ -158,7 +167,7 @@ describe("sector expansion budget payload", () => {
         _id: new ObjectId(),
         stateId: "KAN",
         countryId: "JP",
-        corporationId: new ObjectId(),
+        corporationId,
         producedUnits: 0,
         buildQueue: [],
       },
@@ -180,7 +189,7 @@ describe("sector expansion budget payload", () => {
       {
         ...sector,
         _id: new ObjectId(),
-        corporationId: new ObjectId(),
+        corporationId,
         capitalStock: 0,
         operatingCapacityUnits: undefined,
         producedUnits: undefined,

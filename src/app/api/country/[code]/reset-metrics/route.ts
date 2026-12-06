@@ -1,3 +1,5 @@
+import { metricDisplayUnit } from "@/lib/resetMetrics/presentation";
+import { metricPolicyPressure } from "@/lib/resetMetrics/rules/policyPressure";
 import { NextResponse } from "next/server";
 import { handleRouteError, errorResponse } from "@/lib/api/errors";
 import { getDb } from "@/lib/mongodb";
@@ -14,19 +16,34 @@ import type { ResetDepartmentAccountSnapshot } from "@/lib/resetFinance/rules/li
 import type { RegionalBudget } from "@/lib/db/types/regionalBudget";
 import type { StateBudget } from "@/lib/db/types/budget";
 import { COUNTRY_CONFIGS } from "@/lib/constants/countries";
-import { TURNS_PER_YEAR } from "@/lib/constants/turnTime";
+import { getSharedFiscalYearStartTurnInYear } from "@/lib/countrySystems/fiscalCalendar";
 import { resetMetricConditionScore } from "@/lib/resetMetrics/conditionScore";
 import { readResetGovernanceStyle } from "@/lib/resetMetrics/readGovernanceStyle";
 import { resetLawFamilies, resetLawFamilyById } from "@/lib/resetLegislation/catalog";
 import { withPostLaunchReferences } from "@/lib/resetLegislation/rules/postLaunchReferences";
+import { openingLawTitle } from "@/lib/resetLegislation/rules/openingLawTitle";
+import { legislationTypesCollection } from "@/lib/db/repositories/legislationTypes";
 import { resetCabinetActions } from "@/lib/resetCabinet/catalog";
 import type { ResetLawOpeningBoard } from "@/lib/resetLegislation/rules/openingBoard";
-import { buildMetricLawStatuses } from "@/lib/resetLegislation/rules/metricPolicyStatus";
+import {
+  buildMetricLawStatuses,
+  nextAnnualFundingTurn,
+} from "@/lib/resetLegislation/rules/metricPolicyStatus";
 import { isResetV2Country } from "@/lib/resetVersions/rules";
 import { cabinetActionApplies } from "@/lib/resetMetrics/loadPolicyPressure";
 import type { ResetCountry } from "@/lib/resetLegislation/fundingOwner";
 import { loadMetricLawDelivery } from "@/lib/resetMetrics/loadLawDelivery";
-import { deliveredLawFactor, deliveredMetricEffects } from "@/lib/resetMetrics/rules/lawDelivery";
+import {
+  deliveredLawFactor,
+  metricLawApplies,
+  netMetricLawPressureByFamily,
+} from "@/lib/resetMetrics/rules/lawDelivery";
+import { stateBudgetsCollection } from "@/lib/db/repositories/stateBudgets";
+import { regionalBudgetsCollection } from "@/lib/db/repositories/regionalBudgets";
+import { resetLawProgramsCollection } from "@/lib/db/repositories/resetLawPrograms";
+import { resetDepartmentAccountsCollection } from "@/lib/db/repositories/resetDepartmentAccounts";
+import { resetLawOpeningBoardsCollection } from "@/lib/db/repositories/resetLawOpeningBoards";
+import { resetCabinetActionStatesCollection } from "@/lib/db/repositories/resetCabinetActionStates";
 
 const cabinetActionTitles = new Map(resetCabinetActions.map((action) => [action.id, action.title]));
 
@@ -61,14 +78,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
       board.board.scope === "national"
         ? readNationalMetricRollup(db, board.board)
         : Promise.resolve(board.board.observations),
-      db
-        .collection<ResetCabinetActionState>("resetCabinetActionStates")
-        .findOne(
-          { _id: countryId as ResetCountry, worldId: board.board.worldId },
-          { projection: { active: 1 } }
-        ),
-      db
-        .collection<ResetLawProgramDocument>("resetLawPrograms")
+      resetCabinetActionStatesCollection<ResetCabinetActionState>(db).findOne(
+        { _id: countryId as ResetCountry, worldId: board.board.worldId },
+        { projection: { active: 1 } }
+      ),
+      resetLawProgramsCollection<ResetLawProgramDocument>(db)
         .find(
           {
             worldId: board.board.worldId,
@@ -94,8 +108,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
         )
         .toArray(),
       board.board.scope === "national"
-        ? db
-            .collection<ResetDepartmentAccountSnapshot>("resetDepartmentAccounts")
+        ? resetDepartmentAccountsCollection<ResetDepartmentAccountSnapshot>(db)
             .find(
               { worldId: board.board.worldId, countryId },
               {
@@ -106,20 +119,16 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
         : Promise.resolve([]),
       board.board.scope === "regional" && board.board.regionId
         ? countryId === COUNTRY_CONFIGS.US.id
-          ? db
-              .collection<StateBudget>("stateBudgets")
-              .findOne(
-                { _id: board.board.regionId, countryId: COUNTRY_CONFIGS.US.id },
-                { projection: { regionalProgramSettlements: 1 } }
-              )
-          : db
-              .collection<RegionalBudget>("regionalBudgets")
-              .findOne(
-                { _id: board.board.regionId, countryId },
-                { projection: { programSettlements: 1 } }
-              )
+          ? stateBudgetsCollection(db).findOne(
+              { _id: board.board.regionId, countryId: COUNTRY_CONFIGS.US.id },
+              { projection: { regionalProgramSettlements: 1 } }
+            )
+          : regionalBudgetsCollection(db).findOne(
+              { _id: board.board.regionId, countryId },
+              { projection: { programSettlements: 1 } }
+            )
         : Promise.resolve(null),
-      db.collection<ResetLawOpeningBoard>("resetLawOpeningBoards").findOne(
+      resetLawOpeningBoardsCollection<ResetLawOpeningBoard>(db).findOne(
         {
           _id: `${countryId}:${board.board.regionId ?? "national"}`,
           worldId: board.board.worldId,
@@ -156,6 +165,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
                 settlements?.[program._id],
                 board.board.asOfTurn
               ),
+              awaitingFirstFunding:
+                !settlements?.[program._id] &&
+                program.choice !== "leave_to_states" &&
+                program.effectiveTurn <= board.board.asOfTurn,
             };
           })
         : programs.map((program) => {
@@ -184,29 +197,45 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
       countryIds: [countryId],
       regions: board.board.regionId ? [{ _id: board.board.regionId, countryId }] : [],
     });
-    const applicable = laws.programs.filter(
-      (p) =>
-        p.country === countryId && (p.scope === "national" || p.regionId === board.board.regionId)
+    const pressure = metricPolicyPressure({
+      board: board.board,
+      ...laws,
+      turn: board.board.asOfTurn,
+      temporary: [...temporaryEffects].map(([id, effect]) => ({
+        target: `M${id}`,
+        favorableNormalizedPoints: effect.favorableNormalizedPoints,
+      })),
+    });
+    const netByFamily = netMetricLawPressureByFamily(
+      laws.programs.filter((p) => metricLawApplies(p, board.board)),
+      laws.opening.filter((p) => metricLawApplies(p, board.board)),
+      laws.settlements,
+      board.board.asOfTurn
     );
-    const legislativeEffects = new Map(
-      Object.entries(
-        deliveredMetricEffects(applicable, laws.settlements, board.board.asOfTurn)
-      ).map(([metricId, favorableNormalizedPoints]) => [
-        metricId,
+    const openingReferences = openingLawBoard ? withPostLaunchReferences(openingLawBoard) : {};
+    const componentIds = [
+      ...new Set(
+        Object.values(openingReferences).flatMap((reference) =>
+          reference.sourceComponents.map((component) => component.sourceId)
+        )
+      ),
+    ];
+    const lawTypes = componentIds.length
+      ? await legislationTypesCollection(db)
+          .find({ _id: { $in: componentIds } }, { projection: { name: 1, policyOptions: 1 } })
+          .toArray()
+      : [];
+    const lawTypeById = new Map(lawTypes.map((type) => [String(type._id), type]));
+    const readableReferences = Object.fromEntries(
+      Object.entries(openingReferences).map(([familyId, reference]) => [
+        familyId,
         {
-          metricId,
-          favorableNormalizedPoints,
-          contributingPrograms: [
-            ...new Set(
-              applicable
-                .filter(
-                  (p) =>
-                    deliveredLawFactor(p, laws.settlements.get(p._id), board.board.asOfTurn) > 0 &&
-                    p.primaryMetricEffects.some((e) => e.metricId === metricId)
-                )
-                .map((p) => p.familyId)
-            ),
-          ],
+          ...reference,
+          currentLaw: openingLawTitle(reference, (sourceId, optionIndex) => {
+            const type = lawTypeById.get(sourceId);
+            const level = type?.policyOptions?.[optionIndex]?.name;
+            return type?.name && level ? { lawName: type.name, levelName: level } : null;
+          }),
         },
       ])
     );
@@ -215,21 +244,25 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
           country: countryId,
           scope: board.board.scope,
           families: resetLawFamilies,
-          references: withPostLaunchReferences(openingLawBoard),
+          references: readableReferences,
           programs,
           delivery,
+          netByFamily,
+          nextFundingTurn: nextAnnualFundingTurn(
+            board.board.asOfTurn,
+            getSharedFiscalYearStartTurnInYear()
+          ),
         })
       : {};
-    const currentYear = 1991 + Math.floor((board.board.asOfTurn - 1) / TURNS_PER_YEAR);
     const metrics = primaryMetrics
       .filter((metric) => board.board.scope === "national" || metric.aggregation !== "national")
       .map((definition) => {
         const temporary = temporaryEffects.get(definition.id);
-        const legislative = legislativeEffects.get(definition.id);
+        const policyPressure = pressure[definition.id];
         const observation = observations[definition.id];
         return {
           ...definition,
-          ...(observation?.unit ? { unit: observation.unit } : {}),
+          unit: metricDisplayUnit(observation?.unit ?? definition.unit),
           observation,
           conditionScore:
             observation?.definitionVersion === 2 && ["02", "24"].includes(definition.id)
@@ -238,7 +271,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
                   definition,
                   observation?.value ?? null,
                   countryId,
-                  currentYear
+                  board.year
                 ),
           temporaryActionEffect: temporary
             ? {
@@ -248,14 +281,18 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
                 ),
               }
             : null,
-          legislativeEffect: legislative
-            ? {
-                ...legislative,
-                contributingPrograms: legislative.contributingPrograms.map(
-                  (familyId) => resetLawFamilyById(familyId)?.title ?? "Legislative program"
-                ),
-              }
-            : null,
+          policyPressure: policyPressure ?? null,
+          legislativeEffect:
+            policyPressure && Math.abs(policyPressure.netLaw) >= 0.00005
+              ? {
+                  favorableNormalizedPoints: policyPressure.netLaw,
+                  contributingPrograms: Object.entries(netByFamily)
+                    .filter(([, metrics]) => metrics[definition.id] !== undefined)
+                    .map(
+                      ([familyId]) => resetLawFamilyById(familyId)?.title ?? "Legislative program"
+                    ),
+                }
+              : null,
           standingLaws: standingLaws[definition.id] ?? [],
         };
       });

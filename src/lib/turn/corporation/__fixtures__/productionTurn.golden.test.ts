@@ -24,7 +24,9 @@ import { describe, it, expect, vi } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Db } from "mongodb";
-import { createInMemoryDb } from "@/lib/test-utils/inMemoryDb";
+import * as householdRules from "@/lib/market/producerMarket/householdRules";
+import { createTransactionalMemoryDb } from "@/lib/test-utils/transactionalMemoryDb";
+const createInMemoryDb = () => createTransactionalMemoryDb().memory;
 import type { CommodityType } from "@/lib/constants/commodities";
 import type { CorporationLookups } from "../types";
 import { processSectors } from "../sectorCalculations";
@@ -135,7 +137,6 @@ function runClearing() {
     turn: world.turn,
     currentYear: 1991,
     commandEconomyEnabled: false,
-    freightSettlementActive: false,
     supplyAgreementsEnabled: false,
     settleableAgreements: undefined,
     contractedByCorpCommodity: new Map(),
@@ -235,6 +236,7 @@ async function runLookups() {
 
 type Golden = {
   shadow?: unknown;
+  historicalShadow?: unknown;
   clearing?: unknown;
   lookups?: unknown;
 };
@@ -273,6 +275,16 @@ describe("corporation turn golden capture", () => {
     expect(capture).toEqual(goldenTurn(readGolden()));
   });
 
+  it("pins financial writes apart from the assessment record", () => {
+    const { result } = runTurn();
+    for (const op of result.sectorOps) {
+      if (op.updateOne.update.$set) delete op.updateOne.update.$set.corporateTaxAssessment;
+    }
+    expect(captureTurn(result as Parameters<typeof captureTurn>[0]).sha256).toBe(
+      "f574a76f52f8b27959f5fdcca363e0a9c180c6c7c1737c11937717e622d340df"
+    );
+  });
+
   it("processes every sector and books non-zero money", () => {
     const { capture } = runTurn();
     expect(capture.sectorsProcessed).toBe(420);
@@ -281,6 +293,25 @@ describe("corporation turn golden capture", () => {
     expect(capture.totalRevenueGenerated).toBeGreaterThan(0);
   });
 
+  it("preserves the historical shadow when replaying the old household allocation", async () => {
+    const original = householdRules.householdPurchaseOrders;
+    const historical = vi
+      .spyOn(householdRules, "householdPurchaseOrders")
+      .mockImplementation((input) => original({ ...input, fairShare: false }));
+    try {
+      const capture = await runShadow();
+      if (process.env.UPDATE_TURN_GOLDEN === "1") {
+        writeGolden({ historicalShadow: capture });
+        return;
+      }
+      expect(capture).toEqual(readGolden().historicalShadow);
+    } finally {
+      historical.mockRestore();
+    }
+  });
+
+  // Proportional household sharing deliberately changes the persisted shadow.
+  // Keep the old policy pinned above and the new policy pinned independently here.
   it("reproduces the recorded producer-market shadow exactly", async () => {
     const capture = await runShadow();
     if (process.env.UPDATE_TURN_GOLDEN === "1") {

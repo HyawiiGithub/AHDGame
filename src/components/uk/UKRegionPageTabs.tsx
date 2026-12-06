@@ -67,7 +67,7 @@ const AdminTab = dynamic(
 import type { StateOverviewResult } from "@/lib/states/overview/types";
 import type { ActiveModifier } from "@/lib/utils/approvalModifiers";
 import type { UKRegion } from "@/lib/constants/uk";
-import type { State, StateDemographics, DemographicCategory } from "@/lib/db/types";
+import type { State, StateDemographics } from "@/lib/db/types";
 import type {
   PartyOrgDisplay,
   SerializedPlayer,
@@ -96,7 +96,6 @@ interface UKRegionPageTabsProps {
       })
     | null;
   demographics: (Omit<StateDemographics, "lastUpdated"> & { lastUpdated: string | null }) | null;
-  categories: DemographicCategory[];
   censusData: RegionCensus | null;
   partyOrg: PartyOrgDisplay[];
   calculatedLeans: { economicLean: number; socialLean: number } | null;
@@ -125,7 +124,6 @@ export function UKRegionPageTabs({
   region,
   state,
   demographics,
-  categories,
   censusData,
   partyOrg,
   calculatedLeans,
@@ -168,7 +166,7 @@ export function UKRegionPageTabs({
           regionApprovalBase={regionApprovalBase}
         />
       ) : (
-        <div className="rounded-xl border border-card-border bg-card p-6 text-sm text-muted">
+        <div className="rounded-xl border border-card-border bg-card p-6 text-body text-muted">
           Overview data not yet available for this region. Try the Politics or Economy tab in the
           meantime.
         </div>
@@ -260,11 +258,11 @@ export function UKRegionPageTabs({
           <DemographicsAndTurnoutTab
             stateId={region.id}
             demographics={demographics}
-            categories={categories}
             censusData={censusData}
             turnoutData={turnoutData ?? null}
             countryId="UK"
             bucketProfile={bucketProfile}
+            population={state?.population ?? null}
           />
         );
       }

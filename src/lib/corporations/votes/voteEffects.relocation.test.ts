@@ -1,7 +1,7 @@
 /**
  * A passed relocation vote must not carry a private corporation into a fully
  * command economy, even when the vote was opened before the proposal gate
- * existed or before the destination's economy closed (ticket 1378).
+ * existed or before the destination's economy closed.
  */
 import { describe, expect, it, vi } from "vitest";
 import { ObjectId, type Db } from "mongodb";
@@ -44,11 +44,11 @@ describe("applyPassedVoteEffects relocation", () => {
       corporation,
       currentTurn: 1306,
     });
-    expect(commandEconomyRelocationBlock).toHaveBeenCalledWith(db, corporation, "UK", "DD");
+    expect(commandEconomyRelocationBlock).not.toHaveBeenCalled();
     expect(db.collection("corporations").updateOne).not.toHaveBeenCalled();
   });
 
-  it("moves it when the destination permits private enterprise", async () => {
+  it("keeps headquarters unchanged until the CEO completes the paid relocation", async () => {
     const db = createMockDb();
     commandEconomyRelocationBlock.mockResolvedValue(null);
     await applyPassedVoteEffects({
@@ -57,9 +57,7 @@ describe("applyPassedVoteEffects relocation", () => {
       corporation,
       currentTurn: 1306,
     });
-    const update = db.collection("corporations").updateOne.mock.calls[0];
-    expect(update?.[1]).toMatchObject({
-      $set: { countryId: "US", headquartersState: "TX" },
-    });
+    expect(db.collection("corporations").updateOne).not.toHaveBeenCalled();
+    expect(db.collection("corporationVotes").updateMany).not.toHaveBeenCalled();
   });
 });

@@ -9,8 +9,8 @@ import { corporateDiscretionaryCashGuard } from "@/lib/corporations/rules/discre
  * spent either way. See `calculatePlantSectorSplit` for the quote.
  */
 import type { Db, ObjectId } from "mongodb";
-import { getMongoClient } from "@/lib/mongodb";
-import { runTransactionWithSessionRetry } from "@/lib/db/transactionWithRetry";
+import { withSessionDb, boundSession } from "@/lib/db/sessionDb";
+import { hasProtectedConstructionProperty } from "@/lib/corporations/securedConstructionProperty";
 import type { Corporation, CorporateSector } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import type { CurrencyCode } from "@/lib/constants/currencies";
@@ -33,6 +33,8 @@ import {
   didPlantSectorSplitSucceed,
   type PlantSectorSplitQuote,
 } from "@/lib/corporations/plantSectorSplit";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
 
 export interface SplitResolution {
   quote: PlantSectorSplitQuote;
@@ -66,6 +68,7 @@ export async function attemptPlantSectorSplit(
     stateId: string;
     countryId: CountryId;
     currentTurn: number;
+    autonomous?: boolean;
     attackerFxRate: number;
     attackerCurrencyCode: CurrencyCode | undefined;
     /** Auditable roll in [0, 1). */
@@ -86,37 +89,30 @@ export async function attemptPlantSectorSplit(
   } = args;
   let resolution: SplitResolution | null = null;
   let rejection: SplitRejection | null = null;
-  // Production Mongo is standalone, so this body may run WITHOUT a transaction
-  // (see `runTransactionWithSessionRetry`). The attacker is debited before the
-  // plant writes, and on that path a later `SplitConflictError` will NOT roll
-  // the debit back, so record what was taken and refund it by hand.
-  let uncommittedDebit: { cashLocal: number; marketingStrength: number } | null = null;
 
   try {
-    await runTransactionWithSessionRetry(getMongoClient, async (session) => {
+    await withSessionDb(db, async (db) => {
+      const session = boundSession(db);
       resolution = null;
       rejection = null;
-      uncommittedDebit = null;
 
       // READ THESE IN SEQUENCE. A Mongo ClientSession cannot carry concurrent
-      // operations. Issued through Promise.all, all four reads raced to be the
-      // one that opens the transaction, each sending `startTransaction` at the
-      // same txnNumber; the first won and every loser came back with
-      // "Only servers in a sharded cluster can start a new transaction at the
-      // active transaction number" (ticket #1239). Despite the wording that is
-      // Mongo code 117 on an ordinary replica set, and because the race is in
-      // OUR call pattern rather than in the session, retrying on a fresh
-      // session cannot clear it: every attempt re-runs the same race.
-      const freshAttacker = await db
-        .collection<Corporation>("corporations")
-        .findOne({ _id: attacker._id }, { session });
-      const freshTarget = await db
-        .collection<CorporateSector>("corporateSectors")
-        .findOne({ _id: targetSectorId, stateId, corporationId: defender._id }, { session });
-      const freshDefender = await db
-        .collection<Corporation>("corporations")
-        .findOne({ _id: defender._id }, { session });
-      const existingOwnSector = await db.collection<CorporateSector>("corporateSectors").findOne(
+      // operations. Promise.all would race all four reads to open the transaction
+      // at the same txnNumber; the losers fail with code 117. The race is in our
+      // call pattern, so retrying on a fresh session cannot clear it.
+      const freshAttacker = await corporationsCollection(db).findOne(
+        { _id: attacker._id },
+        { session }
+      );
+      const freshTarget = await corporateSectorsCollection(db).findOne(
+        { _id: targetSectorId, stateId, corporationId: defender._id },
+        { session }
+      );
+      const freshDefender = await corporationsCollection(db).findOne(
+        { _id: defender._id },
+        { session }
+      );
+      const existingOwnSector = await corporateSectorsCollection(db).findOne(
         {
           stateId,
           sectorType: targetSector.sectorType,
@@ -129,6 +125,25 @@ export async function attemptPlantSectorSplit(
           status: 409,
           error: "The target changed before the split began. Refresh and try again.",
         };
+        return;
+      }
+
+      if (
+        hasProtectedConstructionProperty(freshTarget) ||
+        (existingOwnSector && hasProtectedConstructionProperty(existingOwnSector))
+      ) {
+        rejection = {
+          status: 409,
+          error: "A construction-financed site or an active property transfer cannot be split.",
+        };
+        return;
+      }
+      if (
+        args.autonomous &&
+        ((freshAttacker.lastAutoAttackTurn ?? -1) >= currentTurn ||
+          (freshDefender.lastAutoAttackedTurn ?? -1) >= currentTurn)
+      ) {
+        rejection = { status: 409, error: "This autonomous attack has already been settled." };
         return;
       }
 
@@ -203,7 +218,7 @@ export async function attemptPlantSectorSplit(
         freshAttacker,
         attackerFxRate
       );
-      const debit = await db.collection<Corporation>("corporations").updateOne(
+      const debit = await corporationsCollection(db).updateOne(
         {
           _id: freshAttacker._id,
           liquidCapital: { $gte: attackCostLocal },
@@ -226,15 +241,6 @@ export async function attemptPlantSectorSplit(
         };
         return;
       }
-      // Only outside a transaction does this need undoing by hand; inside one
-      // the abort reverses it for us.
-      if (!session) {
-        uncommittedDebit = {
-          cashLocal: attackCostLocal,
-          marketingStrength: quote.marketingStrengthCost,
-        };
-      }
-
       const succeeded = didPlantSectorSplitSucceed(quote.successProbability, randomRoll);
       let capacityTransferred = 0;
       let bookValueTransferredAnchor = 0;
@@ -249,7 +255,7 @@ export async function attemptPlantSectorSplit(
         bookValueTransferredAnchor = defenderBookValueAnchor * transferFraction;
         const now = new Date();
 
-        const targetWrite = await db.collection<CorporateSector>("corporateSectors").updateOne(
+        const targetWrite = await corporateSectorsCollection(db).updateOne(
           {
             _id: freshTarget._id,
             plantCount: openingCount,
@@ -279,7 +285,7 @@ export async function attemptPlantSectorSplit(
           );
 
         if (existingOwnSector) {
-          const attackerWrite = await db.collection<CorporateSector>("corporateSectors").updateOne(
+          const attackerWrite = await corporateSectorsCollection(db).updateOne(
             { _id: existingOwnSector._id },
             {
               $inc: {
@@ -319,9 +325,9 @@ export async function attemptPlantSectorSplit(
             updatedAt: now,
           };
           try {
-            await db
-              .collection<CorporateSector>("corporateSectors")
-              .insertOne(newSector as CorporateSector, { session });
+            await corporateSectorsCollection(db).insertOne(newSector as CorporateSector, {
+              session,
+            });
           } catch (error) {
             if (isCorporateSectorDuplicateKey(error)) {
               throw new SplitConflictError("Your sector changed during the split.");
@@ -331,6 +337,22 @@ export async function attemptPlantSectorSplit(
         }
       }
 
+      if (args.autonomous) {
+        await corporationsCollection(db).bulkWrite([
+          {
+            updateOne: {
+              filter: { _id: freshAttacker._id },
+              update: { $set: { lastAutoAttackTurn: currentTurn } },
+            },
+          },
+          {
+            updateOne: {
+              filter: { _id: freshDefender._id },
+              update: { $set: { lastAutoAttackedTurn: currentTurn } },
+            },
+          },
+        ]);
+      }
       resolution = {
         quote,
         succeeded,
@@ -342,32 +364,8 @@ export async function attemptPlantSectorSplit(
         capacityTransferred,
         bookValueTransferredAnchor,
       };
-      uncommittedDebit = null;
     });
   } catch (error) {
-    // Non-atomic path only: the cash and MS were already taken and no plant
-    // moved, so give them back before answering. Failing to refund would
-    // charge the attacker for a split that never happened.
-    const pendingRefund = uncommittedDebit as {
-      cashLocal: number;
-      marketingStrength: number;
-    } | null;
-    if (pendingRefund) {
-      uncommittedDebit = null;
-      await db
-        .collection<Corporation>("corporations")
-        .updateOne(
-          { _id: attacker._id },
-          {
-            $inc: {
-              liquidCapital: pendingRefund.cashLocal,
-              marketingStrength: pendingRefund.marketingStrength,
-            },
-            $set: { updatedAt: new Date() },
-          }
-        )
-        .catch(() => {});
-    }
     if (error instanceof SplitConflictError) {
       return { ok: false, status: 409, error: error.message };
     }

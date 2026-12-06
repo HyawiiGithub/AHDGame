@@ -1,6 +1,9 @@
+import type { ProducerGameConfig } from "./producerGameConfig";
 import type { EconomicInterventionPlan } from "@/lib/economy/interventionGovernance";
 
-export interface GameConfig {
+export interface GameConfig extends ProducerGameConfig {
+  /** Shadow records a counterfactual; only Enforced changes electricity clearing. */
+  electricityNetworkMode?: import("@/lib/electricityNetwork/rules/types").ElectricityNetworkMode;
   _id: string;
   /**
    * Which turn engine processes a new turn: "v1" (default when absent) or "v2".
@@ -33,6 +36,11 @@ export interface GameConfig {
     phaseReached?: string;
     at: Date;
     by?: string;
+    /**
+     * Old-world residue the post-reset scan found. Above zero, the turn system
+     * refuses to start or process a turn until a clean reset replaces this record.
+     */
+    residueViolations?: number;
   };
   /**
    * This world's OWN seed-roster upkeep denominators, captured at bootstrap.
@@ -90,11 +98,10 @@ export interface GameConfig {
   discordSuggestionsWebhookUrl?: string;
   /**
    * Deployment slug ({@link deploymentServiceSlug}) that owns the webhook URLs
-   * above — stamped whenever an admin saves them. Every send is suppressed when
-   * the running deployment does not match, so a database restored into a
-   * sandbox, staging, or local world cannot post its events into the players'
-   * Discord (#1208). Absent on worlds whose webhooks predate the stamp, which
-   * post as before.
+   * above, stamped whenever an admin saves them. Sends are suppressed when the
+   * running deployment does not match, so a restored sandbox, staging, or
+   * local world cannot post into the players' Discord. Absent on worlds whose
+   * webhooks predate the stamp, which post as before.
    */
   discordWebhookOwnerService?: string;
 
@@ -164,162 +171,175 @@ export interface GameConfig {
    */
   managementOverheadPpPerDoubling?: number;
   /**
-   * Funded producer market: >= 1 plans each plant's output from expected sales
-   * minus held stock, so inputs and staffing follow the plan. 0 or absent = off.
+   * Turn resilience. 0 or absent = today's behaviour. 1: a stale lock is taken
+   * over after about 3 minutes and a stopped turn retries from its failed step.
+   * 2: an interrupted corporation turn may also resume from its journal.
    */
-  producerDemandPlanStage?: number;
+  turnResilienceStage?: number;
+
   /**
-   * Funded producer market: >= 1 re-clears household spend that was stranded in
-   * sold-out lanes onto the household's other lanes with unsold supply, once, at
-   * the same posted prices. 0 or absent = off.
+   * Freight network: >= 1 gives a company's own cross-state hauls first use of
+   * the freight capacity that company owns in the origin state (the covered
+   * share is internal supply: no charge, no haul revenue); only the rest of its
+   * capacity joins the shared pool. >= 2 extends this to everything the company
+   * sells to the general market out of that state (its output share of the
+   * state's shipments rides its own trucks first; rivals get the remainder).
+   * 0 or absent = one shared first-come pool.
    */
-  producerSpilloverStage?: number;
-  /** With producerSpilloverStage on: share (0 to 1) of stranded spend that substitutes. Absent = 0.7. */
-  producerSpilloverShare?: number;
+  ownFreightFirstStage?: number;
+
   /**
-   * Funded producer market: >= 1 keeps a share of each public budget line's
-   * unfilled money in the public wallet for the next turn (instead of burning
-   * it at close), capped at four turns of the line's outlay. Support and grants
-   * are paid from what is left. 0 or absent = off.
+   * Basis of the regional output growth signal. Fresh worlds seed
+   * "value_added"; absent or unknown reads as "gross", the legacy basis.
    */
-  producerPublicCarryStage?: number;
-  /** Share of a short line's unfilled budget kept when the stage is on. Default 0.5. */
-  producerPublicCarryShare?: number;
+  outputBasis?: "gross" | "value_added";
   /**
-   * Funded producer market: > 0 limits how much of last turn's run a plant may
-   * shed in one turn (for example 0.15 = at most 15% a turn), so output and
-   * wages follow a glut down over several turns. 0 or absent = off.
+   * Operational switch for the Crisis v2 engine on new crises. True attaches a
+   * v2 instance (stages, blame, scars, forced events) to every crisis a
+   * template or disaster spawns, and mirrors living conflicts as v2 crises.
+   * Fresh worlds seed true; absent or false spawns crises on the legacy engine.
    */
-  producerRunPaceDrop?: number;
+  crisisV2StagesEnabled?: boolean;
   /**
-   * Funded producer market: > 0 caps AI free conversions per turn at this share
-   * of each country's operating capacity book value (for example 0.02). Unconverted
-   * losing sectors stay in the queue for the next turn. 0 or absent = off.
+   * Operational switch for the campaign money basis. True measures campaign
+   * income and costs against live national GDP per capita; absent or false
+   * keeps the era table. Fresh worlds seed true.
    */
-  producerConversionPaceShare?: number;
+  campaignLiveGdpBasisEnabled?: boolean;
   /**
-   * Funded producer market: > 0 keeps household income steady. Each country's
-   * household transfer share is held at its first-funded-turn level, and when
-   * planned household income (wages, operating payments, transfers) is under this
-   * many anchor units per turn, every country's transfers rise out of its own
-   * budget transfer lines until it is met. 0 or absent = off.
+   * Operational switch for cyber operations: player intelligence services,
+   * computer-run governments and background governments may launch them.
+   * Fresh worlds seed true; absent or false refuses every launch.
    */
-  producerHouseholdIncomeFloor?: number;
+  cyberOperationsEnabled?: boolean;
+
   /**
-   * Funded producer market: > 0 makes a seller mark its ask down as carried stock
-   * exceeds this many turns of its recent sales (down to the market floor) and
-   * write off a small share of the excess each turn. 0 or absent = off.
+   * Turns an AI company may stay insolvent and cashless before it is wound down
+   * and its plants pass to funded owners (nppInsolvencyDissolution). Whole
+   * number >= 1; absent = 30.
    */
-  producerStockCover?: number;
+  nppInsolvencyGraceTurns?: number;
+
   /**
-   * Funded producer market: a private company short of cash may owe wages and
-   * site bills until its payables reach this many turns of its full wage and
-   * site bill (producerCreditRules). Absent = the rule's default (2); 0 = no
-   * credit, companies run on cash only.
+   * Capacity builds paid from cash must leave this many turns of the plants'
+   * running bills (wages, site bills, inputs from their last receipts) unless
+   * the CEO confirms an override. Absent = 3, 0 = off.
    */
-  producerCreditRunTurns?: number;
+  capacityBuildReserveTurns?: number;
+
   /**
-   * Funded producer market: credit stops once a company's payables have gone
-   * this many turns without shrinking. Absent = the rule's default (4).
+   * NPP pass: >= 1 lets an AI company's existing sector whose main output lane
+   * went short last turn (units asked over delivered at least 1.33) and whose
+   * plant repays a new unit within the payback horizon size one growth step and
+   * ask a bank to fund it, even below its cash floor. Bank underwriting still
+   * applies (rules/shortageGrowthFinance). 0 or absent = off.
    */
-  producerCreditStuckTurns?: number;
+  nppShortageGrowthFinanceStage?: number;
   /**
-   * Funded producer market: >= 1 floors each buyer's reference price for a
-   * reachable good at the last funded clearing price (capped at 3x), so a country
-   * whose lagged price signal is stale can still compete in a short market.
-   * 0 or absent = off.
+   * AI company growth gate: >= 1 reads an existing sector's fill as the best
+   * per-product sell-through (sold plus own-site deliveries over offered)
+   * instead of sold over produced across all co-products, and scores
+   * short-lane pressure on the plant's most pressed product. 0 or absent = off.
    */
-  producerClearingReferenceStage?: number;
+  nppGrowthPerProductFillStage?: number;
   /**
-   * Funded producer market: >= 1 rebuilds each country's reachable book for the
-   * price phase from the funded market's own orders and cross-border fills
-   * instead of the modelled trade clearing. Receipts carry the seller and buyer
-   * country so the book is measured, not inferred. 0 or absent = off.
+   * AI company profit payout: >= 1 pays the household dividend on profit after
+   * this turn's tax (60% of the after-tax profit), never out of opening cash and
+   * not while opening cash is negative. >= 2 also holds AI sector founding and
+   * capacity builds unless opening cash covers a reserve of coupons and running
+   * costs. 0 or absent = off (60% of pre-tax profit).
    */
-  producerFundedBookStage?: number;
+  nppDividendAfterTaxStage?: number;
+  /** Short-lane growth finance requests a turn, on top of the ordinary cap. Absent = 128. */
+  nppShortageGrowthFinanceCandidateLimit?: number;
+  /** Payback horizon (turns) a short-lane growth step must earn back within. Absent = 100. */
+  nppShortageGrowthFinanceMaxPaybackTurns?: number;
+  /** Outstanding construction finance cap in turns of average profit. Absent = 24. */
+  nppShortageGrowthFinanceMaxExposureProfitTurns?: number;
+
   /**
-   * Funded producer market: >= 1 pays a share of the public funding left after
-   * the line carry, transition support and grants to the same country's
-   * households (weighted by wages) instead of burning it at close. Nothing is
-   * minted; the money is the funding the treasury outlay already paid for.
-   * 0 or absent = off.
+   * Labour system: >= 1 lets each country's national minimum wage law in force
+   * set its minimum wage Kaitz ratio, so the law floors low-pay sectors' wages
+   * (src/lib/labour/rules/minimumWageLaw.ts). An admin-set
+   * federalBudget.minimumWageKaitzRatio still wins. 0 or absent = off.
    */
-  producerProcurementSpillStage?: number;
-  /**
-   * Funded producer market: >= 1 lets a line that sold out at a profit grow by
-   * its book's measured shortage (units asked over units delivered last turn),
-   * at most doubling a turn, instead of a fixed step. 0 or absent = off.
-   */
-  producerShortageGrowthStage?: number;
-  /**
-   * Funded producer market: >= 1 counts a plant's deliveries to its own
-   * company's sites as sales for the demand plan and the zero-sales counter
-   * (valued at its asking price for the profit test), so a captive supplier is
-   * not read as idle and mothballed. Settlement is unchanged. 0 or absent = off.
-   */
-  producerCaptiveDeliveryStage?: number;
-  /**
-   * Funded producer market: >= 1 plans each product of a multi-product plant
-   * on its own and runs the plant at the highest product plan whose sold lines
-   * pay the plant's running cost per unit, never below the summed plan, so a
-   * glut in a cheap product no longer cuts a sold-out dear one. One-product
-   * plants are unchanged. >= 2 weighs that run against its marginal cost:
-   * the idle upkeep a plant owes at any run is left out of the test. 0 or
-   * absent = off.
-   */
-  producerJointRunStage?: number;
-  /**
-   * Funded producer market: >= 1 lets an AI owner reopen one mothballed plant a
-   * turn whose recipe's running plants face a measured shortage (units asked
-   * over delivered at least 1.5), instead of waiting on the legacy price
-   * ratio. 0 or absent = off.
-   */
-  producerFundedRestartStage?: number;
-  /** Share (0 to 1) of that leftover paid to households when the stage is on. Absent = 1. */
-  producerProcurementSpillShare?: number;
-  /**
-   * Funded producer market: >= 1 retires, with no cash, a share of the
-   * capacity of plants that have sold nothing for several turns. 0 or absent = off.
-   */
-  producerIdleRetireStage?: number;
+  minimumWageLawStage?: number;
+
   /**
    * Whole plants: >= 1 keeps every sector's capacity at a whole number of
    * plants (wear and credit counters, whole-plant build steps). Flip between
    * turns, after the conversion has run. 0 or absent = off.
    */
   wholePlantsStage?: number;
+
   /**
-   * Funded producer market transition package (classification of over-built
-   * sectors at the opening, struggling marks, support and free conversion for
-   * 48 turns after the switch). Absent or true = on. False = no package: an
-   * economy rebuilt from the seed has nothing to land softly, so its window is
-   * treated as already closed and idle retirement runs from the first turn.
+   * Wider economy: >= 1 gives every plant-country state a background buyer and
+   * seller, sized once from a market baseline and grown with real GDP. After
+   * the market clears, the buyer takes unsold plant output at the reference
+   * price at most and the seller fills unmet orders a little above it.
+   * Absent = 1 (on); 0 = off.
    */
-  producerTransitionPackageEnabled?: boolean;
+  wideEconomyStage?: number;
+
   /**
-   * Funded producer market: between 0 and 1, the remaining build time of each
-   * outstanding order in a plant whose output is short (measured on the
-   * funded book) is multiplied by this once. Absent or 1 = off. A fresh world
-   * starts far short of real demand, and 24 to 96 turn builds leave it short
-   * for days; the economy-only reset sets this.
+   * >= 1: the commodity price counts what the wider economy's seller sold as
+   * supply, as the country books and market screens do. Absent = 1 (on);
+   * 0 = off (the price reads plant and background-country offers only).
    */
-  producerShortageBuildFactor?: number;
-  /** Funded-turn price pace: largest per-turn move of a scarcity multiplier. Absent = 0.06. */
-  producerPriceMaxMove?: number;
-  /** Funded-turn price ceiling: largest scarcity multiplier. Absent = 10. */
-  producerPriceMaxMultiplier?: number;
+  wideEconomyPricingStage?: number;
+
+  /**
+   * >= 1: a lane whose new plant output goes more than 15% unsold for three
+   * turns running gets a bigger wider-economy buyer, up to 25% of demand,
+   * buying only unsold output at the reference price at most. Absent = 1
+   * (on); 0 = off (the buyer stays at its base size).
+   */
+  wideEconomySurplusStage?: number;
+
+  /**
+   * >= 1: each turn households in a growing economy get new money as income:
+   * twice the country's annual real GDP growth rate as a share of their
+   * income (wages plus transfers), at most 3%, nothing while it shrinks.
+   * Spent by the normal household rules. Absent = 1 (on); 0 = off.
+   */
+  newHouseholdIncomeStage?: number;
+
+  /**
+   * >= 1: each turn households in every populated state are topped up toward
+   * population times the average wage (householdSpendingPowerRules), as new
+   * money, phased in over `householdSpendingPowerRampTurns`. Absent = 1
+   * (on); 0 = off.
+   */
+  householdSpendingPowerStage?: number;
+  /** Per-year share of population times median income households can spend. Absent = rules default. */
+  householdSpendingPowerShare?: number;
+  /** Turns the top-up takes to reach full size. Absent = 72. */
+  householdSpendingPowerRampTurns?: number;
+  /** Turn the top-up began; stamped by the first live funded turn after it shipped. */
+  householdSpendingPowerStartTurn?: number;
+
+  /**
+   * Standing markup stores add to goods households buy through them, as a
+   * fraction of the wholesale price. Kept between 0.10 and 0.40; absent = 0.40.
+   */
+  storeMarkup?: number;
+
   /**
    * With producerIdleRetireStage on: share (0 to 1) of the book value of retired
    * capacity paid to the owner from the country's unspent public funding.
    * Absent = 0.5. Never paid when the pool is empty.
    */
   decommissionGrantShare?: number;
+
   /**
-   * Funded producer market: >= 1 lets a plant that sells almost nothing run
-   * and staff a 1% probe instead of 10%, and cuts upkeep on parked and idle
-   * capacity to a tenth. 0 or absent = off.
+   * How tech node effects from decades before the world's starting decade count
+   * (src/lib/techTree/rules/legacyTech.ts). Those nodes stay owned either way.
+   * "baseline": their effects keep their size but sit outside the research caps,
+   * so research adds on top. "off" or absent: they give no bonus, which is right
+   * for every fresh world. Cleared on a world reset.
    */
-  producerLowUseCostStage?: number;
+  legacyTechMode?: "baseline" | "off";
+
   /** Strength upkeep rollout stage (corporations/strengthUpkeep). 0 or absent = off. */
   strengthUpkeepStage?: number;
   /**
@@ -334,6 +354,28 @@ export interface GameConfig {
    */
   dominanceRunningCostScale?: number;
   /**
+   * Funded producer turns turn the fit, policy and event margin legs into a
+   * percentage of sold revenue, and pay subsidies as a government credit.
+   * Absent = on; false turns them off.
+   */
+  fundedRevenueEffects?: boolean;
+  /**
+   * Monopoly charge on funded turns: a revenue cut from the state share over
+   * 50% plus the country share over 30%. Absent = on; false = off.
+   */
+  fundedMonopolyCharge?: boolean;
+  /**
+   * Dominance cost on funded turns: operating costs rise by up to 15% at a
+   * 100% state share, in the dominated state only. Absent = on; false = off.
+   */
+  fundedDominanceCost?: boolean;
+  /**
+   * Multiplier (0 to 1] on the ordinary plant build price outside the 1991
+   * basis. Absent = the shipped default (PLANT_BUILD_PRICE_SCALE). Founding is
+   * not scaled. Set 1 to restore the previous prices without a deploy.
+   */
+  plantBuildPriceScale?: number;
+  /**
    * Honest balance sheets rollout stage: 1 counts bank construction loans and
    * overdrawn cash as debt in credit and share price. 0 or absent = off.
    */
@@ -346,8 +388,7 @@ export interface GameConfig {
   /**
    * Funded producer path: 1 charges management overhead as points of revenue on
    * funded sectors, since the margin stack that carries it is bypassed there.
-   * State-owned size cost and running dominance cost follow their own scale
-   * knobs. 0 or absent = off.
+   * State-owned size cost follows its own scale knob. Absent = on; 0 = off.
    */
   fundedOverheadStage?: number;
   /**
@@ -356,6 +397,8 @@ export interface GameConfig {
    * instead of nameplate staffing. 0 or absent = off.
    */
   fundedHeadcountStage?: number;
+  /** Labour system: >= 1 counts unemployed residents in the plant staffing tightness denominator. 0 or absent = off. */
+  labourStaffingSlackStage?: number;
   /**
    * Equity cashout limits: 1 caps the price the system equity pool pays for new
    * shares (no sentiment premium, no more than book or 15x trailing earnings per
@@ -373,6 +416,15 @@ export interface GameConfig {
    */
   fundedValuationStage?: number;
   /**
+   * With fundedValuationStage on: 1 values a supplier site whose output goes to
+   * its own company's other sites at this turn's lane price for those units
+   * (the receiving site carries the matching charge), so it is not valued at
+   * its book floor while its sister sites get the goods free. Valuation only:
+   * no site account, cash or profit line changes. Companies that book their own
+   * own-site entries are left as they are. 0 or absent = off.
+   */
+  fundedValuationOwnSiteCreditStage?: number;
+  /**
    * Market Adjustment event: 1 records each country's loss share of funded
    * capacity every turn and lets the event fire when it holds. 0 or absent = off.
    */
@@ -381,7 +433,7 @@ export interface GameConfig {
   groupSizeCostsStage?: number;
   /** Public media editorial stance and audience response rules. Missing means off. */
   mediaEditorialEnabled?: boolean;
-  /** Paid media and entertainment operating-model catalog. Default off. */
+  /** Paid media operating-model catalog. Default off. */
   mediaOperatingModelsEnabled?: boolean;
   /** Media ownership limits and censorship effects in the advertising market. Default off. */
   mediaRegulationEnabled?: boolean;
@@ -444,33 +496,8 @@ export interface GameConfig {
   /** Per-currency M1/M2 snapshots, monetary transmission, and central-bank operations. */
   moneySupplyEnabled?: boolean;
   /**
-   * Index funds rollout mode: off (disabled), partial (view + cron), full (+ trades).
-   * Legacy `indexFundsEnabled: true` is treated as full when mode is absent.
-   */
-  indexFundsMode?: "off" | "partial" | "full";
-  /**
-   * @deprecated Use `indexFundsMode`. When true and mode is absent, treated as full.
-   */
-  indexFundsEnabled?: boolean;
-  /**
-   * Labour/Unions economic system rollout mode. Graduated, each tier a superset
-   * of the previous (see docs/plans/2026-06-30-labour-system.md):
-   *   off    — today's economy, unchanged (default)
-   *   wages  — explicit labor cost, wage slider, min-wage law, automation tech
-   *   macro  — wages ↔ unemployment ↔ politics loop (the MVP goal)
-   *   unions — NPC unionization metric, strikes, union-busting, union laws
-   *   full   — player-run unions (capstone)
-   * Absent/unknown is treated as "off". Resolve via `getLabourSystemMode`.
-   */
-  labourSystemMode?: "off" | "wages" | "macro" | "unions" | "full";
-  /** Username of the admin who last changed the labour system mode. */
-  labourSystemModeUpdatedBy?: string;
-  /** When the labour system mode was last changed (ISO 8601). */
-  labourSystemModeUpdatedAt?: string;
-  /**
    * Structural market rework rollout mode (audit t806, "Nothing Wants to
    * Sell"). Graduated, each tier a superset of the previous (see
-   * docs/plans/2026-07-03-market-structural-plan.md):
    *   off         — today's economy, unchanged (default)
    *   realization — Fix 1: realized revenue scaled by lagged market price
    *   ledger      — Fix 3: commodity flow ledger + inventory (D0/D1)
@@ -557,19 +584,6 @@ export interface GameConfig {
   tradeConvergenceFullStartTurn?: number;
   inputDemandRealPhaseStartTurn?: number;
   /**
-   * Geographic freight rollout. Shadow records routes for calibration; active
-   * also feeds delivered state inputs into next turn's plant throughput.
-   */
-  freightSettlementMode?: "shadow" | "active";
-  /** Username of the admin who last changed the freight-settlement rollout. */
-  freightSettlementModeUpdatedBy?: string;
-  /** When the freight-settlement rollout was last changed (ISO 8601). */
-  freightSettlementModeUpdatedAt?: string;
-  /** World turn at which the freight-settlement rollout was last changed. */
-  freightSettlementModeUpdatedTurn?: number;
-  /** Governance record required for active freight settlement. */
-  freightSettlementIntervention?: EconomicInterventionPlan;
-  /**
    * Gradual freight-settlement ramp (markets plan Phase 4). When set, the
    * ACTIVE effect fades in linearly instead of landing at full strength on the
    * flip turn: a ramp fraction R = clamp01((turn - rampStartTurn) / rampTurns)
@@ -579,9 +593,8 @@ export interface GameConfig {
    * balance step into a measured phase-in so sales caps and the shipping bill
    * arrive together, gradually, with the effect visible each turn on the
    * markets tracker and the sector Freight tag. Unset (or rampTurns <= 0) → R is
-   * 1 whenever active, i.e. the pre-ramp instant-activation behavior, byte
-   * identical. Applies to whichever of freightSettlementMode:"active" /
-   * canonicalFreightBillingEnabled is on.
+   * 1, i.e. instant activation. Applies to the delivered-supply cap and to
+   * canonicalFreightBillingEnabled.
    */
   freightSettlementRampStartTurn?: number;
   freightSettlementRampTurns?: number;
@@ -655,49 +668,29 @@ export interface GameConfig {
    * src/lib/budget/rules/fiscalScale.ts. Unset or 0 changes nothing.
    */
   fiscalScaleStage?: number;
+
   /**
-   * Run the unified producer market in memory each turn beside the live engine
-   * and record a per-industry comparison in `producerMarketShadows`. Telemetry
-   * only: moves no money and writes no sector or corporation.
-   */
-  producerMarketShadowEnabled?: boolean;
-  /**
-   * First turn the funded producer market settles live (funded-market cutover).
-   * Unset keeps the legacy engine. Requires the opening conversion marker on the
-   * previous turn; once a funded turn has run, the world cannot return to
-   * legacy. See src/lib/market/producerMarket/liveMode.ts.
-   */
-  producerMarketLiveFromTurn?: number;
-  /**
-   * Turn the one-time entertainment commodity removal migration ran
-   * (migrateEntertainmentRemoval). Present means later turns skip it.
-   */
-  entertainmentCommodityRemovedAtTurn?: number;
-  /**
-   * Money wiring (interstate-logistics plan step 5, phase A): when true, a
-   * sector's input bill adds the landed-price premium for out-of-state
-   * sourcing (last turn's sourcingNetworkLoad doc) on top of the global lagged
-   * price ratio, so plants in states that source interstate/import actually
-   * pay for it. Off (or unset) → inputsCost is unchanged, matching the
-   * record-only sourcing pass behavior from before this flag existed.
+   * When true, a sector's input bill adds the landed-price premium for
+   * out-of-state sourcing (last turn's sourcingNetworkLoad doc) on top of the
+   * global lagged price ratio, so plants sourcing interstate/import actually
+   * pay. Off or unset leaves inputsCost unchanged.
    */
   interstateMoneyWiringEnabled?: boolean;
   /**
-   * Canonical freight billing v1 (issue #897, markets plan Phase 4): when
-   * true, the sourcing pass's per-state shipping money (charge = freight price
-   * x price TEU weight x units x hops on each accepted domestic haul) is
-   * persisted on the sourcingNetworkLoad doc and the next corporation turn
-   * apportions it: charges across buyer sectors in the destination state
-   * proportional to their input demand for the hauled commodity, haul revenue
-   * across freight-supplying sectors in the origin state proportional to
-   * their freight supply share. Both legs are persisted per sector as named
-   * lines (freightBillingCharge / freightBillingCredit) and ride sector costs
-   * and revenue. A transfer, not a sink: world totals of the two legs match.
-   * Off (or unset) → nothing is computed or written, matching the shadow-price
-   * behavior from before this flag existed. ENABLING IS A BALANCE CHANGE
-   * (~22M world-scale bill at audit calibration; the sourcing aggregates are
-   * DAILY money, spread over TURNS_PER_DAY when charged, ticket 1448) and
-   * merges only with a simulation report from scripts/sim/ per CONTRIBUTING.md.
+   * Canonical freight billing v1. When true, the sourcing pass's per-state
+   * shipping money (charge = freight price x price TEU weight x units x hops
+   * per accepted domestic haul) is persisted on the sourcingNetworkLoad doc
+   * and the next corporation turn apportions it: charges across buyer sectors
+   * in the destination state by input demand for the hauled commodity, haul
+   * revenue across freight-supplying sectors in the origin state by freight
+   * supply share. Both legs persist as named lines
+   * (freightBillingCharge / freightBillingCredit) and ride sector costs and
+   * revenue. A transfer, not a sink: world totals of the two legs match.
+   * Off or unset: nothing is computed or written.
+   *
+   * Enabling is a BALANCE CHANGE (sourcing aggregates are DAILY money, spread
+   * over TURNS_PER_DAY when charged) and merges only with a simulation report
+   * from scripts/sim/.
    */
   canonicalFreightBillingEnabled?: boolean;
   /**
@@ -709,17 +702,38 @@ export interface GameConfig {
   /** Governance record required when shortage-responsive sourcing is enabled. */
   shortageResponsiveSourcingIntervention?: EconomicInterventionPlan;
   /**
-   * Dark gate for sovereign tranche consolidation (#1001): folds below-floor
+   * Dark gate for sovereign tranche consolidation: folds below-floor
    * quarterly issuance rungs into the largest rung so small deficit quarters
    * stop minting sliver issues nobody holds. Default off until worldsim
    * evidence lands; ENABLING IS A BALANCE CHANGE and merges only with a
    * simulation report from scripts/sim/ per CONTRIBUTING.md.
    */
   sovereignIssuanceConsolidationEnabled?: boolean;
+  /**
+   * Stage gate for consolidated sovereign maturity refinancing. When true the
+   * novation, forced pool rollover and refunding paths add their replacement
+   * units to one shared bond per issuer, currency, coupon, term and turn
+   * instead of inserting one bond per maturing claim. Money, debt and units
+   * are identical either way; only the number of bond documents changes.
+   * On unless explicitly false, so a world that never stored the field still
+   * keeps its maturity walls bounded. Only an explicit false inserts one
+   * replacement bond per claim.
+   */
+  sovereignRolloverConsolidationEnabled?: boolean;
+  /**
+   * Stage gate for grouped sovereign coupon accrual. When true the Treasury
+   * phase freezes each turn's coupons as one claim per budget, currency and
+   * payee group (players apart from the bond pool, index funds and NPPs)
+   * instead of one claim per bond, so an unfunded Treasury's arrears queue
+   * grows by a couple of documents a turn rather than one per bond. Every
+   * payee is owed exactly what its per-bond claims summed to. Absent or false
+   * keeps one claim per bond.
+   */
+  sovereignCouponGroupedAccrualEnabled?: boolean;
   /** Dark gate for the index-fund 20 percent sovereign-bond allocation target. */
   indexFundBondLiquidityEnabled?: boolean;
   /**
-   * Dark gate for domestic sovereign-bond coverage (#1001): ensures one
+   * Dark gate for domestic sovereign-bond coverage: ensures one
    * home-sovereign bond fund per uncovered sovereign issuer so the existing
    * real-cash deploy pass can reach their paper. Default off until worldsim
    * evidence lands; ENABLING IS A BALANCE CHANGE and merges only with a
@@ -729,7 +743,7 @@ export interface GameConfig {
   /** Governance record required when the sovereign-bond allocation target is enabled. */
   indexFundBondLiquidityIntervention?: EconomicInterventionPlan;
   /**
-   * Dark gate for autonomous NPP index-fund redemption (#2120). When true,
+   * Dark gate for autonomous NPP index-fund redemption. When true,
    * autonomous NPP investing may redeem fund units (enqueueing a redemption
    * and, on the cron pass, selling holdings for cash), so the subscribe ->
    * rebalance -> redeem round trip is exercised by a non-player actor instead
@@ -794,6 +808,12 @@ export interface GameConfig {
    * See src/lib/market/clearing.ts (qualityPremiumMultiplier).
    */
   qualityPremiumPricingEnabled?: boolean;
+  /**
+   * Defence requirements board rollout stage. Absent or >= 1 has the ministry post
+   * production requirements every turn from each country's arsenal shortfall; 0 posts
+   * nothing and leaves tenders and existing contracts exactly as they were.
+   */
+  defenceBoardStage?: number;
   /** Funded political advertising orders, settled against unsold media output. */
   politicalMediaMarketEnabled?: boolean;
   /** Fresh-world explicit plant overhead. Default off preserves legacy residuals. */
@@ -878,14 +898,7 @@ export interface GameConfig {
    */
   extractionOutputScaleEnabled?: boolean;
   /**
-   * Shadow double-entry ledger master flag (audit: t841 FX blowup / ghost-bank
-   * / phantom-credit bug class). When on, financialTxLog emissions are ALSO
-   * mirrored into the shadow `ledgerEntries` collection and a per-turn
-   * reconciler (src/lib/ledger/reconcile.ts) asserts a conservation law and
-   * alarms on violations. SHADOW-ONLY (Phases 1-3): game behavior is unchanged;
-   * game code never reads the ledger. Off by default in prod seeds; on in the
-   * sim harness. Absent/false = off. See
-   * docs/plans/2026-07-05-shadow-ledger-plan.md.
+   * Shadow double-entry ledger flag. When on, financialTxLog emissions are also mirrored into `ledgerEntries` and a per-turn reconciler asserts a conservation law. Shadow-only: game code never reads it and behavior is unchanged. Absent/false = off.
    */
   ledgerShadow?: boolean;
   /**
@@ -1042,6 +1055,14 @@ export interface GameConfig {
    * delivery, expiry and cancellation continue. Preserved with gameConfig. */
   governmentContractsEnabled?: boolean;
 
+  /** Party joining and recruitment require adjacent territory. Missing means enabled.
+   * Operator choice is preserved across world resets. */
+  partyAdjacencyEnabled?: boolean;
+
+  /** Temporary confidence-gauge freeze. Missing means frozen. Explicitly enable
+   * to resume drift, events and formation changes. Preserved across resets. */
+  governmentConfidenceEnabled?: boolean;
+
   /**
    * Unified action audit spine master flag (forensics/alt-detection rework
    * plan §3.1). When on, `recordAudit`/`recordAuditBulk` writes normalized
@@ -1087,14 +1108,7 @@ export interface GameConfig {
   altScoringUpdatedAt?: string;
 
   /**
-   * Era price-level deflator for campaign finance (#2119). When true, campaign
-   * action fund costs and campaign income are scaled by the active era's price
-   * level relative to the modern baseline, so a 1953 world stops charging
-   * 2019-scale dollar costs while paying 2019-scale income. The per-region GDP
-   * ratio from #798 already varies WITHIN an era; this adds the BETWEEN-era
-   * price level on top. Default off (absent means off, byte-identical to
-   * today): enabling it is a balance change and merges only with a simulation
-   * report from scripts/sim/ per CONTRIBUTING.md.
+   * When true, campaign fund costs and income are scaled by the active era's price level relative to the modern baseline, so older eras don't pay modern-scale costs against modern-scale income. Default off (absent = off). Enabling is a balance change requiring a simulation report.
    */
   campaignEraPriceLevelEnabled?: boolean;
 }

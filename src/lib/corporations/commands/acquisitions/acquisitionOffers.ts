@@ -1,3 +1,4 @@
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
 import { controllerTransferBarrierError } from "./controllerTransferBarrier";
 import { referenceValuation, type ReferenceValuation } from "./referenceValuation";
 export {
@@ -28,9 +29,13 @@ import {
   meetsNppAcquisitionThreshold,
   nppAcquisitionMinimumPrice,
 } from "./rules";
+import { getGameStateCollection } from "@/lib/db/collections/gameState";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { acquisitionOffersCollection } from "@/lib/db/repositories/acquisitionOffers";
+import { logger } from "@/lib/observability/logger";
+import { acquisitionSettlementsCollection } from "@/lib/db/repositories/acquisitionSettlements";
 
 export const ACQUISITION_OFFER_DURATION_TURNS = 24;
-const OFFERS = "acquisitionOffers";
 
 type Result<T = object> = { ok: false; error: string; status: number } | ({ ok: true } & T);
 
@@ -104,7 +109,7 @@ export async function proposeAcquisitionOffer(
   const barred = acquisitionsBarredByDivestiture(acquirer, currentTurn);
   if (barred) return { ok: false, error: barred, status: 403 };
 
-  const existing = await db.collection<AcquisitionOffer>(OFFERS).findOne({
+  const existing = await acquisitionOffersCollection<AcquisitionOffer>(db).findOne({
     acquirerCorporationId: acquirer._id,
     targetCorporationId: target._id,
     status: "pending",
@@ -120,7 +125,7 @@ export async function proposeAcquisitionOffer(
   // (player caretaker appointed, CEO flipped, nationalization, deletion).
   // Auto-accept must never absorb a corp that is no longer genuinely AI-run,
   // and the valuation must reflect current economics, not a stale read.
-  const freshTarget = await db.collection<Corporation>("corporations").findOne({ _id: target._id });
+  const freshTarget = await corporationsCollection(db).findOne({ _id: target._id });
   if (!freshTarget) return { ok: false, error: "Target corporation no longer exists", status: 404 };
   if (freshTarget.countryOwnerId || freshTarget.ownershipState === "stateOwned")
     return { ok: false, error: "State-owned corporations cannot be acquired", status: 400 };
@@ -158,7 +163,7 @@ export async function proposeAcquisitionOffer(
     if (dealError) return { ok: false, error: dealError, status: 400 };
   }
   const now = new Date();
-  const offers = db.collection<AcquisitionOffer>(OFFERS);
+  const offers = acquisitionOffersCollection<AcquisitionOffer>(db);
 
   // Human-run target (including caretaker-run player corps): unchanged flow.
   // The offer stays pending until the target's CEO accepts, and the target's
@@ -206,7 +211,7 @@ export async function proposeAcquisitionOffer(
     };
   }
 
-  // AI-run target (#217): no human can accept, so resolve deterministically
+  // AI-run target: no human can accept, so resolve deterministically
   // against the asking price (reference valuation plus the NPP premium).
   const askingPrice = nppAcquisitionMinimumPrice(valuationAnchor);
   if (!meetsNppAcquisitionThreshold(priceAnchor, valuationAnchor)) {
@@ -260,14 +265,14 @@ export async function proposeAcquisitionOffer(
     // Executor threw after refunding the acquirer; nothing dangling stays
     // pending since no human could ever resolve it.
     await offers.updateOne(
-      { _id: offer._id },
+      { _id: offer._id, status: "accepted" },
       { $set: { status: "rejected", updatedAt: new Date() } }
     );
     throw err;
   }
   if (!result.ok) {
     await offers.updateOne(
-      { _id: offer._id },
+      { _id: offer._id, status: "accepted" },
       { $set: { status: "rejected", updatedAt: new Date() } }
     );
     return result;
@@ -312,18 +317,18 @@ export async function acceptAcquisitionOffer(
   }>
 > {
   const { offer, currentTurn } = input;
-  const offers = db.collection<AcquisitionOffer>(OFFERS);
+  const offers = acquisitionOffersCollection<AcquisitionOffer>(db);
 
   if (offer.status !== "pending")
     return { ok: false, error: "This offer is no longer open", status: 409 };
-  if (currentTurn > offer.expiresAtTurn)
+  if (currentTurn > offer.expiresAtTurn) {
+    await resolveAcquisitionOfferStatus(db, offer, "expired", currentTurn);
     return { ok: false, error: "This offer has expired", status: 400 };
+  }
 
   // The target's cash can grow while the offer waits (a float, an injection),
   // so the price floor is checked again against the company as it is now.
-  const target = await db
-    .collection<Corporation>("corporations")
-    .findOne({ _id: offer.targetCorporationId });
+  const target = await corporationsCollection(db).findOne({ _id: offer.targetCorporationId });
   if (target && !isNppAutoResolvableTarget(target)) {
     const dealError = playerTargetDealError(
       target,
@@ -350,7 +355,7 @@ export async function acceptAcquisitionOffer(
     // Executor threw mid-flight. Execution is resumable from the settlement
     // record, so release the claim and let the retry finish it.
     await offers.updateOne(
-      { _id: offer._id },
+      { _id: offer._id, status: "accepted" },
       { $set: { status: "pending", updatedAt: new Date() }, $unset: { resolvedAtTurn: "" } }
     );
     throw err;
@@ -359,14 +364,14 @@ export async function acceptAcquisitionOffer(
     // Terminal compensation already ran inside the executor: the offer must
     // NOT return to pending (a retry would re-debit and re-pay). It is closed.
     await offers.updateOne(
-      { _id: offer._id },
+      { _id: offer._id, status: "accepted" },
       { $set: { status: "failed", updatedAt: new Date() } }
     );
     return { ok: false, error: result.error, status: result.status };
   }
   if (!result.ok) {
     await offers.updateOne(
-      { _id: offer._id },
+      { _id: offer._id, status: "accepted" },
       { $set: { status: "pending", updatedAt: new Date() }, $unset: { resolvedAtTurn: "" } }
     );
     return result;
@@ -388,13 +393,113 @@ export async function acceptAcquisitionOffer(
   return result;
 }
 
+/** An accepted offer untouched this long has lost its executor; a live run finishes in seconds. */
+export const STRANDED_ACCEPTED_OFFER_MS = 15 * 60 * 1000;
+const STRANDED_OFFER_BATCH = 20;
+
+/**
+ * Finishes offers a dead process left at "accepted". The executor resumes from
+ * the pinned settlement record, so a rerun never pays a leg twice. An offer
+ * whose settlement is already applied is done and is skipped. Runs ahead of
+ * player deal actions, outside the turn.
+ */
+export async function resumeStrandedAcceptedOffers(
+  db: Db,
+  currentTurn: number,
+  now: Date = new Date()
+): Promise<{ resumed: number; failed: number }> {
+  const offers = acquisitionOffersCollection<AcquisitionOffer>(db);
+  const cutoff = new Date(now.getTime() - STRANDED_ACCEPTED_OFFER_MS);
+  const candidates = await offers
+    .find({
+      status: "accepted",
+      updatedAt: { $lt: cutoff },
+      resolvedAtTurn: { $gte: currentTurn - ACQUISITION_OFFER_DURATION_TURNS },
+    })
+    .limit(STRANDED_OFFER_BATCH)
+    .toArray();
+  if (candidates.length === 0) return { resumed: 0, failed: 0 };
+
+  const applied = new Set(
+    (
+      await acquisitionSettlementsCollection(db)
+        .find({ _id: { $in: candidates.map((o) => o._id) }, status: "applied" })
+        .project({ _id: 1 })
+        .toArray()
+    ).map((s) => s._id.toString())
+  );
+
+  let resumed = 0;
+  let failed = 0;
+  for (const offer of candidates) {
+    if (applied.has(offer._id.toString())) continue;
+    // Take the offer by bumping updatedAt so two workers do not resume it at once.
+    const claim = await offers.updateOne(
+      { _id: offer._id, status: "accepted", updatedAt: offer.updatedAt },
+      { $set: { updatedAt: now } }
+    );
+    if (claim.matchedCount === 0) continue;
+
+    try {
+      const result = await executeAgreedAcquisition({ db, offer, currentTurn });
+      if (result.ok) {
+        await offers.updateMany(
+          {
+            _id: { $ne: offer._id },
+            status: "pending",
+            $or: [
+              { targetCorporationId: offer.targetCorporationId },
+              { acquirerCorporationId: offer.targetCorporationId },
+            ],
+          },
+          { $set: { status: "withdrawn", updatedAt: now } }
+        );
+        resumed += 1;
+      } else if (result.terminal) {
+        await offers.updateOne(
+          { _id: offer._id, status: "accepted" },
+          { $set: { status: "failed", updatedAt: new Date() } }
+        );
+        failed += 1;
+      } else {
+        // Refused before any money moved: reopen it for the accepting side.
+        await offers.updateOne(
+          { _id: offer._id, status: "accepted" },
+          { $set: { status: "pending", updatedAt: new Date() }, $unset: { resolvedAtTurn: "" } }
+        );
+      }
+    } catch (err) {
+      // Left accepted: the next sweep retries after the stale window.
+      logger.error("acquisitionOffers", "resume of stranded accepted offer failed", err);
+    }
+  }
+  return { resumed, failed };
+}
+
 export async function resolveAcquisitionOfferStatus(
   db: Db,
   offer: AcquisitionOffer,
-  status: Extract<AcquisitionOfferStatus, "rejected" | "withdrawn">,
+  status: Extract<AcquisitionOfferStatus, "rejected" | "withdrawn" | "expired">,
+  currentTurn: number
+): Promise<Result> {
+  return withAtomicResult(db, (db) =>
+    resolveAcquisitionOfferStatusInTransaction(db, offer, status, currentTurn)
+  );
+}
+
+async function resolveAcquisitionOfferStatusInTransaction(
+  db: Db,
+  offer: AcquisitionOffer,
+  status: Extract<AcquisitionOfferStatus, "rejected" | "withdrawn" | "expired">,
   currentTurn: number
 ): Promise<Result> {
   if (offer.status !== "pending")
+    return { ok: false, error: "This offer is no longer open", status: 409 };
+  const claim = await acquisitionOffersCollection<AcquisitionOffer>(db).updateOne(
+    { _id: offer._id, status: "pending" },
+    { $set: { status, resolvedAtTurn: currentTurn, updatedAt: new Date() } }
+  );
+  if (claim.matchedCount === 0)
     return { ok: false, error: "This offer is no longer open", status: 409 };
   // A settlement may hold acquirer money while the offer sits pending (a
   // failed attempt reset the claim for a resumable retry). Withdrawing or
@@ -409,21 +514,11 @@ export async function resolveAcquisitionOfferStatus(
       now: new Date(),
       reason: `offer ${status} while a settlement held funds`,
     });
-    await db
-      .collection<Corporation>("corporations")
-      .updateOne(
-        { _id: offer.targetCorporationId, acquisitionSettlementId: offer._id },
-        { $unset: { acquisitionSettlementId: "" }, $set: { updatedAt: new Date() } }
-      );
-  }
-  const claim = await db
-    .collection<AcquisitionOffer>(OFFERS)
-    .updateOne(
-      { _id: offer._id, status: "pending" },
-      { $set: { status, resolvedAtTurn: currentTurn, updatedAt: new Date() } }
+    await corporationsCollection(db).updateOne(
+      { _id: offer.targetCorporationId, acquisitionSettlementId: offer._id },
+      { $unset: { acquisitionSettlementId: "" }, $set: { updatedAt: new Date() } }
     );
-  if (claim.matchedCount === 0)
-    return { ok: false, error: "This offer is no longer open", status: 409 };
+  }
   return { ok: true };
 }
 
@@ -445,8 +540,7 @@ export async function listDealsForCorp(
   db: Db,
   corpId: ObjectId
 ): Promise<{ incoming: DealSummary[]; outgoing: DealSummary[] }> {
-  const offers = await db
-    .collection<AcquisitionOffer>(OFFERS)
+  const offers = await acquisitionOffersCollection<AcquisitionOffer>(db)
     .find({
       status: "pending",
       $or: [{ targetCorporationId: corpId }, { acquirerCorporationId: corpId }],
@@ -455,13 +549,36 @@ export async function listDealsForCorp(
     .toArray();
   if (offers.length === 0) return { incoming: [], outgoing: [] };
 
+  // Expire stale offers lazily: the accept route refuses them but nothing else
+  // ever stamps "expired", so without this they read as pending forever.
+  const gameState = await (
+    await getGameStateCollection(db)
+  ).findOne({ _id: "current" }, { projection: { currentTurn: 1 } });
+  const currentTurn = gameState?.currentTurn ?? 0;
+  const staleIds = offers.filter((o) => o.expiresAtTurn < currentTurn).map((o) => o._id);
+  if (staleIds.length > 0) {
+    for (const offer of offers.filter((candidate) => candidate.expiresAtTurn < currentTurn)) {
+      await resolveAcquisitionOfferStatus(db, offer, "expired", currentTurn);
+    }
+    const live = offers.filter((o) => !staleIds.includes(o._id));
+    if (live.length === 0) return { incoming: [], outgoing: [] };
+    return listDealsFromOffers(live, db, corpId);
+  }
+
+  return listDealsFromOffers(offers, db, corpId);
+}
+
+async function listDealsFromOffers(
+  offers: AcquisitionOffer[],
+  db: Db,
+  corpId: ObjectId
+): Promise<{ incoming: DealSummary[]; outgoing: DealSummary[] }> {
   const corpIds = new Set<string>();
   for (const o of offers) {
     corpIds.add(o.acquirerCorporationId.toString());
     corpIds.add(o.targetCorporationId.toString());
   }
-  const corps = (await db
-    .collection<Corporation>("corporations")
+  const corps = (await corporationsCollection(db)
     .find({ _id: { $in: [...corpIds].map((id) => new ObjectId(id)) } })
     .project({ name: 1 })
     .toArray()) as Array<{ _id: ObjectId; name: string }>;

@@ -4,6 +4,16 @@ import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import type { PoliticalParty } from "@/lib/db/types";
 import { getPartyDetail, loadPartyLeaders } from "./partyDetail";
 
+// National GDP per capita is a database read; pin it to the era baseline so
+// these tests keep exercising the pre-existing scalar of exactly 1.0.
+vi.mock("@/lib/campaigns/nationalGdpBasis", async () => {
+  const { gdpBaselinePerCapita } = await import("@/lib/campaigns/rules/gdpBaseline");
+  return {
+    loadNationalGdpPerCapita: vi.fn(async (_db: unknown, countryId: string) =>
+      gdpBaselinePerCapita(countryId)
+    ),
+  };
+});
 vi.mock("@/lib/mongodb", () => ({ getDb: vi.fn() }));
 vi.mock("@/lib/turn/currentTurn", () => ({ getCurrentTurn: vi.fn() }));
 
@@ -139,6 +149,7 @@ describe("getPartyDetail", () => {
             _id: new ObjectId(),
             sequentialId: 100,
             name: "NPP One",
+            policies: { economic: -2, social: 1 },
             homeState: "TX",
             currentOffice: null,
             party: "2",
@@ -175,6 +186,14 @@ describe("getPartyDetail", () => {
     db.collectionMocks["gameConfig"]!.findOne.mockResolvedValue({ nppEconomyEnabled: true });
 
     const detail = await getPartyDetail(db as unknown as Db, party);
+    expect(detail.members.find((member) => member.name === "Player One")).toMatchObject({
+      economicPosition: 4,
+      socialPosition: 5,
+    });
+    expect(detail.members.find((member) => member.name === "NPP One")).toMatchObject({
+      economicPosition: -2,
+      socialPosition: 1,
+    });
 
     // Player (PA, pop 100k, GDP absent → scalar 1.0, matching the turn
     // processor's raw state.gdp): small-tier $5,000, tax 33% = 1,650.
@@ -628,7 +647,7 @@ describe("getPartyDetail", () => {
       } as unknown as PoliticalParty;
     }
 
-    async function detailWithPresence(presence: string[]) {
+    async function detailWithPresence(presence: string[], adjacencyEnabled = true) {
       const db: MockDb = createMockDb();
       const { getDb } = await import("@/lib/mongodb");
       vi.mocked(getDb).mockResolvedValue(db as unknown as Db);
@@ -640,6 +659,9 @@ describe("getPartyDetail", () => {
       db.collection("electedOfficials");
       db.collection("partyBudget");
       db.collection("gameConfig");
+      db.collectionMocks["gameConfig"]!.findOne.mockResolvedValue({
+        partyAdjacencyEnabled: adjacencyEnabled,
+      });
       db.collectionMocks["states"]!.find.mockReturnValue({
         toArray: async () => [{ _id: "NY" }, { _id: "PA" }, { _id: "CA" }],
       });
@@ -652,6 +674,11 @@ describe("getPartyDetail", () => {
       expect(detail.frontierRegions).toContain("NY");
       expect(detail.frontierRegions).toContain("PA");
       expect(detail.frontierRegions).not.toContain("CA");
+    });
+
+    it("reports every domestic region for the Join control when adjacency is disabled", async () => {
+      const detail = await detailWithPresence(["NY"], false);
+      expect(detail.frontierRegions).toEqual(["CA", "NY", "PA"]);
     });
 
     it("reports null for a party with no presence anywhere, meaning unrestricted", async () => {

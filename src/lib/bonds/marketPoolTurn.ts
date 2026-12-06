@@ -3,17 +3,14 @@
  *
  * 1. Re-size each pool's target to a share of its currency's latest broad
  *    money, so the pool scales with the economy it sits in.
- * 2. Sweep cash back out to depositors when the pool has hoarded far past
- *    the target. There is no inflow toward the target: it used to credit 2%
- *    of the shortfall every turn with no payer, and that new money funded
- *    about a quarter of all sovereign underwriting. A pool now holds only what
- *    it took in (purchases, coupons, maturities, QE), the same finite book as
- *    the equity pools. A sovereign issue the pool cannot afford stays unsold
- *    and places later, or an autonomous central bank monetizes part of it on
- *    its own counted balance sheet (`primaryMarket.ts`).
+ * 2. Sweep cash back out to depositors when the pool has hoarded far past the
+ *    target. There is no inflow toward the target: a pool holds only what it
+ *    took in, the same finite book as the equity pools. A sovereign issue the
+ *    pool cannot afford stays unsold and places later, or an autonomous central
+ *    bank monetizes part of it on its own counted balance sheet.
  * 3. Refresh the pool's appetite for each sovereign issuer in its currency
- *    from the sovereign-default demand model, so quotes on a CCC sovereign at
- *    four times GDP are thinner than on an AAA one.
+ *    from the sovereign-default demand model, so quotes on a distressed
+ *    sovereign are thinner than on a strong one.
  *
  * Runs at the top of the bond turn, before any coupon or trade.
  */
@@ -21,7 +18,6 @@
 import { calibratedPoolTarget, poolLiquidityAllocation } from "@/lib/moneySupply/rules/poolTarget";
 import type { Db } from "mongodb";
 import type { BondMarketPool } from "@/lib/db/types";
-import { BOND_MARKET_POOLS_COLLECTION } from "@/lib/db/types/bondMarketPool";
 import { COUNTRY_CURRENCY_MAP, type CurrencyCode } from "@/lib/constants/currencies";
 import type { CountryId } from "@/lib/constants/countries";
 import { BOND_POOL_M2_SHARE, debitBondPoolGated } from "@/lib/bonds/marketPool";
@@ -33,6 +29,9 @@ import {
   type BondPoolLedgerContext,
 } from "./marketPoolLedger";
 import { SOVEREIGN_ISSUANCE_INTERVAL_TURNS } from "@/lib/bonds/sovereign";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { moneySupplySnapshotsCollection } from "@/lib/db/repositories/moneySupplySnapshots";
+import { bondMarketPoolsCollection } from "@/lib/db/repositories/bondMarketPools";
 
 /** Cash above this multiple of target triggers a sweep... */
 export const BOND_POOL_SWEEP_TRIGGER_MULTIPLE = 2;
@@ -68,8 +67,7 @@ export async function sovereignFaceMaturingSoon(
   currency: CurrencyCode,
   turn: number
 ): Promise<number> {
-  const rows = await db
-    .collection<{ totalIssued?: number }>("bonds")
+  const rows = await bondsCollection<{ totalIssued?: number }>(db)
     .find(
       {
         issuerType: "sovereign",
@@ -89,8 +87,7 @@ export async function sovereignFaceMaturingSoonByCurrency(
   db: Db,
   turn: number
 ): Promise<Map<string, number>> {
-  const rows = await db
-    .collection<{ currencyCode?: string; totalIssued?: number }>("bonds")
+  const rows = await bondsCollection<{ currencyCode?: string; totalIssued?: number }>(db)
     .aggregate<{ _id: string | null; face: number }>([
       {
         $match: {
@@ -127,18 +124,44 @@ export async function sovereignFaceMaturingSoonByCurrency(
  */
 export async function latestMoneySupplyByCurrency(
   db: Db,
-  currencies: readonly CurrencyCode[]
+  currencies: readonly CurrencyCode[],
+  turn?: number
 ): Promise<Map<string, { m2?: number; turn: number; accountingVersion?: number }>> {
   if (currencies.length === 0) return new Map();
-  const rows = await db
-    .collection<{
-      currencyCode: string;
-      m2?: number;
-      turn: number;
-      accountingVersion?: number;
-    }>("moneySupplySnapshots")
+  const requested = [...new Set(currencies)];
+  const previous = Number.isSafeInteger(turn)
+    ? await moneySupplySnapshotsCollection<{
+        currencyCode: string;
+        m2?: number;
+        turn: number;
+        accountingVersion?: number;
+      }>(db)
+        .find(
+          { currencyCode: { $in: requested }, turn: { $in: [turn!, turn! - 1] } },
+          { projection: { currencyCode: 1, m2: 1, turn: 1, accountingVersion: 1 } }
+        )
+        .toArray()
+    : [];
+  const found = new Map<
+    string,
+    { currencyCode?: string; m2?: number; turn: number; accountingVersion?: number }
+  >();
+  for (const row of previous) {
+    const existing = found.get(row.currencyCode);
+    if (!existing || row.turn > existing.turn) {
+      found.set(row.currencyCode, row);
+    }
+  }
+  const missing = requested.filter((currency) => !found.has(currency));
+  if (missing.length === 0) return found;
+  const rows = await moneySupplySnapshotsCollection<{
+    currencyCode: string;
+    m2?: number;
+    turn: number;
+    accountingVersion?: number;
+  }>(db)
     .aggregate<{ _id: string; m2?: number; turn: number; accountingVersion?: number }>([
-      { $match: { currencyCode: { $in: [...new Set(currencies)] } } },
+      { $match: { currencyCode: { $in: missing } } },
       { $sort: { currencyCode: 1, turn: -1 } },
       {
         $group: {
@@ -150,7 +173,15 @@ export async function latestMoneySupplyByCurrency(
       },
     ])
     .toArray();
-  return new Map(rows.map((row) => [row._id, row]));
+  for (const row of rows) {
+    found.set(row._id, {
+      currencyCode: row._id,
+      m2: row.m2,
+      turn: row.turn,
+      accountingVersion: row.accountingVersion,
+    });
+  }
+  return found;
 }
 
 export async function processBondMarketPoolTurn(
@@ -159,10 +190,7 @@ export async function processBondMarketPoolTurn(
   now: Date,
   ledgerContext?: BondPoolLedgerContext | null
 ): Promise<BondMarketPoolTurnResult> {
-  const pools = await db
-    .collection<BondMarketPool>(BOND_MARKET_POOLS_COLLECTION)
-    .find({})
-    .toArray();
+  const pools = await bondMarketPoolsCollection<BondMarketPool>(db).find({}).toArray();
   const result: BondMarketPoolTurnResult = {
     poolsProcessed: 0,
     sweptLocalByCurrency: {},
@@ -181,13 +209,16 @@ export async function processBondMarketPoolTurn(
   const [latestByCurrency, rolloverByCurrency, snapshotByCountry] = await Promise.all([
     latestMoneySupplyByCurrency(
       db,
-      pools.map((pool) => pool._id)
+      pools.map((pool) => pool._id),
+      turn
     ),
     sovereignFaceMaturingSoonByCurrency(db, turn),
     loadCountrySovereignSnapshots(db, countriesByPool.flat(), turn),
   ]);
 
   return withBondPoolLedgerBatch(db, context, async (batch) => {
+    const metadataOps: import("mongodb").AnyBulkWriteOperation<BondMarketPool>[] = [];
+    const sweeps: Array<Promise<{ currency: CurrencyCode; ok: boolean; amount: number }>> = [];
     for (const [index, pool] of pools.entries()) {
       const currency = pool._id;
       const latest = latestByCurrency.get(currency);
@@ -211,10 +242,11 @@ export async function processBondMarketPoolTurn(
 
       const moves = planPoolCashMoves({ cashLocal: pool.cashLocal, targetCashLocal });
       if (moves.sweep > 0) {
-        const debit = await debitBondPoolGated(db, currency, moves.sweep, "sweepOut", now, {
-          ledgerContext: batch,
-        });
-        if (debit.ok) result.sweptLocalByCurrency[currency] = moves.sweep;
+        sweeps.push(
+          debitBondPoolGated(db, currency, moves.sweep, "sweepOut", now, {
+            ledgerContext: batch,
+          }).then((debit) => ({ currency, ok: debit.ok, amount: moves.sweep }))
+        );
       }
 
       const appetiteByCountry: Partial<Record<CountryId, number>> = {};
@@ -228,25 +260,38 @@ export async function processBondMarketPoolTurn(
         }
       }
 
-      await db.collection<BondMarketPool>(BOND_MARKET_POOLS_COLLECTION).updateOne(
-        { _id: currency },
-        {
-          $set: {
-            targetCashLocal,
-            liquidityTargetLocal: liquidityTarget,
-            appetiteByCountry,
-            lastTurn: turn,
-            updatedAt: now,
-            ...(calibration.m2Local !== undefined
-              ? {
-                  m2Local: calibration.m2Local,
-                  poolAccountingVersion: calibration.poolAccountingVersion,
-                }
-              : {}),
+      metadataOps.push({
+        updateOne: {
+          filter: { _id: currency },
+          update: {
+            $set: {
+              targetCashLocal,
+              liquidityTargetLocal: liquidityTarget,
+              appetiteByCountry,
+              lastTurn: turn,
+              updatedAt: now,
+              ...(calibration.m2Local !== undefined
+                ? {
+                    m2Local: calibration.m2Local,
+                    poolAccountingVersion: calibration.poolAccountingVersion,
+                  }
+                : {}),
+            },
           },
-        }
-      );
+        },
+      });
       result.poolsProcessed++;
+    }
+    const settledSweeps = await Promise.allSettled(sweeps);
+    for (const outcome of settledSweeps) {
+      if (outcome.status === "rejected") throw outcome.reason;
+      if (outcome.value.ok)
+        result.sweptLocalByCurrency[outcome.value.currency] = outcome.value.amount;
+    }
+    if (metadataOps.length) {
+      await bondMarketPoolsCollection<BondMarketPool>(db).bulkWrite(metadataOps, {
+        ordered: false,
+      });
     }
     return result;
   });

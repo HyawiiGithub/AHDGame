@@ -20,12 +20,9 @@ export interface Caucus {
    */
   slug: string;
   /**
-   * Slugs this caucus used to hold but renamed away from. Used to redirect old
-   * links to the current slug. **Reclaimable:** if another caucus in the same
-   * party later founds with (or renames to) one of these slugs, that slug must
-   * be removed from this caucus's `previousSlugs` so the new caucus owns the
-   * URL going forward. The reclaim sweep runs in any write path that creates
-   * or activates a slug claim (found, rename, restore-from-disbanded).
+   * Previously held slugs, used to redirect old links. Reclaimable: if another
+   * caucus in the same party later claims one, remove it here so the new caucus
+   * owns the URL. Swepthandled by any write path that claims a slug.
    */
   previousSlugs: string[];
   countryId: CountryId;
@@ -36,6 +33,8 @@ export interface Caucus {
   description: string;
   /** Hex color (e.g. "#d04848") used for the caucus badge / charts. */
   color: string;
+  logoUrl?: string | null;
+  ideology?: { economic: number; social: number } | null;
 
   /** Caucus chair: a player Character's _id. Null while the seat is vacant. */
   chairId: ObjectId | null;
@@ -56,6 +55,8 @@ export interface Caucus {
    * Rates above 4% incur a small per-turn loyalty hit on members.
    */
   taxRate: number;
+  /** Latest atomically collected campaign-income tax turn. */
+  lastTaxTurn?: number;
 
   /**
    * Caucus chair elections ride the party-leadership cycle. The turn processor

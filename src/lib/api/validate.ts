@@ -17,7 +17,7 @@ export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 export async function parseJsonBody<T>(
   request: Request,
   schema: ZodSchema<T>,
-  options?: { maxBytes?: number }
+  options?: { maxBytes?: number; allowEmpty?: boolean }
 ): Promise<{ success: true; data: T } | { success: false; error: string; status: number }> {
   const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BODY_BYTES;
 
@@ -36,7 +36,7 @@ export async function parseJsonBody<T>(
     if (text.length > maxBytes) {
       return { success: false, error: "Request body too large", status: 413 };
     }
-    raw = JSON.parse(text);
+    raw = options?.allowEmpty && text.trim() === "" ? {} : JSON.parse(text);
   } catch {
     return { success: false, error: "Invalid JSON body", status: 400 };
   }
@@ -58,7 +58,7 @@ export async function parseJsonBody<T>(
  * `request.formData()` throws `TypeError: Failed to parse body as FormData`
  * when a client sends a malformed, truncated, or aborted multipart upload —
  * a client-side bad request, not a server fault. Calling it unguarded turns
- * those into 500s plus noisy GlitchTip events. This wrapper converts the
+ * those into 500s plus noisy error events. This wrapper converts the
  * parse failure into a clean 400 the caller can return directly.
  */
 export async function parseFormData(

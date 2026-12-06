@@ -5,6 +5,7 @@ import { BLEND, FONT, BLEND_LABEL } from "@/components/blend/tokens";
 import { BlendScopeInline } from "@/components/blend/BlendScope";
 import { PrimaryCampaignControls } from "@/components/elections/primary/PrimaryCampaignControls";
 import { StatePickerModal } from "@/components/elections/primary/StatePickerModal";
+import { STATE_ORG_COST_ACTIONS } from "@/lib/elections/engine/constants";
 import { statePresenceNextCost } from "@/lib/campaigns/statePresenceCost";
 import { trackAction } from "@/lib/observability/actionBreadcrumb";
 import type { PrimaryStateActionKind } from "@/lib/db/types";
@@ -44,7 +45,7 @@ function Note({ children }: { children: React.ReactNode }) {
       style={{
         margin: "6px 0 0",
         fontFamily: FONT.sans,
-        fontSize: 13.5,
+        fontSize: 14,
         lineHeight: 1.5,
         color: BLEND.muted,
       }}
@@ -61,6 +62,24 @@ function attackLine(row: LiveAttackRow, currentTurn: number): string {
   const where = row.actorName ? `${row.actorName} in ${row.stateName}` : row.stateName;
   const left = Math.max(0, row.expiresTurn - currentTurn);
   return `${where}, ${left} ${left === 1 ? "turn" : "turns"} left`;
+}
+
+// Actions come out of the candidate; the money comes out of the campaign.
+// `camp.playerFunds` is the candidate's own balance and pays for the surge,
+// not for these.
+function attackAffordable(view: StateOperationsView, attack: AttackOption): boolean {
+  return (
+    view.positives.camp.playerActions >= attack.costActions &&
+    view.campaignFunds >= attack.costFunds
+  );
+}
+
+function attackBlockedReason(view: StateOperationsView, attack: AttackOption): string | null {
+  return view.positives.camp.playerActions < attack.costActions
+    ? `Needs ${attack.costActions} personal actions.`
+    : view.campaignFunds < attack.costFunds
+      ? `Needs ${money(attack.costFunds)} in the war chest.`
+      : null;
 }
 
 /**
@@ -128,17 +147,8 @@ export function StateOperationsSection({
     }
   };
 
-  // Actions come out of the candidate; the money comes out of the campaign.
-  // `camp.playerFunds` is the candidate's own balance and pays for the surge,
-  // not for these.
-  const canAfford = (attack: AttackOption) =>
-    camp.playerActions >= attack.costActions && view.campaignFunds >= attack.costFunds;
-  const reasonFor = (attack: AttackOption) =>
-    camp.playerActions < attack.costActions
-      ? `Needs ${attack.costActions} actions.`
-      : view.campaignFunds < attack.costFunds
-        ? `Needs ${money(attack.costFunds)} in the war chest.`
-        : null;
+  const canAfford = (attack: AttackOption) => attackAffordable(view, attack);
+  const reasonFor = (attack: AttackOption) => attackBlockedReason(view, attack);
 
   const chooseState = (stateId: string) => {
     if (!attackTarget) return;
@@ -167,7 +177,7 @@ export function StateOperationsSection({
         style={{
           margin: "0 0 18px",
           fontFamily: FONT.sans,
-          fontSize: 14.5,
+          fontSize: 14,
           lineHeight: 1.55,
           color: BLEND.muted,
         }}
@@ -211,7 +221,7 @@ export function StateOperationsSection({
               background: "transparent",
               padding: "7px 13px",
               fontFamily: FONT.mono,
-              fontSize: 10.5,
+              fontSize: 12,
               letterSpacing: ".08em",
               fontWeight: 700,
               textTransform: "uppercase",
@@ -223,7 +233,7 @@ export function StateOperationsSection({
           </button>
         </div>
         {builtStates.size > 0 && (
-          <p className="mt-2 text-xs text-success">
+          <p className="mt-2 text-body-sm text-success">
             Built this turn:{" "}
             {presence
               .filter((row) => row.builtThisTurn)
@@ -238,7 +248,7 @@ export function StateOperationsSection({
             style={{
               marginTop: 8,
               fontFamily: FONT.mono,
-              fontSize: 11,
+              fontSize: 12,
               color: presenceMessage.startsWith("✓") ? BLEND.positive : BLEND.negative,
             }}
           >
@@ -260,7 +270,7 @@ export function StateOperationsSection({
       {/* ── The field ─────────────────────────────────────────────────────── */}
       <div style={{ marginTop: 20, paddingTop: 18, borderTop: `1px solid ${BLEND.hairline}` }}>
         <Eyebrow>The field</Eyebrow>
-        <Note>Open a rival to act against them in a state.</Note>
+        <Note>Attacks use your personal actions and the campaign war chest.</Note>
         {view.opponents.length === 0 ? (
           <Note>You are running unopposed.</Note>
         ) : (
@@ -301,7 +311,7 @@ export function StateOperationsSection({
                     <span
                       style={{
                         fontFamily: FONT.sans,
-                        fontSize: 15.5,
+                        fontSize: 16,
                         fontWeight: 600,
                         color: BLEND.ink,
                       }}
@@ -312,7 +322,7 @@ export function StateOperationsSection({
                   <span
                     style={{
                       fontFamily: FONT.mono,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       color: BLEND.mutedDim,
                       flexShrink: 0,
                     }}
@@ -354,7 +364,7 @@ export function StateOperationsSection({
                                 style={{
                                   alignSelf: "center",
                                   fontFamily: FONT.mono,
-                                  fontSize: 10.5,
+                                  fontSize: 12,
                                   color: BLEND.mutedDim,
                                 }}
                               >
@@ -375,7 +385,7 @@ export function StateOperationsSection({
                             style={{
                               marginTop: 5,
                               fontFamily: FONT.mono,
-                              fontSize: 11,
+                              fontSize: 12,
                               color: BLEND.muted,
                             }}
                           >
@@ -404,7 +414,7 @@ export function StateOperationsSection({
               style={{
                 marginTop: 6,
                 fontFamily: FONT.mono,
-                fontSize: 11.5,
+                fontSize: 12,
                 color: BLEND.negative,
               }}
             >
@@ -427,7 +437,7 @@ export function StateOperationsSection({
           currentStateId={null}
           playerActions={camp.playerActions}
           busy={presenceBusy}
-          footnote="Paid from the campaign, not from you. Each level in a state costs more than the last."
+          footnote={`Costs ${STATE_ORG_COST_ACTIONS} campaign actions and campaign funds. Each level in a state costs more than the last.`}
           trailingFor={(s) => {
             const level = levelByState.get(s.id) ?? 0;
             const spent = presence.find((row) => row.stateId === s.id)?.spentThisTurn;
@@ -449,12 +459,105 @@ export function StateOperationsSection({
           playerActions={camp.playerActions}
           busy={busy !== null}
           footnote={attackTarget.attack.description}
-          trailingFor={() => `${attackTarget.attack.costActions} actions`}
+          trailingFor={() => `${attackTarget.attack.costActions} personal actions`}
           unaffordable={() => !canAfford(attackTarget.attack)}
           onPick={chooseState}
           onClose={() => setAttackTarget(null)}
         />
       ) : null}
     </section>
+  );
+}
+
+/**
+ * What the candidate can do about one state, for the presidential map's state
+ * panel: the rivals they can act against there, and what is live in the state in
+ * both directions. The same hub, prices and attack route as the full section;
+ * the state is already chosen, so there is no picker.
+ */
+export function StateOperationsHere({
+  view,
+  stateId,
+  busy,
+  onAttack,
+}: {
+  view: StateOperationsView;
+  stateId: string;
+  busy: string | null;
+  onAttack: StateOperationsSectionProps["onAttack"];
+}) {
+  const againstYou = view.liveAgainstYou.filter((row) => row.stateId === stateId);
+  return (
+    <div data-testid="state-operations-here">
+      <Eyebrow>Operations here</Eyebrow>
+      <Note>Attacks use your personal actions and the campaign war chest.</Note>
+      {againstYou.map((row) => (
+        <div
+          key={`${row.actorName}:${row.kind}`}
+          style={{ marginTop: 6, fontFamily: FONT.mono, fontSize: 12, color: BLEND.negative }}
+        >
+          Against you: {attackLine(row, view.currentTurn)}
+        </div>
+      ))}
+      {view.opponents.length === 0 ? (
+        <Note>You are running unopposed.</Note>
+      ) : (
+        view.opponents.map((o) => {
+          const liveHere = o.liveAgainstThem.filter((row) => row.stateId === stateId);
+          return (
+            <div
+              key={o.candidateId}
+              style={{ marginTop: 12, paddingTop: 10, borderTop: `1px solid ${BLEND.hairline}` }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <i
+                  aria-hidden
+                  style={{ width: 9, height: 9, borderRadius: 2, background: o.color }}
+                />
+                <span style={{ fontFamily: FONT.sans, fontSize: 14, fontWeight: 600 }}>
+                  {o.name}
+                </span>
+              </div>
+              <div style={{ marginTop: 8, display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {view.attacks.map((attack) => {
+                  const affordable = attackAffordable(view, attack);
+                  const pending = busy === `${o.candidateId}:${attack.kind}`;
+                  const reason = attackBlockedReason(view, attack);
+                  return (
+                    <button
+                      key={attack.kind}
+                      type="button"
+                      disabled={!affordable || pending}
+                      title={reason ?? attack.description}
+                      onClick={() => onAttack(o.candidateId, attack.kind, stateId)}
+                      style={{
+                        ...BLEND_LABEL,
+                        border: `1px solid ${affordable ? BLEND.negative : BLEND.hairlineStrong}`,
+                        background: "transparent",
+                        padding: "6px 11px",
+                        fontWeight: 700,
+                        cursor: affordable && !pending ? "pointer" : "not-allowed",
+                      }}
+                    >
+                      {pending
+                        ? "Working"
+                        : `${attack.label} · ${attack.costActions} personal actions`}
+                    </button>
+                  );
+                })}
+              </div>
+              {liveHere.map((row) => (
+                <div
+                  key={`${row.kind}`}
+                  style={{ marginTop: 5, fontFamily: FONT.mono, fontSize: 12, color: BLEND.muted }}
+                >
+                  Live against them: {attackLine(row, view.currentTurn)}
+                </div>
+              ))}
+            </div>
+          );
+        })
+      )}
+    </div>
   );
 }

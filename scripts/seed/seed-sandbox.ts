@@ -6,8 +6,7 @@
  *
  * Covers:
  *   - Full DE seed (regions, parties, demographics, statePartyOrg, stateMetrics,
- *     baselines, governmentFormation, legislation, budgets, seats, partyBudgets,
- *     unownedSectors)
+ *     baselines, governmentFormation, legislation, budgets, seats, partyBudgets)
  *   - UK central bank bootstrap
  *   - DE central bank bootstrap
  *   - nppEconomyEnabled → true in gameConfig
@@ -54,11 +53,9 @@ async function run() {
   await runDEStateMetrics(db);
   await runDEBaselines(db);
   await runDEGovernmentFormation(db);
-  await runDELegislation(db);
   await runDEBudgets(db);
   await runDESeats(db);
   await runDEPartyBudgets(db);
-  await runDEUnownedSectors(db);
   await runDESovereignCorp(db);
   await runDEElections();
 
@@ -110,11 +107,6 @@ async function runDEGovernmentFormation(db: Db) {
   await seedDEGovernmentFormation(db, log, PRESET);
 }
 
-async function runDELegislation(db: Db) {
-  const { seedDELegislation } = await import("@/lib/admin/seed/seedDE");
-  await seedDELegislation(db, log);
-}
-
 async function runDEBudgets(db: Db) {
   const { seedDeBudgets } = await import("@/lib/admin/seed/seedDeBudgets");
   await seedDeBudgets(db, false, log, PRESET);
@@ -128,11 +120,6 @@ async function runDESeats(db: Db) {
 async function runDEPartyBudgets(db: Db) {
   const { seedPartyBudgets } = await import("@/lib/admin/seed");
   await seedPartyBudgets(db, false, log);
-}
-
-async function runDEUnownedSectors(db: Db) {
-  const { seedUnownedSectors } = await import("@/lib/admin/seed");
-  await seedUnownedSectors(db, log, 1, PRESET);
 }
 
 async function runDESovereignCorp(db: Db) {

@@ -4,21 +4,10 @@ import type { OperatingSectorType } from "@/lib/constants/corporations";
 import type { LegalStructureId } from "@/lib/constants/legalStructures";
 
 /**
- * ES's money.
- *
- * ⚠ GENERATED FROM `__snapshots__/es.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
- *
- *     npx tsx scripts/countries/gen-country-economy.ts ES --force
- *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
- *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
+ * Generated from __snapshots__/es.pre-move.json, not transcribed.
+ * Regenerate: npx tsx scripts/countries/gen-country-economy.ts ES --force
+ * Exchange rate lives with the pair/year rates, not here.
+ * All figures are in local currency, not comparable across countries.
  */
 
 const currencyCode = "ESP" as CurrencyCode;
@@ -30,12 +19,10 @@ const baselineMonetary = {
   neutralPrimeRate: 14,
 };
 const sectorWeightsBase = {
-  manufacturing: 14,
+  manufacturing: 21,
   real_estate: 12,
   retail: 9,
   agriculture: 9,
-  media_entertainment: 8,
-  manufacturing_vehicles: 7,
   construction: 7,
   financial: 6,
   healthcare: 6,
@@ -44,7 +31,7 @@ const sectorWeightsBase = {
   logistics: 4,
   defense: 2,
   technology: 1,
-  media: 1,
+  media: 9,
 };
 // No REP_ECON row; the folder omits `repEcon` rather than defaulting it.
 // No COST_SCALE_ANCHORS row; the folder omits `costScaleAnchors` rather than defaulting it.
@@ -102,7 +89,7 @@ export const ES_ECONOMY: CountryEconomy = {
     byEra: {
       "1953": {
         agriculture: 25,
-        manufacturing: 18,
+        manufacturing: 19,
         construction: 10,
         energy: 10,
         extraction: 6,
@@ -112,23 +99,19 @@ export const ES_ECONOMY: CountryEconomy = {
         real_estate: 3,
         defense: 3,
         telecommunications: 2,
-        media: 2,
+        media: 3,
         healthcare: 2,
-        manufacturing_vehicles: 1,
         chemical_industries: 1,
-        media_entertainment: 1,
         technology: 0,
       },
       "1979": {
-        manufacturing: 18,
+        manufacturing: 23,
         agriculture: 10,
         retail: 9,
         construction: 8,
         energy: 7,
         real_estate: 7,
-        manufacturing_vehicles: 5,
         chemical_industries: 5,
-        media_entertainment: 7,
         financial: 3,
         healthcare: 3,
         defense: 3,
@@ -136,15 +119,13 @@ export const ES_ECONOMY: CountryEconomy = {
         logistics: 4,
         telecommunications: 2,
         technology: 1,
-        media: 3,
+        media: 10,
       },
       "1991": {
-        manufacturing: 14,
+        manufacturing: 21,
         real_estate: 12,
         retail: 9,
         agriculture: 9,
-        media_entertainment: 8,
-        manufacturing_vehicles: 7,
         construction: 7,
         financial: 6,
         healthcare: 6,
@@ -153,7 +134,7 @@ export const ES_ECONOMY: CountryEconomy = {
         logistics: 4,
         defense: 2,
         technology: 1,
-        media: 1,
+        media: 9,
       },
     },
   },

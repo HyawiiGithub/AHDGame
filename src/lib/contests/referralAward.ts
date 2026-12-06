@@ -1,3 +1,7 @@
+import * as Sentry from "@sentry/nextjs";
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
+import { afterCommit } from "@/lib/db/sessionDb";
+import { getCurrentTurn } from "@/lib/currentTurn";
 /**
  * Iteration referral contest award: the top three referrers of the iteration
  * (from the contest's stored standings) get Supporter for the whole next
@@ -6,16 +10,21 @@
  */
 import type { Db } from "mongodb";
 import { ObjectId } from "mongodb";
-import type { GameConfig, User } from "@/lib/db/types";
+
 import type { ContestWinner } from "@/lib/db/types/contestRound";
 import { applyPatreonStatus } from "@/lib/patreon/service";
 import { createNotification } from "@/lib/notifications";
 import { getContestRoundsCollection } from "./collection";
 import { REFERRAL_AWARD_WINNERS, referralGrantDecision } from "./rules";
+import { usersCollection } from "@/lib/db/repositories/users";
+import type { Document } from "mongodb";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
 
 export class ReferralAwardError extends Error {}
 
 export interface ReferralAwardInput {
+  roundId?: string;
+  turn?: number;
   /** Staff username, or "system" for the automatic award at an iteration change. */
   awardedBy: string;
   now?: Date;
@@ -35,15 +44,40 @@ export async function awardReferralContest(
   db: Db,
   input: ReferralAwardInput
 ): Promise<ReferralAwardResult> {
+  const roundId =
+    input.roundId ??
+    (
+      await getContestRoundsCollection(db).findOne(
+        { kind: "referrals_iteration", status: "active" },
+        { projection: { _id: 1 } }
+      )
+    )?._id;
+  if (!roundId) throw new ReferralAwardError("No referral contest is running");
+  return withTurnValueSettlement(
+    db,
+    "referral-contest-award",
+    input.turn ?? (await getCurrentTurn(db)),
+    (db) => awardReferralContestWork(db, { ...input, roundId }),
+    { sourceKey: roundId }
+  );
+}
+
+async function awardReferralContestWork(
+  db: Db,
+  input: ReferralAwardInput
+): Promise<ReferralAwardResult> {
   const now = input.now ?? new Date();
   const rounds = getContestRoundsCollection(db);
-  const active = await rounds.findOne({ kind: "referrals_iteration", status: "active" });
+  const active = await rounds.findOne({
+    _id: input.roundId,
+    kind: "referrals_iteration",
+    status: "active",
+  });
   if (!active) throw new ReferralAwardError("No referral contest is running");
 
   // Standings are already ranked, alt-filtered and limited to live players.
   const placed = active.standings.filter((s) => s.score > 0).slice(0, REFERRAL_AWARD_WINNERS);
-  const users = await db
-    .collection<User>("users")
+  const users = await usersCollection(db)
     .find(
       { _id: { $in: placed.map((s) => new ObjectId(s.subjectId)) } },
       {
@@ -93,14 +127,13 @@ export async function awardReferralContest(
   }
 
   // The last winners had their iteration; it ends now unless they won again.
-  const previous = await db
-    .collection<User>("users")
+  const previous = await usersCollection(db)
     .find({ supporterProvider: "contest" }, { projection: { _id: 1 } })
     .toArray();
   const toRevoke = previous.filter((u) => !winnerIds.has(u._id.toString())).map((u) => u._id);
   let revoked = 0;
   if (toRevoke.length > 0) {
-    const res = await db.collection<User>("users").updateMany(
+    const res = await usersCollection(db).updateMany(
       { _id: { $in: toRevoke }, supporterProvider: "contest" },
       {
         $set: { patreonTier: null, supporterProvider: null, patreonExpiresAt: now },
@@ -134,15 +167,21 @@ export async function awardReferralContest(
         });
       }
       outcomes[`winners.${index}.alreadySupporter`] = decision === "already_supporter";
-      await createNotification({
-        userId: user._id,
-        type: "system",
-        title: "You placed in the referral contest",
-        message:
-          decision === "already_supporter"
-            ? `You finished #${index + 1} with ${standing.score} referrals. Thank you for bringing new players in.`
-            : `You finished #${index + 1} with ${standing.score} referrals. Supporter benefits are yours for the whole next iteration.`,
-        metadata: { href: "/contests" },
+      await afterCommit(db, async () => {
+        try {
+          await createNotification({
+            userId: user._id,
+            type: "system",
+            title: "You placed in the referral contest",
+            message:
+              decision === "already_supporter"
+                ? `You finished #${index + 1} with ${standing.score} referrals. Thank you for bringing new players in.`
+                : `You finished #${index + 1} with ${standing.score} referrals. Supporter benefits are yours for the whole next iteration.`,
+            metadata: { href: "/contests" },
+          });
+        } catch (error) {
+          Sentry.captureException(error, { tags: { area: "benefit-notification" } });
+        }
       });
       winners.push({
         rank: index + 1,
@@ -175,10 +214,11 @@ export async function awardReferralContest(
       }
     ),
     // Keep the staff referral tracker's own counter in step with the contest.
-    db
-      .collection<GameConfig>("gameConfig")
-      .updateOne({ _id: "default" }, { $set: { referralContestStartedAt: now } }),
-    db.collection("users").updateMany({}, { $set: { referralContestCount: 0 } }),
+    gameConfigCollection(db).updateOne(
+      { _id: "default" },
+      { $set: { referralContestStartedAt: now } }
+    ),
+    usersCollection<Document>(db).updateMany({}, { $set: { referralContestCount: 0 } }),
   ]);
 
   return {

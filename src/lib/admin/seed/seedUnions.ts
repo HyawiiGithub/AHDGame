@@ -1,16 +1,19 @@
 import type { AnyBulkWriteOperation, Db } from "mongodb";
+import { isBackgroundInPreset } from "@/lib/world/eraRoster";
 import type { State } from "@/lib/db/types/state";
 import type { CorporateSector } from "@/lib/db/types/corporation";
 import type { Union } from "@/lib/db/types";
-import {
-  OPERATING_SECTOR_TYPES,
-  operatingSectorIdentity,
-  type CorporationType,
-} from "@/lib/constants/corporations";
+import { OPERATING_SECTOR_TYPES, type CorporationType } from "@/lib/constants/corporations";
 import type { CountryId } from "@/lib/constants/countries";
 import { getUnionName } from "@/lib/unions/unionNames";
 import { BASE_APPROVAL } from "@/lib/unions/unionDues";
-import { getOperatingSectorType } from "@/lib/constants/sectorStrategies";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { unionsCollection } from "@/lib/db/repositories/unions";
+import type { Document } from "mongodb";
+import { unionLeaderVotesCollection } from "@/lib/db/repositories/unionLeaderVotes";
+import { unionOrganizersCollection } from "@/lib/db/repositories/unionOrganizers";
+import { unionEndorsementsCollection } from "@/lib/db/repositories/unionEndorsements";
 
 /**
  * Starting annual dues charged per member on a freshly seeded union. 0, not a
@@ -49,16 +52,17 @@ export async function seedUnions(
 ): Promise<number> {
   if (reset) {
     await Promise.all([
-      db.collection("unions").deleteMany({}),
-      db.collection("unionEndorsements").deleteMany({}),
-      db.collection("unionLeaderVotes").deleteMany({}),
-      db.collection("unionOrganizers").deleteMany({}),
+      unionsCollection<Document>(db).deleteMany({}),
+      unionEndorsementsCollection<Document>(db).deleteMany({}),
+      unionLeaderVotesCollection<Document>(db).deleteMany({}),
+      unionOrganizersCollection<Document>(db).deleteMany({}),
     ]);
   }
 
-  const countryIds = await db
-    .collection<State>("states")
-    .distinct("countryId", { _id: { $not: /^NATIONAL_/ } });
+  // Background countries (#5702) run no sectors, so they get no unions.
+  const countryIds = (
+    await statesCollection(db).distinct("countryId", { _id: { $not: /^NATIONAL_/ } })
+  ).filter((countryId) => !isBackgroundInPreset(preset, countryId));
 
   const now = new Date();
   let upserted = 0;
@@ -66,22 +70,18 @@ export async function seedUnions(
   const pairs: {
     countryId: CountryId;
     sectorType: CorporationType;
-    industryModel: CorporateSector["industryModel"];
-    mediaDiscriminator: CorporateSector["mediaDiscriminator"];
   }[] = [];
 
-  // One world union per (country, operating lane): the vehicles and
-  // entertainment lanes keep their own unions under their canonical identity.
+  // One world union per (country, sector type).
   for (const rawCountryId of countryIds) {
     const countryId = rawCountryId as CountryId;
     for (const lane of OPERATING_SECTOR_TYPES) {
-      pairs.push({ countryId, ...operatingSectorIdentity(lane) });
+      pairs.push({ countryId, sectorType: lane });
     }
   }
 
-  for (const { countryId, sectorType, industryModel, mediaDiscriminator } of pairs) {
-    const unionType = getOperatingSectorType(sectorType, industryModel, mediaDiscriminator);
-    const name = getUnionName(countryId, unionType, preset);
+  for (const { countryId, sectorType } of pairs) {
+    const name = getUnionName(countryId, sectorType, preset);
     unionOps.push({
       updateOne: {
         // `null` matches an explicit null AND an absent field, so this is correct
@@ -89,16 +89,12 @@ export async function seedUnions(
         filter: {
           countryId,
           sectorType,
-          industryModel,
-          mediaDiscriminator,
           foundedByCharacterId: null,
         },
         update: {
           $setOnInsert: {
             countryId,
             sectorType,
-            industryModel,
-            mediaDiscriminator,
             name,
             ownerId: null,
             pendingLeaderCharacterId: null,
@@ -126,7 +122,7 @@ export async function seedUnions(
   }
 
   if (unionOps.length > 0) {
-    const result = await db.collection<Union>("unions").bulkWrite(unionOps, { ordered: true });
+    const result = await unionsCollection(db).bulkWrite(unionOps, { ordered: true });
     upserted = result.upsertedCount;
   }
 
@@ -138,8 +134,7 @@ export async function seedUnions(
   // raid or a corp-seeding order this function doesn't control.
   let sectorsAssigned = 0;
   if (pairs.length > 0) {
-    const worldUnions = await db
-      .collection<Union>("unions")
+    const worldUnions = await unionsCollection(db)
       .find(
         { foundedByCharacterId: null },
         {
@@ -147,31 +142,22 @@ export async function seedUnions(
             _id: 1,
             countryId: 1,
             sectorType: 1,
-            industryModel: 1,
-            mediaDiscriminator: 1,
           },
         }
       )
       .toArray();
     const worldUnionIdByPair = new Map(
-      worldUnions.map((u) => [
-        `${u.countryId}|${u.sectorType}|${u.industryModel ?? ""}|${u.mediaDiscriminator ?? ""}`,
-        u._id,
-      ])
+      worldUnions.map((u) => [`${u.countryId}|${u.sectorType}`, u._id])
     );
     const sectorOps: AnyBulkWriteOperation<CorporateSector>[] = [];
-    for (const { countryId, sectorType, industryModel, mediaDiscriminator } of pairs) {
-      const unionId = worldUnionIdByPair.get(
-        `${countryId}|${sectorType}|${industryModel ?? ""}|${mediaDiscriminator ?? ""}`
-      );
+    for (const { countryId, sectorType } of pairs) {
+      const unionId = worldUnionIdByPair.get(`${countryId}|${sectorType}`);
       if (!unionId) continue;
       sectorOps.push({
         updateMany: {
           filter: {
             countryId,
             sectorType,
-            industryModel,
-            mediaDiscriminator,
             representingUnionId: null,
           },
           update: { $set: { representingUnionId: unionId } },
@@ -179,9 +165,9 @@ export async function seedUnions(
       });
     }
     if (sectorOps.length > 0) {
-      const sectorResult = await db
-        .collection<CorporateSector>("corporateSectors")
-        .bulkWrite(sectorOps, { ordered: false });
+      const sectorResult = await corporateSectorsCollection(db).bulkWrite(sectorOps, {
+        ordered: false,
+      });
       sectorsAssigned = sectorResult.modifiedCount;
     }
   }

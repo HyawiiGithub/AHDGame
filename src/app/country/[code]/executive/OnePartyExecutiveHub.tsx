@@ -1,6 +1,6 @@
+import { formedGovernmentLabel } from "@/lib/country/rules/governmentStanding";
 import { getAuthUserWithCharacter } from "@/lib/auth";
 import { getDb } from "@/lib/mongodb";
-import Link from "next/link";
 import {
   getGovernmentFormationsCollection,
   getPMAppointmentVotesCollection,
@@ -15,7 +15,7 @@ import { PartyChip } from "@/app/congress/components/CongressShared";
 import { SectionLabel } from "@/components/ui";
 import { OfficePlaques } from "./components/OfficePlaques";
 import { getExecutiveIdentity } from "@/lib/constants/institutionIdentity";
-import { Avatar } from "@/components/Avatar";
+import { OfficeholderPortrait } from "@/components/OfficeholderPortrait";
 import type { Character, CongressLeader, ElectedOfficial, PoliticalParty } from "@/lib/db/types";
 import {
   type CountryId,
@@ -27,6 +27,8 @@ import { getPartyRoleLabel } from "@/lib/parties/partyRoleLabels";
 import { getCountryState } from "@/lib/countryState";
 import { ParliamentaryGovernmentActions } from "./components/ParliamentaryGovernmentActions";
 import { ExecutiveTabsClient } from "./ExecutiveTabsClient";
+import { ExecutiveStatusBanner } from "@/app/whitehouse/ExecutiveStatusBanner";
+import { executiveStatusPayload } from "@/lib/elections/rules/successionFill";
 import { formationTurnToLarpDate } from "@/lib/government/formationDate";
 import {
   checkAppointmentEligibility,
@@ -48,6 +50,12 @@ import {
   getConfidenceConsequenceLevel,
   CONFIDENCE_CONSEQUENCE_DESCRIPTIONS,
 } from "@/lib/onePartyState/rulingPartyPriorities";
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { electedOfficialsCollection } from "@/lib/db/repositories/electedOfficials";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { congressLeadersCollection } from "@/lib/db/repositories/congressLeaders";
 
 type PartyRowMeta = {
   seqKey: string;
@@ -120,7 +128,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
   const pmCharId = govFormation?.pmCharacterId ?? null;
   let premier: Character | null = null;
   if (pmCharId) {
-    premier = await db.collection<Character>("characters").findOne({ _id: pmCharId });
+    premier = await charactersCollection(db).findOne({ _id: pmCharId });
   }
 
   // Ceremonial Head of State — resolved via the config's isHeadOfState office
@@ -129,15 +137,11 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
   // the Premier (head of government) above. May be null when unseated.
   const hosOfficeType = getHeadOfStateOfficeType(config);
   const presidentOfficial = hosOfficeType
-    ? await db
-        .collection<ElectedOfficial>("electedOfficials")
-        .findOne({ countryId, officeType: hosOfficeType })
+    ? await electedOfficialsCollection(db).findOne({ countryId, officeType: hosOfficeType })
     : null;
   let president: Character | null = null;
   if (presidentOfficial?.characterId) {
-    president = await db
-      .collection<Character>("characters")
-      .findOne({ _id: presidentOfficial.characterId });
+    president = await charactersCollection(db).findOne({ _id: presidentOfficial.characterId });
   }
 
   // Chamber-leadership offices (CN: NPCSC Chairman, CPPCC Chairman) — read-only
@@ -147,11 +151,11 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
     if (!role) return null;
     // The surface stores the role as a plain string (constants stay decoupled
     // from db types); narrow it at the query boundary.
-    const leader = await db
-      .collection<CongressLeader>("congressLeaders")
-      .findOne({ role: role as CongressLeader["role"] });
+    const leader = await congressLeadersCollection(db).findOne({
+      role: role as CongressLeader["role"],
+    });
     if (!leader?.characterId) return null;
-    return db.collection<Character>("characters").findOne({ _id: leader.characterId });
+    return charactersCollection(db).findOne({ _id: leader.characterId });
   }
   const legislatureChair = await resolveCongressLeader(
     surface.legislatureChairPlaque?.congressLeaderRole
@@ -337,7 +341,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
   let viewerIsNpcDelegate = false;
   let viewerIsJointDeputy = false;
   if (user?.character) {
-    const seatRecord = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+    const seatRecord = await electedOfficialsCollection(db).findOne({
       characterId: user.character._id,
       countryId,
       officeType: lowerChamberKey,
@@ -345,7 +349,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
     viewerIsNpcDelegate = seatRecord != null;
     // Joint-sitting eligibility (head-of-state votes): a seat in EITHER chamber.
     if (usesHosAppointment) {
-      const jointSeat = await db.collection<ElectedOfficial>("electedOfficials").findOne({
+      const jointSeat = await electedOfficialsCollection(db).findOne({
         characterId: user.character._id,
         countryId,
         officeType: { $in: getJointSittingOfficeTypes(countryId) },
@@ -384,9 +388,9 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
     !govFormation.activeVoteId
   ) {
     const NO_CONFIDENCE_COOLDOWN_TURNS = 48;
-    const gameState = await db
-      .collection<{ _id: string; currentTurn: number }>("gameState")
-      .findOne({ _id: "current" });
+    const gameState = await gameStateCollection<{ _id: string; currentTurn: number }>(db).findOne({
+      _id: "current",
+    });
     const currentTurn = gameState?.currentTurn ?? 0;
 
     const lastVote = await getNoConfidenceVotesCollection(db)
@@ -405,8 +409,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
     viewerMayProposeNoConfidence = noConfidenceCooldownTurns === null;
   }
 
-  const allLowerOfficials = await db
-    .collection<ElectedOfficial>("electedOfficials")
+  const allLowerOfficials = await electedOfficialsCollection(db)
     .find({ officeType: lowerChamberKey, countryId })
     .toArray();
 
@@ -423,8 +426,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
       sortedParties.map(([key]) => Number.parseInt(key, 10)).filter((n) => !Number.isNaN(n))
     ),
   ];
-  const partyDocs = await db
-    .collection<PoliticalParty>("politicalParties")
+  const partyDocs = await politicalPartiesCollection(db)
     .find({ countryId, sequentialId: { $in: partySeqNums } })
     .toArray();
   const partyBySeq = new Map(partyDocs.map((party) => [String(party.sequentialId), party]));
@@ -439,7 +441,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
   const governingPartyDoc =
     govPartyId && !Number.isNaN(Number.parseInt(govPartyId, 10))
       ? (partyBySeq.get(govPartyId) ??
-        (await db.collection<PoliticalParty>("politicalParties").findOne({
+        (await politicalPartiesCollection(db).findOne({
           countryId,
           sequentialId: Number.parseInt(govPartyId, 10),
         })))
@@ -451,7 +453,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
     if (!Number.isNaN(seq)) {
       premierPartyDoc =
         partyBySeq.get(premier.party) ??
-        (await db.collection<PoliticalParty>("politicalParties").findOne({
+        (await politicalPartiesCollection(db).findOne({
           countryId,
           sequentialId: seq,
         }));
@@ -474,8 +476,8 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
       govPartyIds,
       partyBySeq
     );
-    if (result) {
-      oppositionLeaderChar = await db.collection<Character>("characters").findOne({
+    if (result?.chairId) {
+      oppositionLeaderChar = await charactersCollection(db).findOne({
         _id: result.chairId,
       });
       oppositionPartyDoc = result.partyDoc;
@@ -498,12 +500,13 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
     statusStripText = "Awaiting Formation";
   } else if (lostMajority) {
     statusStripText = "Formed (Lost Majority)";
-  } else if (formationType === "coalition") {
-    statusStripText = "Formed via Coalition";
-  } else if (formationType === "minority") {
-    statusStripText = "Formed via Minority";
-  } else if (formationType === "admin") {
-    statusStripText = "Formed via Admin";
+  } else if (formationType && governmentStatus === "formed") {
+    statusStripText = formedGovernmentLabel({
+      formationType,
+      seatsSupporting: governingSeats,
+      threshold: majorityThreshold,
+      coalitionPartnerCount: govFormation?.coalitionPartyIds?.length,
+    });
   } else if (governmentStatus === "formed") {
     statusStripText = "Formed";
   } else {
@@ -539,7 +542,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
     if (!Number.isNaN(seq)) {
       presidentPartyDoc =
         partyBySeq.get(presidentOfficial.party) ??
-        (await db.collection<PoliticalParty>("politicalParties").findOne({
+        (await politicalPartiesCollection(db).findOne({
           countryId,
           sequentialId: seq,
         }));
@@ -579,7 +582,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
 
       <section className="mb-2">
         <div className="flex items-center justify-between mb-4">
-          <h2 className="text-sm font-semibold text-muted">Executive leadership</h2>
+          <h2 className="text-body font-semibold text-muted">Executive leadership</h2>
         </div>
       </section>
 
@@ -705,7 +708,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
 
               <div className="mb-4 flex items-end justify-between gap-3">
                 <div>
-                  <div className="text-3xl font-bold tabular-nums text-foreground">
+                  <div className="text-display font-bold tabular-nums text-foreground">
                     {confidencePanel.confidence}
                     <span className="ml-1 text-body-sm font-normal text-muted">
                       / {MAX_CONFIDENCE}
@@ -713,7 +716,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
                   </div>
                 </div>
                 <span
-                  className={`inline-flex shrink-0 items-center rounded-full px-3 py-1 text-xs font-semibold uppercase tracking-wide ${confidenceBandBadgeClasses(confidencePanel.band)}`}
+                  className={`inline-flex shrink-0 items-center rounded-full px-3 py-1 text-body-sm font-semibold uppercase tracking-wide ${confidenceBandBadgeClasses(confidencePanel.band)}`}
                 >
                   {confidencePanel.band}
                 </span>
@@ -761,47 +764,29 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
         <div className="space-y-6">
           <div className="overflow-hidden rounded-2xl border border-card-border bg-card shadow-card">
             <div className="p-6">
-              <SectionLabel as="h3">Leader of the opposition</SectionLabel>
-              {oppositionLeaderChar ? (
-                <div className="flex items-center gap-4">
-                  <Link href={oppositionHref!} className="shrink-0">
-                    <Avatar
-                      url={oppositionLeaderChar.avatarUrl}
-                      name={oppositionLeaderChar.name}
-                      size="h-16 w-16"
-                      className="rounded-xl text-2xl ring-2 ring-card-border"
-                    />
-                  </Link>
-                  <div className="min-w-0 flex-1">
-                    <Link
-                      href={oppositionHref!}
-                      className="text-body-lg font-semibold text-foreground transition-colors hover:text-primary"
-                    >
-                      {oppositionLeaderChar.name}
-                    </Link>
-                    <div className="mt-1">
-                      {oppositionPartyDoc ? (
-                        <PartyChip
-                          partyName={oppositionPartyDoc.name}
-                          partyColor={oppositionPartyDoc.color}
-                          partyId={oppositionLeaderChar.party}
-                          countryId={countryId}
-                          logoUrl={oppositionPartyDoc.logoUrl}
-                        />
-                      ) : null}
-                    </div>
-                  </div>
+              <OfficeholderPortrait
+                role={<SectionLabel as="h3">Leader of the opposition</SectionLabel>}
+                holder={
+                  oppositionLeaderChar && {
+                    name: oppositionLeaderChar.name,
+                    avatarUrl: oppositionLeaderChar.avatarUrl,
+                    href: oppositionHref ?? undefined,
+                  }
+                }
+              />
+              {oppositionLeaderChar && oppositionPartyDoc && (
+                <div className="mt-2 flex justify-center">
+                  <PartyChip
+                    partyName={oppositionPartyDoc.name}
+                    partyColor={oppositionPartyDoc.color}
+                    partyId={oppositionLeaderChar.party}
+                    countryId={countryId}
+                    logoUrl={oppositionPartyDoc.logoUrl}
+                  />
                 </div>
-              ) : (
-                <div className="flex items-center gap-4">
-                  <div className="flex h-16 w-16 items-center justify-center rounded-xl bg-card-elevated text-2xl text-muted ring-2 ring-dashed ring-card-border">
-                    —
-                  </div>
-                  <div className="flex-1">
-                    <p className="italic text-muted">Vacant</p>
-                    <p className="mt-0.5 text-body-sm text-muted">{surface.oppositionNote}</p>
-                  </div>
-                </div>
+              )}
+              {!oppositionLeaderChar && (
+                <p className="mt-2 text-center text-body-sm text-muted">{surface.oppositionNote}</p>
               )}
             </div>
           </div>
@@ -881,7 +866,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
       commonsLine={{
         seatsSupporting: isPending ? 0 : governingSeats,
         threshold: majorityThreshold,
-        isMinority: !isPending && (formationType === "minority" || lostMajority),
+        isMinority: !isPending && (governingSeats < majorityThreshold || lostMajority),
         isPending,
         lostMajority,
         formationType: formationType ?? undefined,
@@ -891,6 +876,9 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
       quickLinksMode="hub"
       countryId={countryId}
     >
+      <ExecutiveStatusBanner
+        status={executiveStatusPayload(govFormation, executiveGameTime.currentTurn)}
+      />
       <ExecutiveTabsClient
         countryId={countryId}
         viewerIsLeader={viewerIsLeader}
@@ -899,7 +887,7 @@ export async function OnePartyExecutiveHub({ countryId }: { countryId: CountryId
         chrome={{
           governmentType: config.governmentType,
           executiveTermLimit: getExecutiveTermLimit(countryId),
-          hasDevolution: config.id === "UK",
+          hasDevolution: countryHasFeature("ukUi", config.id),
           ordersLabel: getExecutiveOrderNamePlural(countryId),
           legislatureName: config.legislature.name,
           legislaturePath: config.legislature.path,

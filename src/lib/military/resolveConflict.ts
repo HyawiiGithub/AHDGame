@@ -1,3 +1,5 @@
+import { afterCommit, unboundDb } from "@/lib/db/sessionDb";
+import { logger } from "@/lib/observability/logger";
 import type { Db } from "mongodb";
 import type { ConflictDoc } from "@/lib/db/types/conflict";
 import type { CountryId } from "@/lib/constants/countries";
@@ -13,11 +15,9 @@ function belligerents(c: ConflictDoc): CountryId[] {
 }
 
 /**
- * Stand a conflict down. Records the outcome, then walks every belligerent out of it
- * through `standDownCountry` — the same exit a separate peace uses for one country,
- * so the two cannot drift.
- *
- * Spec: docs/superpowers/specs/2026-07-26-occupation-territory-design.md
+ * Stand a conflict down. Records the outcome, then walks every belligerent out
+ * through `standDownCountry`, the same exit a separate peace uses, so the two
+ * cannot drift.
  */
 export async function resolveConflict(
   db: Db,
@@ -51,20 +51,26 @@ export async function resolveConflict(
 
   const attackerNation = analytics?.attackerNation ?? conflict.sideA.countries[0];
   const defenderNation = analytics?.defenderNation ?? conflict.sideB.countries[0];
-  await captureServerGameEvent({
-    db,
-    event: "war_ended",
-    distinctId: "system:conflict-lifecycle",
-    insertId: `war-ended:${conflict._id.toString()}`,
-    nationId: attackerNation,
-    turn: currentTurn,
-    properties: {
-      attacker_nation: attackerNation ?? "unknown",
-      defender_nation: defenderNation ?? "unknown",
-      outcome:
-        analytics?.endingType ??
-        (conflict.settlement || winner === "stalemate" ? "peace" : "victory"),
-    },
+  await afterCommit(db, async () => {
+    try {
+      await captureServerGameEvent({
+        db: unboundDb(db),
+        event: "war_ended",
+        distinctId: "system:conflict-lifecycle",
+        insertId: `war-ended:${conflict._id.toString()}`,
+        nationId: attackerNation,
+        turn: currentTurn,
+        properties: {
+          attacker_nation: attackerNation ?? "unknown",
+          defender_nation: defenderNation ?? "unknown",
+          outcome:
+            analytics?.endingType ??
+            (conflict.settlement || winner === "stalemate" ? "peace" : "victory"),
+        },
+      });
+    } catch (error) {
+      logger.error("conflict", "War outcome analytics failed", error);
+    }
   });
 
   for (const countryId of belligerents(conflict)) {

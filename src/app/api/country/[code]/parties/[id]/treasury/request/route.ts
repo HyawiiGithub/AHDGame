@@ -1,3 +1,4 @@
+import { vacateBannedOfficerSeats } from "@/lib/parties/bannedOfficers";
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
 import { requireAuthWithCharacter } from "@/lib/api/requireAuth";
@@ -19,8 +20,9 @@ import {
   formatPayoutCap,
   getEffectivePlayerPayoutCap,
 } from "@/lib/treasury/payoutCapValues";
+import { exceedsRequestFundsThreshold } from "@/lib/parties/rules/requestFundsThreshold";
 import {
-  canRequestFunds,
+  canUseFundsPolicy,
   createPendingTransaction,
   resolveTransactionApprovalMode,
 } from "@/lib/parties/pendingTreasuryTransactions";
@@ -33,18 +35,15 @@ interface RouteParams {
 // Auth: requireAuthWithCharacter; must be a member of THIS party
 // Errors: 400, 401, 403, 404, 429
 //
-// Member-initiated Request Funds. Always writes a
-// pendingTreasuryTransactions row (no immediate-execute path); the
-// approval-completion count varies with the party's current
+// Member-initiated Request Funds. Always writes a pendingTreasuryTransactions
+// row (no immediate-execute path); completion count depends on
 // `transactionApprovalMode`:
-//   - "single": one approver from {Treasurer, Chair, VC} satisfies it
-//   - "double": Treasurer + (Chair OR VC) — same as send/transfer
+//   - "single": one approver from {Treasurer, Chair, VC}
+//   - "double": Treasurer + (Chair OR VC)
 //
-// The requester NEVER auto-fills any slot, even if they hold an
-// officer seat (no auto-approvals for Request Funds — user-confirmed
-// 2026-05-23 spec). The pending row's `approvalModeAtPropose` records
-// the mode so the row finishes under the original rules even if the
-// party toggles modes mid-flight.
+// The requester NEVER auto-fills any slot, even holding an officer seat.
+// `approvalModeAtPropose` records the mode so the row finishes under the rules
+// in force at propose time even if the mode changes mid-flight.
 export async function POST(request: Request, { params }: RouteParams) {
   try {
     const { code, id: partyId } = await params;
@@ -79,6 +78,7 @@ export async function POST(request: Request, { params }: RouteParams) {
     if (transferGuard) return transferGuard;
 
     const party = await findPartyBySequentialId(db, partyId, countryId);
+    await vacateBannedOfficerSeats(db, party);
     if (!party) {
       return errorResponse(404, "Party not found");
     }
@@ -133,7 +133,10 @@ export async function POST(request: Request, { params }: RouteParams) {
     // With too few officers seated, double collapses to single so a single
     // officer (Chair/VC acting Treasurer) can approve the request.
     const mode = resolveTransactionApprovalMode(party);
-    const eligibility = canRequestFunds(party, mode, user.character._id);
+    const policy = party.fundsApprovalPolicies?.request;
+    const method =
+      policy && exceedsRequestFundsThreshold(amount, policy.threshold) ? policy.method : undefined;
+    const eligibility = canUseFundsPolicy(party, mode, "request", user.character._id, method);
     if (!eligibility.ok) {
       return errorResponse(400, eligibility.reason);
     }
@@ -157,8 +160,9 @@ export async function POST(request: Request, { params }: RouteParams) {
       success: true,
       pending: true,
       transactionId: row._id.toString(),
-      message:
-        mode === "single"
+      message: method
+        ? `Requested ${amount.toLocaleString()}. Awaiting the configured approvals.`
+        : mode === "single"
           ? `Requested $${amount.toLocaleString()}. Awaiting one officer approval.`
           : `Requested $${amount.toLocaleString()}. Awaiting Treasurer + Chair/VC approvals.`,
     });

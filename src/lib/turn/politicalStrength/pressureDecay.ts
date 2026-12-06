@@ -1,7 +1,9 @@
+import { withTurnValueSettlement } from "../withTurnValueSettlement";
 import type { Db } from "mongodb";
 import { getDb } from "@/lib/mongodb";
-import type { PartyStrengthPressure } from "@/lib/db/types";
+
 import { PRESSURE_DECAY_PER_TURN } from "./strengthConstants";
+import { partyStrengthPressureCollection } from "@/lib/db/repositories/partyStrengthPressure";
 
 /**
  * Per-geography PS pressure decay phase.
@@ -28,7 +30,13 @@ export async function processPressureDecay(
   injectedDb?: Db
 ): Promise<PressureDecayResult> {
   const db = injectedDb ?? (await getDb());
-  const col = db.collection<PartyStrengthPressure>("partyStrengthPressure");
+  return withTurnValueSettlement(db, "party-strength-pressure-decay", currentTurn, (db) =>
+    decayPressure(db, currentTurn, now)
+  );
+}
+
+async function decayPressure(db: Db, currentTurn: number, now: Date): Promise<PressureDecayResult> {
+  const col = partyStrengthPressureCollection(db);
 
   const result: PressureDecayResult = {
     rowsScanned: 0,

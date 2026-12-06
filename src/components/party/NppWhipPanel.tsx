@@ -268,14 +268,43 @@ export function NppWhipPanel({
     resolvedCountryId,
   ]);
 
-  // Whip a bill for a given chamber
-  const handleBillWhip = async (
-    billId: string,
-    chamberKey: string,
-    direction: "for" | "against"
+  const nationalOrRegionWhipUrl = () =>
+    endpointConfig?.whipUrl
+      ? endpointConfig.whipUrl
+      : isNational
+        ? whipUrl
+        : regionApiSubUrl(effectiveCountryId, stateId!, `party/${partyId}/whip`);
+
+  // Request construction runs inside the try so a throw still shows the network toast.
+  const postWhip = async (
+    whippingKey: string,
+    buildRequest: () => { url: string; body: Record<string, unknown> }
   ) => {
-    setWhippingId(billId);
+    setWhippingId(whippingKey);
     try {
+      const { url, body } = buildRequest();
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audience: "npp", ...body }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast(data.message, "success");
+        setRefreshKey((k) => k + 1);
+      } else {
+        showToast(apiErrorText(data, "Failed to issue whip"), "error");
+      }
+    } catch {
+      showToast("Network error", "error");
+    } finally {
+      setWhippingId(null);
+    }
+  };
+
+  // Whip a bill for a given chamber
+  const handleBillWhip = (billId: string, chamberKey: string, direction: "for" | "against") =>
+    postWhip(billId, () => {
       const useNationalEndpoint = isNational && chamberKey !== "stateLegislature";
       const url = endpointConfig?.whipUrl
         ? endpointConfig.whipUrl
@@ -287,82 +316,37 @@ export function NppWhipPanel({
               `party/${partyId}/whip`
             );
       const chamber = chamberKey === "stateLegislature" ? subNationalChamberKey : chamberKey;
-
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audience: "npp",
+      return {
+        url,
+        body: {
           targetType: "bill",
           targetId: billId,
           chamber,
           direction,
           mode: whipMode,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        showToast(data.message, "success");
-        setRefreshKey((k) => k + 1);
-      } else {
-        showToast(apiErrorText(data, "Failed to issue whip"), "error");
-      }
-    } catch {
-      showToast("Network error", "error");
-    } finally {
-      setWhippingId(null);
-    }
-  };
+        },
+      };
+    });
 
-  const handleLeadershipCandidacyWhip = async (
-    election: LeadershipElectionItem,
-    candidacyId: string
-  ) => {
-    setWhippingId(`${election.id}_${candidacyId}`);
-    try {
+  const handleLeadershipCandidacyWhip = (election: LeadershipElectionItem, candidacyId: string) =>
+    postWhip(`${election.id}_${candidacyId}`, () => {
       const targetType = election.type === "speaker" ? "speakerElection" : "leadershipElection";
+      const { legislature } = getCountryClientConfig(
+        (countryId ?? "US").toUpperCase() as CountryId
+      );
       const chamber =
         election.type === "speaker" ||
         election.type === "majority_leader" ||
         election.type === "minority_leader"
-          ? getCountryClientConfig((countryId ?? "US").toUpperCase() as CountryId).legislature
-              .lowerChamber.key
-          : (getCountryClientConfig((countryId ?? "US").toUpperCase() as CountryId).legislature
-              .upperChamber?.key ??
-            getCountryClientConfig((countryId ?? "US").toUpperCase() as CountryId).legislature
-              .lowerChamber.key);
-      const url = endpointConfig?.whipUrl
-        ? endpointConfig.whipUrl
-        : isNational
-          ? whipUrl
-          : regionApiSubUrl(effectiveCountryId, stateId!, `party/${partyId}/whip`);
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audience: "npp",
-          targetType,
-          targetId: election.id,
-          chamber,
-          direction: "for",
-          candidacyId,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        showToast(data.message, "success");
-        setRefreshKey((k) => k + 1);
-      } else {
-        showToast(apiErrorText(data, "Failed to issue whip"), "error");
-      }
-    } catch {
-      showToast("Network error", "error");
-    } finally {
-      setWhippingId(null);
-    }
-  };
+          ? legislature.lowerChamber.key
+          : (legislature.upperChamber?.key ?? legislature.lowerChamber.key);
+      return {
+        url: nationalOrRegionWhipUrl(),
+        body: { targetType, targetId: election.id, chamber, direction: "for", candidacyId },
+      };
+    });
 
-  const handleGovernmentVoteWhip = async (
+  const handleGovernmentVoteWhip = (
     voteId: string,
     direction: "for" | "against",
     targetType:
@@ -370,82 +354,34 @@ export function NppWhipPanel({
     /** Impeachments move between chambers as the case advances, so the item
      *  carries its own chamber rather than always using the lower one. */
     chamberOverride?: string
-  ) => {
-    setWhippingId(`cv_${voteId}_${direction}`);
-    try {
+  ) =>
+    postWhip(`cv_${voteId}_${direction}`, () => {
       const config = getCountryClientConfig((countryId ?? "US").toUpperCase() as CountryId);
       const chamber = chamberOverride ?? config.legislature.lowerChamber.key;
-      // A state party panel must post to its own region route. This handler
-      // previously always resolved the national URL, which was harmless while
-      // it only served PM and no-confidence votes (never shown on a state
-      // panel) but breaks a governor impeachment, which is.
-      const url = endpointConfig?.whipUrl
-        ? endpointConfig.whipUrl
-        : isNational
-          ? whipUrl
-          : regionApiSubUrl(effectiveCountryId, stateId!, `party/${partyId}/whip`);
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audience: "npp",
-          targetType,
-          targetId: voteId,
-          chamber,
-          direction,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        showToast(data.message, "success");
-        setRefreshKey((k) => k + 1);
-      } else {
-        showToast(apiErrorText(data, "Failed to issue whip"), "error");
-      }
-    } catch {
-      showToast("Network error", "error");
-    } finally {
-      setWhippingId(null);
-    }
-  };
+      // A state party panel must post to its own region route; the national
+      // URL breaks governor impeachment.
+      return {
+        url: nationalOrRegionWhipUrl(),
+        body: { targetType, targetId: voteId, chamber, direction },
+      };
+    });
 
-  const handleCabinetWhip = async (item: LeadershipElectionItem, direction: "for" | "against") => {
-    const nominationId = item.id;
-    setWhippingId(`cab_${nominationId}_${direction}`);
-    try {
+  const handleCabinetWhip = (item: LeadershipElectionItem, direction: "for" | "against") =>
+    postWhip(`cab_${item.id}_${direction}`, () => {
       const config = getCountryClientConfig((countryId ?? "US").toUpperCase() as CountryId);
       const chamber = config.upperElectionSystem
         ? (config.legislature.upperChamber?.key ?? config.legislature.lowerChamber.key)
         : config.legislature.lowerChamber.key;
-      const url = endpointConfig?.whipUrl
-        ? endpointConfig.whipUrl
-        : isNational
-          ? whipUrl
-          : regionApiSubUrl(effectiveCountryId, stateId!, `party/${partyId}/whip`);
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audience: "npp",
+      return {
+        url: nationalOrRegionWhipUrl(),
+        body: {
           targetType: item.targetType ?? "cabinetNomination",
-          targetId: nominationId,
+          targetId: item.id,
           chamber,
           direction,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        showToast(data.message, "success");
-        setRefreshKey((k) => k + 1);
-      } else {
-        showToast(apiErrorText(data, "Failed to issue whip"), "error");
-      }
-    } catch {
-      showToast("Network error", "error");
-    } finally {
-      setWhippingId(null);
-    }
-  };
+        },
+      };
+    });
 
   const summarizeBillWhips = (
     whips: Array<{
@@ -469,11 +405,11 @@ export function NppWhipPanel({
       <div className="rounded-lg border border-card-border bg-card px-4 py-3">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="space-y-1">
-            <p className="text-sm text-muted">
+            <p className="text-body text-muted">
               NPP Whips can be executed up to two times per bill or vote target. Each target keeps
               its own chamber-specific two-whip limit.
             </p>
-            <p className="text-xs text-muted">
+            <p className="text-body-sm text-muted">
               Soft bill whips add advisory pressure to autonomous NPP voting. Leadership,
               government, and cabinet NPP whips continue to use the current immediate hard-whip
               resolution path.
@@ -487,7 +423,7 @@ export function NppWhipPanel({
                   key={mode}
                   type="button"
                   onClick={() => setWhipMode(mode)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`rounded-md px-3 py-1.5 text-body-sm font-semibold transition-colors ${
                     active ? "bg-card-elevated text-foreground" : "text-muted hover:text-foreground"
                   }`}
                 >
@@ -512,7 +448,7 @@ export function NppWhipPanel({
               {showStateSelector && (
                 <div>
                   {noEligibleStates ? (
-                    <p className="text-sm text-muted italic">
+                    <p className="text-body text-muted italic">
                       No eligible states. State legislature whips are managed by State Chairs in
                       states with active party members.
                     </p>
@@ -521,7 +457,7 @@ export function NppWhipPanel({
                       value={selectedState}
                       onChange={(e) => setSelectedState(e.target.value)}
                       aria-label="Select state"
-                      className="w-full max-w-xs rounded-lg border border-card-border bg-card px-3 py-2 text-sm"
+                      className="w-full max-w-xs rounded-lg border border-card-border bg-card px-3 py-2 text-body"
                     >
                       <option value="">Select a state...</option>
                       {(eligibleStates ? sortByRegionLabel(eligibleStates, (s) => s.name) : []).map(
@@ -537,9 +473,11 @@ export function NppWhipPanel({
               )}
 
               {showStateSelector && !selectedState && !noEligibleStates ? (
-                <p className="text-sm text-muted italic">Select a state to view whippable bills</p>
+                <p className="text-body text-muted italic">
+                  Select a state to view whippable bills
+                </p>
               ) : bills.length === 0 ? (
-                <p className="text-sm text-muted italic">
+                <p className="text-body text-muted italic">
                   No bills to whip here. This room lists a bill only while your party holds NPP
                   (AI-controlled) legislators in this chamber and that bill is in an open vote.
                 </p>
@@ -556,7 +494,7 @@ export function NppWhipPanel({
                     >
                       <div className="flex items-start justify-between gap-4">
                         <div>
-                          <h4 className="font-medium text-sm">
+                          <h4 className="font-medium text-body">
                             <Link
                               href={`${legislatureUrl(effectiveCountryId)}?highlight=${item.bill.id}`}
                               className="hover:text-primary transition-colors"
@@ -565,11 +503,11 @@ export function NppWhipPanel({
                             </Link>
                           </h4>
                           <div className="flex items-center gap-2 mt-1">
-                            <span className="text-xs text-muted capitalize">
+                            <span className="text-body-sm text-muted capitalize">
                               {item.bill.status}
                             </span>
                             {whip.existingWhips.length > 0 && (
-                              <span className="text-xs px-2 py-0.5 rounded bg-primary/20 text-primary">
+                              <span className="text-body-sm px-2 py-0.5 rounded bg-primary/20 text-primary">
                                 {summarizeBillWhips(whip.existingWhips)} (
                                 {whip.existingWhips.length}
                                 /2)
@@ -582,14 +520,14 @@ export function NppWhipPanel({
                             onClick={() => handleBillWhip(item.bill.id, chamberKey, "for")}
                             disabled={!whip.canWhip || whippingId === item.bill.id}
                             title={!whip.canWhip ? "Maximum whip attempts reached" : undefined}
-                            className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {whippingId === item.bill.id ? "Issuing..." : "Whip FOR"}
                           </button>
                           <button
                             onClick={() => handleBillWhip(item.bill.id, chamberKey, "against")}
                             disabled={!whip.canWhip || whippingId === item.bill.id}
-                            className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {whippingId === item.bill.id ? "Issuing..." : "Whip AGAINST"}
                           </button>
@@ -604,7 +542,7 @@ export function NppWhipPanel({
         }}
         renderLeadership={() => {
           if (leadershipItems.length === 0) {
-            return <p className="text-sm text-muted italic">No active leadership elections.</p>;
+            return <p className="text-body text-muted italic">No active leadership elections.</p>;
           }
           return (
             <div className="space-y-3">
@@ -641,9 +579,9 @@ export function NppWhipPanel({
                     key={election.id}
                     className="rounded-lg border border-card-border bg-card p-4"
                   >
-                    <h4 className="font-medium text-sm mb-3">{headerLabel}</h4>
+                    <h4 className="font-medium text-body mb-3">{headerLabel}</h4>
                     {whip.existingWhips.length > 0 && (
-                      <div className="text-xs text-muted mb-2">
+                      <div className="text-body-sm text-muted mb-2">
                         Whips issued: {whip.existingWhips.length}/2
                       </div>
                     )}
@@ -654,7 +592,7 @@ export function NppWhipPanel({
                             handleGovernmentVoteWhip(election.id, "for", "pmAppointmentVote")
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_for`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_for` ? "Issuing..." : "Whip FOR"}
                         </button>
@@ -663,7 +601,7 @@ export function NppWhipPanel({
                             handleGovernmentVoteWhip(election.id, "against", "pmAppointmentVote")
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_against`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_against`
                             ? "Issuing..."
@@ -677,7 +615,7 @@ export function NppWhipPanel({
                             handleGovernmentVoteWhip(election.id, "for", "noConfidenceVote")
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_for`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_for`
                             ? "Issuing..."
@@ -688,7 +626,7 @@ export function NppWhipPanel({
                             handleGovernmentVoteWhip(election.id, "against", "noConfidenceVote")
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_against`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_against`
                             ? "Issuing..."
@@ -702,7 +640,7 @@ export function NppWhipPanel({
                             handleGovernmentVoteWhip(election.id, "for", "speakerVacateMotion")
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_for`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_for`
                             ? "Issuing..."
@@ -713,7 +651,7 @@ export function NppWhipPanel({
                             handleGovernmentVoteWhip(election.id, "against", "speakerVacateMotion")
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_against`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_against`
                             ? "Issuing..."
@@ -732,7 +670,7 @@ export function NppWhipPanel({
                             )
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_for`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_for`
                             ? "Issuing..."
@@ -748,7 +686,7 @@ export function NppWhipPanel({
                             )
                           }
                           disabled={!whip.canWhip || whippingId === `cv_${election.id}_against`}
-                          className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                          className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {whippingId === `cv_${election.id}_against`
                             ? "Issuing..."
@@ -774,7 +712,7 @@ export function NppWhipPanel({
                                     ? "Already whipped for this candidate"
                                     : undefined
                               }
-                              className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               {whippingId === whipKey
                                 ? "Issuing..."
@@ -794,7 +732,7 @@ export function NppWhipPanel({
         }}
         renderCabinet={() => {
           if (cabinetItems.length === 0) {
-            return <p className="text-sm text-muted italic">{t("noActiveNominations")}</p>;
+            return <p className="text-body text-muted italic">{t("noActiveNominations")}</p>;
           }
           return (
             <div className="space-y-3">
@@ -805,7 +743,7 @@ export function NppWhipPanel({
                 };
                 return (
                   <div key={item.id} className="rounded-lg border border-card-border bg-card p-4">
-                    <h4 className="font-medium text-sm mb-3">
+                    <h4 className="font-medium text-body mb-3">
                       <Link
                         href={
                           item.targetType === "scotusNomination"
@@ -818,7 +756,7 @@ export function NppWhipPanel({
                       </Link>
                     </h4>
                     {whip.existingWhips.length > 0 && (
-                      <div className="text-xs text-muted mb-2">
+                      <div className="text-body-sm text-muted mb-2">
                         Whips issued: {whip.existingWhips.length}/2
                       </div>
                     )}
@@ -826,14 +764,14 @@ export function NppWhipPanel({
                       <button
                         onClick={() => handleCabinetWhip(item, "for")}
                         disabled={!whip.canWhip || whippingId === `cab_${item.id}_for`}
-                        className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         {whippingId === `cab_${item.id}_for` ? "Issuing..." : "Whip FOR"}
                       </button>
                       <button
                         onClick={() => handleCabinetWhip(item, "against")}
                         disabled={!whip.canWhip || whippingId === `cab_${item.id}_against`}
-                        className="px-3 py-1.5 text-xs font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="px-3 py-1.5 text-body-sm font-medium rounded-md border border-card-border bg-card hover:bg-muted/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         {whippingId === `cab_${item.id}_against` ? "Issuing..." : "Whip AGAINST"}
                       </button>

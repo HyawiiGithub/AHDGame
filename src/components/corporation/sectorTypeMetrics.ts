@@ -1,21 +1,9 @@
 /**
- * Live KPI cells for a sector-type dossier.
- *
- * The design proposed three type-specific metrics per sector type (input
- * cover, foot traffic, loan book, audience reach, ...). Most of those describe
- * systems the game does not have, and a dossier that prints them as literals
- * is a static board wearing a live page's clothes. So every cell here resolves
- * from the sectors the corporation actually owns.
- *
- * Where the design's metric IS computable it keeps the design's label:
- * manufacturing still says "Line utilisation" and "Output mix", logistics
- * still says "Freight capacity", "Network coverage" and "Sprawl relief".
- * Where it is not, the slot is filled by the nearest live figure instead of a
- * dash, so the strip never carries a cell that means nothing.
- *
- * Money is deliberately NOT computed here. Revenue and profit are the first
- * two cells of the strip and they need the corp's currency formatter, so the
- * dossier builds them itself from the same sectors.
+ * Design's type-specific metrics mostly describe systems the game lacks, so
+ * each cell resolves from sectors the corp actually owns. Where a design metric
+ * is computable its label is kept; otherwise the nearest live figure fills the
+ * slot so no cell is a meaningless literal. Money KPIs are built by the dossier
+ * itself (needs the currency formatter), not here.
  */
 
 import type { OperatingSectorType } from "@/lib/constants/corporations";
@@ -26,11 +14,7 @@ import {
   type CommodityType,
   type ExtractableResource,
 } from "@/lib/constants/commodities";
-import {
-  SECTOR_STRATEGIES,
-  getOperatingSectorType,
-  getStrategyForOperatingModel,
-} from "@/lib/constants/sectorStrategies";
+import { SECTOR_STRATEGIES, getStrategy } from "@/lib/constants/sectorStrategies";
 import { facilityPlural } from "@/lib/constants/facilityVocabulary";
 import { formatFillPercent, formatUnits } from "./plantsPresentation";
 import type { SectorDetail } from "./CorporationPageTypes";
@@ -120,30 +104,19 @@ export function typeMarketShare(sectors: SectorDetail[]): number | null {
  * The strategy a sector is actually running, resolved the way the ENGINE
  * resolves it.
  *
- * A stored `strategyId` can name a strategy this type no longer has (a rename,
- * a removed production method, a row that predates a rebalance). `getStrategy`
- * is the turn processor's own resolver and falls back to the type's first
- * strategy; going through it means this module, the strategy panel and the
- * engine cannot disagree about which recipe a sector is on. Rolling a private
- * fallback here is what let the panel silently drop such a sector while this
- * file still counted it.
+ * A stored `strategyId` can name a strategy this type no longer has.
+ * `getStrategy` is the turn processor's own resolver and falls back to the
+ * type's first strategy, so this module, the strategy panel and the engine
+ * cannot disagree. A private fallback here is what let the panel silently
+ * drop such a sector while this file still counted it.
  */
 export function resolveSectorStrategy(sector: SectorDetail) {
-  const type = getOperatingSectorType(
-    sector.sectorType,
-    sector.industryModel,
-    sector.mediaDiscriminator
-  ) as OperatingSectorType;
+  const type = sector.sectorType as OperatingSectorType;
   if (!SECTOR_STRATEGIES[type]?.length) return null;
   // `corporationDetail` already normalises an absent id to "standard", so this
   // only matters for a row that arrives with one; kept so the function is
   // correct on its own terms, the same way every other caller writes it.
-  return getStrategyForOperatingModel(
-    sector.sectorType,
-    sector.strategyId ?? "standard",
-    sector.industryModel,
-    sector.mediaDiscriminator
-  );
+  return getStrategy(sector.sectorType, sector.strategyId ?? "standard");
 }
 
 const strategyFor = resolveSectorStrategy;
@@ -189,9 +162,8 @@ const FOSSIL_INPUTS: readonly CommodityType[] = ["coal", "oil", "natural_gas"];
  * Share of these sites' input basket that is coal, oil or gas.
  *
  * The design asked for "fuel mix" on energy and it is the one energy metric
- * that falls straight out of the strategies: Conventional and Hydraulic
- * Fracturing buy hydrocarbons, Renewables Focus buys electronics and rare
- * earths instead.
+ * that falls straight out of the strategies: Conventional power buys hydrocarbons,
+ * Renewables Focus buys electronics and rare earths instead.
  */
 export function typeFossilShare(sectors: SectorDetail[]): number | null {
   let fossil = 0;
@@ -348,8 +320,8 @@ function buildMetric(
       return {
         label: "Deposit capacity",
         value: formatUnits(capacity),
-        sub: "extractable per turn nearby",
-        help: "What the states you hold mines in can yield per turn of the resources your current strategies extract. Counted once per state.",
+        sub: "extractable per day nearby",
+        help: "What the states you hold mines in can yield per financial day (24 turns) of the resources your current strategies extract. Counted once per state.",
       };
     }
     case "freightCapacity": {

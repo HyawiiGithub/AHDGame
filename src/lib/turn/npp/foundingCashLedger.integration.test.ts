@@ -8,7 +8,9 @@ import { reconcileLedger } from "@/lib/ledger/reconcile";
 import { resetLedgerShadowFlagCache } from "@/lib/ledger/featureFlag";
 import type { LedgerEntry } from "@/lib/ledger/types";
 import { processNppCorporationDecisions } from "@/lib/turn/nppCorporationBehavior";
-import { computeUnownedHeadroomUnits } from "@/lib/market/unownedHeadroom";
+import { getStrategy } from "@/lib/constants/sectorStrategies";
+import { foundingStarterUnits } from "@/lib/corporations/foundingPlant";
+import { COMMODITY_BASE_PRICES, type CommodityType } from "@/lib/constants/commodities";
 import { glutStaggerEligible } from "./cohort";
 import {
   applyCorporationCashWrites,
@@ -23,6 +25,7 @@ beforeEach(() => {
 });
 const TURN = 25;
 const cases = [
+  { countryId: "CA", currencyCode: "CAD", rate: 1.3698, stateId: "CA_ON" },
   { countryId: "US", currencyCode: "USD", rate: 1, stateId: "NY" },
   { countryId: "DE", currencyCode: "EUR", rate: 0.9, stateId: "BE" },
   { countryId: "JP", currencyCode: "JPY", rate: 137, stateId: "KAN" },
@@ -76,19 +79,90 @@ function fixture(row: (typeof cases)[number], mode = "plants", shadow = true) {
       soldFraction: 1,
     },
   ]);
-  memory.seed("unownedSectors", [
-    {
+  // The market is the goods market: a region of the corp's country and a
+  // national gap in what manufacturing sells, with no stored market document.
+  memory.seed("states", [{ _id: row.stateId, countryId: row.countryId, gdp: 1 }]);
+  const mix = getStrategy("manufacturing", "").supply;
+  const gapUnits = foundingStarterUnits("manufacturing") * 80;
+  memory.seed(
+    "commodityPrices",
+    [
+      ...new Set([
+        ...(Object.keys(mix) as CommodityType[]),
+        ...(Object.keys(getStrategy("technology", "").supply) as CommodityType[]),
+      ]),
+    ].map((commodity) => ({
       _id: new ObjectId(),
-      stateId: row.stateId,
-      countryId: row.countryId,
-      sectorType: "manufacturing",
-      mediaDiscriminator: null,
-      revenue: 40000000,
-      headroomUnits: computeUnownedHeadroomUnits("manufacturing", 40000000, 1),
-    },
-  ]);
+      commodity,
+      turn: TURN - 1,
+      currentPrice: COMMODITY_BASE_PRICES[commodity],
+      nationalDemand: { [row.countryId]: gapUnits },
+      nationalSupply: { [row.countryId]: 0 },
+      stateDemand: { [row.stateId]: gapUnits },
+      stateSupply: { [row.stateId]: 0 },
+    }))
+  );
   return { memory, db, id };
 }
+it.each(cases)(
+  "reconciles borrowed $currencyCode founding cash only after its write lands",
+  async (row) => {
+    const { db, id } = fixture(row);
+    const opening = await collectBalances(db);
+    const key = new ObjectId();
+    const witness = buildNppFoundingCashWitness({
+      corporationId: id,
+      key,
+      amountLocal: 195_966.7776200944,
+      creditLocal: 54_000,
+      currencyCode: row.currencyCode,
+      rate: row.rate,
+      turn: TURN,
+      now: new Date(),
+    })!;
+    await flushNppFoundingCashWitnesses(db, [witness]);
+    expect(await db.collection("ledgerEntries").countDocuments()).toBe(0);
+    await applyCorporationCashWrites(
+      db,
+      [
+        {
+          updateOne: {
+            filter: { _id: id },
+            update: {
+              $inc: { liquidCapital: 54_000 - 195_966.7776200944 },
+              $set: { nppFoundingCashWitnessKey: key.toHexString() },
+            },
+          },
+        },
+      ],
+      [witness]
+    );
+    await flushNppFoundingCashWitnesses(db, [witness]);
+    const entries = await db
+      .collection<LedgerEntry>("ledgerEntries")
+      .find({ turn: TURN })
+      .toArray();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.legs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          account: `corporation:${id}:${row.currencyCode}`,
+          amount: 54_000,
+          role: "primary",
+        }),
+      ])
+    );
+    const report = reconcileLedger({
+      turn: TURN,
+      entries,
+      openingBalances: opening,
+      closingBalances: await collectBalances(db),
+    });
+    expect(report.stockVsFlow.findings).toEqual([]);
+    expect(report.trialBalance.unbalancedCount).toBe(0);
+  }
+);
+
 for (const mode of ["plants", "off"]) {
   it.each(cases)(
     `reconciles actual ${mode} $currencyCode founding without duplicating reinvestment`,

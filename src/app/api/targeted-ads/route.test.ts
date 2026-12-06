@@ -1,3 +1,13 @@
+// Collection-only route behavior; paid rollback is checked with transactional fixtures.
+vi.mock("@/lib/db/sessionDb", async (original) => ({
+  ...(await original<typeof import("@/lib/db/sessionDb")>()),
+  withSessionDb: (db: import("mongodb").Db, work: (db: import("mongodb").Db) => Promise<unknown>) =>
+    work(db),
+  runWithDbSession: (
+    _db: import("mongodb").Db,
+    work: (session: import("mongodb").ClientSession) => Promise<unknown>
+  ) => work({} as import("mongodb").ClientSession),
+}));
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId, type Db } from "mongodb";
@@ -127,10 +137,8 @@ describe("standing targeted ad actions", () => {
           _id: "CA",
           countryId: "US",
           categoryWeights: {},
-          groups: {},
           lastUpdated: new Date(0),
         },
-        categories: [],
         demographicDefaults: null,
         enriched: [],
         year: null,
@@ -184,10 +192,8 @@ describe("standing targeted ad actions", () => {
           _id: "CA",
           countryId: "US",
           categoryWeights: {},
-          groups: {},
           lastUpdated: new Date(0),
         },
-        categories: [],
         demographicDefaults: null,
         enriched: [],
         year: null,
@@ -325,7 +331,7 @@ describe("standing targeted ad actions", () => {
     });
     expect(db.collection("elections").findOne.mock.calls[0][0]).toMatchObject({
       _id: { $in: [candidate.electionId] },
-      electionType: { $in: ["president", "uachtaran"] },
+      electionType: { $in: ["president", "uachtaran", "special_president"] },
       status: "active",
       countryId: character.countryId,
     });

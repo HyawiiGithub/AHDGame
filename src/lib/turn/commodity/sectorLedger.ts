@@ -32,15 +32,18 @@ import {
   SECTOR_SUPPLY,
   commodityMixWeight,
   embargoSupplyFactorFor,
-  extractionOutputScaleFor,
   plantsSupplyScaledUnits,
   type CommodityType,
   type ExtractableResource,
   type GdpGrowthData,
 } from "@/lib/constants/commodities";
+import {
+  effectiveExtractionOutputScale,
+  extractionResourceSupplyScale,
+} from "@/lib/extraction/rules/extractionRebalance";
 import { isPlannedEconomy } from "@/lib/constants/commandEconomy";
 import { plannedEconomyMediaSupplyFactor } from "@/lib/constants/sectorStrategies";
-import { getEffectiveStrategyRatesForOperatingModel } from "@/lib/constants/sectorStrategies";
+import { getEffectiveStrategyRates } from "@/lib/constants/sectorStrategies";
 import type { CorporationType } from "@/lib/constants/corporations";
 import { impliedOutputUnits } from "@/lib/market/capital";
 import { realizedOutputFraction } from "@/lib/extraction/realizedOutputFraction";
@@ -149,13 +152,10 @@ export function buildSectorRows(inputs: SectorRowInputs): SectorLedgerRow[] {
           stateToCountry.get(s.stateId),
           ledgerCurrentYear,
           ledgerCommandEconomyEnabled
-        ),
-        s.mediaDiscriminator
+        )
       );
     return {
       sectorType: s.sectorType,
-      industryModel: s.industryModel,
-      mediaDiscriminator: s.mediaDiscriminator,
       revenue: readCorpEconomicAnchor(s.revenue, hostCurrencyCode, hostFxRate),
       // Last turn's realized price leg, which deflates revenue-driven input demand.
       priceLeg: sectorPriceLeg(s.clearingFactor, s.soldFraction),
@@ -242,10 +242,6 @@ export function buildPrimeRateByState(
   return primeRateByState;
 }
 
-export interface ExtractionRevenueInputs {
-  extractionInputs: ExtractionSectorInput[];
-}
-
 /**
  * Per-sector revenue-nameplate output per extractable resource, in ledger
  * units. Also resolves sectorId -> realized/nameplate extraction output and
@@ -262,20 +258,19 @@ export function buildExtractionRevenueInputs(
   ledgerBasePrices: Record<CommodityType, number>,
   extractionOutputScaleEnabled: boolean,
   realizedFractionBySectorId: Map<string, number>,
-  plantsEnabled = false
+  plantsEnabled = false,
+  extractionRebalanceShare = 0
 ): ExtractionSectorInput[] {
   return extractionSectors.map((sector) => {
     const hasStrategy = sector.strategyId && sector.strategyId !== "standard";
     const strategyRates =
       hasStrategy || sector.transitionFromStrategyId
-        ? getEffectiveStrategyRatesForOperatingModel(
+        ? getEffectiveStrategyRates(
             "extraction",
             sector.strategyId ?? "standard",
             sector.transitionFromStrategyId,
             sector.transitionStartTurn,
-            turn,
-            sector.industryModel,
-            sector.mediaDiscriminator
+            turn
           )
         : null;
 
@@ -320,7 +315,11 @@ export function buildExtractionRevenueInputs(
         // is computed against the boosted output (fills idle deposit capacity).
         const scale = realized
           ? 1
-          : extractionOutputScaleFor(resource, extractionOutputScaleEnabled);
+          : effectiveExtractionOutputScale(
+              resource,
+              extractionOutputScaleEnabled,
+              extractionRebalanceShare
+            ) * extractionResourceSupplyScale(resource, extractionRebalanceShare);
         revenueBasedOutput[resource] = (sector.revenue * rate * scale) / ledgerBasePrices[resource];
       }
     }
@@ -375,24 +374,18 @@ export function accumulatePlantsUnits(
   for (const sector of sectorData) {
     if (sector.sectorType === "extraction" || sector.mothballed) continue;
     if (typeof sector.producedUnits !== "number") continue;
-    const rates = getEffectiveStrategyRatesForOperatingModel(
+    const rates = getEffectiveStrategyRates(
       sector.sectorType,
       sector.strategyId ?? "standard",
       sector.transitionFromStrategyId,
       sector.transitionStartTurn,
-      turn,
-      sector.industryModel,
-      sector.mediaDiscriminator
+      turn
     );
     const supplyRates = rates.supply ?? {};
-    // Same legs the ledger applies on top of producedUnits (natcorpScale x
-    // embargoSupplyFactor; the production-policy output curve is already in
-    // `producedUnits` since ticket #1072), taken from the shared
-    // `plantsSupplyScaledUnits` instead of re-derived here — that helper is
-    // the single source of the chain and computeRawSupplyDemand plus the
-    // clearing offer both call it. The chain is linear in `producedUnits`, so
-    // the sold leg is the SAME call with soldUnits substituted; that is what
-    // keeps produced and sold in identical units.
+    // Same legs the ledger applies on top of producedUnits
+    // (natcorpScale x embargoSupplyFactor), via the shared
+    // `plantsSupplyScaledUnits` helper. The chain is linear in `producedUnits`,
+    // so the sold leg is the same call with soldUnits, keeping both in identical units.
     const scaleArgs = {
       isNatcorp: sector.isNatcorp,
       embargoSupplyFactor: sector.embargoSupplyFactor,

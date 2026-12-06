@@ -1,3 +1,4 @@
+import { countryHasFeature } from "@/lib/countries/rules/countryFeatures";
 import { getGameTime } from "@/lib/time/gameTime";
 import {
   presenceBuiltThisTurn,
@@ -10,10 +11,13 @@ import { requireAuthWithCharacter } from "@/lib/api/requireAuth";
 import { handleRouteError } from "@/lib/api/errors";
 import { loadUsPoliticalStateIds } from "@/lib/elections/usPoliticalHome";
 import { getPartyHex } from "@/lib/utils/politics";
+import { resolvePresenceSubject } from "@/lib/campaigns/statePresenceAccess";
 import { loadRacePresence } from "@/lib/politicalOperations/racePresence";
 import { loadCampaignFxRate } from "@/lib/currency/campaignFxRate";
 import { statePresenceNextCost } from "@/lib/campaigns/statePresenceCost";
 import type { CharacterStateOrg, PoliticalParty } from "@/lib/db/types";
+import { politicalPartiesCollection } from "@/lib/db/repositories/politicalParties";
+import { characterStateOrgCollection } from "@/lib/db/repositories/characterStateOrg";
 
 /**
  * GET /api/political-operations/state-org/list
@@ -26,13 +30,26 @@ import type { CharacterStateOrg, PoliticalParty } from "@/lib/db/types";
  * Auth: requireAuthWithCharacter
  * Errors: 401, 403
  */
-async function handleGET() {
+async function handleGET(request?: Request) {
   try {
     const auth = await requireAuthWithCharacter();
     if (!auth.ok) return auth.response;
-    const character = auth.user.character;
     const db = await getDb();
-    if (character.countryId !== "US") {
+
+    // `?campaignId=` reads the same screen for a campaign's candidate: the
+    // candidate's own account or an appointed manager gets the ticket's rows,
+    // priced in the candidate's currency, and may build them.
+    const campaignId = request ? new URL(request.url).searchParams.get("campaignId") : null;
+    const character = campaignId
+      ? (
+          await resolvePresenceSubject(db, {
+            campaignId,
+            userId: auth.user.userId,
+            activeCharacterId: auth.user.character._id,
+          })
+        ).candidate
+      : auth.user.character;
+    if (!countryHasFeature("stateOrganisations", character.countryId)) {
       const [{ residentPoliticalIds }, racePresence] = await Promise.all([
         loadUsPoliticalStateIds(db),
         loadRacePresence(db, character._id),
@@ -51,21 +68,16 @@ async function handleGET() {
     }
 
     const [rows, party, { residentPoliticalIds }, racePresence, fxRate] = await Promise.all([
-      db
-        .collection<CharacterStateOrg>("characterStateOrg")
-        .find({ characterId: character._id })
-        .toArray(),
+      characterStateOrgCollection(db).find({ characterId: character._id }).toArray(),
       // Look up the character's party doc so custom-party hex colors flow
       // through to the map. Falls back to the canonical getPartyHex default
       // (blue / red / grey) when the doc is missing or the party is the
       // sentinel "independent".
       character.party && character.party !== "independent"
-        ? db
-            .collection<PoliticalParty>("politicalParties")
-            .findOne(
-              { countryId: "US", sequentialId: Number(character.party) },
-              { projection: { color: 1, name: 1, abbreviation: 1 } }
-            )
+        ? politicalPartiesCollection(db).findOne(
+            { countryId: "US", sequentialId: Number(character.party) },
+            { projection: { color: 1, name: 1, abbreviation: 1 } }
+          )
         : Promise.resolve(null),
       loadUsPoliticalStateIds(db),
       // Every candidate in the live presidential race, so the map can show the

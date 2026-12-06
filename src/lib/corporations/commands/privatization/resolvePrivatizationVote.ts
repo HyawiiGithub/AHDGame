@@ -1,5 +1,7 @@
+import { afterCommit, withSessionDb, unboundDb } from "@/lib/db/sessionDb";
+import { allocateReservedPayouts } from "@/lib/corporations/rules/reservedPayouts";
 import { creditEquityPool } from "@/lib/equities/marketPool";
-import type { Db, UpdateFilter, AnyBulkWriteOperation } from "mongodb";
+import type { Db, AnyBulkWriteOperation } from "mongodb";
 import {
   holdingCostBasis,
   mergeHoldingTerms,
@@ -9,17 +11,23 @@ import {
 import { pendingStockTaxReceipt } from "@/lib/corporations/rules/stockTaxReceipt";
 import { buildPersonalBalanceInc } from "@/lib/currency/characterFunds";
 import type {
-  Corporation,
   Character,
+  Corporation,
   CorporationPrivatizationVote,
   IndexFund,
+  NPP,
   Shareholder,
 } from "@/lib/db/types";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { PRIVATIZATION_FAILED_COOLDOWN_TURNS } from "@/lib/constants/corporations";
 import { shareholderVotingPower } from "@/lib/corporations/superShares";
 import { refundCharacterCash } from "@/lib/financialTxLog/atomicCashGuard";
-import { loadFxRatesByCurrency } from "@/lib/currency/corporationCapital";
+import {
+  anchorToCorpCapital,
+  fxRateForCorpFromMap,
+  resolveCorpLiquidCurrencyCode,
+  loadFxRatesByCurrency,
+} from "@/lib/currency/corporationCapital";
 import { emitTx } from "@/lib/financialTxLog/emit";
 import {
   logWireEvent,
@@ -29,6 +37,11 @@ import {
 import { notifyVoteEventRaw } from "@/lib/corporations/votes/voteNotifications";
 import { recordAudit } from "@/lib/audit/recordAudit";
 import { unplacedIpoShares } from "@/lib/corporations/rules/dividendShares";
+import { getNppsCollection } from "@/lib/db/collections/npps";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
+import { corporationPrivatizationVotesCollection } from "@/lib/db/repositories/corporationPrivatizationVotes";
 
 export interface ResolveInput {
   db: Db;
@@ -59,6 +72,13 @@ export type ResolveResult =
  * On fail: refund CEO's reserved cash, set 96-turn cooldown.
  */
 export async function resolvePrivatizationVote(input: ResolveInput): Promise<ResolveResult> {
+  if (input.vote.status !== "open") return { resolved: false, reason: "already_resolved" };
+  if (!input.force && input.currentTurn <= input.vote.deadlineAtTurn)
+    return { resolved: false, reason: "not_due" };
+  return withSessionDb(input.db, (db) => resolveInTransaction({ ...input, db }));
+}
+
+async function resolveInTransaction(input: ResolveInput): Promise<ResolveResult> {
   const { db, vote, currentTurn, forexEnabled, force } = input;
 
   if (vote.status !== "open") return { resolved: false, reason: "already_resolved" };
@@ -68,9 +88,7 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
   // against current shareholdings. A holder who sold their shares between
   // casting and the deadline should not influence the outcome, and a holder
   // who partially divested should only count for what they still own.
-  const corp = await db
-    .collection<Corporation>("corporations")
-    .findOne({ _id: vote.corporationId });
+  const corp = await corporationsCollection(db).findOne({ _id: vote.corporationId });
 
   const liveVotes = corp
     ? vote.votes.flatMap((v) => {
@@ -113,14 +131,12 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
   // FIRST. Only the winner of the transition does payouts. The loser sees
   // matchedCount === 0 and bails out as already_resolved.
   const finalStatus: "passed" | "failed" = passed ? "passed" : "failed";
-  const claim = await db
-    .collection<CorporationPrivatizationVote>("corporationPrivatizationVotes")
-    .updateOne(
-      // The tallied votes are part of the claim: a cast that lands after the
-      // tally leaves the vote open for the next resolver to count it.
-      { _id: vote._id, status: "open", votes: vote.votes },
-      { $set: { status: finalStatus, resolvedAt: now, updatedAt: now } }
-    );
+  const claim = await corporationPrivatizationVotesCollection(db).updateOne(
+    // The tallied votes are part of the claim: a cast that lands after the
+    // tally leaves the vote open for the next resolver to count it.
+    { _id: vote._id, status: "open", votes: vote.votes },
+    { $set: { status: finalStatus, resolvedAt: now, updatedAt: now } }
+  );
   if (claim.matchedCount === 0) {
     // Another resolver already claimed this vote, or a cast moved the tally.
     // Bail out: the claimant owns the side effects, or the next pass recounts.
@@ -148,7 +164,7 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
       vote.totalReservedCash,
       forexEnabled
     );
-    await db.collection<Corporation>("corporations").updateOne(
+    await corporationsCollection(db).updateOne(
       { _id: corp._id },
       {
         $set: {
@@ -157,30 +173,32 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
         },
       }
     );
-    logWireEvent(
-      "corporation_privatization_vote_failed",
-      wireHeadlineCorpPrivatizationVoteFailed(corp.name),
-      { href: `/corporation/${corp.sequentialId ?? corp._id}` }
-    );
-    recordAudit({
-      source: "api",
-      action: "privatization.voteResolve",
-      category: "corp",
-      turn: currentTurn,
-      ts: now,
-      subject: { type: "corporation", id: corp._id, name: corp.name },
-      refs: { corporationId: corp._id },
-      outcome: "rejected",
-      reason: "Privatization buyout vote failed",
-      meta: { voteId: vote._id, tally },
-    });
-    void notifyVoteEventRaw({
-      db,
-      corporationId: corp._id,
-      voteId: vote._id,
-      corpName: corp.name,
-      summary: "take the corporation private (buyout)",
-      notificationType: "corp_vote_failed",
+    await afterCommit(db, async () => {
+      logWireEvent(
+        "corporation_privatization_vote_failed",
+        wireHeadlineCorpPrivatizationVoteFailed(corp.name),
+        { href: `/corporation/${corp.sequentialId ?? corp._id}` }
+      );
+      recordAudit({
+        source: "api",
+        action: "privatization.voteResolve",
+        category: "corp",
+        turn: currentTurn,
+        ts: now,
+        subject: { type: "corporation", id: corp._id, name: corp.name },
+        refs: { corporationId: corp._id },
+        outcome: "rejected",
+        reason: "Privatization buyout vote failed",
+        meta: { voteId: vote._id, tally },
+      });
+      await notifyVoteEventRaw({
+        db: unboundDb(db),
+        corporationId: corp._id,
+        voteId: vote._id,
+        corpName: corp.name,
+        summary: "take the corporation private (buyout)",
+        notificationType: "corp_vote_failed",
+      }).catch(() => undefined);
     });
     return { resolved: true, status: "failed" };
   }
@@ -190,25 +208,48 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
   const nonCeoHolders = corp.shareholders.filter((s) => s.characterId?.toString() !== ceoIdStr);
   const publicFloat = Math.max(0, (corp.publicFloat ?? 0) - unplacedIpoShares(corp));
 
-  // #3450: index-fund holders must be paid too. Previously a fund holder had its
-  // payout counted into the CEO's outflow but was NEVER credited, and its shares
-  // were absorbed into the CEO by the cap-table rebuild below — destroying money
-  // and wiping the fund's stake for free. Funds hold cash in ₳, so convert the
-  // buyout payout from the buyout currency. There is no `fund` subjectType for
-  // financialTxLog yet (Phase-3 ledger gap), so the cash credit is the real,
-  // conserving move and the fund leg stays unbooked — matching every other fund
-  // cash flow today. Fund payouts are tracked separately so the CEO's booked
-  // outflow leg reflects only the char/corp/float portions it can attribute.
-  const hasFundHolder = nonCeoHolders.some((h) => h.fundId && !h.characterId && !h.corporationId);
-  const fxByCurrency =
-    input.fxByCurrency ??
-    (hasFundHolder || input.stockTaxActive ? await loadFxRatesByCurrency(db) : null);
+  // Index-fund holders must be paid too. Otherwise their payout is counted into
+  // the CEO's outflow but never credited, and the cap-table rebuild below absorbs
+  // their shares into the CEO, destroying money and wiping the fund's stake.
+  // Funds hold cash in ₳, so convert the buyout payout from the buyout currency.
+  // There is no `fund` subjectType for financialTxLog yet, so the cash credit is
+  // the conserving move and the fund leg stays unbooked. Fund payouts are tracked
+  // separately so the CEO's booked outflow leg reflects only the portions it can
+  // attribute.
+  const needsFx = nonCeoHolders.some((h) => h.fundId || h.corporationId) || input.stockTaxActive;
+  const fxByCurrency = input.fxByCurrency ?? (needsFx ? await loadFxRatesByCurrency(db) : null);
 
+  const payouts = allocateReservedPayouts(
+    [
+      ...nonCeoHolders.map((holder) => holder.shares * vote.lockedBuyoutPrice),
+      publicFloat * vote.lockedBuyoutPrice,
+    ],
+    vote.totalReservedCash
+  );
   let totalCharCorpPaid = 0;
+  let totalPaidLocal = 0;
   const personalPayoutOps: AnyBulkWriteOperation<Character>[] = [];
+  const nppPayoutOps: AnyBulkWriteOperation<NPP>[] = [];
+  const corporationPayoutOps: AnyBulkWriteOperation<Corporation>[] = [];
+  const fundPayoutOps: AnyBulkWriteOperation<IndexFund>[] = [];
+  const recipientIds = nonCeoHolders.flatMap((holder) =>
+    holder.corporationId ? [holder.corporationId] : []
+  );
+  const recipients = recipientIds.length
+    ? await corporationsCollection(db)
+        .find(
+          { _id: { $in: recipientIds } },
+          { projection: { liquidCurrencyCode: 1, countryId: 1 } }
+        )
+        .toArray()
+    : [];
+  const recipientsById = new Map(
+    recipients.map((recipient) => [recipient._id.toHexString(), recipient])
+  );
   let totalFundPaidAnchor = 0;
-  for (const holder of nonCeoHolders) {
-    const payout = Math.round(holder.shares * vote.lockedBuyoutPrice);
+  for (const [index, holder] of nonCeoHolders.entries()) {
+    const payout = payouts[index];
+    totalPaidLocal += payout;
     if (holder.characterId) {
       const rate = fxByCurrency?.get(vote.lockedBuyoutCurrency as CurrencyCode) ?? 1;
       const stockTax = input.stockTaxActive
@@ -231,7 +272,7 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
           },
         },
       });
-      void emitTx(db, {
+      await emitTx(db, {
         type: "share_buyout_payout",
         turn: currentTurn,
         createdAt: now,
@@ -247,18 +288,37 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
       });
       totalCharCorpPaid += payout;
     } else if (holder.corporationId) {
-      await db
-        .collection<Corporation>("corporations")
-        .updateOne({ _id: holder.corporationId }, { $inc: { liquidCapital: payout } });
-      void emitTx(db, {
+      const recipient = recipientsById.get(holder.corporationId.toHexString());
+      if (!recipient) throw new Error("Buyout recipient corporation is missing");
+      const sourceRate = fxRateForCorpFromMap(
+        { liquidCurrencyCode: vote.lockedBuyoutCurrency },
+        fxByCurrency!
+      );
+      const recipientCurrency = resolveCorpLiquidCurrencyCode(recipient);
+      const recipientPayout = anchorToCorpCapital(
+        payout / sourceRate,
+        recipientCurrency,
+        fxRateForCorpFromMap(recipient, fxByCurrency!)
+      );
+      corporationPayoutOps.push({
+        updateOne: {
+          filter: {
+            _id: holder.corporationId,
+            liquidCurrencyCode: recipient.liquidCurrencyCode,
+            countryId: recipient.countryId,
+          },
+          update: { $inc: { liquidCapital: recipientPayout } },
+        },
+      });
+      await emitTx(db, {
         type: "share_buyout_payout",
         turn: currentTurn,
         createdAt: now,
         subjectType: "corporation",
         subjectId: holder.corporationId,
         subjectName: "(corp shareholder)",
-        amount: payout,
-        currencyCode: vote.lockedBuyoutCurrency,
+        amount: recipientPayout,
+        currencyCode: recipientCurrency ?? "USD",
         counterpartyType: "corporation",
         counterpartyId: corp._id,
         counterpartyName: corp.name,
@@ -267,20 +327,62 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
     } else if (holder.fundId) {
       const rate = fxByCurrency?.get(vote.lockedBuyoutCurrency as CurrencyCode) ?? 1;
       const payoutAnchor = rate > 0 ? payout / rate : payout;
-      await db.collection<IndexFund>("indexFunds").updateOne({ _id: holder.fundId }, {
-        $inc: { cashAnchor: payoutAnchor },
-        $pull: { holdings: { corporationId: corp._id } },
-        $set: { updatedAt: now },
-      } as unknown as UpdateFilter<IndexFund>);
+      fundPayoutOps.push({
+        updateOne: {
+          filter: { _id: holder.fundId },
+          update: [
+            {
+              $set: {
+                cashAnchor: { $add: [{ $ifNull: ["$cashAnchor", 0] }, payoutAnchor] },
+                holdings: {
+                  $filter: {
+                    input: { $ifNull: ["$holdings", []] },
+                    as: "holding",
+                    cond: { $ne: ["$$holding.corporationId", corp._id] },
+                  },
+                },
+                updatedAt: now,
+              },
+            },
+          ],
+        },
+      });
       totalFundPaidAnchor += payoutAnchor;
+    } else if (holder.nppId) {
+      nppPayoutOps.push({
+        updateOne: {
+          filter: { _id: holder.nppId },
+          update: {
+            $inc: { [`currencyBalances.personal.${vote.lockedBuyoutCurrency}`]: payout },
+            $set: { updatedAt: now },
+          },
+        },
+      });
     }
   }
 
-  if (personalPayoutOps.length)
-    await db.collection<Character>("characters").bulkWrite(personalPayoutOps);
+  if (corporationPayoutOps.length) {
+    const result = await corporationsCollection(db).bulkWrite(corporationPayoutOps);
+    if (result.matchedCount !== corporationPayoutOps.length)
+      throw new Error("Buyout recipient changed");
+  }
+  if (fundPayoutOps.length) {
+    const result = await indexFundsCollection(db).bulkWrite(fundPayoutOps);
+    if (result.matchedCount !== fundPayoutOps.length) throw new Error("Buyout fund is missing");
+  }
+  if (personalPayoutOps.length) {
+    const result = await charactersCollection(db).bulkWrite(personalPayoutOps);
+    if (result.matchedCount !== personalPayoutOps.length)
+      throw new Error("Buyout shareholder is missing");
+  }
+  if (nppPayoutOps.length) {
+    const result = await (await getNppsCollection(db)).bulkWrite(nppPayoutOps);
+    if (result.matchedCount !== nppPayoutOps.length) throw new Error("Buyout NPP is missing");
+  }
 
   // The float belongs to the equity market pool, not the issuer being taken private.
-  const floatPayout = Math.round(publicFloat * vote.lockedBuyoutPrice);
+  const floatPayout = payouts[nonCeoHolders.length];
+  totalPaidLocal += floatPayout;
   if (floatPayout > 0) {
     await creditEquityPool(
       db,
@@ -288,6 +390,17 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
       floatPayout,
       "purchasesIn",
       now
+    );
+  }
+
+  const reserveRemainder = vote.totalReservedCash - totalPaidLocal;
+  if (reserveRemainder > 0) {
+    await refundCharacterCash(
+      db,
+      vote.openedByCharacterId,
+      vote.reservedCashCurrency,
+      reserveRemainder,
+      forexEnabled
     );
   }
 
@@ -327,7 +440,7 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
   }
   const newTotalShares = ceoSharesAfter; // = old totalShares − publicFloat
 
-  await db.collection<Corporation>("corporations").updateOne(
+  await corporationsCollection(db).updateOne(
     { _id: corp._id },
     {
       $set: {
@@ -338,12 +451,7 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
         lastPrivatizationTurn: currentTurn,
         updatedAt: now,
       },
-      // #908: a private corp is single-class — drop dual-class supershare state
-      // so hasSuperShares() stops reporting 10× voting on a now-private corp
-      // (the rebuilt CEO shareholder entry above already omits `superShares`).
-      // Approved-but-unissued public float is void once the corp leaves the
-      // public market; the paced placement loop skips private corps, so a
-      // surviving flag would block future share proposals forever.
+      // A private corp is single-class: drop dual-class supershare state so hasSuperShares() stops reporting 10x voting. Also void pendingShareIssuance, since the placement loop skips private corps and a stale flag would block future proposals forever.
       $unset: {
         privatizationCooldownUntilTurn: "",
         superShareMultiplier: "",
@@ -353,7 +461,7 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
     }
   );
 
-  void emitTx(db, {
+  await emitTx(db, {
     type: "share_buyout_outflow",
     turn: currentTurn,
     createdAt: now,
@@ -370,32 +478,33 @@ export async function resolvePrivatizationVote(input: ResolveInput): Promise<Res
 
   // Vote was already marked passed by the atomic claim at the top of this function;
   // no further status write needed here.
-  logWireEvent("corporation_privatized", wireHeadlineCorpPrivatized(corp.name), {
-    href: `/corporation/${corp.sequentialId ?? corp._id}`,
-  });
-  void notifyVoteEventRaw({
-    db,
-    corporationId: corp._id,
-    voteId: vote._id,
-    corpName: corp.name,
-    summary: "take the corporation private (buyout)",
-    notificationType: "corp_vote_passed",
-  });
+  await afterCommit(db, async () => {
+    logWireEvent("corporation_privatized", wireHeadlineCorpPrivatized(corp.name), {
+      href: `/corporation/${corp.sequentialId ?? corp._id}`,
+    });
+    await notifyVoteEventRaw({
+      db: unboundDb(db),
+      corporationId: corp._id,
+      voteId: vote._id,
+      corpName: corp.name,
+      summary: "take the corporation private (buyout)",
+      notificationType: "corp_vote_passed",
+    }).catch(() => undefined);
 
-  recordAudit({
-    source: "api",
-    action: "privatization.voteResolve",
-    category: "corp",
-    turn: currentTurn,
-    ts: now,
-    actor: { kind: "player", userId: undefined, characterId: corp.ceoId },
-    subject: { type: "corporation", id: corp._id, name: corp.name },
-    amount: totalCharCorpPaid + floatPayout,
-    currencyCode: vote.lockedBuyoutCurrency,
-    refs: { corporationId: corp._id },
-    outcome: "ok",
-    meta: { voteId: vote._id, tally, floatPayout, fundPaidAnchor: totalFundPaidAnchor },
+    recordAudit({
+      source: "api",
+      action: "privatization.voteResolve",
+      category: "corp",
+      turn: currentTurn,
+      ts: now,
+      actor: { kind: "player", userId: undefined, characterId: corp.ceoId },
+      subject: { type: "corporation", id: corp._id, name: corp.name },
+      amount: totalCharCorpPaid + floatPayout,
+      currencyCode: vote.lockedBuyoutCurrency,
+      refs: { corporationId: corp._id },
+      outcome: "ok",
+      meta: { voteId: vote._id, tally, floatPayout, fundPaidAnchor: totalFundPaidAnchor },
+    });
   });
-
   return { resolved: true, status: "passed" };
 }

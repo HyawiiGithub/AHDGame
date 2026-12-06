@@ -1,39 +1,10 @@
-/**
- * Commit one play: validate it, pay for it, queue it.
- *
- * Everything lives here rather than in the route so it can be tested without
- * HTTP, and so the ordering below — which is the whole correctness story — is
- * in one readable place.
- *
- * ORDER MATTERS. Validate fully, then take the guarded debit, then charge the
- * treasury, then insert. Both debits are guarded `$inc`s whose filter restates
- * the precondition, so a double-submit races on the WRITE rather than on the
- * read and the loser spends nothing.
- *
- * NOT ATOMIC ACROSS THE THREE WRITES, and deliberately so — this repo does not
- * use Mongo transactions anywhere on a player action path (see
- * `launchGovernmentProspect`, which takes the same claim → charge → write
- * shape). What that costs, stated plainly rather than left to be discovered:
- *
- *   - the guarded claim fails      → nothing is spent, nothing is queued. Safe,
- *                                    and this is the only failure a concurrent
- *                                    double-submit can actually produce.
- *   - `spendFromTreasury` throws   → seat AP and capital are gone, no play. The
- *                                    player is out a turn's budget.
- *   - `insertOne` throws           → AP, capital and treasury are gone, no play.
- *
- * The last two need a database outage mid-request, and the order is chosen so
- * money always moves BEFORE the effect exists: a player can be over-charged and
- * refunded, but can never get a free play. If this repo ever gains transactions,
- * wrap from the claim to the insert and delete this note.
- *
- * ONE EXCEPTION, on the personal path. A duplicate-key rejection from the
- * once-per-turn index is not an outage — it is the allowance doing its job when
- * two clicks race the count — so that case IS refunded rather than left
- * over-charged. There is no effect to have paid for.
- */
+import { isDuplicateKeyError } from "@/lib/api/errors";
+import { boundSession } from "@/lib/db/sessionDb";
+/** Resource charges and the queued effect must commit as one accepted play. */
+import { withAtomicResult } from "@/lib/db/withAtomicResult";
+import { fenceEconomicTurn } from "@/lib/api/withAtomicEconomicCommand";
+import { withTurnValueSettlement } from "@/lib/turn/withTurnValueSettlement";
 import { ObjectId, type Db } from "mongodb";
-import type { Character } from "@/lib/db/types";
 import type { SettlementPaymentMode, SettlementPlayDoc } from "@/lib/db/types/settlementPlay";
 import { capitalPriceFor } from "../capitalPrice";
 import { getPlay, PERSONAL_PLAY_USES_PER_TURN } from "@/lib/constants/settlementCrisis";
@@ -43,11 +14,13 @@ import { spendFromTreasury } from "@/lib/budget/treasurySpend";
 import { getCurrentTurn } from "@/lib/turn/currentTurn";
 import { loadSettlementActorContext } from "../actorContext";
 import { resolvePersonalFunds, seatFundsLocal } from "../playCost";
+import { charactersCollection } from "@/lib/db/repositories/characters";
 
 export interface CommitPlayInput {
   characterId: ObjectId;
   actor: "seat" | "personal";
   playId: string;
+  requestId?: string;
   /** Required for a personal play; ignored on a seat play. */
   direction?: 1 | -1;
   /**
@@ -64,20 +37,47 @@ export type CommitPlayResult =
 
 const fail = (status: number, error: string): CommitPlayResult => ({ ok: false, status, error });
 
-/**
- * A write the `settlementPlays_personal_once` index rejected.
- *
- * Matched on the code rather than the message: 11000 is the duplicate-key
- * error, and the only unique constraint on this collection is the once-per-turn
- * allowance, so any duplicate reaching the personal insert is that one.
- */
-function isDuplicatePersonalPlay(error: unknown): boolean {
-  return typeof error === "object" && error !== null && (error as { code?: number }).code === 11000;
-}
-
 export async function commitSettlementPlay(
   db: Db,
   input: CommitPlayInput
+): Promise<CommitPlayResult> {
+  const operationId = new ObjectId();
+  const fingerprint = JSON.stringify([
+    input.characterId.toString(),
+    input.actor,
+    input.playId,
+    input.direction,
+    input.payment ?? "funds",
+  ]);
+  try {
+    return await withAtomicResult(db, async (db) => {
+      const refusal = await fenceEconomicTurn(db);
+      if (refusal) return fail(refusal.status, refusal.error);
+      const outcome = await withTurnValueSettlement(
+        db,
+        "settlement-play",
+        await getCurrentTurn(db),
+        async (db) => ({
+          fingerprint,
+          result: await commitSettlementPlayInner(db, input, operationId),
+        }),
+        { sourceKey: `${input.characterId}:${input.requestId ?? operationId}` }
+      );
+      if (outcome.fingerprint !== fingerprint)
+        return fail(409, "This request was already accepted with different play details.");
+      return outcome.result;
+    });
+  } catch (error) {
+    if (!boundSession(db) && input.actor === "personal" && isDuplicateKeyError(error))
+      return fail(409, "You have already used this play this turn. It resets next turn.");
+    throw error;
+  }
+}
+
+async function commitSettlementPlayInner(
+  db: Db,
+  input: CommitPlayInput,
+  operationId: ObjectId
 ): Promise<CommitPlayResult> {
   const play = getPlay(input.playId);
   if (!play) return fail(400, "No such play.");
@@ -97,7 +97,6 @@ export async function commitSettlementPlay(
   const capitalCharged = payment === "capital" ? capitalPriceFor(play) : play.capitalCost;
 
   const ctx = await loadSettlementActorContext(db, input.characterId);
-  if (!ctx) return fail(404, "The German Question is not running.");
   if (!ctx.crisisId) return fail(404, "No settlement crisis is open.");
 
   const crises = await getSettlementCrisesCollection(db);
@@ -141,19 +140,14 @@ export async function commitSettlementPlay(
     }
 
     // NO treasury pre-check. `treasuryBalance` is the SIGNED national cash
-    // position, separate from the bond-ledger `debt.principal` (refs #1975),
-    // so a `balance < cost` guard refused every funded play for any country
-    // already carrying a cash hole. That is what player suggestion
-    // S#308 reported.
+    // position, so a `balance < cost` guard would refuse every funded play
+    // for a country already carrying a cash hole.
     //
     // `spendFromTreasury` is built to borrow: it splits a spend into
-    // fromSurplus and addedToDebt, and its own contract says the treasury "is
-    // allowed to go negative — that is national debt". Borrowing is modelled
-    // through interestRate, creditRating and debtToGdpRatio. It is a
-    // consequence, not a refusal, and every other national payment in the app
-    // (org dues, aid, membership bills) already works this way.
-    // Capital mode pays nothing at all from the treasury. `seatFundsLocal` is
-    // not even consulted, so the two routes cannot both charge for one play.
+    // fromSurplus and addedToDebt, and its contract says the treasury "is
+    // allowed to go negative, that is national debt". Borrowing is modelled
+    // through interestRate, creditRating and debtToGdpRatio: a consequence,
+    // not a refusal. Capital mode pays nothing from the treasury.
     const fundsLocal = payment === "capital" ? 0 : seatFundsLocal(play);
 
     // Guarded debit. The filter restates the budget the context reported, so a
@@ -190,7 +184,7 @@ export async function commitSettlementPlay(
       await spendFromTreasury(db, seat.id as CountryId, fundsLocal, {
         witness: {
           flow: "settlement_play",
-          key: `settlement-play:${play.id}:${seat.id}`,
+          key: `settlement-play:${operationId}`,
           site: "settlement/commitPlay",
         },
       });
@@ -198,7 +192,7 @@ export async function commitSettlementPlay(
 
     await plays.insertOne({
       ...base,
-      _id: new ObjectId(),
+      _id: operationId,
       actor: "seat",
       seatId: seat.id,
       countryId: seat.id as CountryId,
@@ -234,14 +228,12 @@ export async function commitSettlementPlay(
     return fail(409, "You have already used this play this turn. It resets next turn.");
   }
 
-  const character = await db
-    .collection<Character>("characters")
-    .findOne({ _id: input.characterId });
+  const character = await charactersCollection(db).findOne({ _id: input.characterId });
   if (!character) return fail(404, "Character not found.");
 
   const funds = await resolvePersonalFunds(db, character, play);
 
-  const debited = await db.collection<Character>("characters").updateOne(
+  const debited = await charactersCollection(db).updateOne(
     {
       _id: input.characterId,
       actions: { $gte: play.actionCost },
@@ -256,35 +248,14 @@ export async function commitSettlementPlay(
     return fail(409, "Your actions or funds changed before the play landed. Try again.");
   }
 
-  try {
-    await plays.insertOne({
-      ...base,
-      _id: new ObjectId(),
-      actor: "personal",
-      seatId: null,
-      countryId: null,
-      direction: input.direction,
-      // Record what was ACTUALLY charged, not the anchor figure — the audit
-      // trail has to match the balance the player watched go down.
-      costs: { ...base.costs, funds: funds.local },
-    });
-  } catch (error) {
-    // The unique partial index is the BACKSTOP for the allowance. The count
-    // above and this insert are not atomic, so two fast clicks can both read
-    // zero and both arrive here; the second one loses on the index instead of
-    // buying a second use.
-    if (!isDuplicatePersonalPlay(error)) throw error;
-    // The debit already happened, so give it back. This is the one place the
-    // file's usual ordering — money moves before the effect exists — has to be
-    // undone, because there IS no effect to pay for.
-    await db.collection<Character>("characters").updateOne(
-      { _id: input.characterId },
-      {
-        $inc: { actions: play.actionCost, [funds.field]: funds.local },
-        $set: { updatedAt: new Date() },
-      }
-    );
-    return fail(409, "You have already used this play this turn. It resets next turn.");
-  }
+  await plays.insertOne({
+    ...base,
+    _id: operationId,
+    actor: "personal",
+    seatId: null,
+    countryId: null,
+    direction: input.direction,
+    costs: { ...base.costs, funds: funds.local },
+  });
   return { ok: true, playId: play.id, appliedDirection: input.direction };
 }

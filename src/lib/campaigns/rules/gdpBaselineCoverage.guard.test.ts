@@ -87,12 +87,15 @@ const PENDING_BASELINE: readonly string[] = [
   "HU",
   "IT",
   "PL",
+  "QC",
+  "AB",
+  "RTX",
+  "NEN",
+  "RCA",
   "RO",
-  "SCO",
   "SE",
   "TR",
   "UKR",
-  "WAL",
   "YU",
 ];
 

@@ -1,12 +1,7 @@
+import { withSessionDb, afterCommit, unboundDb } from "@/lib/db/sessionDb";
 import type { Db, ObjectId } from "mongodb";
 import { ObjectId as MongoObjectId } from "mongodb";
-import type {
-  GovernorAddress,
-  Character,
-  GovernorOfficeState,
-  PartyGroupFavorability,
-} from "@/lib/db/types";
-import type { StateDemographicTurnout } from "@/lib/db/types/stateDemographicTurnout";
+import type { GovernorAddress, PartyGroupFavorability } from "@/lib/db/types";
 import type { CountryId } from "@/lib/constants/countries";
 import {
   ADDRESS_COOLDOWN_TURNS,
@@ -31,6 +26,13 @@ import { getNationalAddressName, getRegionalAddressName } from "@/lib/constants/
 import { generateAddressNews } from "@/lib/news";
 import { sendCountryGameEvent } from "@/lib/discordWebhooks";
 import { buildNationalAddressEmbed } from "@/lib/governorOffice/address/addressWebhook";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { stateDemographicTurnoutCollection } from "@/lib/db/repositories/stateDemographicTurnout";
+import { governorAddressesCollection } from "@/lib/db/repositories/governorAddresses";
+import { governorOfficeStateCollection } from "@/lib/db/repositories/governorOfficeState";
+import { partyGroupFavorabilityCollection } from "@/lib/db/repositories/partyGroupFavorability";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
 
 export interface DeliverAddressInput {
   countryId: CountryId;
@@ -63,7 +65,7 @@ export interface DeliverAddressResult {
  *   - demographicEffect — additive turnout boost on the targeted voter group
  *     (write-side: applied at delivery, subtracted by the expiry turn phase).
  */
-export async function deliverAddress(
+async function deliverAddressInTransaction(
   db: Db,
   input: DeliverAddressInput
 ): Promise<DeliverAddressResult> {
@@ -112,8 +114,7 @@ export async function deliverAddress(
   // Cooldown attaches to the office. Admin override bypasses cooldown to
   // allow correcting state.
   if (!adminOverride) {
-    const recent = await db
-      .collection<GovernorAddress>("governorAddresses")
+    const recent = await governorAddressesCollection(db)
       .find({ countryId, stateId })
       .sort({ deliveredAtTurn: -1 })
       .limit(1)
@@ -132,7 +133,7 @@ export async function deliverAddress(
     // Two writes so we can target separate documents — if the NPI debit fails
     // after the office spend succeeds, refund the office AP so the office state
     // stays consistent.
-    const officeSpend = await db.collection<GovernorOfficeState>("governorOfficeState").updateOne(
+    const officeSpend = await governorOfficeStateCollection(db).updateOne(
       {
         countryId,
         stateId,
@@ -146,7 +147,7 @@ export async function deliverAddress(
     if (officeSpend.modifiedCount === 0) {
       return { status: 400, body: { error: "Insufficient office action points." } };
     }
-    const npiSpend = await db.collection<Character>("characters").updateOne(
+    const npiSpend = await charactersCollection(db).updateOne(
       {
         _id: character._id,
         nationalInfluence: { $gte: ADDRESS_NPI_COST },
@@ -158,7 +159,7 @@ export async function deliverAddress(
     );
     if (npiSpend.modifiedCount === 0) {
       // Refund office AP so the office stays consistent.
-      await db.collection<GovernorOfficeState>("governorOfficeState").updateOne(
+      await governorOfficeStateCollection(db).updateOne(
         { countryId, stateId },
         {
           $inc: { gubernatorialActions: ADDRESS_ACTION_COST },
@@ -183,13 +184,11 @@ export async function deliverAddress(
   if (targetDemographicGroupId) {
     const isNational = stateId === getNationalStateId(countryId);
     if (isNational) {
-      const states = await db
-        .collection<{ _id: string; countryId: CountryId }>("states")
+      const states = await statesCollection<{ _id: string; countryId: CountryId }>(db)
         .find({ countryId })
         .toArray();
       const stateIds = states.map((s) => s._id);
-      const turnoutDocs = await db
-        .collection<StateDemographicTurnout>("stateDemographicTurnout")
+      const turnoutDocs = await stateDemographicTurnoutCollection(db)
         .find({ _id: { $in: stateIds } })
         .toArray();
       const currentByState = new Map(
@@ -226,21 +225,19 @@ export async function deliverAddress(
         }
       }
       if (ops.length > 0) {
-        await db.collection<StateDemographicTurnout>("stateDemographicTurnout").bulkWrite(ops);
+        await stateDemographicTurnoutCollection(db).bulkWrite(ops);
       }
       turnoutDeltasByState = deltas;
       // Scalar reflects the sum so UIs reading the legacy field show a
       // representative value; precise expiry uses the per-state map.
       appliedTurnoutDelta = Object.values(deltas).reduce((s, v) => s + v, 0);
     } else {
-      const turnoutDoc = await db
-        .collection<StateDemographicTurnout>("stateDemographicTurnout")
-        .findOne({ _id: stateId });
+      const turnoutDoc = await stateDemographicTurnoutCollection(db).findOne({ _id: stateId });
       const currentModifier = readTurnoutModifier(turnoutDoc?.modifiers, targetDemographicGroupId);
       const headroom = 20 - currentModifier;
       appliedTurnoutDelta = Math.max(0, Math.min(ADDRESS_DEMOGRAPHIC_DELTA, headroom));
       if (appliedTurnoutDelta > 0) {
-        await db.collection<StateDemographicTurnout>("stateDemographicTurnout").updateOne(
+        await stateDemographicTurnoutCollection(db).updateOne(
           { _id: stateId },
           {
             $inc: { [turnoutModifierPath(targetDemographicGroupId)]: appliedTurnoutDelta },
@@ -281,7 +278,7 @@ export async function deliverAddress(
     ...(adminOverride ? { adminProposed: true } : {}),
     createdAt: now,
   };
-  await db.collection<GovernorAddress>("governorAddresses").insertOne(addr);
+  await governorAddressesCollection(db).insertOne(addr);
 
   // Per-party demographic favorability — when the address targets a voter
   // group AND the leader belongs to a party, that party gets a per-group
@@ -295,21 +292,16 @@ export async function deliverAddress(
     partyId !== "independent" &&
     ADDRESS_PARTY_GROUP_FAVORABILITY_DELTA > 0
   ) {
-    try {
-      const pgf: PartyGroupFavorability = {
-        countryId,
-        partyId,
-        groupId: targetDemographicGroupId,
-        favorabilityDelta: ADDRESS_PARTY_GROUP_FAVORABILITY_DELTA,
-        sourceAddressId: addressId,
-        expiresAtTurn: currentTurn + ADDRESS_DEMOGRAPHIC_DURATION_TURNS,
-        createdAt: now,
-      };
-      await db.collection<PartyGroupFavorability>("partyGroupFavorability").insertOne(pgf);
-    } catch {
-      // Non-critical: the address is still delivered; vote distribution
-      // simply won't get the per-group bonus this cycle.
-    }
+    const pgf: PartyGroupFavorability = {
+      countryId,
+      partyId,
+      groupId: targetDemographicGroupId,
+      favorabilityDelta: ADDRESS_PARTY_GROUP_FAVORABILITY_DELTA,
+      sourceAddressId: addressId,
+      expiresAtTurn: currentTurn + ADDRESS_DEMOGRAPHIC_DURATION_TURNS,
+      createdAt: now,
+    };
+    await partyGroupFavorabilityCollection(db).insertOne(pgf);
   }
 
   const isNational = stateId === getNationalStateId(countryId);
@@ -317,17 +309,23 @@ export async function deliverAddress(
   // Announce on the news wire. Best-effort — failures here don't abort the
   // delivery (the address row is already persisted with its effects).
   try {
-    await generateAddressNews({
-      scope: isNational ? "national" : "state",
-      addressName: isNational
-        ? getNationalAddressName(countryId)
-        : getRegionalAddressName(countryId),
-      title: trimmedTitle,
-      deliveredByName: character.name,
-      countryId,
-      ...(isNational ? {} : { state: stateId }),
-      emphasizedCategories,
-      ...(trimmedBody ? { body: trimmedBody } : {}),
+    await afterCommit(db, async () => {
+      try {
+        await generateAddressNews({
+          scope: isNational ? "national" : "state",
+          addressName: isNational
+            ? getNationalAddressName(countryId)
+            : getRegionalAddressName(countryId),
+          title: trimmedTitle,
+          deliveredByName: character.name,
+          countryId,
+          ...(isNational ? {} : { state: stateId }),
+          emphasizedCategories,
+          ...(trimmedBody ? { body: trimmedBody } : {}),
+        });
+      } catch {
+        /* The committed address remains valid without a wire story. */
+      }
     });
   } catch {
     // Swallow — news is non-critical for the delivery flow.
@@ -340,19 +338,45 @@ export async function deliverAddress(
   // but guard anyway so a Discord hiccup can't abort a persisted delivery.
   if (isNational) {
     try {
-      await sendCountryGameEvent(
-        countryId,
-        buildNationalAddressEmbed({
-          countryId,
-          title: trimmedTitle,
-          ...(trimmedBody ? { body: trimmedBody } : {}),
-          deliveredByName: character.name,
-        })
-      );
+      await afterCommit(db, async () => {
+        try {
+          const now = new Date();
+          const field = `nationalAddressWebhookAt.${countryId}`;
+          const claim = await gameStateCollection(unboundDb(db)).updateOne(
+            {
+              _id: "current",
+              $or: [
+                { [field]: { $exists: false } },
+                { [field]: { $lte: new Date(now.getTime() - 24 * 60 * 60 * 1000) } },
+              ],
+            },
+            { $set: { [field]: now } }
+          );
+          if (claim.modifiedCount !== 1) return;
+          await sendCountryGameEvent(
+            countryId,
+            buildNationalAddressEmbed({
+              countryId,
+              title: trimmedTitle,
+              ...(trimmedBody ? { body: trimmedBody } : {}),
+              deliveredByName: character.name,
+            })
+          );
+        } catch {
+          /* Discord cannot invalidate delivery. */
+        }
+      });
     } catch {
       // Swallow — Discord is non-critical for the delivery flow.
     }
   }
 
   return { status: 200, body: { addressId: addressId.toString() } };
+}
+
+export async function deliverAddress(
+  db: Db,
+  ...args: Parameters<typeof deliverAddressInTransaction> extends [Db, ...infer Rest] ? Rest : never
+) {
+  return withSessionDb(db, (tx) => deliverAddressInTransaction(tx, ...args));
 }

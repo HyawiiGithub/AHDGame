@@ -9,6 +9,7 @@ import { computeImfFacilityPaymentTurn } from "@/lib/imf/imfFacilityMath";
 import type { ImfFacilityReceivableRow } from "@/lib/corporations/imfPortfolioReceivables";
 
 import { TURNS_PER_DAY } from "@/lib/constants/corporations";
+import { corporationHistoryCollection } from "@/lib/db/repositories/corporationHistory";
 
 const PRINCIPAL_EPS = 1e-6;
 
@@ -25,7 +26,8 @@ export function imfFacilityPaymentAnchorPerTurn(
     | "imfFacilityAmortizationTurnsRemaining"
     | "imfFacilityIncomeCaptureFraction"
   >,
-  turnIncomeAnchor: number
+  turnIncomeAnchor: number,
+  component: "cash" | "interest" = "cash"
 ): number {
   if (corp.imfBailoutActive !== true) return 0;
   const principal = corp.imfFacilityPrincipalOutstanding ?? 0;
@@ -43,7 +45,7 @@ export function imfFacilityPaymentAnchorPerTurn(
     turnIncome: turnIncomeAnchor,
     incomeCapFraction,
   });
-  return split.actualPayment;
+  return component === "interest" ? split.interestPortion : split.actualPayment;
 }
 
 /**
@@ -52,24 +54,42 @@ export function imfFacilityPaymentAnchorPerTurn(
  */
 export async function sumImfLenderReceiptsAnchorPerTurnForReceivables(
   db: Db,
-  receivables: ImfFacilityReceivableRow[]
+  receivables: ImfFacilityReceivableRow[],
+  component: "cash" | "interest" = "cash"
 ): Promise<number> {
   if (receivables.length === 0) return 0;
 
   const borrowerIds = receivables.map((r) => new ObjectId(r.borrowerCorporationId));
-  const incomeRows = await db
-    .collection<{ corporationId: ObjectId; income?: number }>("corporationHistory")
-    .aggregate<{ _id: ObjectId; income: number }>([
+  const incomeRows = await corporationHistoryCollection<{
+    corporationId: ObjectId;
+    income?: number;
+  }>(db)
+    .aggregate<{ _id: ObjectId; income: number; currencyCode?: string; fxRateAtWrite?: number }>([
       { $match: { corporationId: { $in: borrowerIds } } },
       // Sort on the group key first so the {corporationId, turn} index serves
       // match, sort and $first as a DISTINCT_SCAN (one entry per corporation)
       // instead of walking the whole history by turn (#2693).
       { $sort: { corporationId: 1, turn: -1 } },
-      { $group: { _id: "$corporationId", income: { $first: "$income" } } },
+      {
+        $group: {
+          _id: "$corporationId",
+          income: { $first: "$income" },
+          currencyCode: { $first: "$currencyCode" },
+          fxRateAtWrite: { $first: "$fxRateAtWrite" },
+        },
+      },
     ])
     .toArray();
   const incomeByBorrower = new Map(
-    incomeRows.map((r) => [r._id.toString(), typeof r.income === "number" ? r.income : 0])
+    incomeRows.map((r) => {
+      const rate = r.currencyCode ? r.fxRateAtWrite : 1;
+      return [
+        r._id.toString(),
+        rate && rate > 0 && Number.isFinite(rate) && typeof r.income === "number"
+          ? r.income / rate
+          : 0,
+      ];
+    })
   );
 
   let total = 0;
@@ -86,7 +106,7 @@ export async function sumImfLenderReceiptsAnchorPerTurnForReceivables(
       turnIncome,
       incomeCapFraction: capture,
     });
-    total += split.actualPayment;
+    total += component === "interest" ? split.interestPortion : split.actualPayment;
   }
   return total;
 }

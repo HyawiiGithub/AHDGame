@@ -1,11 +1,12 @@
+import { creditRegionalCash } from "./regionalCash";
+import { taxableEarningsAnchor } from "./rules/taxableEarningsAnchor";
 /** Atomic source credit: current tax, old arrears, then spendable income. */
 import { createHash } from "node:crypto";
 import { ObjectId, type Db, type Document, type AnyBulkWriteOperation } from "mongodb";
-import type { Character, GameState, GameConfig } from "@/lib/db/types";
 import type { PlayerIncomeTaxAssessment as Assessment } from "@/lib/db/types/incomeTax";
 import type { CurrencyCode } from "@/lib/constants/currencies";
 import { TurnMustStopError } from "@/lib/turn/turnMustStop";
-import { runRequiredTransaction } from "@/lib/db/runRequiredTransaction";
+import { runWithDbSession } from "@/lib/db/sessionDb";
 import { computeExpiresAtSync } from "@/lib/financialTxLog/expiresAt";
 import { loadStockWithholdingContexts, stockSellerKey } from "./stockSaleWithholding";
 import { TURNS_PER_YEAR } from "@/lib/constants/turnTime";
@@ -22,6 +23,20 @@ import {
   capitalGainsTaxRate,
 } from "./rules/capitalGainsTax";
 import { incomeTaxPaymentLegs, planIncomePayout } from "./rules/incomePayout";
+import { federalBudgetCollection } from "@/lib/db/repositories/federalBudget";
+import { centralBanksCollection } from "@/lib/db/repositories/centralBanks";
+import { financialTxLogCollection } from "@/lib/db/repositories/financialTxLog";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { charactersCollection } from "@/lib/db/repositories/characters";
+import { savingsAccountsCollection } from "@/lib/db/repositories/savingsAccounts";
+import { ledgerEntriesCollection } from "@/lib/db/repositories/ledgerEntries";
+import { imperialCharactersCollection } from "@/lib/db/repositories/imperialCharacters";
+import { playerIncomeTaxAssessmentsCollection } from "@/lib/db/repositories/playerIncomeTaxAssessments";
+import { playerIncomeTaxBatchesCollection } from "@/lib/db/repositories/playerIncomeTaxBatches";
+import {
+  loadIncomePayoutReferenceContext,
+  type IncomePayoutReferenceContext,
+} from "./incomePayoutContext";
 
 export interface IncomeCredit {
   characterId: ObjectId;
@@ -60,33 +75,51 @@ interface PayoutReceipt {
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const idFor = (value: string) => new ObjectId(hash(value).slice(0, 24));
 
+export { loadIncomePayoutReferenceContext, type IncomePayoutReferenceContext };
+
 /** Bounded round trips per source batch, independent of the number of recipients. */
 export async function creditIncomeAfterTax(
   db: Db,
   source: string,
   turn: number,
   now: Date,
-  credits: IncomeCredit[]
+  credits: IncomeCredit[],
+  options: {
+    /**
+     * A receipt for this turn and source is proof the payout landed. A resumed turn
+     * recomputes its credits from changed state, so the fingerprint can differ;
+     * with this set the stored receipt wins instead of throwing.
+     */
+    acceptAppliedReceipt?: boolean;
+    referenceContext?: IncomePayoutReferenceContext;
+  } = {}
 ): Promise<PayoutReceipt["credits"]> {
   if (!credits.length) return [];
   const fingerprint = hash(JSON.stringify(credits));
-  return runRequiredTransaction(
+  const reference =
+    options.referenceContext ?? (await loadIncomePayoutReferenceContext(db, credits, turn));
+  return runWithDbSession(
+    db,
     async (session) => {
-      const state = await db
-        .collection<GameState>("gameState")
-        .findOne(
-          { _id: "current" },
-          { session, projection: { resetWorldId: 1, forexEnabled: 1, stockHoldingTaxStartTurn: 1 } }
-        );
+      const {
+        state,
+        rates,
+        config,
+        regularActors,
+        imperialActors,
+        medianByState,
+        priceIndexByCountry,
+      } = reference;
       const worldId = state?.resetWorldId ?? "legacy";
       const key = `income-payout:${worldId}:${turn}:${source}`;
-      const receipts = db.collection<PayoutReceipt>("playerIncomeTaxBatches");
+      const receipts = playerIncomeTaxBatchesCollection<PayoutReceipt>(db);
       const receiptId = `income-payout:${worldId}:${source}`;
       const previous = await receipts.findOne({ _id: receiptId }, { session });
       if (previous && previous.turn > turn)
         throw new Error("Stale income payout cannot be replayed");
       if (previous?.turn === turn) {
-        if (previous.fingerprint !== fingerprint) throw new Error("Accepted income payout changed");
+        if (previous.fingerprint !== fingerprint && !options.acceptAppliedReceipt)
+          throw new Error("Accepted income payout changed");
         return previous.credits;
       }
       const sellers = [
@@ -97,54 +130,9 @@ export async function creditIncomeAfterTax(
           })
         ).values(),
       ];
-      const contexts = await loadStockWithholdingContexts(db, sellers, turn, {
-        income: true,
-        session,
-      });
-      const exchange = await db
-        .collection("exchangeRates")
-        .find(
-          {},
-          {
-            session,
-            projection: { currencyCode: 1, rate: 1 },
-          }
-        )
-        .toArray();
-      const rates = new Map<string, number>(exchange.map((row) => [row.currencyCode, row.rate]));
-      const config = await db.collection<GameConfig>("gameConfig").findOne(
-        { _id: "default" },
-        {
-          session,
-          projection: { treasuryCashLedgerEnabled: 1, ledgerShadow: 1, turnLengthMinutes: 1 },
-        }
-      );
-      const regularActors = await db
-        .collection<Character>("characters")
-        .find(
-          {
-            _id: {
-              $in: sellers
-                .filter((seller) => seller.collection === "characters")
-                .map((seller) => seller.id),
-            },
-          },
-          { session, projection: { name: 1, pendingStockTaxReceipts: 1 } }
-        )
-        .toArray();
-      const imperialActors = await db
-        .collection<Character>("imperialCharacters")
-        .find(
-          {
-            _id: {
-              $in: sellers
-                .filter((seller) => seller.collection === "imperialCharacters")
-                .map((seller) => seller.id),
-            },
-          },
-          { session, projection: { name: 1, pendingStockTaxReceipts: 1 } }
-        )
-        .toArray();
+      const contexts =
+        reference.contexts ??
+        (await loadStockWithholdingContexts(db, sellers, turn, { income: true, session }));
       const names = new Map([
         ...regularActors.map(
           (actor) => ["characters:" + actor._id.toHexString(), actor.name] as const
@@ -153,8 +141,7 @@ export async function creditIncomeAfterTax(
           (actor) => ["imperialCharacters:" + actor._id.toHexString(), actor.name] as const
         ),
       ]);
-      const earnings: EarningsEntry[] = await db
-        .collection<FinancialTxLogEntry>("financialTxLog")
+      const earnings: EarningsEntry[] = await financialTxLogCollection(db)
         .find(
           {
             subjectType: "character",
@@ -177,22 +164,6 @@ export async function creditIncomeAfterTax(
           }
         )
         .toArray();
-      const medians = await db
-        .collection("macroMetrics")
-        .find(
-          {},
-          {
-            session,
-            projection: { "economic.medianIncome.value": 1 },
-          }
-        )
-        .toArray();
-      const medianByState = new Map(
-        medians.map((row) => [
-          String(row._id),
-          row.economic?.medianIncome?.value as number | undefined,
-        ])
-      );
       if (state?.stockHoldingTaxStartTurn !== undefined && turn >= state.stockHoldingTaxStartTurn)
         for (const actor of [...regularActors, ...imperialActors])
           for (const receipt of actor.pendingStockTaxReceipts ?? []) {
@@ -240,9 +211,8 @@ export async function creditIncomeAfterTax(
             taxable.income - Number(row.meta?.passThroughTaxedAmount ?? 0)
           );
           const fx = rates.get(row.currencyCode);
-          if (!fx || !Number.isFinite(fx)) throw new Error("Earnings exchange rate unavailable");
-          anchor +=
-            row.amount > 0 ? ((row.anchorAmount ?? row.amount / fx) * income) / row.amount : 0;
+          if (row.amount > 0)
+            anchor += taxableEarningsAnchor(row.amount, income, row.anchorAmount, fx);
         }
         const median = medianByState.get(context.stateId);
         if (!median || !Number.isFinite(median) || median <= 0)
@@ -253,11 +223,11 @@ export async function creditIncomeAfterTax(
             Math.min(12, turn - (context.taxStartTurn ?? turn) + 1),
             TURNS_PER_YEAR
           ),
-          median
+          median,
+          priceIndexByCountry.get(context.countryId)
         );
       }
-      const debts = await db
-        .collection<Assessment>("playerIncomeTaxAssessments")
+      const debts = await playerIncomeTaxAssessmentsCollection<Assessment>(db)
         .find(
           {
             worldId,
@@ -280,6 +250,10 @@ export async function creditIncomeAfterTax(
         characters: [] as AnyBulkWriteOperation<IncomeWallet>[],
         imperialCharacters: [] as AnyBulkWriteOperation<IncomeWallet>[],
       };
+      const lastWalletIncrementByActor = new Map<
+        string,
+        { increments: Record<string, number>; tier: "low" | "middle" | "high" | undefined }
+      >();
       const savingsOps: AnyBulkWriteOperation<Document>[] = [];
       const bankOps: AnyBulkWriteOperation<Document>[] = [];
       const centralBankOps: AnyBulkWriteOperation<Document>[] = [];
@@ -433,33 +407,48 @@ export async function creditIncomeAfterTax(
         const path =
           credit.destination ??
           (state?.forexEnabled ? "currencyBalances.personal." + credit.currency : "cashOnHand");
-        walletOps[credit.ownerCollection].push({
-          updateOne: {
-            filter: { _id: credit.characterId },
-            update: {
-              ...(context ? { $set: { incomeTier: context.tier } } : {}),
-              ...(credit.settledReceipt
-                ? {
-                    $push: {
-                      settledKeys: {
-                        $each: [credit.settledReceipt.key],
-                        $slice: -credit.settledReceipt.cap,
+        const increments = {
+          [path]: plan.net,
+          ...(credit.interest
+            ? { ["currencyBalances.interestEarned." + credit.currency]: credit.gross }
+            : {}),
+          ...(credit.interest?.pendingPath ? { [credit.interest.pendingPath]: -credit.gross } : {}),
+        };
+        const lastWalletIncrement = lastWalletIncrementByActor.get(actorKey);
+        if (
+          !credit.settledReceipt &&
+          lastWalletIncrement !== undefined &&
+          lastWalletIncrement.tier === context?.tier &&
+          Object.keys(increments).every((key) => !(key in lastWalletIncrement.increments))
+        ) {
+          Object.assign(lastWalletIncrement.increments, increments);
+        } else {
+          walletOps[credit.ownerCollection].push({
+            updateOne: {
+              filter: { _id: credit.characterId },
+              update: {
+                ...(context ? { $set: { incomeTier: context.tier } } : {}),
+                ...(credit.settledReceipt
+                  ? {
+                      $push: {
+                        settledKeys: {
+                          $each: [credit.settledReceipt.key],
+                          $slice: -credit.settledReceipt.cap,
+                        },
                       },
-                    },
-                  }
-                : {}),
-              $inc: {
-                [path]: plan.net,
-                ...(credit.interest
-                  ? { ["currencyBalances.interestEarned." + credit.currency]: credit.gross }
+                    }
                   : {}),
-                ...(credit.interest?.pendingPath
-                  ? { [credit.interest.pendingPath]: -credit.gross }
-                  : {}),
+                $inc: increments,
               },
             },
-          },
-        });
+          });
+          if (credit.settledReceipt) lastWalletIncrementByActor.delete(actorKey);
+          else
+            lastWalletIncrementByActor.set(actorKey, {
+              increments,
+              tier: context?.tier,
+            });
+        }
         if (credit.interest?.authoritative) {
           savingsOps.push({
             updateOne: {
@@ -569,38 +558,54 @@ export async function creditIncomeAfterTax(
         });
       }
       if (walletOps.characters.length) {
-        const credited = await db
-          .collection<IncomeWallet>("characters")
-          .bulkWrite(walletOps.characters, { session });
+        const credited = await charactersCollection<IncomeWallet>(db).bulkWrite(
+          walletOps.characters,
+          { session }
+        );
         if (credited.matchedCount !== walletOps.characters.length)
           throw new Error("Income recipient changed");
       }
       if (walletOps.imperialCharacters.length) {
-        const credited = await db
-          .collection<IncomeWallet>("imperialCharacters")
-          .bulkWrite(walletOps.imperialCharacters, { session });
+        const credited = await imperialCharactersCollection<IncomeWallet>(db).bulkWrite(
+          walletOps.imperialCharacters,
+          { session }
+        );
         if (credited.matchedCount !== walletOps.imperialCharacters.length)
           throw new Error("Income recipient changed");
       }
       if (savingsOps.length) {
-        const saved = await db.collection("savingsAccounts").bulkWrite(savingsOps, { session });
+        const saved = await savingsAccountsCollection<Document>(db).bulkWrite(savingsOps, {
+          session,
+        });
         if (saved.matchedCount !== savingsOps.length)
           throw new Error("Income savings account unavailable");
       }
       if (centralBankOps.length) {
-        const saved = await db.collection("centralBanks").bulkWrite(centralBankOps, { session });
+        const saved = await centralBanksCollection<Document>(db).bulkWrite(centralBankOps, {
+          session,
+        });
         if (saved.matchedCount !== centralBankOps.length)
           throw new Error("Income central bank unavailable");
       }
       if (bankOps.length) {
-        const saved = await db.collection("corporations").bulkWrite(bankOps, { session });
+        const saved = await corporationsCollection<Document>(db).bulkWrite(bankOps, { session });
         if (saved.matchedCount !== bankOps.length)
           throw new Error("Bank cannot fund income withholding");
       }
       if (assessments.length)
-        await db
-          .collection<Assessment>("playerIncomeTaxAssessments")
-          .bulkWrite(assessments, { session });
+        await playerIncomeTaxAssessmentsCollection<Assessment>(db).bulkWrite(assessments, {
+          session,
+          ordered:
+            new Set(
+              assessments.map((operation) =>
+                "insertOne" in operation
+                  ? operation.insertOne.document._id
+                  : "updateOne" in operation
+                    ? operation.updateOne.filter._id
+                    : undefined
+              )
+            ).size !== assessments.length,
+        });
       const nationalOps = [...national]
         .filter(([, row]) => row.amount > 0)
         .map(([id, row]) => ({
@@ -615,32 +620,27 @@ export async function creditIncomeAfterTax(
           },
         }));
       if (nationalOps.length) {
-        const saved = await db.collection("federalBudget").bulkWrite(nationalOps, { session });
+        const saved = await federalBudgetCollection(db).bulkWrite(nationalOps, {
+          session,
+          ordered: false,
+        });
         if (saved.matchedCount !== nationalOps.length)
           throw new Error("Income tax national treasury unavailable");
       }
-      const regionalOps = [...regional]
-        .filter(([, row]) => row.amount > 0)
-        .map(([id, row]) => ({
-          updateOne: {
-            filter: { _id: id as never, countryId: row.countryId },
-            update: { $inc: { balance: row.amount } },
-          },
-        }));
-      if (regionalOps.length) {
-        const saved = await db.collection("stateBudgets").bulkWrite(regionalOps, { session });
-        if (saved.matchedCount !== regionalOps.length)
-          throw new Error("Income tax regional treasury unavailable");
-      }
+      await creditRegionalCash(
+        db,
+        [...regional].map(([stateId, row]) => ({ stateId, ...row })),
+        { session }
+      );
       if (logs.length)
-        await db.collection("financialTxLog").bulkWrite(
+        await financialTxLogCollection<Document>(db).bulkWrite(
           logs.map((document) => ({ insertOne: { document } })),
-          { session }
+          { session, ordered: false }
         );
       if (ledger.length)
-        await db.collection("ledgerEntries").bulkWrite(
+        await ledgerEntriesCollection<Document>(db).bulkWrite(
           ledger.map((document) => ({ insertOne: { document } })),
-          { session }
+          { session, ordered: false }
         );
       const receipt: PayoutReceipt = {
         _id: receiptId,

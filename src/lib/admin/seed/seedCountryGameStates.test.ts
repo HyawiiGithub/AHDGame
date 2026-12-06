@@ -132,6 +132,31 @@ describe("roster-driven enablement", () => {
     return { db, writes };
   }
 
+  it("sets and clears the Soviet republic marker only when explicitly resetting", async () => {
+    for (const [preset, requested, expected] of [
+      ["1953-default", true, true],
+      ["1979-default", true, true],
+      ["1991-default", true, false],
+      ["1953-default", false, false],
+    ] as const) {
+      const { db, writes } = collectWrites();
+      await seedCountryGameStates(db as unknown as Db, preset, 1953, () => {}, {
+        resetColdWarRepublicRegions: requested,
+      });
+      expect(writes().find((row) => row.id === "RU")?.set.ruColdWarRepublicRegions).toBe(expected);
+      expect(
+        writes()
+          .filter((row) => row.id !== "RU")
+          .every((row) => !("ruColdWarRepublicRegions" in row.set))
+      ).toBe(true);
+    }
+    const { db, writes } = collectWrites();
+    await seedCountryGameStates(db as unknown as Db, "1953-default", 1953);
+    expect(writes().find((row) => row.id === "RU")?.set).not.toHaveProperty(
+      "ruColdWarRepublicRegions"
+    );
+  });
+
   it("writes a row for every registered country except the US", async () => {
     const { db, writes } = collectWrites();
     await seedCountryGameStates(db as unknown as Db, "2019-default", 2019);
@@ -161,6 +186,26 @@ describe("roster-driven enablement", () => {
       absentInEra: false,
       enabledForPlayers: true,
     });
+  });
+
+  it("flags 2027 background countries and clears the flag in other presets (#5702)", async () => {
+    const a = collectWrites();
+    await seedCountryGameStates(a.db as unknown as Db, "2027-default", 2027);
+    expect(a.writes().find((w) => w.id === "FR")!.set).toMatchObject({
+      backgroundCountry: true,
+      absentInEra: false,
+      enabledForPlayers: false,
+      status: "beta",
+    });
+    expect(a.writes().find((w) => w.id === "UK")!.set).toMatchObject({
+      backgroundCountry: false,
+      enabledForPlayers: false,
+      status: "beta",
+    });
+
+    const b = collectWrites();
+    await seedCountryGameStates(b.db as unknown as Db, "2019-default", 2019);
+    for (const w of b.writes()) expect(w.set, w.id).toMatchObject({ backgroundCountry: false });
   });
 
   it("opens JP to players in 1991 and 2019", async () => {

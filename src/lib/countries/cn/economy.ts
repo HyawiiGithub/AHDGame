@@ -3,26 +3,12 @@ import type { CurrencyCode } from "@/lib/constants/currencies";
 import type { OperatingSectorType } from "@/lib/constants/corporations";
 import type { LegalStructureId } from "@/lib/constants/legalStructures";
 
-/**
- * CN's money.
- *
- * ⚠ GENERATED FROM `__snapshots__/cn.pre-move.json`, NOT TRANSCRIBED.
- * Regenerate with:
- *
- *     npx tsx scripts/countries/gen-country-economy.ts CN --force
- *
- * ⚠ THE EXCHANGE RATE IS NOT HERE, DELIBERATELY. Currency IDENTITY is this
- * country's fact and moved; a rate is a fact about a PAIR of countries in a
- * YEAR, and belongs beside the rates it must stay consistent with. Moving one
- * into a country folder would give it a value whose meaning only exists relative
- * to the table it left.
- *
- * ⚠ EVERY FIGURE BELOW IS IN LOCAL CURRENCY and is not comparable to another
- * country's. Do not reconcile one toward its neighbours.
- *
- * ⚠ NO MONETARY BASELINE FOR 1953, 1979: CN has no entry in
- * those era tables and takes the base baseline. The key is ABSENT rather than
- * defaulted, because inventing one would turn a fallback into an authored value.
+/*
+ * CN's money. Generated from `__snapshots__/cn.pre-move.json`.
+ * Regenerate: npx tsx scripts/countries/gen-country-economy.ts CN --force
+ * Exchange rate is not here: it is a fact about a pair of countries in a year.
+ * All figures are in local currency, not comparable across countries.
+ * No monetary baseline for 1953, 1979: key is absent, not defaulted.
  */
 
 const currencyCode = "CNY" as CurrencyCode;
@@ -37,7 +23,7 @@ const baselineMonetary = {
   neutralPrimeRate: 4,
 };
 const sectorWeightsBase = {
-  manufacturing: 18,
+  manufacturing: 20,
   real_estate: 13,
   construction: 9,
   technology: 9,
@@ -50,10 +36,8 @@ const sectorWeightsBase = {
   extraction: 4,
   agriculture: 3,
   telecommunications: 3,
-  manufacturing_vehicles: 2,
-  media: 1,
+  media: 2,
   defense: 1,
-  media_entertainment: 1,
 };
 const repEcon = {
   gdp: 126000000000000,
@@ -125,8 +109,6 @@ export const CN_ECONOMY: CountryEconomy = {
         healthcare: 1,
         telecommunications: 0,
         media: 0,
-        manufacturing_vehicles: 0,
-        media_entertainment: 0,
         technology: 0,
       },
       "1979": {
@@ -144,12 +126,10 @@ export const CN_ECONOMY: CountryEconomy = {
         technology: 0,
         financial: 0,
         real_estate: 0,
-        manufacturing_vehicles: 0,
         media: 0,
-        media_entertainment: 0,
       },
       "1991": {
-        manufacturing: 28,
+        manufacturing: 29,
         agriculture: 24,
         construction: 7,
         extraction: 8,
@@ -161,11 +141,9 @@ export const CN_ECONOMY: CountryEconomy = {
         real_estate: 3,
         healthcare: 3,
         defense: 2,
-        manufacturing_vehicles: 1,
         telecommunications: 1,
         technology: 1,
-        media: 1,
-        media_entertainment: 1,
+        media: 2,
       },
     },
   },

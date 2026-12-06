@@ -20,13 +20,16 @@ import {
   advanceBoost,
   advanceDevelopment,
   getVentureEvent,
+  liftCapRatio,
   stackedBoostMultiplier,
 } from "./engine";
 import { liftedSectorIds, getVentureLine, type VentureSector } from "./lines";
 import { sectorTurnRevenueAnchor } from "./revenue";
 import { refundVentureReceipt } from "./refund";
-import { PRODUCT_VENTURES, ventureDocument } from "./store";
+import { ventureDocument } from "./store";
 import type { ProductVenture, VentureDomain } from "./types";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { productVenturesCollection } from "@/lib/db/repositories/productVentures";
 
 export type VentureNotifier = (inputs: NotificationInput[]) => Promise<void>;
 
@@ -34,9 +37,7 @@ export function ventureSector(sector: CorporateSector): VentureSector {
   return {
     sectorId: sector._id.toString(),
     sectorType: sector.sectorType,
-    industryModel: sector.industryModel,
     strategyId: sector.strategyId,
-    mediaDiscriminator: sector.mediaDiscriminator,
     capitalStock: sector.capitalStock,
     plantCount: sector.plantCount,
     mothballed: sector.mothballed,
@@ -50,12 +51,13 @@ export async function loadVentureBoostBySectorId(
     turn: number;
     sectorsByCorp: ReadonlyMap<string, readonly CorporateSector[]>;
     enabled: Record<VentureDomain, boolean>;
+    released?: readonly Pick<
+      ProductVenture,
+      "domain" | "lineId" | "corporationId" | "releasedTurn" | "boostFraction"
+    >[];
   }
 ): Promise<Map<string, number>> {
-  const released = await db
-    .collection<ProductVenture>(PRODUCT_VENTURES)
-    .find({ stage: "released", boostEndsTurn: { $gte: input.turn } })
-    .toArray();
+  const released = input.released ?? (await loadReleasedVentureBoosts(db, input.turn));
   const boostsBySector = new Map<string, number[]>();
   for (const venture of released) {
     if (!input.enabled[venture.domain]) continue;
@@ -74,6 +76,15 @@ export async function loadVentureBoostBySectorId(
     }
   }
   return new Map([...boostsBySector].map(([id, boosts]) => [id, stackedBoostMultiplier(boosts)]));
+}
+
+export async function loadReleasedVentureBoosts(db: Db, turn: number) {
+  return productVenturesCollection<ProductVenture>(db)
+    .find(
+      { stage: "released", boostEndsTurn: { $gte: turn } },
+      { projection: { domain: 1, lineId: 1, corporationId: 1, releasedTurn: 1, boostFraction: 1 } }
+    )
+    .toArray();
 }
 
 interface FreshCorp {
@@ -107,6 +118,21 @@ const RESULT_TITLES = {
   flop: (name: string) => `${name} flopped`,
 };
 
+/** Player copy for a hit's lift, naming the cap when the business outgrew the product. */
+export function hitLiftSentence(boostFraction: number, capRatio: number): string {
+  const percent = boostFraction * 100;
+  const shown =
+    percent >= 1
+      ? `${Math.round(percent)}%`
+      : percent >= 0.1
+        ? `${percent.toFixed(1)}%`
+        : "less than 0.1%";
+  const base = `Revenue across your matching sectors rises ${shown} for the next three days.`;
+  return capRatio < 1
+    ? `${base} The lift covers the business size the product was developed for, not the growth since.`
+    : base;
+}
+
 export async function processProductVentures(
   args: ProcessVenturesArgs
 ): Promise<ProcessVenturesResult> {
@@ -117,7 +143,7 @@ export async function processProductVentures(
     paidAnchor: 0,
     boosted: 0,
   };
-  const collection = args.db.collection<ProductVenture>(PRODUCT_VENTURES);
+  const collection = productVenturesCollection<ProductVenture>(args.db);
   const ventures = await collection
     .find({
       stage: { $in: ["development", "released"] },
@@ -133,9 +159,8 @@ export async function processProductVentures(
 
   const developing = live.filter((venture) => venture.stage === "development");
   const fresh = developing.length
-    ? ((await args.db
-        .collection<Corporation>("corporations")
-        .find(
+    ? await corporationsCollection(args.db)
+        .find<FreshCorp>(
           {
             _id: {
               $in: [...new Set(developing.map((v) => v.corporationId))].map(
@@ -152,7 +177,7 @@ export async function processProductVentures(
             },
           }
         )
-        .toArray()) as unknown as FreshCorp[])
+        .toArray()
     : [];
   const freshById = new Map(fresh.map((row) => [row._id.toString(), row]));
 
@@ -179,7 +204,7 @@ export async function processProductVentures(
       const total = chargeWanted + investmentWanted;
       if (total > 0) {
         const local = anchorToCorpLiquidCapital(total, row, fx);
-        const debit = await args.db.collection<Corporation>("corporations").updateOne(
+        const debit = await corporationsCollection(args.db).updateOne(
           {
             _id: row._id,
             [`${receiptKey}.turn`]: { $ne: args.turn },
@@ -258,9 +283,9 @@ export async function processProductVentures(
     }
     result.developed += 1;
     if (step.completed) {
-      await args.db
-        .collection<Corporation>("corporations")
-        .updateOne({ _id: row._id }, { $unset: { [receiptKey]: "" } } as never);
+      await corporationsCollection(args.db).updateOne({ _id: row._id }, {
+        $unset: { [receiptKey]: "" },
+      } as never);
     }
 
     const humanOwner = corp.ceoType !== "npp" && corp.userId;
@@ -285,7 +310,7 @@ export async function processProductVentures(
           type: "corp_product_result",
           title: (hit ? RESULT_TITLES.hit : RESULT_TITLES.flop)(venture.name),
           message: hit
-            ? `${venture.name} (${line?.label ?? "product"}) is out at quality ${step.venture.finalQuality}. Revenue across your matching sectors rises ${Math.round((step.venture.boostFraction ?? 0) * 100)}% for the next three days.`
+            ? `${venture.name} (${line?.label ?? "product"}) is out at quality ${step.venture.finalQuality}. ${hitLiftSentence(step.venture.boostFraction ?? 0, liftCapRatio(step.venture.targetAnchor, liftedRevenueAnchor))}`
             : `${venture.name} (${line?.label ?? "product"}) did not find an audience at quality ${step.venture.finalQuality}. The money spent is not recovered and there is no ongoing penalty.`,
           metadata: { ...base, outcome: step.venture.outcome },
         });

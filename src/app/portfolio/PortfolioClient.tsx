@@ -1,5 +1,7 @@
 "use client";
 
+import { personalPortfolioNetWorth } from "@/lib/portfolio/rules/netWorth";
+
 import { PlayerIncomeTaxStatement } from "@/components/portfolio/PlayerIncomeTaxStatement";
 import type { PlayerTaxStatement } from "@/lib/budget/playerIncomeTaxSummary";
 import { useGameEvents } from "@/hooks/useGameEvents";
@@ -20,6 +22,7 @@ import {
   OwnerToggle,
   ChartPill,
   StatCard,
+  incomeTone,
   IconOverview,
   IconCash,
   IconStocks,
@@ -137,7 +140,7 @@ type PortfolioSeed = any;
 /**
  * Report a portfolio load failure, except 4xx. A signed-out or expired session
  * answers /api/character/me and /api/character/portfolio with 401 — that is the
- * auth flow working, not a fault, and it was the top client error in GlitchTip.
+ * auth flow working, not a fault, and it was the top client error in the error tracker.
  * Transient failures (dropped connection, timeout, 502/503/504 during a deploy)
  * are shown as a load error but not reported. fetchJson already reports real
  * 5xx faults with its own context.
@@ -181,6 +184,7 @@ function PortfolioPageInner({ initialPortfolio }: PortfolioClientProps) {
   const [totalBondValue, setTotalBondValue] = useState(0);
   const [totalBondIncomePerTurn, setTotalBondIncomePerTurn] = useState(0);
   const [cashOnHand, setCashOnHand] = useState(0);
+  const [portfolioLoanDebtValue, setPortfolioLoanDebtValue] = useState(0);
   const [myCharacterId, setMyCharacterId] = useState("");
   const [myCountryId, setMyCountryId] = useState("");
   // Seeded from the server → holdings render immediately; the wallet / CEO / LoC
@@ -252,8 +256,10 @@ function PortfolioPageInner({ initialPortfolio }: PortfolioClientProps) {
     setBondHoldings(portfolio.bondHoldings || []);
     setTotalValue(portfolio.totalValue || 0);
     setTotalBondValue(portfolio.totalBondValue || 0);
+    setFundHoldingsValue(portfolio.totalFundValue || 0);
     setTotalBondIncomePerTurn(portfolio.totalBondIncomePerTurn || 0);
     setCashOnHand(portfolio.cashOnHand || 0);
+    setPortfolioLoanDebtValue(portfolio.locDebtValue || 0);
     setHistory(portfolio.history || []);
     setSavingsApyByCurrency(portfolio.apyByCurrency ?? null);
     setSavingsAccountsOpenedState(portfolio.savingsAccountsOpened ?? null);
@@ -294,16 +300,8 @@ function PortfolioPageInner({ initialPortfolio }: PortfolioClientProps) {
         }
       }
       if (me?.fundPositions !== undefined) {
-        // null means the index-funds feature is off for this world, which hides
-        // the section; an array (even empty) enables it and feeds net worth.
-        setFundsFeatureEnabled(me.fundPositions !== null);
-        setFundHoldingsValue(
-          (me.fundPositions ?? []).reduce(
-            (sum: number, pos: { marketValueAnchor: number | null }) =>
-              sum + (pos.marketValueAnchor ?? 0),
-            0
-          )
-        );
+        // The section waits for the first funds read, then feeds net worth.
+        setFundsFeatureEnabled(true);
       }
       if (me?.corporation && !me.corporation.isNationalCorp) {
         setCeoCorporation(me.corporation as MeCeoCorporation);
@@ -338,7 +336,7 @@ function PortfolioPageInner({ initialPortfolio }: PortfolioClientProps) {
       corpQ
         ? fetch(`/api/corporations/${corpQ}`).then((r) => (r.ok ? r.json() : null))
         : Promise.resolve(null),
-      // Optional data: fetchJson reports network/5xx to GlitchTip; the catch
+      // Optional data: fetchJson reports network/5xx to the error tracker; the catch
       // degrades to null (no LoC section) rather than failing the whole load.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       fetchJson<any>("/api/character/loc", { feature: "portfolio" }).catch(() => null),
@@ -413,13 +411,17 @@ function PortfolioPageInner({ initialPortfolio }: PortfolioClientProps) {
     router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
   };
 
-  // True net worth: stock holdings + bond holdings + all cash & savings − outstanding LOC debt.
-  // Previously this only summed stocks + bonds, which is why a player with £16M cash and £10M
-  // loans showed a "Net Worth" identical to their stock-only total.
-  const investmentTotal = totalValue + totalBondValue + fundHoldingsValue;
-  const loanObligation = locSnapshot?.outstandingInternal ?? 0;
-  const combinedTotal =
-    investmentTotal + cashOnHand - loanObligation - (incomeTaxStatement?.unpaidTaxAnchor ?? 0);
+  // True net worth: stocks + bonds + funds + cash − outstanding LOC debt. Uses
+  // the same debt reading as the profile page, even if loan controls are disabled.
+  const loanObligation = portfolioLoanDebtValue;
+  const combinedTotal = personalPortfolioNetWorth({
+    stockValue: totalValue,
+    bondValue: totalBondValue,
+    fundValue: fundHoldingsValue,
+    cashValue: cashOnHand,
+    loanDebt: loanObligation,
+    incomeTaxDebt: incomeTaxStatement?.unpaidTaxAnchor ?? 0,
+  });
   const stockMarketFundsHref = myCountryId
     ? `/country/${myCountryId.toLowerCase()}/stockmarket?tab=funds`
     : "/country/us/stockmarket?tab=funds";
@@ -461,7 +463,7 @@ function PortfolioPageInner({ initialPortfolio }: PortfolioClientProps) {
         <main className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8">
           <BackButton iconOnly fallbackLabel="Back" />
           <div className="mt-8 rounded-xl border border-card-border bg-card p-12 text-center shadow-sm">
-            <p className="text-muted text-sm">
+            <p className="text-muted text-body">
               Couldn&apos;t load your portfolio. Please try again.
             </p>
             <button
@@ -476,7 +478,7 @@ function PortfolioPageInner({ initialPortfolio }: PortfolioClientProps) {
                   })
                   .finally(() => setLoading(false));
               }}
-              className="mt-4 rounded-lg border border-card-border px-4 py-2 text-sm hover:bg-background"
+              className="mt-4 rounded-lg border border-card-border px-4 py-2 text-body hover:bg-background"
             >
               Retry
             </button>
@@ -792,12 +794,12 @@ function OverviewPane({
         <StatCard label="Bond holdings" value={formatAmount(totalBondValue)} />
         <StatCard
           label="Bond income"
-          value={`+${formatAmount(totalBondIncomePerTurn)}/turn`}
-          accent="success"
+          value={`${totalBondIncomePerTurn > 0 ? "+" : ""}${formatAmount(totalBondIncomePerTurn)}/turn`}
+          tone={incomeTone(totalBondIncomePerTurn)}
         />
       </div>
       {isGarnished && (
-        <div className="flex items-start gap-3 rounded-lg border border-error/30 bg-error/5 px-4 py-3 text-sm">
+        <div className="flex items-start gap-3 rounded-lg border border-error/30 bg-error/5 px-4 py-3 text-body">
           <span className="mt-0.5 shrink-0 text-error">&#9888;</span>
           <div>
             <span className="font-semibold text-error">Bond income is being garnished</span>
@@ -813,8 +815,8 @@ function OverviewPane({
         <div className="rounded-xl border border-card-border bg-card p-4 sm:p-6 shadow-sm">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4">
             <div>
-              <h2 className="text-sm font-semibold text-foreground">Portfolio value over time</h2>
-              <p className="text-xs text-muted">
+              <h2 className="text-body font-semibold text-foreground">Portfolio value over time</h2>
+              <p className="text-body-sm text-muted">
                 {chartView === "total"
                   ? seriesView === "total"
                     ? "Total net worth history"

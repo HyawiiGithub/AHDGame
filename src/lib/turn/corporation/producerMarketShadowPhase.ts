@@ -29,6 +29,9 @@ import { producerFillSpend } from "@/lib/market/producerMarket/rules";
 import type { ProducerPhysicalEnv } from "./producerPhysicalPreparation";
 import type { CorporationLookups } from "./types";
 import { buildProducerTurnDemand } from "./producerTurnDemand";
+import { producerMarketShadowsCollection } from "@/lib/db/repositories/producerMarketShadows";
+import { producerMarketShadowStateCollection } from "@/lib/db/repositories/producerMarketShadowState";
+import type { Document } from "mongodb";
 
 export const PRODUCER_SHADOW_COLLECTION = "producerMarketShadows";
 /** Shadow-only carried state, one document per run and turn. Never read by live code. */
@@ -56,9 +59,9 @@ export async function runProducerMarketShadowPhase(
   try {
     const started = Date.now();
     const worldEpoch = input.worldEpoch;
-    const stateCollection = db.collection<ShadowCarryState & { _id: string; at: Date }>(
-      PRODUCER_SHADOW_STATE_COLLECTION
-    );
+    const stateCollection = producerMarketShadowStateCollection<
+      ShadowCarryState & { _id: string; at: Date }
+    >(db);
     const predecessor = await stateCollection.findOne(
       { worldEpoch, turn: input.turn - 1, schemaVersion: SHADOW_STATE_SCHEMA_VERSION },
       { sort: { at: -1 } }
@@ -99,6 +102,10 @@ export async function runProducerMarketShadowPhase(
         householdForPayee,
         householdSeed,
         householdTransferTotal,
+        floatPoolHouseholdIncomeAnchor,
+        householdBankDepositsAnchor,
+        householdBankWithdrawalsAnchor,
+        newHouseholdIncome,
         householdWallets,
         households,
         investmentBuyerOrders,
@@ -119,6 +126,16 @@ export async function runProducerMarketShadowPhase(
         skipped,
         states,
       } = d;
+      const growthIncome = newHouseholdIncome
+        .filter((r) => r.source !== "spendingPower")
+        .reduce((sum, r) => sum + r.amount, 0);
+      const spendingPowerIncome = newHouseholdIncome
+        .filter((r) => r.source === "spendingPower")
+        .reduce((sum, r) => sum + r.amount, 0);
+      const newIncomeSources = {
+        ...(growthIncome > 0 ? { newHouseholdIncome: growthIncome } : {}),
+        ...(spendingPowerIncome > 0 ? { householdSpendingPower: spendingPowerIncome } : {}),
+      };
       const { summary, result } = runProducerShadowDetailed({
         turn: input.turn,
         references,
@@ -126,7 +143,7 @@ export async function runProducerMarketShadowPhase(
         skipped,
         accounts,
         households,
-        publicOrders: publicBuyerOrders,
+        publicOrders: [...publicBuyerOrders, ...(d.statePublicBuyerOrders ?? [])],
         investmentOrders: investmentBuyerOrders,
         marketingOrders,
         eligibleOffersByOrder,
@@ -221,21 +238,38 @@ export async function runProducerMarketShadowPhase(
       const exited = [...carriedIds]
         .filter((id) => !openingById.has(id))
         .reduce((s, id) => s + (carry?.accounts[id] ?? 0), 0);
+      const statePublicFundingTotal = (d.stateTransportFunding ?? []).reduce(
+        (s, f) => s + f.fundingAnchor,
+        0
+      );
+      const conservationSources = {
+        householdSeed,
+        householdTransfer: householdTransferTotal,
+        ...(floatPoolHouseholdIncomeAnchor > 0
+          ? { floatPoolIncome: floatPoolHouseholdIncomeAnchor }
+          : {}),
+        ...(householdBankWithdrawalsAnchor > 0
+          ? { householdBankWithdrawals: householdBankWithdrawalsAnchor }
+          : {}),
+        ...newIncomeSources,
+        newCompanyCash: newCompanyCash.total,
+        publicFunding,
+        ...(statePublicFundingTotal > 0 ? { statePublicFunding: statePublicFundingTotal } : {}),
+        investmentFunding: investmentFundingTotal,
+      };
+      const conservationSinks = {
+        exitedAccounts: exited,
+        publicReturned: close.publicReturned,
+        stateRemitted: close.stateRemitted,
+        ...(householdBankDepositsAnchor > 0
+          ? { householdBankDeposits: householdBankDepositsAnchor }
+          : {}),
+      };
       const conservation = checkConservation({
         openingTotal: Object.values(carry?.accounts ?? {}).reduce((s, v) => s + v, 0),
         closingTotal: Object.values(close.accounts).reduce((s, v) => s + v, 0),
-        sources: {
-          householdSeed,
-          householdTransfer: householdTransferTotal,
-          newCompanyCash: newCompanyCash.total,
-          publicFunding,
-          investmentFunding: investmentFundingTotal,
-        },
-        sinks: {
-          exitedAccounts: exited,
-          publicReturned: close.publicReturned,
-          stateRemitted: close.stateRemitted,
-        },
+        sources: conservationSources,
+        sinks: conservationSinks,
       });
       const moneyLoop = {
         pass:
@@ -246,18 +280,8 @@ export async function runProducerMarketShadowPhase(
         tolerance: MONEY_LOOP_TOLERANCE,
         conservation: {
           ...conservation,
-          sources: {
-            householdSeed,
-            householdTransfer: householdTransferTotal,
-            newCompanyCash: newCompanyCash.total,
-            publicFunding,
-            investmentFunding: investmentFundingTotal,
-          },
-          sinks: {
-            exitedAccounts: exited,
-            publicReturned: close.publicReturned,
-            stateRemitted: close.stateRemitted,
-          },
+          sources: conservationSources,
+          sinks: conservationSinks,
         },
         households: globalCheck,
         countries: countryChecks,
@@ -382,7 +406,7 @@ export async function runProducerMarketShadowPhase(
       );
       await stateCollection.deleteMany({ runId: continuity.runId, turn: { $lt: input.turn - 1 } });
       stage("stateWrite");
-      await db.collection(PRODUCER_SHADOW_COLLECTION).replaceOne(
+      await producerMarketShadowsCollection<Document>(db).replaceOne(
         { _id: input.turn as never },
         {
           ...summary,
@@ -441,6 +465,10 @@ const SHADOW_DEMAND_FIELDS = [
   "householdForPayee",
   "householdSeed",
   "householdTransferTotal",
+  "floatPoolHouseholdIncomeAnchor",
+  "householdBankDepositsAnchor",
+  "householdBankWithdrawalsAnchor",
+  "newHouseholdIncome",
   "householdWallets",
   "households",
   "investmentBuyerOrders",
@@ -453,6 +481,8 @@ const SHADOW_DEMAND_FIELDS = [
   "planSector",
   "producers",
   "publicBuyerOrders",
+  "statePublicBuyerOrders",
+  "stateTransportFunding",
   "publicFunding",
   "publicShareByCountry",
   "references",

@@ -12,6 +12,14 @@ import { getHouseSeats, type ElectoralVoteUnit } from "@/lib/constants/states";
 import { getStartingYearForPreset } from "@/lib/constants/turnTime";
 import { admittedStateIdsAsOf } from "./statehoodAdmission";
 import { DEFAULT_SEED_PRESET } from "@/lib/constants/seedPreset";
+import { statesCollection } from "@/lib/db/repositories/states";
+import type { Document } from "mongodb";
+import { SOVEREIGNTY_REGIONS } from "@/lib/referendum/rules/sovereigntyRegions";
+import {
+  departedRegions,
+  successorCountryIds,
+  departedStateIds as stateIdsOfDeparted,
+} from "@/lib/legislature/rules/departedRegions";
 
 /** US senators per state (the +2 in EV = houseSeats + senators). */
 const SENATORS_PER_STATE = 2;
@@ -22,11 +30,8 @@ const SENATORS_PER_STATE = 2;
  */
 const DC_ELECTORAL_VOTES = 3;
 /**
- * The 23rd Amendment was ratified 29 March 1961. Before that DC cast NO
- * electoral votes at all — which is why `ELECTORAL_VOTES_1953` has no DC entry.
- * The builder used to add DC's 3 unconditionally, so a 1953 world contradicted
- * its own seed constant and handed DC three votes it would not hold for another
- * eight years.
+ * The 23rd Amendment was ratified in 1961. Before that DC cast no electoral
+ * votes, which is why ELECTORAL_VOTES_1953 has no DC entry.
  */
 const DC_ELECTORAL_VOTES_FROM_YEAR = 1961;
 /**
@@ -90,9 +95,9 @@ export function electoralVoteUnitsFromSeats(
     const districts = seats[stateId] ?? 0;
     if (splitsFrom !== undefined && year >= splitsFrom && districts > 0) {
       // At-large leg: derived from this state's districts, never simulated.
-      // See `ElectoralVoteUnit` — every unit used to draw the WHOLE state's
-      // electorate from `stateId`, so a split state counted its voters once per
-      // leg (#1464).
+      // See `ElectoralVoteUnit`, every unit draws the WHOLE state's
+      // electorate from `stateId`, so a split state must not count its voters
+      // once per leg.
       units.push({
         unitId: stateId,
         ev: SENATORS_PER_STATE,
@@ -135,9 +140,13 @@ export function buildApportionment(
   liveSeatsByState: Record<string, number>,
   preset: string | undefined,
   year?: number | null,
-  admittedStateIds?: Iterable<string>
+  admittedStateIds?: Iterable<string>,
+  departedStateIds?: Iterable<string>
 ): Apportionment {
   const seats: Record<string, number> = { ...getHouseSeats(preset) };
+  // A state that seceded keeps its row in the preset's frozen map; it must not
+  // keep its seats or electors.
+  for (const id of departedStateIds ?? []) delete seats[id];
   // States admitted mid-game are absent from the preset's frozen apportionment
   // map — that absence is exactly what "not a state yet" means here — so they
   // must be let into the map before the override loop, or the guard below drops
@@ -174,14 +183,26 @@ export async function loadApportionment(
   year?: number | null,
   houseSeatsOverride?: Readonly<Record<string, number>>
 ): Promise<Apportionment> {
-  const usStates = (await db
-    .collection("states")
-    .find({ countryId: "US" }, { projection: { _id: 1, houseDistricts: 1, admittedYear: 1 } })
+  // One read covers the US states and any successor country that has seceded.
+  const successors = successorCountryIds(SOVEREIGNTY_REGIONS, "US");
+  const rows = (await statesCollection<Document>(db)
+    .find(
+      { countryId: { $in: ["US", ...successors] } },
+      { projection: { _id: 1, countryId: 1, houseDistricts: 1, admittedYear: 1 } }
+    )
     .toArray()) as unknown as Array<{
     _id: string;
+    countryId?: string;
     houseDistricts?: number;
     admittedYear?: number;
   }>;
+  const successorSet: ReadonlySet<string> = new Set(successors);
+  const usStates = rows.filter((row) => !successorSet.has(row.countryId ?? ""));
+  const seated = new Set(
+    rows.flatMap((row) =>
+      row.countryId != null && successorSet.has(row.countryId) ? [row.countryId] : []
+    )
+  );
   const live: Record<string, number> = houseSeatsOverride ? { ...houseSeatsOverride } : {};
   if (!houseSeatsOverride) {
     for (const s of usStates) {
@@ -191,7 +212,8 @@ export async function loadApportionment(
   // A future-dated admission must not count yet — the year gate is what keeps
   // this consistent with the DC/ME-NE gates above.
   const admitted = admittedStateIdsAsOf(usStates, resolveApportionmentYear(preset, year));
-  return buildApportionment(live, preset, year, admitted);
+  const departed = stateIdsOfDeparted(departedRegions(SOVEREIGNTY_REGIONS, "US", seated));
+  return buildApportionment(live, preset, year, admitted, departed);
 }
 
 /**
@@ -225,4 +247,21 @@ export function apportionHouseSeats(
     remaining -= 1;
   }
   return seats;
+}
+
+/** Successor countries of `countryId` that already hold regions, i.e. that have seceded. */
+export async function seatedSuccessors(
+  db: import("mongodb").Db,
+  countryId: string
+): Promise<Set<string>> {
+  const successors = successorCountryIds(SOVEREIGNTY_REGIONS, countryId);
+  if (successors.length === 0) return new Set();
+  const rows = await statesCollection(db)
+    .find({ countryId: { $in: successors } }, { projection: { countryId: 1 } })
+    .toArray();
+  return new Set(
+    rows.flatMap((row) =>
+      typeof row.countryId === "string" && successors.includes(row.countryId) ? [row.countryId] : []
+    )
+  );
 }

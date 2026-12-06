@@ -1,3 +1,4 @@
+import { afterCommit } from "@/lib/db/sessionDb";
 /**
  * Sovereign-default cascade orchestrator — runs at crisis-fire time.
  *
@@ -18,12 +19,13 @@
 
 import { type AnyBulkWriteOperation, type Db, type ObjectId } from "mongodb";
 import type { Bond } from "@/lib/db/types/bond";
-import type { Corporation } from "@/lib/db/types";
 import { CASCADE_MAX_LEVELS } from "../constants";
 import { applyBondHolderWriteDowns, type WriteDownReport } from "./bondHolderWriteDown";
 import { isCorporationInsolvent } from "./insolvency";
 import { computeBondWriteDownSeverity, type CascadeReason } from "./writeDownSeverity";
 import { emitPerCorpCascadeNews } from "./perCorpCascadeNews";
+import { bondsCollection } from "@/lib/db/repositories/bonds";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 export interface CascadeInput {
   initialBonds: Bond[];
@@ -68,8 +70,7 @@ export async function runCascade(db: Db, input: CascadeInput): Promise<CascadeRe
       break;
     }
 
-    const corpRows = await db
-      .collection<Corporation>("corporations")
+    const corpRows = await corporationsCollection(db)
       .find({ _id: { $in: report.affectedCorpIds } })
       .project<{
         _id: ObjectId;
@@ -84,14 +85,16 @@ export async function runCascade(db: Db, input: CascadeInput): Promise<CascadeRe
     for (const corp of corpRows) {
       if (isCorporationInsolvent({ liquidCapital: corp.liquidCapital ?? 0 })) {
         insolventIds.push(corp._id);
-        await emitPerCorpCascadeNews({
-          countryCode: input.countryCode,
-          level: result.levels,
-          corpId: corp._id,
-          corpName: corp.name,
-          corpType: corp.type,
-          corpCountryId: corp.countryId ?? "??",
-        });
+        await afterCommit(db, () =>
+          emitPerCorpCascadeNews({
+            countryCode: input.countryCode,
+            level: result.levels,
+            corpId: corp._id,
+            corpName: corp.name,
+            corpType: corp.type,
+            corpCountryId: corp.countryId ?? "??",
+          })
+        );
       }
     }
     result.insolventCorpIdsByLevel.push(insolventIds);
@@ -104,8 +107,7 @@ export async function runCascade(db: Db, input: CascadeInput): Promise<CascadeRe
     const nextLevelBonds: Bond[] = [];
     const flagOps: AnyBulkWriteOperation<Bond>[] = [];
     for (const insolventId of insolventIds) {
-      const activeCorpBonds = await db
-        .collection<Bond>("bonds")
+      const activeCorpBonds = await bondsCollection(db)
         .find({
           corporationId: insolventId,
           issuerType: { $ne: "sovereign" },
@@ -138,7 +140,7 @@ export async function runCascade(db: Db, input: CascadeInput): Promise<CascadeRe
       }
     }
     if (flagOps.length > 0) {
-      await db.collection<Bond>("bonds").bulkWrite(flagOps);
+      await bondsCollection(db).bulkWrite(flagOps);
     }
 
     levelBonds = nextLevelBonds;

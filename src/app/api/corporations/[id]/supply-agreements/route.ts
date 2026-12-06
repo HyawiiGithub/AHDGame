@@ -7,7 +7,6 @@ import { requireCeo, resolveCorporation } from "@/lib/api/corporations/resolveQu
 import { proposeSupplyAgreement } from "@/lib/corporations/commands/supplyAgreements";
 import {
   contractCancelEffectiveTurn,
-  CONTRACT_OVERCOMMIT_TOLERANCE,
   type SupplyAgreementOffer,
   type SupplyAgreement,
 } from "@/lib/db/types/supplyAgreement";
@@ -19,11 +18,21 @@ import { getMarketSystemModeForDb, marketAtLeast } from "@/lib/market/featureFla
 import {
   computeSupplierCommodityAchievableUnits,
   computeSupplierCommodityCapacityUnits,
+  maxContractableUnits,
   supplyAgreementSectorStates,
 } from "@/lib/corporations/supplyAgreementCapacity";
+import { commodityPricesCollection } from "@/lib/db/repositories/commodityPrices";
+import { contractReferenceUnitPrice } from "@/lib/corporations/supplyExchange/rules/contractPricing";
 import { supportsCorporationWideSupplyAgreement } from "@/lib/market/commodityMarketScope";
 import { buyerCommodityUse } from "@/lib/corporations/supplyExchange/rules/deliveryReach";
 import type { State } from "@/lib/db/types/state";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { statesCollection } from "@/lib/db/repositories/states";
+import { corporateSectorsCollection } from "@/lib/db/repositories/corporateSectors";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
+import { consumerEconomyShare } from "@/lib/market/producerMarket/consumerEconomyRules";
+import { supplyAgreementsCollection } from "@/lib/db/repositories/supplyAgreements";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -57,20 +66,20 @@ export async function GET(_request: Request, { params }: RouteParams) {
     const db = await getDb();
     const resolved = await resolveCorporation(db, id);
     if (!resolved.ok) return resolved.response;
-    const ceoError = requireCeo(resolved.corporation, auth.user.userId);
+    const ceoError = requireCeo(resolved.corporation, auth.user);
     if (ceoError) return ceoError;
     const corp = resolved.corporation;
     const corpId = corp._id;
-    const agreements = await db
-      .collection<SupplyAgreement>("supplyAgreements")
+    const agreements = await supplyAgreementsCollection(db)
       .find({ $or: [{ supplierCorpId: corpId }, { buyerCorpId: corpId }] })
       .sort({ updatedAt: -1 })
       .toArray();
     const noticeTurn = agreements.some((agreement) => agreement.status === "active")
       ? ((
-          await db
-            .collection<GameState>("gameState")
-            .findOne({ _id: "current" }, { projection: { currentTurn: 1 } })
+          await gameStateCollection(db).findOne(
+            { _id: "current" },
+            { projection: { currentTurn: 1 } }
+          )
         )?.currentTurn ?? 0)
       : 0;
     const counterpartyIds = [
@@ -83,8 +92,7 @@ export async function GET(_request: Request, { params }: RouteParams) {
     ];
     const counterparties =
       counterpartyIds.length > 0
-        ? await db
-            .collection("corporations")
+        ? await corporationsCollection(db)
             .find({
               _id: { $in: counterpartyIds.map((counterpartyId) => new ObjectId(counterpartyId)) },
             })
@@ -115,8 +123,7 @@ export async function GET(_request: Request, { params }: RouteParams) {
     > = {};
     if (marketAtLeast(await getMarketSystemModeForDb(db), "plants")) {
       const [sectors, world, config] = await Promise.all([
-        db
-          .collection<CorporateSector>("corporateSectors")
+        corporateSectorsCollection(db)
           .find(
             { corporationId: corp._id },
             {
@@ -134,18 +141,24 @@ export async function GET(_request: Request, { params }: RouteParams) {
                 countryId: 1,
                 stateId: 1,
                 contractAchievableUnits: 1,
-                industryModel: 1,
-                mediaDiscriminator: 1,
               },
             }
           )
           .toArray(),
-        db
-          .collection<GameState>("gameState")
-          .findOne({ _id: "current" }, { projection: { currentTurn: 1, currentYear: 1 } }),
-        db
-          .collection<GameConfig>("gameConfig")
-          .findOne({ _id: "default" }, { projection: { commandEconomyEnabled: 1 } }),
+        gameStateCollection(db).findOne(
+          { _id: "current" },
+          { projection: { currentTurn: 1, currentYear: 1 } }
+        ),
+        gameConfigCollection(db).findOne(
+          { _id: "default" },
+          {
+            projection: {
+              commandEconomyEnabled: 1,
+              producerConsumerEconomyStage: 1,
+              producerConsumerEconomyStartTurn: 1,
+            },
+          }
+        ),
       ]);
       const context = {
         sectors,
@@ -167,15 +180,14 @@ export async function GET(_request: Request, { params }: RouteParams) {
         });
         return {
           currentCapacityUnits,
-          maxContractUnits: currentCapacityUnits * CONTRACT_OVERCOMMIT_TOLERANCE,
+          maxContractUnits: maxContractableUnits(currentCapacityUnits, achievableUnits),
           achievableUnits,
         };
       };
       const stateIds = supplyAgreementSectorStates(sectors);
       const stateNameById = new Map<string, string>();
       if (stateIds.length > 0) {
-        const states = await db
-          .collection<State>("states")
+        const states = await statesCollection(db)
           .find({ _id: { $in: stateIds } }, { projection: { name: 1 } })
           .toArray();
         for (const state of states) stateNameById.set(state._id, state.name);
@@ -195,11 +207,32 @@ export async function GET(_request: Request, { params }: RouteParams) {
         buyerStatesByCommodity[commodity] = buyerCommodityUse(
           sectors,
           commodity,
-          context.turn
+          context.turn,
+          consumerEconomyShare(
+            config?.producerConsumerEconomyStage,
+            config?.producerConsumerEconomyStartTurn,
+            context.turn
+          )
         ).states.map((stateId) => ({ id: stateId, name: stateNameById.get(stateId) ?? stateId }));
       }
     }
+    const priceRows = await commodityPricesCollection(db)
+      .find({}, { projection: { commodity: 1, globalPrice: 1 } })
+      .toArray();
+    const contractReferencePrices: Partial<Record<CommodityType, number>> = {};
+    const contractMarketPrices: Partial<Record<CommodityType, number>> = {};
+    for (const row of priceRows) {
+      if (typeof row.globalPrice === "number" && row.globalPrice > 0) {
+        contractMarketPrices[row.commodity as CommodityType] = row.globalPrice;
+      }
+      contractReferencePrices[row.commodity as CommodityType] = contractReferenceUnitPrice(
+        row.commodity as CommodityType,
+        row.globalPrice
+      );
+    }
     return NextResponse.json({
+      contractReferencePrices,
+      contractMarketPrices,
       agreements: agreements.map((a) => ({
         supplierCorpName:
           counterpartyById.get(a.supplierCorpId.toString())?.name ?? "Unknown corporation",

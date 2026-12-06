@@ -30,9 +30,12 @@ import {
 } from "./fundFloatSettlement";
 import {
   prepareFundFloatTrade,
+  applyFundFloatPoolCash,
   loadFloatAuditContext,
   type FloatAuditContext,
 } from "./fundFloatTradePlan";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
+import { indexFundsCollection } from "@/lib/db/repositories/indexFunds";
 
 export type HoldingSaleInput = {
   corporationId: ObjectId;
@@ -171,7 +174,7 @@ export type SellHoldingsForRedemptionResult = {
   undo?: () => Promise<void>;
 };
 
-type CorpQuoteRow = Pick<
+export type CorpQuoteRow = Pick<
   Corporation,
   | "_id"
   | "name"
@@ -196,6 +199,11 @@ export async function sellFundHoldingsForRedemptionCash(
     session?: ClientSession;
     note?: string;
     corporationIds?: import("mongodb").ObjectId[];
+    corps?: readonly CorpQuoteRow[];
+    equityPools?: Map<CurrencyCode, EquityMarketPool>;
+    fxByCurrency?: ReadonlyMap<CurrencyCode, number>;
+    audit?: FloatAuditContext;
+    turn?: number;
   }
 ): Promise<SellHoldingsForRedemptionResult> {
   if (!Number.isFinite(cashNeededAnchor) || cashNeededAnchor <= 0 || fund.holdings.length === 0) {
@@ -214,26 +222,28 @@ export async function sellFundHoldingsForRedemptionCash(
 
   const corpIds = holdingsToSell.map((h) => h.corporationId);
   const settlementDb = fundSettlementDb(db, options?.session);
-  const corps = (await settlementDb
-    .collection<CorpQuoteRow>("corporations")
-    .find({ _id: { $in: corpIds } })
-    .project({
-      _id: 1,
-      name: 1,
-      sharePrice: 1,
-      fundamentalSharePrice: 1,
-      publicFloat: 1,
-      totalShares: 1,
-      liquidCurrencyCode: 1,
-      countryId: 1,
-      shareBuybackMode: 1,
-    })
-    .toArray()) as CorpQuoteRow[];
+  const [corps, pools, audit, fxByCurrency] = await Promise.all([
+    options?.corps ??
+      corporationsCollection<CorpQuoteRow>(settlementDb)
+        .find({ _id: { $in: corpIds } })
+        .project<CorpQuoteRow>({
+          _id: 1,
+          name: 1,
+          sharePrice: 1,
+          fundamentalSharePrice: 1,
+          publicFloat: 1,
+          totalShares: 1,
+          liquidCurrencyCode: 1,
+          countryId: 1,
+          shareBuybackMode: 1,
+        })
+        .toArray(),
+    options?.equityPools ?? loadEquityPoolsByCurrency(settlementDb),
+    options?.audit ?? loadFloatAuditContext(settlementDb, options?.session),
+    options?.fxByCurrency ?? loadFxRatesByCurrency(settlementDb),
+  ]);
   const corpMap = new Map(corps.map((c) => [c._id.toString(), c]));
 
-  const pools = await loadEquityPoolsByCurrency(settlementDb);
-  const audit = await loadFloatAuditContext(settlementDb, options?.session);
-  const fxByCurrency = await loadFxRatesByCurrency(settlementDb);
   const pricedHoldings: HoldingSaleInput[] = [];
   for (const holding of holdingsToSell) {
     const corp = corpMap.get(holding.corporationId.toString());
@@ -274,8 +284,7 @@ export async function sellFundHoldingsForRedemptionCash(
   let sharesSold = 0;
   let salesExecuted = 0;
   const saleUndos: Array<() => Promise<void>> = [];
-  const turn = await getCurrentTurn(settlementDb);
-
+  const turn = options?.turn ?? (await getCurrentTurn(settlementDb));
   for (const sale of plan) {
     if (cashRaisedAnchor >= cashNeededAnchor) break;
 
@@ -292,9 +301,10 @@ export async function sellFundHoldingsForRedemptionCash(
     });
     if (!saleResult) {
       // A compensated refusal consumes a generation but must not block other holdings.
-      const current = await settlementDb
-        .collection<SettlementFund>("indexFunds")
-        .findOne({ _id: fund._id }, { projection: { floatSettlementGeneration: 1 } });
+      const current = await indexFundsCollection<SettlementFund>(settlementDb).findOne(
+        { _id: fund._id },
+        { projection: { floatSettlementGeneration: 1 } }
+      );
       settlementGeneration = current?.floatSettlementGeneration ?? settlementGeneration;
       continue;
     }
@@ -411,8 +421,7 @@ async function executeOneHoldingSale(
   if (!prepared || !(await claimFundFloatPlan(settlementDb, prepared.fund, prepared.plan)))
     return null;
   if (!(await settleFundFloatPlan(settlementDb, fund._id, prepared.plan))) return null;
-  const pool = pools.get(prepared.currency);
-  if (pool) pool.cashLocal += prepared.poolDelta;
+  applyFundFloatPoolCash(pools, prepared.plan);
   return {
     proceedsAnchor,
     updatedHoldings: prepared.plan.holdingsAfter,
@@ -431,9 +440,8 @@ async function executeOneHoldingSale(
 
 /**
  * Sell exactly `min(maxShares, held)` shares of ONE corporation back to the
- * public float. Uses the same issuer-settlement body as
- * `sellFundHoldingsForRedemptionCash` via the shared `executeOneHoldingSale`
- * helper, so behaviour is identical — only the share cap differs.
+ * public float. The share cap applies before the same settlement used by
+ * `sellFundHoldingsForRedemptionCash`.
  */
 export async function sellFundHoldingShares(
   db: Db,
@@ -459,8 +467,7 @@ export async function sellFundHoldingShares(
   }
 
   const settlementDb = fundSettlementDb(db, options?.session);
-  const corps = (await settlementDb
-    .collection<CorpQuoteRow>("corporations")
+  const corps = (await corporationsCollection<CorpQuoteRow>(settlementDb)
     .find({ _id: corporationId })
     .project({
       _id: 1,

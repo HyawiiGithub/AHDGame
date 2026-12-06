@@ -1,7 +1,10 @@
-import type { ClientSession, Db, UpdateFilter } from "mongodb";
+import { removeEmptyShareholder } from "./rules/removeEmptyShareholder";
+import { weightedPositionCredit } from "./rules/weightedPositionCredit";
+import type { ClientSession, Db } from "mongodb";
 import { ObjectId } from "mongodb";
 import type { Corporation } from "@/lib/db/types";
 import { updatePersonalHolding, type PersonalHoldingChange } from "./personalHoldingOps";
+import { corporationsCollection } from "@/lib/db/repositories/corporations";
 
 /**
  * Atomic shareholder operations.
@@ -10,8 +13,6 @@ import { updatePersonalHolding, type PersonalHoldingChange } from "./personalHol
  * so that concurrent share operations on different shareholders never
  * clobber each other (no more read-modify-write on the entire array).
  */
-
-const CORP = "corporations";
 
 function mongoOptions(opts?: { session?: ClientSession }): { session: ClientSession } | undefined {
   return opts?.session ? { session: opts.session } : undefined;
@@ -97,9 +98,10 @@ export async function creditShares(
   const guardFilter = opts?.guardFilter ?? {};
   let newAvg: number | undefined;
   if (price !== undefined) {
-    const targetCorp = await db
-      .collection<Corporation>(CORP)
-      .findOne({ _id: corporationId }, { projection: { shareholders: 1 } });
+    const targetCorp = await corporationsCollection<Corporation>(db).findOne(
+      { _id: corporationId },
+      { projection: { shareholders: 1 } }
+    );
     const existing = targetCorp?.shareholders?.find(
       (sh) => sh.characterId?.toString() === characterId.toString()
     );
@@ -120,7 +122,7 @@ export async function creditShares(
       : extraUpdate?.$set;
 
   // Try to increment an existing entry first (atomic positional update).
-  const incResult = await db.collection<Corporation>(CORP).updateOne(
+  const incResult = await corporationsCollection<Corporation>(db).updateOne(
     { _id: corporationId, ...guardFilter, "shareholders.characterId": characterId },
     {
       $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
@@ -138,7 +140,7 @@ export async function creditShares(
     pushed.avgCostPerShare = price;
   }
 
-  const pushResult = await db.collection<Corporation>(CORP).updateOne(
+  const pushResult = await corporationsCollection<Corporation>(db).updateOne(
     {
       _id: corporationId,
       ...guardFilter,
@@ -147,7 +149,7 @@ export async function creditShares(
       },
     },
     {
-      $push: { shareholders: pushed } as unknown as UpdateFilter<Corporation>,
+      $push: { shareholders: pushed },
       ...(extraUpdate?.$inc ? { $inc: extraUpdate.$inc } : {}),
       ...(extraUpdate?.$set ? { $set: extraUpdate.$set } : {}),
     }
@@ -155,9 +157,10 @@ export async function creditShares(
 
   if (pushResult.matchedCount > 0) return true;
 
-  const retryCorp = await db
-    .collection<Corporation>(CORP)
-    .findOne({ _id: corporationId }, { projection: { shareholders: 1 } });
+  const retryCorp = await corporationsCollection<Corporation>(db).findOne(
+    { _id: corporationId },
+    { projection: { shareholders: 1 } }
+  );
   const retryExisting = retryCorp?.shareholders?.find(
     (sh) => sh.characterId?.toString() === characterId.toString()
   );
@@ -174,7 +177,7 @@ export async function creditShares(
           "shareholders.$.avgCostPerShare": retryAvg,
         }
       : extraUpdate?.$set;
-  const retryResult = await db.collection<Corporation>(CORP).updateOne(
+  const retryResult = await corporationsCollection<Corporation>(db).updateOne(
     { _id: corporationId, ...guardFilter, "shareholders.characterId": characterId },
     {
       $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
@@ -221,9 +224,10 @@ export async function creditSharesToImperial(
   const guardFilter = opts?.guardFilter ?? {};
   let newAvg: number | undefined;
   if (price !== undefined) {
-    const targetCorp = await db
-      .collection<Corporation>(CORP)
-      .findOne({ _id: corporationId }, { projection: { shareholders: 1 } });
+    const targetCorp = await corporationsCollection<Corporation>(db).findOne(
+      { _id: corporationId },
+      { projection: { shareholders: 1 } }
+    );
     const existing = targetCorp?.shareholders?.find(
       (sh) => sh.imperialCharacterId?.toString() === imperialCharacterId.toString()
     );
@@ -243,7 +247,7 @@ export async function creditSharesToImperial(
         }
       : extraUpdate?.$set;
 
-  const incResult = await db.collection<Corporation>(CORP).updateOne(
+  const incResult = await corporationsCollection<Corporation>(db).updateOne(
     {
       _id: corporationId,
       ...guardFilter,
@@ -266,7 +270,7 @@ export async function creditSharesToImperial(
     pushed.avgCostPerShare = price;
   }
 
-  const pushResult = await db.collection<Corporation>(CORP).updateOne(
+  const pushResult = await corporationsCollection<Corporation>(db).updateOne(
     {
       _id: corporationId,
       ...guardFilter,
@@ -275,7 +279,7 @@ export async function creditSharesToImperial(
       },
     },
     {
-      $push: { shareholders: pushed } as unknown as UpdateFilter<Corporation>,
+      $push: { shareholders: pushed },
       ...(extraUpdate?.$inc ? { $inc: extraUpdate.$inc } : {}),
       ...(extraUpdate?.$set ? { $set: extraUpdate.$set } : {}),
     }
@@ -283,9 +287,10 @@ export async function creditSharesToImperial(
 
   if (pushResult.matchedCount > 0) return true;
 
-  const retryCorp = await db
-    .collection<Corporation>(CORP)
-    .findOne({ _id: corporationId }, { projection: { shareholders: 1 } });
+  const retryCorp = await corporationsCollection<Corporation>(db).findOne(
+    { _id: corporationId },
+    { projection: { shareholders: 1 } }
+  );
   const retryExisting = retryCorp?.shareholders?.find(
     (sh) => sh.imperialCharacterId?.toString() === imperialCharacterId.toString()
   );
@@ -302,7 +307,7 @@ export async function creditSharesToImperial(
           "shareholders.$.avgCostPerShare": retryAvg,
         }
       : extraUpdate?.$set;
-  const retryResult = await db.collection<Corporation>(CORP).updateOne(
+  const retryResult = await corporationsCollection<Corporation>(db).updateOne(
     {
       _id: corporationId,
       ...guardFilter,
@@ -357,7 +362,7 @@ export async function debitShares(
         shareholders: { $elemMatch: { characterId, shares: { $gte: shares } } },
       }
     : { _id: corporationId, "shareholders.characterId": characterId };
-  const result = await db.collection<Corporation>(CORP).findOneAndUpdate(
+  const result = await corporationsCollection<Corporation>(db).findOneAndUpdate(
     filter,
     {
       $inc: { "shareholders.$.shares": -shares, ...extraUpdate?.$inc },
@@ -377,14 +382,16 @@ export async function debitShares(
 
   // Clean up zero/negative entries.
   if (remaining <= 0) {
-    const pullUpdate = {
-      $pull: { shareholders: { characterId } } as unknown as UpdateFilter<Corporation>,
-    };
+    const pullUpdate = removeEmptyShareholder("characterId", characterId);
     const options = mongoOptions(opts);
     if (options) {
-      await db.collection<Corporation>(CORP).updateOne({ _id: corporationId }, pullUpdate, options);
+      await corporationsCollection<Corporation>(db).updateOne(
+        { _id: corporationId },
+        pullUpdate,
+        options
+      );
     } else {
-      await db.collection<Corporation>(CORP).updateOne({ _id: corporationId }, pullUpdate);
+      await corporationsCollection<Corporation>(db).updateOne({ _id: corporationId }, pullUpdate);
     }
     return 0;
   }
@@ -428,7 +435,7 @@ export async function debitSharesFromImperial(
         shareholders: { $elemMatch: { imperialCharacterId, shares: { $gte: shares } } },
       }
     : { _id: corporationId, "shareholders.imperialCharacterId": imperialCharacterId };
-  const result = await db.collection<Corporation>(CORP).findOneAndUpdate(
+  const result = await corporationsCollection<Corporation>(db).findOneAndUpdate(
     filter,
     {
       $inc: { "shareholders.$.shares": -shares, ...extraUpdate?.$inc },
@@ -447,14 +454,16 @@ export async function debitSharesFromImperial(
   const remaining = entry?.shares ?? 0;
 
   if (remaining <= 0) {
-    const pullUpdate = {
-      $pull: { shareholders: { imperialCharacterId } } as unknown as UpdateFilter<Corporation>,
-    };
+    const pullUpdate = removeEmptyShareholder("imperialCharacterId", imperialCharacterId);
     const options = mongoOptions(opts);
     if (options) {
-      await db.collection<Corporation>(CORP).updateOne({ _id: corporationId }, pullUpdate, options);
+      await corporationsCollection<Corporation>(db).updateOne(
+        { _id: corporationId },
+        pullUpdate,
+        options
+      );
     } else {
-      await db.collection<Corporation>(CORP).updateOne({ _id: corporationId }, pullUpdate);
+      await corporationsCollection<Corporation>(db).updateOne({ _id: corporationId }, pullUpdate);
     }
     return 0;
   }
@@ -481,82 +490,23 @@ export async function creditSharesToCorp(
   extraUpdate?: { $inc?: Record<string, number>; $set?: Record<string, unknown> },
   opts?: Pick<CreditSharesOpts, "guardFilter" | "session">
 ): Promise<boolean> {
-  const guardFilter = opts?.guardFilter ?? {};
-  // Read current position to compute weighted average cost basis.
-  const targetCorp = await db
-    .collection<Corporation>(CORP)
-    .findOne({ _id: targetCorpId }, { projection: { shareholders: 1 } });
-
-  const existing = targetCorp?.shareholders?.find(
-    (sh) => sh.corporationId?.toString() === buyerCorpId.toString()
+  const result = await corporationsCollection<Corporation>(db).updateOne(
+    { _id: targetCorpId, ...(opts?.guardFilter ?? {}) },
+    weightedPositionCredit({
+      array: "shareholders",
+      identityField: "corporationId",
+      identity: buyerCorpId,
+      shares,
+      price: pricePerShare,
+      costField: "avgCostPerShare",
+      increments: extraUpdate?.$inc,
+      set: extraUpdate?.$set,
+    }),
+    mongoOptions(opts)
   );
-  const existingShares = existing?.shares ?? 0;
-  const oldAvg = existing?.avgCostPerShare ?? pricePerShare;
-  // Weighted average: blend old cost basis with new purchase price.
-  const newAvg =
-    existingShares > 0
-      ? (existingShares * oldAvg + shares * pricePerShare) / (existingShares + shares)
-      : pricePerShare;
-
-  // Try to increment existing entry (atomic positional update).
-  const incResult = await db.collection<Corporation>(CORP).updateOne(
-    { _id: targetCorpId, ...(guardFilter ?? {}), "shareholders.corporationId": buyerCorpId },
-    {
-      $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
-      $set: {
-        "shareholders.$.avgCostPerShare": newAvg,
-        ...extraUpdate?.$set,
-      },
-    }
-  );
-
-  if (incResult.matchedCount > 0) return true;
-
-  // Entry doesn't exist yet — push a new one.
-  const pushResult = await db.collection<Corporation>(CORP).updateOne(
-    {
-      _id: targetCorpId,
-      ...(guardFilter ?? {}),
-      shareholders: {
-        $not: { $elemMatch: { corporationId: buyerCorpId } },
-      },
-    },
-    {
-      $push: {
-        shareholders: { corporationId: buyerCorpId, shares, avgCostPerShare: pricePerShare },
-      } as unknown as UpdateFilter<Corporation>,
-      ...(extraUpdate?.$inc ? { $inc: extraUpdate.$inc } : {}),
-      ...(extraUpdate?.$set ? { $set: extraUpdate.$set } : {}),
-    }
-  );
-
-  if (pushResult.matchedCount > 0) return true;
-
-  const retryCorp = await db
-    .collection<Corporation>(CORP)
-    .findOne({ _id: targetCorpId }, { projection: { shareholders: 1 } });
-  const retryExisting = retryCorp?.shareholders?.find(
-    (sh) => sh.corporationId?.toString() === buyerCorpId.toString()
-  );
-  if (!retryExisting) return false;
-  const retryAvg =
-    (retryExisting.shares * (retryExisting.avgCostPerShare ?? pricePerShare) +
-      shares * pricePerShare) /
-    (retryExisting.shares + shares);
-  const retryResult = await db.collection<Corporation>(CORP).updateOne(
-    { _id: targetCorpId, ...(guardFilter ?? {}), "shareholders.corporationId": buyerCorpId },
-    {
-      $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
-      $set: {
-        "shareholders.$.avgCostPerShare": retryAvg,
-        ...extraUpdate?.$set,
-      },
-    }
-  );
-
-  if (retryResult.matchedCount > 0) return true;
+  if (result.matchedCount === 1) return true;
   if (isGuardedCredit(opts)) return false;
-  throw new Error("Failed to credit corporation shares after retry");
+  throw new Error("Share recipient corporation is unavailable");
 }
 
 // ── Debit / remove shares (corporation holder) ────────────────────
@@ -582,7 +532,7 @@ export async function debitSharesFromCorp(
         shareholders: { $elemMatch: { corporationId: holderCorpId, shares: { $gte: shares } } },
       }
     : { _id: targetCorpId, "shareholders.corporationId": holderCorpId };
-  const result = await db.collection<Corporation>(CORP).findOneAndUpdate(
+  const result = await corporationsCollection<Corporation>(db).findOneAndUpdate(
     filter,
     {
       $inc: { "shareholders.$.shares": -shares, ...extraUpdate?.$inc },
@@ -602,16 +552,16 @@ export async function debitSharesFromCorp(
 
   // Clean up zero/negative entries.
   if (remaining <= 0) {
-    const pullUpdate = {
-      $pull: {
-        shareholders: { corporationId: holderCorpId },
-      } as unknown as UpdateFilter<Corporation>,
-    };
+    const pullUpdate = removeEmptyShareholder("corporationId", holderCorpId);
     const options = mongoOptions(opts);
     if (options) {
-      await db.collection<Corporation>(CORP).updateOne({ _id: targetCorpId }, pullUpdate, options);
+      await corporationsCollection<Corporation>(db).updateOne(
+        { _id: targetCorpId },
+        pullUpdate,
+        options
+      );
     } else {
-      await db.collection<Corporation>(CORP).updateOne({ _id: targetCorpId }, pullUpdate);
+      await corporationsCollection<Corporation>(db).updateOne({ _id: targetCorpId }, pullUpdate);
     }
     return 0;
   }
@@ -635,90 +585,28 @@ export async function creditSharesToFund(
   extraUpdate?: { $inc?: Record<string, number>; $set?: Record<string, unknown> },
   opts?: Pick<CreditSharesOpts, "guardFilter" | "session"> & {
     /**
-     * The corp's cap table as the caller already holds it this turn, so the
-     * average-cost read below is skipped. Only the fund's own entry is read
-     * from it, and a stale entry only affects that fund's average cost.
+     * Compatibility hint; cost basis is calculated atomically from the stored cap table.
      */
     knownShareholders?: Corporation["shareholders"];
   }
 ): Promise<boolean> {
-  const guardFilter = opts?.guardFilter ?? {};
-  const shareholders =
-    opts?.knownShareholders ??
-    (
-      await db
-        .collection<Corporation>(CORP)
-        .findOne({ _id: targetCorpId }, { projection: { shareholders: 1 }, ...mongoOptions(opts) })
-    )?.shareholders;
-
-  const existing = shareholders?.find((sh) => sh.fundId?.toString() === fundId.toString());
-  const existingShares = existing?.shares ?? 0;
-  const oldAvg = existing?.avgCostPerShare ?? pricePerShare;
-  const newAvg =
-    existingShares > 0
-      ? (existingShares * oldAvg + shares * pricePerShare) / (existingShares + shares)
-      : pricePerShare;
-
-  const incResult = await db.collection<Corporation>(CORP).updateOne(
-    { _id: targetCorpId, ...guardFilter, "shareholders.fundId": fundId },
-    {
-      $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
-      $set: {
-        "shareholders.$.avgCostPerShare": newAvg,
-        ...extraUpdate?.$set,
-      },
-    },
+  const result = await corporationsCollection<Corporation>(db).updateOne(
+    { _id: targetCorpId, ...(opts?.guardFilter ?? {}) },
+    weightedPositionCredit({
+      array: "shareholders",
+      identityField: "fundId",
+      identity: fundId,
+      shares,
+      price: pricePerShare,
+      costField: "avgCostPerShare",
+      increments: extraUpdate?.$inc,
+      set: extraUpdate?.$set,
+    }),
     mongoOptions(opts)
   );
-
-  if (incResult.matchedCount > 0) return true;
-
-  const pushResult = await db.collection<Corporation>(CORP).updateOne(
-    {
-      _id: targetCorpId,
-      ...guardFilter,
-      shareholders: {
-        $not: { $elemMatch: { fundId } },
-      },
-    },
-    {
-      $push: {
-        shareholders: { fundId, shares, avgCostPerShare: pricePerShare },
-      } as unknown as UpdateFilter<Corporation>,
-      ...(extraUpdate?.$inc ? { $inc: extraUpdate.$inc } : {}),
-      ...(extraUpdate?.$set ? { $set: extraUpdate.$set } : {}),
-    },
-    mongoOptions(opts)
-  );
-
-  if (pushResult.matchedCount > 0) return true;
-
-  const retryCorp = await db
-    .collection<Corporation>(CORP)
-    .findOne({ _id: targetCorpId }, { projection: { shareholders: 1 }, ...mongoOptions(opts) });
-  const retryExisting = retryCorp?.shareholders?.find(
-    (sh) => sh.fundId?.toString() === fundId.toString()
-  );
-  if (!retryExisting) return false;
-  const retryAvg =
-    (retryExisting.shares * (retryExisting.avgCostPerShare ?? pricePerShare) +
-      shares * pricePerShare) /
-    (retryExisting.shares + shares);
-  const retryResult = await db.collection<Corporation>(CORP).updateOne(
-    { _id: targetCorpId, ...guardFilter, "shareholders.fundId": fundId },
-    {
-      $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
-      $set: {
-        "shareholders.$.avgCostPerShare": retryAvg,
-        ...extraUpdate?.$set,
-      },
-    },
-    mongoOptions(opts)
-  );
-
-  if (retryResult.matchedCount > 0) return true;
+  if (result.matchedCount === 1) return true;
   if (isGuardedCredit(opts)) return false;
-  throw new Error("Failed to credit fund shares after retry");
+  throw new Error("Share recipient corporation is unavailable");
 }
 
 // ── Add / credit shares (NPP buyer) ────────────────────────────────
@@ -738,81 +626,23 @@ export async function creditSharesToNpp(
   extraUpdate?: { $inc?: Record<string, number>; $set?: Record<string, unknown> },
   opts?: Pick<CreditSharesOpts, "guardFilter" | "session">
 ): Promise<boolean> {
-  const guardFilter = opts?.guardFilter ?? {};
-  const targetCorp = await db
-    .collection<Corporation>(CORP)
-    .findOne({ _id: targetCorpId }, { projection: { shareholders: 1 }, ...mongoOptions(opts) });
-
-  const existing = targetCorp?.shareholders?.find(
-    (sh) => sh.nppId?.toString() === nppId.toString()
-  );
-  const existingShares = existing?.shares ?? 0;
-  const oldAvg = existing?.avgCostPerShare ?? pricePerShare;
-  const newAvg =
-    existingShares > 0
-      ? (existingShares * oldAvg + shares * pricePerShare) / (existingShares + shares)
-      : pricePerShare;
-
-  const incResult = await db.collection<Corporation>(CORP).updateOne(
-    { _id: targetCorpId, ...guardFilter, "shareholders.nppId": nppId },
-    {
-      $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
-      $set: {
-        "shareholders.$.avgCostPerShare": newAvg,
-        ...extraUpdate?.$set,
-      },
-    },
+  const result = await corporationsCollection<Corporation>(db).updateOne(
+    { _id: targetCorpId, ...(opts?.guardFilter ?? {}) },
+    weightedPositionCredit({
+      array: "shareholders",
+      identityField: "nppId",
+      identity: nppId,
+      shares,
+      price: pricePerShare,
+      costField: "avgCostPerShare",
+      increments: extraUpdate?.$inc,
+      set: extraUpdate?.$set,
+    }),
     mongoOptions(opts)
   );
-
-  if (incResult.matchedCount > 0) return true;
-
-  const pushResult = await db.collection<Corporation>(CORP).updateOne(
-    {
-      _id: targetCorpId,
-      ...guardFilter,
-      shareholders: {
-        $not: { $elemMatch: { nppId } },
-      },
-    },
-    {
-      $push: {
-        shareholders: { nppId, shares, avgCostPerShare: pricePerShare },
-      } as unknown as UpdateFilter<Corporation>,
-      ...(extraUpdate?.$inc ? { $inc: extraUpdate.$inc } : {}),
-      ...(extraUpdate?.$set ? { $set: extraUpdate.$set } : {}),
-    },
-    mongoOptions(opts)
-  );
-
-  if (pushResult.matchedCount > 0) return true;
-
-  const retryCorp = await db
-    .collection<Corporation>(CORP)
-    .findOne({ _id: targetCorpId }, { projection: { shareholders: 1 }, ...mongoOptions(opts) });
-  const retryExisting = retryCorp?.shareholders?.find(
-    (sh) => sh.nppId?.toString() === nppId.toString()
-  );
-  if (!retryExisting) return false;
-  const retryAvg =
-    (retryExisting.shares * (retryExisting.avgCostPerShare ?? pricePerShare) +
-      shares * pricePerShare) /
-    (retryExisting.shares + shares);
-  const retryResult = await db.collection<Corporation>(CORP).updateOne(
-    { _id: targetCorpId, ...guardFilter, "shareholders.nppId": nppId },
-    {
-      $inc: { "shareholders.$.shares": shares, ...extraUpdate?.$inc },
-      $set: {
-        "shareholders.$.avgCostPerShare": retryAvg,
-        ...extraUpdate?.$set,
-      },
-    },
-    mongoOptions(opts)
-  );
-
-  if (retryResult.matchedCount > 0) return true;
+  if (result.matchedCount === 1) return true;
   if (isGuardedCredit(opts)) return false;
-  throw new Error("Failed to credit NPP shares after retry");
+  throw new Error("Share recipient corporation is unavailable");
 }
 
 // ── Debit / remove shares (NPP holder) ─────────────────────────────
@@ -837,7 +667,7 @@ export async function debitSharesFromNpp(
         shareholders: { $elemMatch: { nppId, shares: { $gte: shares } } },
       }
     : { _id: targetCorpId, ...opts?.guardFilter, "shareholders.nppId": nppId };
-  const result = await db.collection<Corporation>(CORP).findOneAndUpdate(
+  const result = await corporationsCollection<Corporation>(db).findOneAndUpdate(
     filter,
     {
       $inc: { "shareholders.$.shares": -shares, ...extraUpdate?.$inc },
@@ -854,16 +684,16 @@ export async function debitSharesFromNpp(
   const remaining = entry?.shares ?? 0;
 
   if (remaining <= 0) {
-    const pullUpdate = {
-      $pull: {
-        shareholders: { nppId },
-      } as unknown as UpdateFilter<Corporation>,
-    };
+    const pullUpdate = removeEmptyShareholder("nppId", nppId);
     const options = mongoOptions(opts);
     if (options) {
-      await db.collection<Corporation>(CORP).updateOne({ _id: targetCorpId }, pullUpdate, options);
+      await corporationsCollection<Corporation>(db).updateOne(
+        { _id: targetCorpId },
+        pullUpdate,
+        options
+      );
     } else {
-      await db.collection<Corporation>(CORP).updateOne({ _id: targetCorpId }, pullUpdate);
+      await corporationsCollection<Corporation>(db).updateOne({ _id: targetCorpId }, pullUpdate);
     }
     return 0;
   }
@@ -891,7 +721,7 @@ export async function debitSharesFromFund(
         shareholders: { $elemMatch: { fundId, shares: { $gte: shares } } },
       }
     : { _id: targetCorpId, "shareholders.fundId": fundId };
-  const result = await db.collection<Corporation>(CORP).findOneAndUpdate(
+  const result = await corporationsCollection<Corporation>(db).findOneAndUpdate(
     filter,
     {
       $inc: { "shareholders.$.shares": -shares, ...extraUpdate?.$inc },
@@ -908,16 +738,16 @@ export async function debitSharesFromFund(
   const remaining = entry?.shares ?? 0;
 
   if (remaining <= 0) {
-    const pullUpdate = {
-      $pull: {
-        shareholders: { fundId },
-      } as unknown as UpdateFilter<Corporation>,
-    };
+    const pullUpdate = removeEmptyShareholder("fundId", fundId);
     const options = mongoOptions(opts);
     if (options) {
-      await db.collection<Corporation>(CORP).updateOne({ _id: targetCorpId }, pullUpdate, options);
+      await corporationsCollection<Corporation>(db).updateOne(
+        { _id: targetCorpId },
+        pullUpdate,
+        options
+      );
     } else {
-      await db.collection<Corporation>(CORP).updateOne({ _id: targetCorpId }, pullUpdate);
+      await corporationsCollection<Corporation>(db).updateOne({ _id: targetCorpId }, pullUpdate);
     }
     return 0;
   }

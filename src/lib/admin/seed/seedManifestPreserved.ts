@@ -114,6 +114,11 @@ export const PRESERVED: CollectionEntry[] = [
     category: "preserved",
     notes: "Player-filed wiki page issue reports; feedback, survives world resets.",
   },
+  {
+    name: "wikiRevisions",
+    category: "preserved",
+    notes: "Approved page versions and moderator decisions; the wiki history and review log.",
+  },
   { name: "systemSettings", category: "preserved" },
   { name: "systemTags", category: "preserved" },
   { name: "tasks", category: "preserved", notes: "Admin task tracker." },
@@ -142,6 +147,11 @@ export const PRESERVED: CollectionEntry[] = [
       "Scheduled-job leases are operational concurrency guards, not world state. Preserve an active lease across reset so another reconciliation cannot overlap it; expired leases are replaced on acquisition.",
   },
   { name: "ipGeoCache", category: "preserved", notes: "IP-geo lookup cache." },
+  {
+    name: "vpnIpLists",
+    category: "preserved",
+    notes: "Cached public VPN and Private Relay range lists for the VPN gate.",
+  },
   { name: "playerBannerAds", category: "preserved", notes: "Banner-ad infra/content." },
   {
     name: "manualOfficeHistory",
@@ -187,6 +197,12 @@ export const PRESERVED: CollectionEntry[] = [
     category: "preserved",
     notes:
       "Per-value IP and fingerprint observation runs behind the Players panel's rotation history and historical duplicate grouping. Moderation evidence, like altLinks — an account that rotated an address to evade detection must not have that trail cleared by a world reset. Registered explicitly rather than left out of the manifest: omission happens to keep it out of the reset sweep today, but the sweep is driven by this list, so an unlisted collection is one nobody can reason about. Self-limiting regardless, via a 90-day TTL on lastSeen.",
+  },
+  {
+    name: "providerLinkHistory",
+    category: "preserved",
+    notes:
+      "Keyed hashes of the login accounts (Apple, Discord, Google) each account has linked or unlinked. Moderation evidence behind shared-login alt scoring and the once-per-Apple-ID Discord exemption, so a world reset must not clear it. Rows are deleted with their account, never kept past a self-deletion.",
   },
   {
     name: "altScoringRuns",
@@ -253,17 +269,6 @@ export const PRESERVED: CollectionEntry[] = [
       "Random-event templates and their admin approval status. Bootstrap does not reseed them, and seedPreeEventDefinitions never overwrites status, so wiping them emptied /wiki/random-events and stopped random events until an admin reseeded and re-approved. Cooldowns and fired instances are world state and live in eventCooldownLedger and eventInstances.",
   },
   {
-    name: "siteTrafficPageviews",
-    category: "preserved",
-    notes:
-      "First-party site analytics keyed by the visitor cookie, not by world. Self-limiting via its own ~180-day TTL.",
-  },
-  {
-    name: "codeQualitySnapshots",
-    category: "preserved",
-    notes: "Build-time code quality history for the admin dashboard. Not world state.",
-  },
-  {
     name: "officeHistoryArchive",
     category: "preserved",
     notes:
@@ -274,6 +279,17 @@ export const PRESERVED: CollectionEntry[] = [
     name: "authSourceOwnershipProofs",
     category: "preserved",
     notes: "Account ownership evidence survives world resets.",
+  },
+  {
+    name: "lakesideHopFlows",
+    category: "preserved",
+    notes:
+      "Short-lived Lakeside session hop transactions expire through a TTL index and remain independent of game-world resets.",
+  },
+  {
+    name: "centralLoginShadowEvents",
+    category: "preserved",
+    notes: "Central account login shadow comparison events survive world resets.",
   },
   {
     name: "broadcastDms",

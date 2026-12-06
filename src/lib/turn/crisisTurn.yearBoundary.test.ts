@@ -1,3 +1,6 @@
+vi.mock("@/lib/db/sessionDb", async () =>
+  (await import("@/lib/test-utils/atomicDomainMock")).atomicDomainMock()
+);
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ObjectId, type Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
@@ -55,6 +58,7 @@ function makeStateful(name: string, db: MockDb): Row[] {
     insertOne: Mock;
     updateOne: Mock;
     updateMany: Mock;
+    bulkWrite: Mock;
   };
   mock.find.mockImplementation((query: Row = {}) => {
     const matched = () => rows.filter((row) => matches(row, query));
@@ -88,6 +92,25 @@ function makeStateful(name: string, db: MockDb): Row[] {
     for (const row of hit) Object.assign(row, update.$set ?? {});
     return { modifiedCount: hit.length };
   });
+  mock.bulkWrite.mockImplementation(
+    async (
+      ops: Array<{
+        updateOne?: { filter?: Row; update?: { $set?: Row }; upsert?: boolean };
+      }> = []
+    ) => {
+      for (const op of ops) {
+        if (!op.updateOne) continue;
+        const { filter = {}, update = {}, upsert } = op.updateOne;
+        let row = rows.find((candidate) => matches(candidate, filter));
+        if (!row && upsert) {
+          row = { ...filter };
+          rows.push(row);
+        }
+        if (row) Object.assign(row, update.$set ?? {});
+      }
+      return { modifiedCount: ops.length };
+    }
+  );
   return rows;
 }
 
@@ -98,9 +121,6 @@ function seedStaleGameState(db: MockDb, persistedYear: number): void {
     _id: "current",
     currentYear: persistedYear,
     livingConflictsEnabled: true,
-    conflictsEnabled: false,
-    crisisInteractionEnabled: true,
-    crisisAidBillsEnabled: false,
   });
 }
 
@@ -170,6 +190,22 @@ describe("processCrisisTurn year boundary (#2059)", () => {
         expect(crisis.startTurn).toBe(193);
       }
     }
+  });
+
+  it("defers living conflicts until the first turn outside founding elections", async () => {
+    const { db, crises, conflicts } = await setupWorld(1956);
+    await processCrisisTurn(db as unknown as Db, 193, 1956, { pauseOpenings: true });
+    expect(conflictState(conflicts, "suez_aftermath")).toBeUndefined();
+    expect(eventIds(crises)).not.toContain(SUEZ_ENTRY);
+
+    await processCrisisTurn(db as unknown as Db, 194, 1956);
+    expect(conflictState(conflicts, "suez_aftermath")).toMatchObject({
+      hasOpened: true,
+      lastProcessedTurn: 194,
+    });
+    expect(eventIds(crises)).toContain(
+      "suez_aftermath:canal_settlement:194:canal_settlement_entry"
+    );
   });
 
   it("does not double-open on replay or the following turn", async () => {

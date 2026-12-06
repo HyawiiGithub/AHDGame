@@ -1,4 +1,5 @@
 import type { Corporation } from "@/lib/db/types";
+import { isCeoActor } from "@/lib/corporations/ceoActor";
 
 /**
  * Field allowlist of corp-level financial values that are hidden from non-CEO
@@ -20,6 +21,7 @@ const PRIVATE_REDACTED_CORP_FIELDS = [
   "rdBudget",
   "rdScore",
   "rdScoreNetChange",
+  "lastTurnStrengthChange",
   "rdDevelopmentProjects",
   "ceoSalary",
   "sharePrice",
@@ -50,22 +52,21 @@ const PRIVATE_REDACTED_CORP_FIELDS = [
 ] as const;
 
 /**
- * C2: the plants tier added a whole PHYSICAL book to each sector row, and
- * redaction never grew to cover it. A private corporation is supposed to leak
- * strictly LESS than a public one; before this list was extended it leaked
- * strictly more, to anonymous viewers, because the route returns the private
- * payload before the public fog-of-war pass ever runs.
+ * The plants tier added a whole PHYSICAL book to each sector row, and redaction
+ * must cover it: a private corporation is supposed to leak strictly LESS than a
+ * public one, and the route returns the private payload before the public
+ * fog-of-war pass ever runs.
  *
  * Two things make the physicals non-optional here:
  *
  *   1. Under plants, revenue IS capacity × mix price. Stripping `revenue` while
- *      publishing `capacityUnits` redacts nothing — the number is
+ *      publishing `capacityUnits` redacts nothing because the number is
  *      reconstructible from a public price.
  *   2. `fillRate` is attack-targeting intel (see financialFogOfWar.ts): it tells
- *      a rival the incumbent cannot defend its market, and unlike the money
- *      figures it does not degrade with corp size. Public corps only ever see
- *      the coarse band; a private corp must not disclose even that, so
- *      `fillRateBand` goes too.
+ *      a rival the incumbent cannot defend its market, and unlike money figures
+ *      it does not degrade with corp size. Public corps only ever see the coarse
+ *      band; a private corp must not disclose even that, so `fillRateBand` goes
+ *      too.
  */
 const PRIVATE_REDACTED_SECTOR_FIELDS = [
   "revenue",
@@ -85,6 +86,17 @@ const PRIVATE_REDACTED_SECTOR_FIELDS = [
   "fillRate",
   "fillRateBand",
   "ownSiteShare",
+  "ownTruckHaulTeu",
+  // Internal supply between the corp's own sites: who its output goes to, and
+  // with the booked profit beside it, how much.
+  "managementProfit",
+  "siteStatement",
+  "recordedTax",
+  "federalTaxPaid",
+  "stateTaxPaid",
+  "federalTaxForecast",
+  "stateTaxForecast",
+  "ownSiteMemoValue",
   // Share of output a rival could not get to market. Same class of intel as the
   // exact fill rate: it tells an attacker which of this corp's plants cannot
   // defend their market and why.
@@ -107,16 +119,61 @@ const PRIVATE_REDACTED_BOND_FIELDS = [
 ] as const;
 
 export function shouldRedactCorporation(
-  corp: Pick<Corporation, "isPrivate" | "userId">,
+  corp: Pick<
+    Corporation,
+    "isPrivate" | "userId" | "ceoId" | "ceoType" | "ceoVacant" | "caretakerCeo"
+  >,
   viewerUserId: string | undefined,
   viewerIsAdmin: boolean,
-  viewerHasModeratorOverride = false
+  viewerHasModeratorOverride = false,
+  viewerCharacterId?: string | null
 ): boolean {
   if (!corp.isPrivate) return false;
   if (viewerIsAdmin) return false;
   if (viewerHasModeratorOverride) return false;
-  if (viewerUserId && corp.userId?.toString() === viewerUserId) return false;
+  if (viewerUserId && corp.userId?.toString() === viewerUserId) {
+    // The owner account's other characters see the corporation as any outsider.
+    if (!viewerCharacterId) return false;
+    const runs = isCeoActor(corp, {
+      userId: viewerUserId,
+      activeCharacterId: viewerCharacterId,
+    });
+    // A vacant seat still belongs to the account; keep the owner view.
+    return !(runs || corp.ceoVacant === true);
+  }
   return true;
+}
+
+/**
+ * True when the viewer sees this corporation's private or live figures only
+ * because the account is an admin: a CEO, a parent CEO and a viewer who would
+ * see the figures anyway never get the label.
+ */
+export function isAdminOnlyView(
+  corp: Pick<
+    Corporation,
+    "isPrivate" | "userId" | "ceoId" | "ceoType" | "ceoVacant" | "caretakerCeo" | "countryOwnerId"
+  >,
+  viewer: { userId?: string | null; activeCharacterId?: string | null; isAdmin?: boolean } | null,
+  opts: { isParentCeo?: boolean; booksExposed?: boolean } = {}
+): boolean {
+  if (!viewer || viewer.isAdmin !== true || opts.isParentCeo) return false;
+  if (
+    viewer.userId &&
+    isCeoActor(corp, { userId: viewer.userId, activeCharacterId: viewer.activeCharacterId })
+  ) {
+    return false;
+  }
+  if (corp.isPrivate) {
+    return shouldRedactCorporation(
+      corp,
+      viewer.userId ?? undefined,
+      false,
+      false,
+      viewer.activeCharacterId ?? null
+    );
+  }
+  return !corp.countryOwnerId && !opts.booksExposed;
 }
 
 function omit<T extends object>(obj: T, keys: readonly string[]): T {

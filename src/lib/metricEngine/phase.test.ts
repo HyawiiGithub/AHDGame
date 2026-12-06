@@ -1,12 +1,34 @@
+vi.mock("@/lib/turn/withTurnValueSettlement", () => ({
+  withTurnValueSettlement: vi.fn(async (db, _phase, _turn, work) => work(db)),
+}));
 import { constantPriceOutput } from "./rules/outputVolume";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+// The real background term is derived from regional GDP and dwarfs the toy
+// revenues these fixtures use. Tests set the mass they mean per region; the
+// derivation itself is covered in backgroundEconomy.test.ts.
+const background = vi.hoisted(() => ({ byState: new Map<string, number>() }));
+vi.mock("./backgroundEconomy", () => ({
+  backgroundSectorMass: (state: { _id: string }) => {
+    const revenue = background.byState.get(state._id);
+    return revenue === undefined ? [] : [{ revenue }];
+  },
+}));
 import type { Db } from "mongodb";
 import { createMockDb, type MockDb } from "@/lib/test-utils/mockDb";
 import { resetCorpFxRateCacheForTests } from "@/lib/currency/corporationCapital";
-import { GDP_GROWTH_SCENARIOS, captureGoldenOutput } from "./__fixtures__/gdpGrowthGolden";
+import {
+  GDP_GROWTH_SCENARIOS,
+  GOLDEN_BACKGROUND_REVENUE,
+  captureGoldenOutput,
+} from "./__fixtures__/gdpGrowthGolden";
 import { runMetricEngine } from "./phase";
 import { applyCrisisEffects } from "@/lib/crises/applyEffects";
 import { POLITICAL_METRIC_FAMILIES } from "@/lib/politicalMetrics/families";
+
+beforeEach(() => {
+  background.byState.clear();
+});
 
 describe("runMetricEngine — golden-master parity with updateGdpGrowth", () => {
   let db: MockDb;
@@ -19,6 +41,9 @@ describe("runMetricEngine — golden-master parity with updateGdpGrowth", () => 
   for (const scenario of GDP_GROWTH_SCENARIOS) {
     it(`${scenario.name}: produces the frozen gdpGrowth output (parity)`, async () => {
       scenario.seed(db);
+      for (const [stateId, revenue] of Object.entries(GOLDEN_BACKGROUND_REVENUE)) {
+        background.byState.set(stateId, revenue);
+      }
       const out = await captureGoldenOutput(db, runMetricEngine, scenario.turn);
       expect(out).toEqual(scenario.expected);
     });
@@ -68,7 +93,6 @@ describe("runMetricEngine — phase behavior", () => {
       ];
       setupCollection("states", regionDocs);
       setupCollection("corporateSectors", []);
-      setupCollection("unownedSectors", []);
       setupCollection(
         "macroMetrics",
         ["YU_BIH", "CA"].map((_id) => ({
@@ -150,7 +174,6 @@ describe("runMetricEngine — phase behavior", () => {
       { _id: "secCA", stateId: "CA", revenue: 1000, currentGrowthRate: 3 },
       { _id: "secTX", stateId: "TX", revenue: 1000, currentGrowthRate: 3 },
     ]);
-    setupCollection("unownedSectors", []);
     setupCollection("macroMetrics", macro);
     db.collectionMocks.stateMetrics = db.collectionMocks.macroMetrics!;
     setupCollection("corporations", []);
@@ -215,7 +238,7 @@ describe("runMetricEngine — phase behavior", () => {
     setupCollection("corporateSectors", [
       { _id: "secA", stateId: "s1", revenue: 1000, currentGrowthRate: 3, corporationId: undefined },
     ]);
-    setupCollection("unownedSectors", [{ _id: "uA", stateId: "s1", revenue: 500 }]);
+    background.byState.set("s1", 500);
     setupCollection("stateMetrics", []);
     // SP5: alias macroMetrics to the same mock — the engine reads/writes both stores.
     db.collectionMocks.macroMetrics = db.collectionMocks.stateMetrics!;
@@ -272,7 +295,6 @@ describe("runMetricEngine — phase behavior", () => {
       { _id: "secA", stateId: "s1", revenue: 1000, currentGrowthRate: 3, corporationId: undefined },
       { _id: "secB", stateId: "s2", revenue: 1000, currentGrowthRate: 3, corporationId: undefined },
     ]);
-    setupCollection("unownedSectors", []);
     setupCollection("stateMetrics", []);
     // SP5: alias macroMetrics to the same mock — the engine reads/writes both stores.
     db.collectionMocks.macroMetrics = db.collectionMocks.stateMetrics!;
@@ -325,7 +347,6 @@ describe("runMetricEngine — phase behavior", () => {
     setupCollection("corporateSectors", [
       { _id: "secA", stateId: "s1", revenue: 1000, currentGrowthRate: 3, corporationId: undefined },
     ]);
-    setupCollection("unownedSectors", []);
     // prior labor force below this turn's (600×0.6=360) → positive g_L
     setupCollection("stateMetrics", [
       { _id: "s1", economic: { laborParticipation: { value: 60 }, laborForce: { value: 358 } } },
@@ -380,7 +401,6 @@ describe("runMetricEngine — phase behavior", () => {
     setupCollection("corporateSectors", [
       { _id: "secA", stateId: "s1", revenue: 1000, currentGrowthRate: 3 },
     ]);
-    setupCollection("unownedSectors", []);
     setupCollection("stateMetrics", [
       { _id: "s1", economic: { laborParticipation: { value: 60 }, laborForce: { value: 360 } } },
     ]);
@@ -437,7 +457,6 @@ describe("runMetricEngine — phase behavior", () => {
     setupCollection("corporateSectors", [
       { _id: "secA", stateId: "s1", revenue: 1000, currentGrowthRate: 2, corporationId: undefined },
     ]);
-    setupCollection("unownedSectors", []);
     setupCollection("stateMetrics", [
       { _id: "s1", economic: { laborParticipation: { value: 60 }, laborForce: { value: 360 } } },
     ]);
@@ -492,7 +511,6 @@ describe("runMetricEngine — phase behavior", () => {
     setupCollection("corporateSectors", [
       { _id: "secA", stateId: "s1", revenue: 1000, currentGrowthRate: 3, corporationId: undefined },
     ]);
-    setupCollection("unownedSectors", []);
     setupCollection("stateMetrics", []);
     // SP5: alias macroMetrics to the same mock — the engine reads/writes both stores.
     db.collectionMocks.macroMetrics = db.collectionMocks.stateMetrics!;
@@ -521,7 +539,6 @@ describe("runMetricEngine — phase behavior", () => {
       { _id: "federal", name: "federal", countryId: "US", population: 1, gdp: 1 },
     ]);
     setupCollection("corporateSectors", []);
-    setupCollection("unownedSectors", []);
     setupCollection("stateMetrics", []);
     // SP5: alias macroMetrics to the same mock — the engine reads/writes both stores.
     db.collectionMocks.macroMetrics = db.collectionMocks.stateMetrics!;
@@ -534,7 +551,7 @@ describe("runMetricEngine — phase behavior", () => {
   });
 });
 
-describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome + unemployment (gated on labourSystemMode ≥ 'macro')", () => {
+describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome + unemployment", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetCorpFxRateCacheForTests();
@@ -548,7 +565,7 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
     });
   }
 
-  function seed(target: MockDb, stateMetrics: unknown[], labourSystemMode: string) {
+  function seed(target: MockDb, stateMetrics: unknown[]) {
     setupCollection(target, "states", [
       {
         _id: "s1",
@@ -563,7 +580,6 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
     setupCollection(target, "corporateSectors", [
       { _id: "secA", stateId: "s1", revenue: 1000, currentGrowthRate: 3, corporationId: undefined },
     ]);
-    setupCollection(target, "unownedSectors", []);
     setupCollection(target, "stateMetrics", stateMetrics);
     target.collectionMocks.macroMetrics = target.collectionMocks.stateMetrics!;
     setupCollection(target, "corporations", []);
@@ -573,9 +589,7 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
     ]);
     setupCollection(target, "stateBudgets", [{ _id: "s1", taxRates: { salesTax: 6 } }]);
     target.collection("gameConfig");
-    target.collectionMocks.gameConfig!.findOne = vi
-      .fn()
-      .mockResolvedValue({ _id: "default", labourSystemMode });
+    target.collectionMocks.gameConfig!.findOne = vi.fn().mockResolvedValue({ _id: "default" });
     target.collection("states");
     target.collectionMocks.states!.bulkWrite = vi.fn().mockResolvedValue({ ok: 1 });
   }
@@ -599,21 +613,17 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
 
   it("gradually expands participation while employers keep asking for more workers", async () => {
     const shortage = createMockDb();
-    seed(
-      shortage,
-      [
-        {
-          _id: "s1",
-          economic: {
-            laborParticipation: { value: 60 },
-            laborForce: { value: 36 },
-            labourTightness: { value: 4.8 },
-            labourParticipationDemandBonus: { value: 0 },
-          },
+    seed(shortage, [
+      {
+        _id: "s1",
+        economic: {
+          laborParticipation: { value: 60 },
+          laborForce: { value: 36 },
+          labourTightness: { value: 4.8 },
+          labourParticipationDemandBonus: { value: 0 },
         },
-      ],
-      "macro"
-    );
+      },
+    ]);
     const ops: Array<{
       updateOne: { filter: { _id: string }; update: { $set: Record<string, number> } };
     }> = [];
@@ -633,23 +643,19 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
 
   it("recomputes current tightness from this turn's demand and labor force", async () => {
     const currentDemand = createMockDb();
-    seed(
-      currentDemand,
-      [
-        {
-          _id: "s1",
-          economic: {
-            laborParticipation: { value: 60 },
-            laborForce: { value: 36 },
-            labourDemand: { value: 72.3 },
-            labourDemandTurn: 10,
-            labourTightness: { value: 4.8 },
-            labourParticipationDemandBonus: { value: 0 },
-          },
+    seed(currentDemand, [
+      {
+        _id: "s1",
+        economic: {
+          laborParticipation: { value: 60 },
+          laborForce: { value: 36 },
+          labourDemand: { value: 72.3 },
+          labourDemandTurn: 10,
+          labourTightness: { value: 4.8 },
+          labourParticipationDemandBonus: { value: 0 },
         },
-      ],
-      "macro"
-    );
+      },
+    ]);
     const ops: Array<{
       updateOne: { filter: { _id: string }; update: { $set: Record<string, number> } };
     }> = [];
@@ -685,23 +691,19 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
 
   it("retains the previous tightness when corporation demand was not refreshed this turn", async () => {
     const pausedCorporations = createMockDb();
-    seed(
-      pausedCorporations,
-      [
-        {
-          _id: "s1",
-          economic: {
-            laborParticipation: { value: 60 },
-            laborForce: { value: 36 },
-            labourDemand: { value: 72.3 },
-            labourDemandTurn: 9,
-            labourTightness: { value: 4.8 },
-            labourParticipationDemandBonus: { value: 0 },
-          },
+    seed(pausedCorporations, [
+      {
+        _id: "s1",
+        economic: {
+          laborParticipation: { value: 60 },
+          laborForce: { value: 36 },
+          labourDemand: { value: 72.3 },
+          labourDemandTurn: 9,
+          labourTightness: { value: 4.8 },
+          labourParticipationDemandBonus: { value: 0 },
         },
-      ],
-      "macro"
-    );
+      },
+    ]);
     const ops: Array<{
       updateOne: { filter: { _id: string }; update: { $set: Record<string, number> } };
     }> = [];
@@ -723,25 +725,19 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
 
   it("at 'macro', a positive wage-index Δ raises medianIncome above the no-Δ baseline", async () => {
     const withDelta = createMockDb();
-    seed(
-      withDelta,
-      [
-        {
-          _id: "s1",
-          economic: {
-            medianIncome: { value: 50_000, simBaseline: 50_000 },
-            labourWageIndexDelta: { value: 0.1 },
-          },
+    seed(withDelta, [
+      {
+        _id: "s1",
+        economic: {
+          medianIncome: { value: 50_000, simBaseline: 50_000 },
+          labourWageIndexDelta: { value: 0.1 },
         },
-      ],
-      "macro"
-    );
+      },
+    ]);
     const baseline = createMockDb();
-    seed(
-      baseline,
-      [{ _id: "s1", economic: { medianIncome: { value: 50_000, simBaseline: 50_000 } } }],
-      "macro"
-    );
+    seed(baseline, [
+      { _id: "s1", economic: { medianIncome: { value: 50_000, simBaseline: 50_000 } } },
+    ]);
 
     const withDeltaIncome = await runAndCaptureMedianIncome(withDelta);
     const baselineIncome = await runAndCaptureMedianIncome(baseline);
@@ -751,51 +747,19 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
     expect(withDeltaIncome!).toBeGreaterThan(baselineIncome!);
   });
 
-  it("at 'wages' (below 'macro'), the Δ is gated off — parity with the no-Δ baseline", async () => {
-    const gatedOff = createMockDb();
-    seed(
-      gatedOff,
-      [
-        {
-          _id: "s1",
-          economic: {
-            medianIncome: { value: 50_000, simBaseline: 50_000 },
-            labourWageIndexDelta: { value: 0.1 },
-          },
-        },
-      ],
-      "wages"
-    );
-    const baseline = createMockDb();
-    seed(
-      baseline,
-      [{ _id: "s1", economic: { medianIncome: { value: 50_000, simBaseline: 50_000 } } }],
-      "wages"
-    );
-
-    const gatedOffIncome = await runAndCaptureMedianIncome(gatedOff);
-    const baselineIncome = await runAndCaptureMedianIncome(baseline);
-
-    expect(gatedOffIncome).toBe(baselineIncome);
-  });
-
   it("a wage-index change alone does not invent layoffs in the employment ledger", async () => {
     const withDelta = createMockDb();
-    seed(
-      withDelta,
-      [
-        {
-          _id: "s1",
-          economic: {
-            unemploymentRate: { value: 5 },
-            labourWageIndexDelta: { value: 0.1 },
-          },
+    seed(withDelta, [
+      {
+        _id: "s1",
+        economic: {
+          unemploymentRate: { value: 5 },
+          labourWageIndexDelta: { value: 0.1 },
         },
-      ],
-      "macro"
-    );
+      },
+    ]);
     const baseline = createMockDb();
-    seed(baseline, [{ _id: "s1", economic: { unemploymentRate: { value: 5 } } }], "macro");
+    seed(baseline, [{ _id: "s1", economic: { unemploymentRate: { value: 5 } } }]);
 
     const withDeltaUnemployment = await runAndCaptureUnemployment(withDelta);
     const baselineUnemployment = await runAndCaptureUnemployment(baseline);
@@ -803,49 +767,21 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
     expect(withDeltaUnemployment).toBeDefined();
     expect(baselineUnemployment).toBeDefined();
     expect(withDeltaUnemployment!).toBe(baselineUnemployment!);
-  });
-
-  it("v2-3a: at 'wages' (below 'macro'), the unemployment Δ is gated off — parity with the no-Δ baseline", async () => {
-    const gatedOff = createMockDb();
-    seed(
-      gatedOff,
-      [
-        {
-          _id: "s1",
-          economic: {
-            unemploymentRate: { value: 5 },
-            labourWageIndexDelta: { value: 0.1 },
-          },
-        },
-      ],
-      "wages"
-    );
-    const baseline = createMockDb();
-    seed(baseline, [{ _id: "s1", economic: { unemploymentRate: { value: 5 } } }], "wages");
-
-    const gatedOffUnemployment = await runAndCaptureUnemployment(gatedOff);
-    const baselineUnemployment = await runAndCaptureUnemployment(baseline);
-
-    expect(gatedOffUnemployment).toBe(baselineUnemployment);
   });
 
   it("an automation-index change affects jobs through headcount rather than a duplicate unemployment penalty", async () => {
     const withDelta = createMockDb();
-    seed(
-      withDelta,
-      [
-        {
-          _id: "s1",
-          economic: {
-            unemploymentRate: { value: 5 },
-            automationIndexDelta: { value: -0.1 },
-          },
+    seed(withDelta, [
+      {
+        _id: "s1",
+        economic: {
+          unemploymentRate: { value: 5 },
+          automationIndexDelta: { value: -0.1 },
         },
-      ],
-      "macro"
-    );
+      },
+    ]);
     const baseline = createMockDb();
-    seed(baseline, [{ _id: "s1", economic: { unemploymentRate: { value: 5 } } }], "macro");
+    seed(baseline, [{ _id: "s1", economic: { unemploymentRate: { value: 5 } } }]);
 
     const withDeltaUnemployment = await runAndCaptureUnemployment(withDelta);
     const baselineUnemployment = await runAndCaptureUnemployment(baseline);
@@ -853,30 +789,6 @@ describe("runMetricEngine — v2-2/v2-3a labour wage-index Δ → medianIncome +
     expect(withDeltaUnemployment).toBeDefined();
     expect(baselineUnemployment).toBeDefined();
     expect(withDeltaUnemployment!).toBe(baselineUnemployment!);
-  });
-
-  it("v2-3b: at 'wages' (below 'macro'), the automation Δ is gated off — parity with the no-Δ baseline", async () => {
-    const gatedOff = createMockDb();
-    seed(
-      gatedOff,
-      [
-        {
-          _id: "s1",
-          economic: {
-            unemploymentRate: { value: 5 },
-            automationIndexDelta: { value: -0.1 },
-          },
-        },
-      ],
-      "wages"
-    );
-    const baseline = createMockDb();
-    seed(baseline, [{ _id: "s1", economic: { unemploymentRate: { value: 5 } } }], "wages");
-
-    const gatedOffUnemployment = await runAndCaptureUnemployment(gatedOff);
-    const baselineUnemployment = await runAndCaptureUnemployment(baseline);
-
-    expect(gatedOffUnemployment).toBe(baselineUnemployment);
   });
 });
 
@@ -965,7 +877,7 @@ describe("runMetricEngine — P2/D7 plants-mode realized-revenue sector signal",
         corporationId: opts.corp?._id,
       },
     ]);
-    setupCollection("unownedSectors", [{ _id: "uA", stateId: "s1", revenue: 500 }]);
+    background.byState.set("s1", 500);
     setupCollection("stateMetrics", opts.prevMetrics ?? []);
     db.collectionMocks.macroMetrics = db.collectionMocks.stateMetrics!;
     setupCollection("corporations", opts.corp ? [opts.corp] : []);
@@ -1023,7 +935,8 @@ describe("runMetricEngine — P2/D7 plants-mode realized-revenue sector signal",
   });
 
   it("uses the annualized region realized-revenue delta under plants", async () => {
-    // 1000 → 1010 over 4 turns = +1% × 12 = 12%/yr; currentGrowthRate 3 ignored.
+    // 1000 → 1010 over 4 turns = +1% × 12 = 12%/yr for the owned companies,
+    // weighted by their share (1010 of 1510) against the 0.5 background rate.
     seedWorld({
       mode: "plants",
       revenue: 1010,
@@ -1033,12 +946,15 @@ describe("runMetricEngine — P2/D7 plants-mode realized-revenue sector signal",
     });
     const { metricOps } = captureOps();
     await runMetricEngine(db as unknown as Db, 10);
-    expect(metricOps[0].updateOne.update.$set["economic.sectorGrowth.value"]).toBeCloseTo(12, 6);
+    expect(metricOps[0].updateOne.update.$set["economic.sectorGrowth.value"]).toBeCloseTo(
+      (12 * 1010 + 0.5 * 500) / 1510,
+      3
+    );
   });
 
   it("ignores the realized baseline when plants is off (byte-identical legacy)", async () => {
     // Same world, mode capital: the weighted average of growth 3 (1010) and the
-    // 0.5 unowned pin (500) — the realized delta must not leak in.
+    // 0.5 background pin (500) — the realized delta must not leak in.
     seedWorld({
       mode: "capital",
       revenue: 1010,
@@ -1134,7 +1050,12 @@ describe("runMetricEngine — P2/D7 plants-mode realized-revenue sector signal",
     });
     const { metricOps } = captureOps();
     await runMetricEngine(db as unknown as Db, 49);
-    expect(metricOps[0].updateOne.update.$set["economic.sectorGrowth.value"]).toBe(0);
+    // Flat owned output contributes nothing; only the background rate's share
+    // (500 of 1500 revenue at 0.5%) remains.
+    expect(metricOps[0].updateOne.update.$set["economic.sectorGrowth.value"]).toBeCloseTo(
+      (0.5 * 500) / 1500,
+      3
+    );
   });
 
   it("cold-starts volume separately from the old money trend", async () => {
@@ -1157,7 +1078,7 @@ describe("runMetricEngine — P2/D7 plants-mode realized-revenue sector signal",
     expect(fields.sectorRevenueEma).toBe(970);
   });
 
-  it("discards an incomplete physical history instead of treating missing data as zero output", async () => {
+  it("keeps the physical history through a partial observation without treating it as zero output", async () => {
     seedWorld({
       mode: "plants",
       revenue: 1000,
@@ -1167,11 +1088,11 @@ describe("runMetricEngine — P2/D7 plants-mode realized-revenue sector signal",
     });
     const { stateOps } = captureOps();
     await runMetricEngine(db as unknown as Db, 10);
-    expect(stateOps[0].updateOne.update.$set.sectorOutputEma).toBeUndefined();
-    expect(stateOps[0].updateOne.update.$unset).toMatchObject({
-      sectorOutputEma: "",
-      sectorOutputSnapshots: "",
-    });
+    const update = stateOps[0].updateOne.update;
+    expect(update.$set.sectorOutputEma).toBeUndefined();
+    expect(update.$set.sectorOutputSnapshots).toBeUndefined();
+    expect(update.$unset?.sectorOutputEma).toBeUndefined();
+    expect(update.$unset?.sectorOutputSnapshots).toBeUndefined();
   });
 
   it("seeds a fresh host trend on the legacy-to-host flip", async () => {
@@ -1231,7 +1152,11 @@ describe("runMetricEngine — P2/D7 plants-mode realized-revenue sector signal",
     });
     const { metricOps, stateOps } = captureOps();
     await runMetricEngine(db as unknown as Db, 10);
-    expect(metricOps[0].updateOne.update.$set["economic.sectorGrowth.value"]).toBe(0);
+    // No owned growth from the restatement: only the background rate's share
+    // remains, nowhere near the ~28pp FX contraction.
+    const value = metricOps[0].updateOne.update.$set["economic.sectorGrowth.value"];
+    expect(value).toBeGreaterThanOrEqual(0);
+    expect(value).toBeLessThan(0.5);
     expect(stateOps[0].updateOne.update.$set.sectorRealizedRevenue).toBe(1000);
     expect(stateOps[0].updateOne.update.$set.sectorRealizedRevenueUnit).toBe("host");
   });

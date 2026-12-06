@@ -1,11 +1,11 @@
 import type { Db } from "mongodb";
-import type { GameConfig } from "@/lib/db/types/gameConfig";
-import type { GameState } from "@/lib/db/types/gameState";
 import {
   TX_TTL_TURNS,
   DEFAULT_TURN_LENGTH_MINUTES,
   TX_TTL_DEFAULT_MS,
 } from "@/lib/db/types/financialTxLog";
+import { gameStateCollection } from "@/lib/db/repositories/gameState";
+import { gameConfigCollection } from "@/lib/db/repositories/gameConfig";
 
 /**
  * Wall-clock minutes between turns while `gameState.fastMode` is on. The turn
@@ -30,12 +30,12 @@ export function effectiveTurnLengthMinutes(
 /**
  * Compute the `expiresAt` Date for a tx emitted at `createdAt`, using the
  * current wall-clock turn length (see {@link loadTurnLengthMinutes}) to size
- * the 168-turn retention window.
+ * the 720-turn retention window.
  *
  * Why a helper: emitters used to hardcode `createdAt + TX_TTL_MS` (96h
  * wall-clock). Switching the constant alone would silently shrink retention
  * if turn cadence changes; routing every emit through this helper keeps
- * "168 turns" the meaningful unit even when admins re-time the game.
+ * "720 turns" the meaningful unit even when admins re-time the game.
  */
 export async function computeExpiresAt(db: Db, createdAt: Date): Promise<Date> {
   return computeExpiresAtSync(createdAt, await loadTurnLengthMinutes(db));
@@ -58,12 +58,8 @@ export function computeExpiresAtSync(createdAt: Date, turnLengthMinutes: number)
  */
 export async function loadTurnLengthMinutes(db: Db): Promise<number> {
   const [cfg, state] = await Promise.all([
-    db
-      .collection<GameConfig>("gameConfig")
-      .findOne({ _id: "default" }, { projection: { turnLengthMinutes: 1 } }),
-    db
-      .collection<GameState>("gameState")
-      .findOne({ _id: "current" }, { projection: { fastMode: 1 } }),
+    gameConfigCollection(db).findOne({ _id: "default" }, { projection: { turnLengthMinutes: 1 } }),
+    gameStateCollection(db).findOne({ _id: "current" }, { projection: { fastMode: 1 } }),
   ]);
   return effectiveTurnLengthMinutes(cfg?.turnLengthMinutes, state?.fastMode);
 }
@@ -71,7 +67,7 @@ export async function loadTurnLengthMinutes(db: Db): Promise<number> {
 /**
  * Last-resort default expiresAt — no DB lookup. Tests + ad-hoc scripts that
  * don't have access to the gameConfig collection use this. Equivalent to the
- * default 168-turn × 60-min cadence (= 7 IRL days).
+ * default 720-turn × 60-min cadence (= 7 IRL days).
  */
 export function defaultExpiresAt(createdAt: Date): Date {
   return new Date(createdAt.getTime() + TX_TTL_DEFAULT_MS);
